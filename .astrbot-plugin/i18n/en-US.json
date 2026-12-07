@@ -1,0 +1,12 @@
+{
+  "views": {
+    "dashboard": {
+      "title": "Video Watch Center"
+    }
+  },
+  "pages": {
+    "dashboard": {
+      "title": "Video Watch Center"
+    }
+  }
+}

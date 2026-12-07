@@ -1,0 +1,41 @@
+name: astrbot_plugin_video_watch
+display_name: 视频陪伴 · 刷视频助手
+author: mofei-114
+version: 1.0.0
+repo: https://github.com/mofei-114/astrbot_plugin_video_watch
+astrbot_version: ">=4.27.2"
+category: AI 增强
+short_desc: 抖音 + 哔哩哔哩双平台视频多模态理解、免折腾可视化引导配置中心、原生私信平台适配器与三端陪伴分享插件
+desc: 一站式支持抖音与哔哩哔哩（B站）双平台视频/图文/AI字幕/弹幕/热评多模态理解，内置 AstrBot 原生「视频观看中心」可视化面板与三步扫码开箱引导；同时提供抖音（共享隐身浏览器 imapi）与 B 站（免浏览器纯 HTTP）原生私信平台适配器，支持 QQ × 抖音 × B 站三通道自由分享组合，零侵入联动 private_companion。
+description: |
+  视频陪伴 · 刷视频助手（astrbot_plugin_video_watch v1.0.0）。
+  - 可视化开箱体验：内置 AstrBot 插件页面「视频观看中心」，三步完成双平台扫码登录、视觉模型点选、聊天好友点选、一键开启私信通道与场景预设切换，全程无需手动查找或填写任何 Cookie、密钥或 UID。
+  - 双平台极速看片：自动识别 QQ、抖音私信、B 站私信中的抖音短链/长链/分享口令/QQ 卡片/转发卡片与 B 站 BV/av/b23.tv/opus/QQ 卡片/站内视频卡片；纯 HTTP 极速提取无水印流、B 站官方 AI 字幕/弹幕与高赞热评，采用流式原生视频（15s 块间空闲 + 45s 总超时双层防护）与四级自适应降级理解。
+  - 双原生私信平台适配器：内置 @register_platform_adapter("douyin")（共享唯一隐身 Edge 进程）与 @register_platform_adapter("bilibili")（纯 HTTP 零浏览器依赖），支持私信聊天、图片收发、转发视频卡片自动看片以及原生视频卡片分享。
+  - 三端陪伴联动：QQ × 抖音 × B 站独立配置分享形态，复用同一份 SQLite 理解缓存，零侵入对接 astrbot_plugin_private_companion 主动联系管线并自动继承免打扰、预算、记忆与人格审查。
+help: |
+  推荐直接使用 AstrBot 后台内置的「视频观看中心」可视化页面完成全部配置与扫码登录！
+
+  统一指令一览（/video，同时保留 /douyin 与 /bili 快捷别名）：
+  - /video watch <链接、BV号或作品ID> ：手动观看并输出抖音/B站视频或图文解读摘要
+  - /video hot [all|douyin|bilibili] [条数] ：查看抖音热搜与 B 站热门榜
+  - /video browse [关键词] ：手动执行一次自主刷片发现（支持双平台）
+  - /video share <链接或关键词> [all|qq|douyin|bilibili] ：[管理员] 按三端分享矩阵测试推送
+  - /video douyin_login ：[管理员] 截取抖音登录二维码发到聊天扫码（请用专用小号）
+  - /video bili_login ：[管理员] 生成 B 站登录二维码发到聊天扫码（请用专用小号）
+  - /video dm_status ：查看抖音与 B 站私信登录态、白名单与三端分享矩阵状态
+  - /video selftest ：运行双平台全链路非破坏性自检
+  - /video status ：查看今日观看/分享计数、熔断器与陪伴联动状态
+  - /video reset_breaker ：[管理员] 人工核验后手动解除验证码/限流熔断冷却
+
+  对话工具（LLM Tools）：
+  - video_watch / video_hot / video_browse / video_selftest
+tags:
+  - 抖音
+  - 哔哩哔哩
+  - B站
+  - 视频理解
+  - 多模态
+  - 私信适配器
+  - 陪伴联动
+  - 可视化面板

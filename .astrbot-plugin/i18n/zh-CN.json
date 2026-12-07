@@ -1,0 +1,12 @@
+{
+  "views": {
+    "dashboard": {
+      "title": "视频观看中心"
+    }
+  },
+  "pages": {
+    "dashboard": {
+      "title": "视频观看中心"
+    }
+  }
+}

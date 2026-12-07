@@ -1,0 +1,1321 @@
+"""Unified data models and configuration for astrbot_plugin_video_watch (Douyin + Bilibili)."""
+
+from __future__ import annotations
+
+import json
+import time
+from collections.abc import Mapping
+from dataclasses import asdict, dataclass, field
+from typing import Any, Literal
+
+MediaPlatform = Literal["douyin", "bilibili"]
+MediaType = Literal["video", "note"]
+MediaHint = Literal["video", "note", "opus", "unknown"]
+ConfidenceLevel = Literal["high", "medium", "low", "metadata_only"]
+AnalysisDepth = Literal["lean", "standard", "deep"]
+VideoState = Literal["discovered", "watched", "shared", "skipped", "failed"]
+
+VALID_PLATFORMS: frozenset[str] = frozenset(("douyin", "bilibili"))
+VALID_VIDEO_STATES: frozenset[str] = frozenset(
+    ("discovered", "watched", "shared", "skipped", "failed")
+)
+VALID_ANALYSIS_DEPTHS: frozenset[str] = frozenset(("lean", "standard", "deep"))
+
+
+def make_media_key(platform: str, media_id: str) -> str:
+    """Build canonical composite key `<platform>:<media_id>`."""
+    plat = (platform or "douyin").strip().lower()
+    mid = (media_id or "").strip()
+    if mid.startswith(f"{plat}:"):
+        return mid
+    return f"{plat}:{mid}"
+
+
+@dataclass(slots=True)
+class MediaRef:
+    """Normalized reference to a Douyin or Bilibili video, note, or opus."""
+
+    platform: MediaPlatform
+    raw_url: str
+    media_id: str | None = None
+    media_hint: MediaHint = "unknown"
+    source: str = "text"
+    title_hint: str = ""
+    page_num: int = 1
+    aid: int = 0
+
+    @property
+    def aweme_id(self) -> str | None:
+        return self.media_id
+
+    @property
+    def is_short_link(self) -> bool:
+        return self.media_id is None and self.aid <= 0 and bool(self.raw_url)
+
+    @property
+    def canonical_key(self) -> str:
+        if self.media_id:
+            suffix = f":p{self.page_num}" if self.platform == "bilibili" and self.page_num > 1 else ""
+            return f"{self.platform}:{self.media_id}{suffix}"
+        if self.platform == "bilibili" and self.aid > 0:
+            return f"bilibili:av{self.aid}"
+        return f"{self.platform}:url:{self.raw_url.strip().rstrip('/')}"
+
+    @property
+    def canonical_url(self) -> str:
+        if self.platform == "bilibili":
+            if self.media_id:
+                if self.media_hint == "opus":
+                    return f"https://www.bilibili.com/opus/{self.media_id}"
+                base = f"https://www.bilibili.com/video/{self.media_id}"
+                return f"{base}?p={self.page_num}" if self.page_num > 1 else base
+            if self.aid > 0:
+                base = f"https://www.bilibili.com/video/av{self.aid}"
+                return f"{base}?p={self.page_num}" if self.page_num > 1 else base
+            return self.raw_url
+        if self.media_id:
+            kind = "note" if self.media_hint == "note" else "video"
+            return f"https://www.douyin.com/{kind}/{self.media_id}"
+        return self.raw_url
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> MediaRef:
+        plat: MediaPlatform = "bilibili" if data.get("platform") == "bilibili" else "douyin"
+        hint = str(data.get("media_hint", "unknown"))
+        if hint not in ("video", "note", "opus", "unknown"):
+            hint = "unknown"
+        mid = data.get("media_id") or data.get("aweme_id")
+        return cls(
+            platform=plat,
+            raw_url=str(data.get("raw_url", "")),
+            media_id=str(mid) if mid else None,
+            media_hint=hint,  # type: ignore[arg-type]
+            source=str(data.get("source", "text")),
+            title_hint=str(data.get("title_hint", "")),
+            page_num=max(1, _safe_int(data.get("page_num"), 1)),
+            aid=max(0, _safe_int(data.get("aid"), 0)),
+        )
+
+
+@dataclass(slots=True)
+class VideoAuthor:
+    """Creator metadata shared across Douyin and Bilibili."""
+
+    uid: str = ""
+    sec_uid: str = ""
+    nickname: str = ""
+    unique_id: str = ""
+    signature: str = ""
+    avatar_url: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any] | None) -> VideoAuthor:
+        if not data:
+            return cls()
+        return cls(
+            uid=str(data.get("uid", "")),
+            sec_uid=str(data.get("sec_uid", "")),
+            nickname=str(data.get("nickname", "")),
+            unique_id=str(data.get("unique_id", "")),
+            signature=str(data.get("signature", "")),
+            avatar_url=str(data.get("avatar_url", "")),
+        )
+
+
+@dataclass(slots=True)
+class VideoStats:
+    """Engagement metrics shared across Douyin and Bilibili."""
+
+    digg_count: int = 0
+    comment_count: int = 0
+    share_count: int = 0
+    collect_count: int = 0
+    play_count: int = 0
+    danmaku_count: int = 0
+    coin_count: int = 0
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any] | None) -> VideoStats:
+        if not data:
+            return cls()
+        return cls(
+            digg_count=_safe_int(data.get("digg_count", data.get("like"))),
+            comment_count=_safe_int(data.get("comment_count", data.get("reply"))),
+            share_count=_safe_int(data.get("share_count", data.get("share"))),
+            collect_count=_safe_int(data.get("collect_count", data.get("favorite"))),
+            play_count=_safe_int(data.get("play_count", data.get("view"))),
+            danmaku_count=_safe_int(data.get("danmaku_count", data.get("danmaku"))),
+            coin_count=_safe_int(data.get("coin_count", data.get("coin"))),
+        )
+
+
+@dataclass(slots=True)
+class VideoComment:
+    """Single top-level comment from Douyin or Bilibili."""
+
+    cid: str
+    text: str
+    author_name: str = ""
+    digg_count: int = 0
+    create_time: int = 0
+    ip_label: str = ""
+    reply_comment_total: int = 0
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> VideoComment:
+        return cls(
+            cid=str(data.get("cid", "")),
+            text=str(data.get("text", "")),
+            author_name=str(data.get("author_name", "")),
+            digg_count=_safe_int(data.get("digg_count")),
+            create_time=_safe_int(data.get("create_time")),
+            ip_label=str(data.get("ip_label", "")),
+            reply_comment_total=_safe_int(data.get("reply_comment_total")),
+        )
+
+
+@dataclass(slots=True)
+class VideoMedia:
+    """Resolved Douyin or Bilibili video, note, or opus with media URLs and rich context."""
+
+    platform: MediaPlatform
+    media_id: str
+    media_type: MediaType = "video"
+    title: str = ""
+    desc: str = ""
+    caption: str = ""
+    share_url: str = ""
+    create_time: int = 0
+    duration_ms: int = 0
+    author: VideoAuthor = field(default_factory=VideoAuthor)
+    stats: VideoStats = field(default_factory=VideoStats)
+    tags: list[str] = field(default_factory=list)
+    video_tags: list[str] = field(default_factory=list)
+    music_title: str = ""
+    music_author: str = ""
+    cover_url: str = ""
+    video_urls: list[str] = field(default_factory=list)
+    lowbr_video_urls: list[str] = field(default_factory=list)
+    dash_audio_urls: list[str] = field(default_factory=list)
+    image_urls: list[str] = field(default_factory=list)
+    live_photo_urls: list[str] = field(default_factory=list)
+    chapters: list[dict[str, Any]] = field(default_factory=list)
+    comments: list[VideoComment] = field(default_factory=list)
+    subtitles: list[str] = field(default_factory=list)
+    danmaku: list[str] = field(default_factory=list)
+    aid: int = 0
+    cid: int = 0
+    bvid: str = ""
+    page_num: int = 1
+    tname: str = ""
+    transport_source: str = "http_fast"
+
+    @property
+    def media_key(self) -> str:
+        return make_media_key(self.platform, self.media_id)
+
+    @property
+    def aweme_id(self) -> str:
+        return self.media_id
+
+    @property
+    def play_urls(self) -> list[str]:
+        return self.video_urls
+
+    @property
+    def play_urls_lowbr(self) -> list[str]:
+        return self.lowbr_video_urls
+
+    @property
+    def duration_s(self) -> float:
+        return max(0.0, self.duration_ms / 1000.0)
+
+    @property
+    def canonical_url(self) -> str:
+        if self.share_url:
+            return self.share_url
+        if self.platform == "bilibili":
+            if self.media_type == "note" and not (self.bvid or self.media_id.upper().startswith("BV")):
+                return f"https://www.bilibili.com/opus/{self.media_id}"
+            vid = self.bvid or self.media_id
+            base = f"https://www.bilibili.com/video/{vid}"
+            return f"{base}?p={self.page_num}" if self.page_num > 1 else base
+        kind = "note" if self.media_type == "note" else "video"
+        return f"https://www.douyin.com/{kind}/{self.media_id}"
+
+    @property
+    def display_title(self) -> str:
+        if self.title and self.desc and self.desc != self.title and self.title not in self.desc:
+            return f"{self.title} — {self.desc[:220]}".strip()
+        return (self.title or self.desc or self.caption or "").strip()
+
+    def preferred_download_urls(self, *, prefer_lowbr: bool = True) -> list[str]:
+        ordered = (
+            [*self.lowbr_video_urls, *self.video_urls]
+            if prefer_lowbr
+            else [*self.video_urls, *self.lowbr_video_urls]
+        )
+        seen: set[str] = set()
+        result: list[str] = []
+        for url in ordered:
+            cleaned = url.strip()
+            if cleaned and cleaned not in seen:
+                seen.add(cleaned)
+                result.append(cleaned)
+        return result
+
+    def all_tags(self) -> list[str]:
+        seen: set[str] = set()
+        merged: list[str] = []
+        for tag in (*self.tags, *self.video_tags, *([self.tname] if self.tname else [])):
+            cleaned = tag.strip().lstrip("#")
+            if cleaned and cleaned not in seen:
+                seen.add(cleaned)
+                merged.append(cleaned)
+        return merged
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "platform": self.platform,
+            "media_id": self.media_id,
+            "media_type": self.media_type,
+            "title": self.title,
+            "desc": self.desc,
+            "caption": self.caption,
+            "share_url": self.share_url,
+            "create_time": self.create_time,
+            "duration_ms": self.duration_ms,
+            "author": self.author.to_dict(),
+            "stats": self.stats.to_dict(),
+            "tags": list(self.tags),
+            "video_tags": list(self.video_tags),
+            "music_title": self.music_title,
+            "music_author": self.music_author,
+            "cover_url": self.cover_url,
+            "video_urls": list(self.video_urls),
+            "lowbr_video_urls": list(self.lowbr_video_urls),
+            "dash_audio_urls": list(self.dash_audio_urls),
+            "image_urls": list(self.image_urls),
+            "live_photo_urls": list(self.live_photo_urls),
+            "chapters": list(self.chapters),
+            "comments": [c.to_dict() for c in self.comments],
+            "subtitles": list(self.subtitles),
+            "danmaku": list(self.danmaku),
+            "aid": self.aid,
+            "cid": self.cid,
+            "bvid": self.bvid,
+            "page_num": self.page_num,
+            "tname": self.tname,
+            "transport_source": self.transport_source,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> VideoMedia:
+        plat: MediaPlatform = "bilibili" if data.get("platform") == "bilibili" else "douyin"
+        media_type: MediaType = "note" if data.get("media_type") == "note" else "video"
+        raw_comments = data.get("comments") or []
+        mid = str(data.get("media_id") or data.get("aweme_id") or data.get("bvid") or "")
+        return cls(
+            platform=plat,
+            media_id=mid,
+            media_type=media_type,
+            title=str(data.get("title", "")),
+            desc=str(data.get("desc", "")),
+            caption=str(data.get("caption", "")),
+            share_url=str(data.get("share_url", "")),
+            create_time=_safe_int(data.get("create_time")),
+            duration_ms=_safe_int(data.get("duration_ms")),
+            author=VideoAuthor.from_dict(data.get("author")),
+            stats=VideoStats.from_dict(data.get("stats")),
+            tags=_safe_str_list(data.get("tags")),
+            video_tags=_safe_str_list(data.get("video_tags")),
+            music_title=str(data.get("music_title", "")),
+            music_author=str(data.get("music_author", "")),
+            cover_url=str(data.get("cover_url", "")),
+            video_urls=_safe_str_list(data.get("video_urls", data.get("play_urls"))),
+            lowbr_video_urls=_safe_str_list(
+                data.get("lowbr_video_urls", data.get("play_urls_lowbr"))
+            ),
+            dash_audio_urls=_safe_str_list(data.get("dash_audio_urls")),
+            image_urls=_safe_str_list(data.get("image_urls")),
+            live_photo_urls=_safe_str_list(data.get("live_photo_urls")),
+            chapters=list(data.get("chapters") or []),
+            comments=[
+                VideoComment.from_dict(c)
+                for c in raw_comments
+                if isinstance(c, Mapping)
+            ],
+            subtitles=_safe_str_list(data.get("subtitles")),
+            danmaku=_safe_str_list(data.get("danmaku")),
+            aid=_safe_int(data.get("aid")),
+            cid=_safe_int(data.get("cid")),
+            bvid=str(data.get("bvid", "")),
+            page_num=max(1, _safe_int(data.get("page_num"), 1)),
+            tname=str(data.get("tname", "")),
+            transport_source=str(data.get("transport_source", "http_fast")),
+        )
+
+
+@dataclass(slots=True)
+class VideoDigest:
+    """Grounded multimodal understanding digest of a Douyin or Bilibili work."""
+
+    platform: MediaPlatform = "douyin"
+    media_id: str = ""
+    media_key: str = ""
+    media_type: MediaType = "video"
+    title_or_desc: str = ""
+    author_name: str = ""
+    share_url: str = ""
+    duration_s: float = 0.0
+    summary: str = ""
+    visual_highlights: list[str] = field(default_factory=list)
+    spoken_points: list[str] = field(default_factory=list)
+    mood_and_bgm: str = ""
+    notable_comments: list[str] = field(default_factory=list)
+    tags: list[str] = field(default_factory=list)
+    confidence: ConfidenceLevel = "medium"
+    mode_used: str = "metadata_only"
+    analysis_depth: AnalysisDepth = "standard"
+    provider_id: str = ""
+    tokens_est: int = 0
+    created_at: float = field(default_factory=time.time)
+
+    def __post_init__(self) -> None:
+        if not self.media_key and self.media_id:
+            self.media_key = make_media_key(self.platform, self.media_id)
+
+    @property
+    def aweme_id(self) -> str:
+        return self.media_id
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    def to_json(self) -> str:
+        return json.dumps(self.to_dict(), ensure_ascii=False)
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> VideoDigest:
+        plat: MediaPlatform = "bilibili" if data.get("platform") == "bilibili" else "douyin"
+        mid = str(data.get("media_id") or data.get("aweme_id") or "")
+        mkey = str(data.get("media_key") or "") or (make_media_key(plat, mid) if mid else "")
+        media_type: MediaType = "note" if data.get("media_type") == "note" else "video"
+        confidence = str(data.get("confidence", "medium"))
+        if confidence not in ("high", "medium", "low", "metadata_only"):
+            confidence = "medium"
+        depth = str(data.get("analysis_depth", "standard"))
+        if depth not in VALID_ANALYSIS_DEPTHS:
+            depth = "standard"
+        return cls(
+            platform=plat,
+            media_id=mid,
+            media_key=mkey,
+            media_type=media_type,
+            title_or_desc=str(data.get("title_or_desc", "")),
+            author_name=str(data.get("author_name", "")),
+            share_url=str(data.get("share_url", "")),
+            duration_s=_safe_float(data.get("duration_s")),
+            summary=str(data.get("summary", "")),
+            visual_highlights=_safe_str_list(data.get("visual_highlights")),
+            spoken_points=_safe_str_list(data.get("spoken_points")),
+            mood_and_bgm=str(data.get("mood_and_bgm", "")),
+            notable_comments=_safe_str_list(data.get("notable_comments")),
+            tags=_safe_str_list(data.get("tags")),
+            confidence=confidence,  # type: ignore[arg-type]
+            mode_used=str(data.get("mode_used", "metadata_only")),
+            analysis_depth=depth,  # type: ignore[arg-type]
+            provider_id=str(data.get("provider_id", "")),
+            tokens_est=_safe_int(data.get("tokens_est")),
+            created_at=_safe_float(data.get("created_at"), default=time.time()),
+        )
+
+    @classmethod
+    def from_json(cls, raw: str) -> VideoDigest:
+        parsed = json.loads(raw)
+        if not isinstance(parsed, Mapping):
+            raise ValueError("VideoDigest JSON must decode to a JSON object")
+        return cls.from_dict(parsed)
+
+    def to_prompt_block(self, *, max_chars: int = 1800) -> str:
+        """Render a concise, grounded Chinese context block for LLM/companion injection."""
+        if self.platform == "bilibili":
+            kind_label = "哔哩哔哩图文动态" if self.media_type == "note" else "哔哩哔哩视频"
+        else:
+            kind_label = "抖音图文" if self.media_type == "note" else "抖音视频"
+
+        lines: list[str] = [f"【{kind_label}内容解读】"]
+        meta_parts: list[str] = []
+        if self.author_name:
+            meta_parts.append(f"作者：{self.author_name}")
+        if self.media_type == "video" and self.duration_s > 0:
+            meta_parts.append(f"时长：{self.duration_s:.1f}秒")
+        meta_parts.append(f"标识：{self.media_key or self.media_id}")
+        meta_parts.append(f"解读方式：{self.mode_used}（可信度：{self.confidence}）")
+        lines.append(" | ".join(meta_parts))
+        if self.title_or_desc:
+            lines.append(f"标题/文案：{self.title_or_desc}")
+        if self.summary:
+            lines.append(f"核心内容：{self.summary}")
+        if self.visual_highlights:
+            lines.append("画面亮点：")
+            for item in self.visual_highlights[:6]:
+                lines.append(f"- {item}")
+        if self.spoken_points:
+            lines.append("口播/台词要点：")
+            for item in self.spoken_points[:6]:
+                lines.append(f"- {item}")
+        if self.mood_and_bgm:
+            lines.append(f"氛围与BGM：{self.mood_and_bgm}")
+        if self.notable_comments:
+            lines.append("热门评论/弹幕风向：")
+            for item in self.notable_comments[:5]:
+                lines.append(f"- {item}")
+        if self.tags:
+            lines.append("标签：" + " ".join(f"#{t.lstrip('#')}" for t in self.tags[:8]))
+        if self.confidence == "metadata_only":
+            lines.append("（注：本次仅获取到文案/评论/字幕等元信息，未能查看实际画面，请勿编造未看到的画面细节。）")
+        text = "\n".join(lines).strip()
+        if max_chars > 0 and len(text) > max_chars:
+            return text[: max_chars - 1].rstrip() + "…"
+        return text
+
+
+@dataclass(slots=True)
+class BrowseCandidate:
+    """Candidate video discovered from Douyin or Bilibili feed, popular, ranking, or search."""
+
+    platform: MediaPlatform
+    media_id: str
+    media_type: MediaType = "video"
+    title: str = ""
+    desc: str = ""
+    author_name: str = ""
+    duration_s: float = 0.0
+    cover_url: str = ""
+    share_url: str = ""
+    stats: VideoStats = field(default_factory=VideoStats)
+    tags: list[str] = field(default_factory=list)
+    source_channel: str = "feed"
+    keyword: str = ""
+    triage_score: float = 0.0
+    media: VideoMedia | None = None
+
+    @property
+    def media_key(self) -> str:
+        return make_media_key(self.platform, self.media_id)
+
+    @property
+    def aweme_id(self) -> str:
+        return self.media_id
+
+    @classmethod
+    def from_media(
+        cls,
+        media: VideoMedia,
+        *,
+        source_channel: str = "feed",
+        keyword: str = "",
+        triage_score: float = 0.0,
+    ) -> BrowseCandidate:
+        return cls(
+            platform=media.platform,
+            media_id=media.media_id,
+            media_type=media.media_type,
+            title=media.title or media.display_title,
+            desc=media.display_title,
+            author_name=media.author.nickname,
+            duration_s=media.duration_s,
+            cover_url=media.cover_url,
+            share_url=media.canonical_url,
+            stats=media.stats,
+            tags=media.all_tags(),
+            source_channel=source_channel,
+            keyword=keyword,
+            triage_score=triage_score,
+            media=media,
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "platform": self.platform,
+            "media_id": self.media_id,
+            "media_key": self.media_key,
+            "media_type": self.media_type,
+            "title": self.title,
+            "desc": self.desc,
+            "author_name": self.author_name,
+            "duration_s": self.duration_s,
+            "cover_url": self.cover_url,
+            "share_url": self.share_url,
+            "stats": self.stats.to_dict(),
+            "tags": list(self.tags),
+            "source_channel": self.source_channel,
+            "keyword": self.keyword,
+            "triage_score": self.triage_score,
+            "media": self.media.to_dict() if self.media is not None else None,
+        }
+
+
+@dataclass(slots=True)
+class HotTopic:
+    """Live trending hot-search topic from Douyin or Bilibili."""
+
+    word: str
+    platform: MediaPlatform = "douyin"
+    hot_value: int = 0
+    position: int = 0
+    sentence_id: str = ""
+    group_id: str = ""
+    label: str = ""
+    show_name: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(slots=True)
+class HealthStatus:
+    """Health check result for a subsystem or transport."""
+
+    ok: bool
+    component: str
+    message: str = ""
+    latency_ms: float = 0.0
+    details: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(slots=True)
+class DmQuotedRef:
+    """Quoted/replied message metadata inside a DM."""
+
+    server_id: int = 0
+    text: str = ""
+    nickname: str = ""
+    sec_uid: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(slots=True)
+class DmMessage:
+    """Decoded inbound or outbound Douyin or Bilibili DM message."""
+
+    server_id: int
+    conv_id: str
+    sender_uid: str
+    platform: MediaPlatform = "douyin"
+    seqno: int = 0
+    sender_nickname: str = ""
+    sender_sec_uid: str = ""
+    created_at_ms: int = 0
+    type_code: int = 0
+    awe_type: int = 0
+    text: str = ""
+    shared_media_id: str = ""
+    shared_platform: MediaPlatform | None = None
+    shared_media_hint: MediaHint = "unknown"
+    shared_title: str = ""
+    shared_author: str = ""
+    image_bytes_list: list[tuple[bytes, str]] = field(default_factory=list)
+    image_paths: list[str] = field(default_factory=list)
+    image_urls: list[str] = field(default_factory=list)
+    encrypted_image_specs: list[dict[str, Any]] = field(default_factory=list)
+    voice_url: str = ""
+    voice_duration_ms: int = 0
+    quoted: DmQuotedRef | None = None
+    raw_content_json: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def shared_aweme_id(self) -> str:
+        return self.shared_media_id
+
+    @property
+    def shared_canonical_url(self) -> str:
+        if not self.shared_media_id:
+            return ""
+        plat = self.shared_platform or self.platform
+        if plat == "bilibili":
+            if self.shared_media_hint == "opus":
+                return f"https://www.bilibili.com/opus/{self.shared_media_id}"
+            return f"https://www.bilibili.com/video/{self.shared_media_id}"
+        kind = "note" if self.shared_media_hint == "note" else "video"
+        return f"https://www.douyin.com/{kind}/{self.shared_media_id}"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "platform": self.platform,
+            "server_id": self.server_id,
+            "seqno": self.seqno,
+            "conv_id": self.conv_id,
+            "sender_uid": self.sender_uid,
+            "sender_nickname": self.sender_nickname,
+            "sender_sec_uid": self.sender_sec_uid,
+            "created_at_ms": self.created_at_ms,
+            "type_code": self.type_code,
+            "awe_type": self.awe_type,
+            "text": self.text,
+            "shared_media_id": self.shared_media_id,
+            "shared_platform": self.shared_platform or self.platform,
+            "shared_media_hint": self.shared_media_hint,
+            "shared_title": self.shared_title,
+            "shared_author": self.shared_author,
+            "shared_canonical_url": self.shared_canonical_url,
+            "image_count": len(self.image_bytes_list)
+            or len(self.image_paths)
+            or len(self.image_urls),
+            "image_paths": list(self.image_paths),
+            "image_urls": list(self.image_urls),
+            "voice_url": self.voice_url,
+            "voice_duration_ms": self.voice_duration_ms,
+            "quoted": self.quoted.to_dict() if self.quoted is not None else None,
+            "raw_content_json": dict(self.raw_content_json),
+        }
+
+
+@dataclass(slots=True)
+class DmShareCardResult:
+    """Outcome of sharing a native clickable video card via Douyin or Bilibili DM."""
+
+    ok: bool
+    media_id: str
+    platform: MediaPlatform = "douyin"
+    target_friend: str = ""
+    mode: str = "card"
+    error: str = ""
+    fallback_recommended: bool = False
+    msg_key: int = 0
+
+    @property
+    def aweme_id(self) -> str:
+        return self.media_id
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(slots=True)
+class DmLoginResult:
+    """Outcome of QR capture, QR scan wait, or cookie import for Douyin/Bilibili login."""
+
+    ok: bool
+    platform: MediaPlatform = "douyin"
+    self_uid: str = ""
+    self_nickname: str = ""
+    avatar: str = ""
+    level: int = 0
+    reason: str = ""
+    qr_path: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(slots=True)
+class FriendContact:
+    """Visual Setup Wizard friend contact item for Douyin or Bilibili DM."""
+
+    platform: MediaPlatform
+    id: str
+    nickname: str
+    avatar: str = ""
+    subtitle: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(slots=True)
+class BiliAccountInfo:
+    """Safe, non-secret Bilibili account summary for WebUI and status commands."""
+
+    logged_in: bool = False
+    uid: int = 0
+    nickname: str = ""
+    avatar: str = ""
+    level: int = 0
+    need_refresh: bool = False
+    status_text: str = "未登录"
+
+    @property
+    def is_logged_in(self) -> bool:
+        return self.logged_in
+
+    @property
+    def mid(self) -> int:
+        return self.uid
+
+    @property
+    def uname(self) -> str:
+        return self.nickname
+
+    @property
+    def face(self) -> str:
+        return self.avatar
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(slots=True)
+class WatchConfig:
+    """Unified runtime configuration for Douyin + Bilibili extraction, understanding, and DM."""
+
+    analysis_depth: AnalysisDepth = "standard"
+    enable_native_video: bool = True
+    enable_native_audio: bool = True
+    frames_target: int = 0
+    frame_max_edge: int = 0
+    native_video_max_duration_s: float = 120.0
+    native_video_target_bytes: int = 9_500_000
+    max_download_bytes: int = 25_000_000
+    max_video_duration_s: float = 300.0
+    max_note_images: int = 6
+    comment_count: int = 8
+    http_timeout_s: float = 15.0
+    download_timeout_s: float = 45.0
+    prefer_lowbr: bool = True
+    browser_enabled: bool = True
+    browser_headless: bool = False
+    browser_channel: str = "msedge"
+    browser_user_data_dir: str = ""
+    browser_idle_close_s: float = 180.0
+    browser_max_runs_before_restart: int = 20
+    browser_nav_timeout_s: float = 25.0
+    browser_xhr_wait_s: float = 12.0
+    provider_id: str = ""
+    native_video_provider_id: str = ""
+    fallback_provider_ids: list[str] = field(default_factory=list)
+    stt_provider_id: str = ""
+    use_stt_fallback: bool = True
+    max_output_tokens: int = 4096
+    llm_timeout_s: float = 45.0
+    stream_native_video: bool = True
+    stream_chunk_idle_timeout_s: float = 15.0
+    digest_cache_ttl_s: int = 86_400
+    url_debounce_ttl_s: float = 15.0
+    daily_watch_soft_cap: int = 20
+    daily_watch_hard_cap: int = 40
+    daily_share_cap: int = 5
+    daily_token_soft_cap: int = 120_000
+    daily_token_hard_cap: int = 250_000
+    circuit_breaker_cooldown_s: int = 3_600
+    temp_dir: str = ""
+    ffmpeg_path: str = ""
+    ffprobe_path: str = ""
+    # Douyin DM settings
+    dm_watched_conversations: tuple[str, ...] = ()
+    dm_active_poll_seconds: float = 4.0
+    dm_idle_poll_seconds: float = 18.0
+    dm_burst_merge_seconds: float = 1.0
+    dm_inter_bubble_delay_min_s: float = 1.2
+    dm_inter_bubble_delay_max_s: float = 2.8
+    dm_daily_recycle_hour: int = 4
+    dm_max_rss_mb: int = 750
+    dm_login_timeout_s: int = 180
+    dm_share_friend_name: str = ""
+    dm_card_fallback_to_link: bool = True
+    # Bilibili settings
+    bili_watched_uids: tuple[str, ...] = ()
+    bili_active_poll_seconds: float = 4.0
+    bili_idle_poll_seconds: float = 18.0
+    bili_inter_bubble_delay_min_s: float = 1.2
+    bili_inter_bubble_delay_max_s: float = 2.5
+    bili_include_subtitles: bool = True
+    bili_include_danmaku: bool = True
+    bili_share_target_uid: str = ""
+    bili_share_target_name: str = ""
+    bili_card_fallback_to_link: bool = True
+    # 3-channel proactive share modes
+    qq_share_mode: str = "message_only"
+    douyin_share_mode: str = "off"
+    bilibili_share_mode: str = "off"
+    browse_platforms: tuple[str, ...] = ("douyin", "bilibili")
+
+    @classmethod
+    def from_mapping(cls, cfg: Mapping[str, Any] | None) -> WatchConfig:
+        if not cfg:
+            return cls()
+        defaults = cls()
+
+        flat: dict[str, Any] = dict(cfg)
+        reactive = cfg.get("reactive") if isinstance(cfg.get("reactive"), Mapping) else {}
+        extract = cfg.get("extract") if isinstance(cfg.get("extract"), Mapping) else {}
+        understanding = (
+            cfg.get("understanding")
+            if isinstance(cfg.get("understanding"), Mapping)
+            else {}
+        )
+        browser = cfg.get("browser") if isinstance(cfg.get("browser"), Mapping) else {}
+        proactive = (
+            cfg.get("proactive") if isinstance(cfg.get("proactive"), Mapping) else {}
+        )
+        policy = cfg.get("policy") if isinstance(cfg.get("policy"), Mapping) else {}
+        douyin_dm = (
+            cfg.get("douyin_dm")
+            if isinstance(cfg.get("douyin_dm"), Mapping)
+            else (cfg.get("dm") if isinstance(cfg.get("dm"), Mapping) else {})
+        )
+        bili_dm = (
+            cfg.get("bilibili_dm")
+            if isinstance(cfg.get("bilibili_dm"), Mapping)
+            else {}
+        )
+
+        # Reactive
+        if "cache_ttl_hours" in reactive and "digest_cache_ttl_s" not in flat:
+            flat["digest_cache_ttl_s"] = int(
+                _safe_float(reactive.get("cache_ttl_hours"), 24.0) * 3600
+            )
+
+        # Extract
+        for src_k, dst_k in (
+            ("prefer_lowbr", "prefer_lowbr"),
+            ("analysis_depth", "analysis_depth"),
+            ("frames_target", "frames_target"),
+            ("frame_max_edge", "frame_max_edge"),
+            ("max_note_images", "max_note_images"),
+            ("comments_count", "comment_count"),
+            ("fetch_bilibili_subtitles", "bili_include_subtitles"),
+            ("bili_include_subtitles", "bili_include_subtitles"),
+            ("fetch_bilibili_danmaku", "bili_include_danmaku"),
+            ("bili_include_danmaku", "bili_include_danmaku"),
+        ):
+            if src_k in extract and dst_k not in flat:
+                flat[dst_k] = extract[src_k]
+        if "fetch_comments" in extract and not _safe_bool(extract.get("fetch_comments"), True):
+            flat["comment_count"] = 0
+        if "max_video_bytes_mb" in extract and "max_download_bytes" not in flat:
+            flat["max_download_bytes"] = int(
+                _safe_float(extract.get("max_video_bytes_mb"), 25.0) * 1_000_000
+            )
+        if "max_duration_s" in extract and "native_video_max_duration_s" not in flat:
+            flat["native_video_max_duration_s"] = extract["max_duration_s"]
+
+        # Understanding
+        for src_k, dst_k in (
+            ("vision_provider_id", "provider_id"),
+            ("fallback_provider_ids", "fallback_provider_ids"),
+            ("try_native_video", "enable_native_video"),
+            ("try_native_audio", "enable_native_audio"),
+            ("stt_provider_id", "stt_provider_id"),
+            ("max_output_tokens", "max_output_tokens"),
+            ("understanding_timeout_s", "llm_timeout_s"),
+            ("stream_native_video", "stream_native_video"),
+            ("stream_chunk_idle_timeout_s", "stream_chunk_idle_timeout_s"),
+        ):
+            if src_k in understanding and dst_k not in flat:
+                flat[dst_k] = understanding[src_k]
+        if "try_native_audio" in flat and "enable_native_audio" not in flat:
+            flat["enable_native_audio"] = flat["try_native_audio"]
+
+        # Browser
+        for src_k, dst_k in (
+            ("enable_browser_fallback", "browser_enabled"),
+            ("channel", "browser_channel"),
+            ("headless", "browser_headless"),
+            ("idle_close_seconds", "browser_idle_close_s"),
+            ("max_runs_before_recycle", "browser_max_runs_before_restart"),
+            ("page_timeout_s", "browser_nav_timeout_s"),
+        ):
+            if src_k in browser and dst_k not in flat:
+                flat[dst_k] = browser[src_k]
+
+        # Proactive & 3-channel share matrix
+        for src_k, dst_k in (
+            ("daily_share_limit", "daily_share_cap"),
+            ("daily_watch_limit", "daily_watch_hard_cap"),
+            ("douyin_target_friend_name", "dm_share_friend_name"),
+            ("douyin_card_fallback_to_link", "dm_card_fallback_to_link"),
+            ("bilibili_target_uid", "bili_share_target_uid"),
+            ("bilibili_target_name", "bili_share_target_name"),
+            ("bilibili_card_fallback_to_link", "bili_card_fallback_to_link"),
+            ("qq_share_mode", "qq_share_mode"),
+            ("douyin_share_mode", "douyin_share_mode"),
+            ("bilibili_share_mode", "bilibili_share_mode"),
+            ("browse_platforms", "browse_platforms"),
+        ):
+            if src_k in proactive and dst_k not in flat:
+                flat[dst_k] = proactive[src_k]
+
+        # Policy
+        if (
+            "captcha_cooldown_minutes" in policy
+            and "circuit_breaker_cooldown_s" not in flat
+        ):
+            flat["circuit_breaker_cooldown_s"] = int(
+                _safe_float(policy.get("captcha_cooldown_minutes"), 60.0) * 60
+            )
+
+        # Douyin DM
+        for src_k, dst_k in (
+            ("watched_conversations", "dm_watched_conversations"),
+            ("active_poll_seconds", "dm_active_poll_seconds"),
+            ("idle_poll_seconds", "dm_idle_poll_seconds"),
+            ("burst_merge_seconds", "dm_burst_merge_seconds"),
+            ("inter_bubble_delay_min_s", "dm_inter_bubble_delay_min_s"),
+            ("inter_bubble_delay_max_s", "dm_inter_bubble_delay_max_s"),
+            ("daily_recycle_hour", "dm_daily_recycle_hour"),
+            ("max_rss_mb", "dm_max_rss_mb"),
+            ("login_timeout_s", "dm_login_timeout_s"),
+            ("share_friend_name", "dm_share_friend_name"),
+            ("card_fallback_to_link", "dm_card_fallback_to_link"),
+        ):
+            if src_k in douyin_dm and dst_k not in flat:
+                flat[dst_k] = douyin_dm[src_k]
+
+        # Bilibili DM
+        for src_k, dst_k in (
+            ("watched_uids", "bili_watched_uids"),
+            ("active_poll_seconds", "bili_active_poll_seconds"),
+            ("idle_poll_seconds", "bili_idle_poll_seconds"),
+            ("inter_bubble_delay_min_s", "bili_inter_bubble_delay_min_s"),
+            ("inter_bubble_delay_max_s", "bili_inter_bubble_delay_max_s"),
+        ):
+            if src_k in bili_dm and dst_k not in flat:
+                flat[dst_k] = bili_dm[src_k]
+
+        cfg = flat
+        depth = str(cfg.get("analysis_depth", defaults.analysis_depth)).strip().lower()
+        if depth not in VALID_ANALYSIS_DEPTHS:
+            depth = defaults.analysis_depth
+
+        fallbacks = _parse_list_or_csv(
+            cfg.get("fallback_provider_ids", defaults.fallback_provider_ids)
+        )
+        watched_convs = tuple(
+            _parse_list_or_csv(
+                cfg.get("dm_watched_conversations", defaults.dm_watched_conversations)
+            )
+        )
+        bili_uids = tuple(
+            _parse_list_or_csv(
+                cfg.get("bili_watched_uids", defaults.bili_watched_uids)
+            )
+        )
+        raw_browse_plats = _parse_list_or_csv(
+            cfg.get("browse_platforms", defaults.browse_platforms)
+        )
+        browse_plats = tuple(
+            p.lower() for p in raw_browse_plats if p.lower() in VALID_PLATFORMS
+        ) or defaults.browse_platforms
+
+        dm_min = max(
+            0.0,
+            _safe_float(
+                cfg.get("dm_inter_bubble_delay_min_s"),
+                defaults.dm_inter_bubble_delay_min_s,
+            ),
+        )
+        dm_max = max(
+            dm_min,
+            _safe_float(
+                cfg.get("dm_inter_bubble_delay_max_s"),
+                defaults.dm_inter_bubble_delay_max_s,
+            ),
+        )
+        bili_min = max(
+            0.0,
+            _safe_float(
+                cfg.get("bili_inter_bubble_delay_min_s"),
+                defaults.bili_inter_bubble_delay_min_s,
+            ),
+        )
+        bili_max = max(
+            bili_min,
+            _safe_float(
+                cfg.get("bili_inter_bubble_delay_max_s"),
+                defaults.bili_inter_bubble_delay_max_s,
+            ),
+        )
+
+        return cls(
+            analysis_depth=depth,  # type: ignore[arg-type]
+            enable_native_video=_safe_bool(
+                cfg.get("enable_native_video"), defaults.enable_native_video
+            ),
+            enable_native_audio=_safe_bool(
+                cfg.get("enable_native_audio"), defaults.enable_native_audio
+            ),
+            frames_target=max(
+                0, _safe_int(cfg.get("frames_target"), defaults.frames_target)
+            ),
+            frame_max_edge=max(
+                0, _safe_int(cfg.get("frame_max_edge"), defaults.frame_max_edge)
+            ),
+            native_video_max_duration_s=_safe_float(
+                cfg.get("native_video_max_duration_s"),
+                defaults.native_video_max_duration_s,
+            ),
+            native_video_target_bytes=_safe_int(
+                cfg.get("native_video_target_bytes"), defaults.native_video_target_bytes
+            ),
+            max_download_bytes=_safe_int(
+                cfg.get("max_download_bytes"), defaults.max_download_bytes
+            ),
+            max_video_duration_s=_safe_float(
+                cfg.get("max_video_duration_s"), defaults.max_video_duration_s
+            ),
+            max_note_images=_safe_int(
+                cfg.get("max_note_images"), defaults.max_note_images
+            ),
+            comment_count=_safe_int(cfg.get("comment_count"), defaults.comment_count),
+            http_timeout_s=_safe_float(
+                cfg.get("http_timeout_s"), defaults.http_timeout_s
+            ),
+            download_timeout_s=_safe_float(
+                cfg.get("download_timeout_s"), defaults.download_timeout_s
+            ),
+            prefer_lowbr=_safe_bool(cfg.get("prefer_lowbr"), defaults.prefer_lowbr),
+            browser_enabled=_safe_bool(
+                cfg.get("browser_enabled"), defaults.browser_enabled
+            ),
+            browser_headless=_safe_bool(
+                cfg.get("browser_headless"), defaults.browser_headless
+            ),
+            browser_channel=str(
+                cfg.get("browser_channel", defaults.browser_channel) or "msedge"
+            ),
+            browser_user_data_dir=str(
+                cfg.get("browser_user_data_dir", defaults.browser_user_data_dir) or ""
+            ),
+            browser_idle_close_s=_safe_float(
+                cfg.get("browser_idle_close_s"), defaults.browser_idle_close_s
+            ),
+            browser_max_runs_before_restart=max(
+                1,
+                _safe_int(
+                    cfg.get("browser_max_runs_before_restart"),
+                    defaults.browser_max_runs_before_restart,
+                ),
+            ),
+            browser_nav_timeout_s=_safe_float(
+                cfg.get("browser_nav_timeout_s"), defaults.browser_nav_timeout_s
+            ),
+            browser_xhr_wait_s=_safe_float(
+                cfg.get("browser_xhr_wait_s"), defaults.browser_xhr_wait_s
+            ),
+            provider_id=str(
+                cfg.get("provider_id")
+                or cfg.get("vision_provider_id")
+                or defaults.provider_id
+            ).strip(),
+            native_video_provider_id=str(
+                cfg.get("native_video_provider_id", defaults.native_video_provider_id)
+                or ""
+            ).strip(),
+            fallback_provider_ids=fallbacks,
+            stt_provider_id=str(
+                cfg.get("stt_provider_id", defaults.stt_provider_id) or ""
+            ).strip(),
+            use_stt_fallback=_safe_bool(
+                cfg.get("use_stt_fallback"), defaults.use_stt_fallback
+            ),
+            max_output_tokens=max(
+                2048,
+                _safe_int(cfg.get("max_output_tokens"), defaults.max_output_tokens),
+            ),
+            llm_timeout_s=_safe_float(cfg.get("llm_timeout_s"), defaults.llm_timeout_s),
+            stream_native_video=_safe_bool(
+                cfg.get("stream_native_video"), defaults.stream_native_video
+            ),
+            stream_chunk_idle_timeout_s=max(
+                2.0,
+                _safe_float(
+                    cfg.get("stream_chunk_idle_timeout_s"),
+                    defaults.stream_chunk_idle_timeout_s,
+                ),
+            ),
+            digest_cache_ttl_s=_safe_int(
+                cfg.get("digest_cache_ttl_s"), defaults.digest_cache_ttl_s
+            ),
+            url_debounce_ttl_s=_safe_float(
+                cfg.get("url_debounce_ttl_s"), defaults.url_debounce_ttl_s
+            ),
+            daily_watch_soft_cap=_safe_int(
+                cfg.get("daily_watch_soft_cap"), defaults.daily_watch_soft_cap
+            ),
+            daily_watch_hard_cap=_safe_int(
+                cfg.get("daily_watch_hard_cap"), defaults.daily_watch_hard_cap
+            ),
+            daily_share_cap=_safe_int(
+                cfg.get("daily_share_cap"), defaults.daily_share_cap
+            ),
+            daily_token_soft_cap=_safe_int(
+                cfg.get("daily_token_soft_cap"), defaults.daily_token_soft_cap
+            ),
+            daily_token_hard_cap=_safe_int(
+                cfg.get("daily_token_hard_cap"), defaults.daily_token_hard_cap
+            ),
+            circuit_breaker_cooldown_s=_safe_int(
+                cfg.get("circuit_breaker_cooldown_s"),
+                defaults.circuit_breaker_cooldown_s,
+            ),
+            temp_dir=str(cfg.get("temp_dir", defaults.temp_dir) or "").strip(),
+            ffmpeg_path=str(cfg.get("ffmpeg_path", defaults.ffmpeg_path) or "").strip(),
+            ffprobe_path=str(
+                cfg.get("ffprobe_path", defaults.ffprobe_path) or ""
+            ).strip(),
+            dm_watched_conversations=watched_convs,
+            dm_active_poll_seconds=max(
+                1.0,
+                _safe_float(
+                    cfg.get("dm_active_poll_seconds"), defaults.dm_active_poll_seconds
+                ),
+            ),
+            dm_idle_poll_seconds=max(
+                2.0,
+                _safe_float(
+                    cfg.get("dm_idle_poll_seconds"), defaults.dm_idle_poll_seconds
+                ),
+            ),
+            dm_burst_merge_seconds=max(
+                0.0,
+                _safe_float(
+                    cfg.get("dm_burst_merge_seconds"), defaults.dm_burst_merge_seconds
+                ),
+            ),
+            dm_inter_bubble_delay_min_s=dm_min,
+            dm_inter_bubble_delay_max_s=dm_max,
+            dm_daily_recycle_hour=max(
+                0,
+                min(
+                    23,
+                    _safe_int(
+                        cfg.get("dm_daily_recycle_hour"), defaults.dm_daily_recycle_hour
+                    ),
+                ),
+            ),
+            dm_max_rss_mb=max(
+                256, _safe_int(cfg.get("dm_max_rss_mb"), defaults.dm_max_rss_mb)
+            ),
+            dm_login_timeout_s=max(
+                30,
+                _safe_int(cfg.get("dm_login_timeout_s"), defaults.dm_login_timeout_s),
+            ),
+            dm_share_friend_name=str(
+                cfg.get("dm_share_friend_name", defaults.dm_share_friend_name) or ""
+            ).strip(),
+            dm_card_fallback_to_link=_safe_bool(
+                cfg.get("dm_card_fallback_to_link"), defaults.dm_card_fallback_to_link
+            ),
+            bili_watched_uids=bili_uids,
+            bili_active_poll_seconds=max(
+                1.0,
+                _safe_float(
+                    cfg.get("bili_active_poll_seconds"),
+                    defaults.bili_active_poll_seconds,
+                ),
+            ),
+            bili_idle_poll_seconds=max(
+                2.0,
+                _safe_float(
+                    cfg.get("bili_idle_poll_seconds"), defaults.bili_idle_poll_seconds
+                ),
+            ),
+            bili_inter_bubble_delay_min_s=bili_min,
+            bili_inter_bubble_delay_max_s=bili_max,
+            bili_include_subtitles=_safe_bool(
+                cfg.get("bili_include_subtitles"), defaults.bili_include_subtitles
+            ),
+            bili_include_danmaku=_safe_bool(
+                cfg.get("bili_include_danmaku"), defaults.bili_include_danmaku
+            ),
+            bili_share_target_uid=str(
+                cfg.get("bili_share_target_uid", defaults.bili_share_target_uid) or ""
+            ).strip(),
+            bili_share_target_name=str(
+                cfg.get("bili_share_target_name", defaults.bili_share_target_name) or ""
+            ).strip(),
+            bili_card_fallback_to_link=_safe_bool(
+                cfg.get("bili_card_fallback_to_link"),
+                defaults.bili_card_fallback_to_link,
+            ),
+            qq_share_mode=str(
+                cfg.get("qq_share_mode", defaults.qq_share_mode) or defaults.qq_share_mode
+            ).strip(),
+            douyin_share_mode=str(
+                cfg.get("douyin_share_mode", defaults.douyin_share_mode)
+                or defaults.douyin_share_mode
+            ).strip(),
+            bilibili_share_mode=str(
+                cfg.get("bilibili_share_mode", defaults.bilibili_share_mode)
+                or defaults.bilibili_share_mode
+            ).strip(),
+            browse_platforms=browse_plats,
+        )
+
+
+# Backward-compatible aliases for Douyin modules/callers
+DouyinRef = MediaRef
+DouyinAuthor = VideoAuthor
+DouyinStats = VideoStats
+DouyinComment = VideoComment
+DouyinMedia = VideoMedia
+
+
+def _safe_int(value: Any, default: int = 0) -> int:
+    if value is None or isinstance(value, bool):
+        return default
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _safe_float(value: Any, default: float = 0.0) -> float:
+    if value is None or isinstance(value, bool):
+        return default
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _safe_bool(value: Any, default: bool = False) -> bool:
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    text = str(value).strip().lower()
+    if text in ("1", "true", "yes", "on"):
+        return True
+    if text in ("0", "false", "no", "off"):
+        return False
+    return default
+
+
+def _safe_str_list(value: Any) -> list[str]:
+    if not value or isinstance(value, (str, bytes)):
+        return []
+    result: list[str] = []
+    for item in value:
+        if item is not None:
+            text = str(item).strip()
+            if text:
+                result.append(text)
+    return result
+
+
+def _parse_list_or_csv(value: Any) -> list[str]:
+    if isinstance(value, str):
+        return [p.strip() for p in value.split(",") if p.strip()]
+    return _safe_str_list(value)

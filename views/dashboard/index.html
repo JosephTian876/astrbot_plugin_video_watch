@@ -1,0 +1,1276 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="light dark">
+  <title>视频观看中心</title>
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <!-- 独立预览模式提示条（仅在脱离 AstrBot 直接打开时显示） -->
+    <div id="standalone-banner" class="standalone-banner" hidden>
+      <div class="standalone-banner-inner">
+        <span class="standalone-badge">预览模式</span>
+        <span class="standalone-text">当前在浏览器直接打开，展示为演示数据；请在 AstrBot 控制台「插件页面」中打开以连接真实账号与服务。</span>
+        <button id="btn-preview-theme" type="button" class="btn btn-ghost btn-xs">切换深浅色</button>
+      </div>
+    </div>
+
+    <!-- 顶部导航栏 -->
+    <header class="topbar">
+      <div class="topbar-inner">
+        <div class="brand">
+          <div class="brand-mark" aria-hidden="true">
+            <svg viewBox="0 0 28 28" width="24" height="24" fill="none">
+              <rect x="2" y="4" width="24" height="20" rx="6" fill="currentColor" fill-opacity="0.14" stroke="currentColor" stroke-width="1.8"/>
+              <path d="M12 10.2L18.2 14L12 17.8V10.2Z" fill="currentColor"/>
+            </svg>
+          </div>
+          <div class="brand-copy">
+            <div class="brand-title-row">
+              <h1 class="brand-title">视频观看中心</h1>
+              <span id="plugin-version" class="version-pill">v1.0.0</span>
+            </div>
+            <p class="brand-subtitle">抖音 · 哔哩哔哩双平台陪伴看片控制台</p>
+          </div>
+        </div>
+
+        <nav class="tab-nav" role="tablist" aria-label="主导航">
+          <button type="button" class="tab-btn is-active" role="tab" aria-selected="true" data-tab="overview" id="tab-btn-overview">
+            <svg class="ico" viewBox="0 0 20 20" width="16" height="16" fill="none" aria-hidden="true">
+              <rect x="2.5" y="2.5" width="6.2" height="6.2" rx="1.6" stroke="currentColor" stroke-width="1.6"/>
+              <rect x="11.3" y="2.5" width="6.2" height="6.2" rx="1.6" stroke="currentColor" stroke-width="1.6"/>
+              <rect x="2.5" y="11.3" width="6.2" height="6.2" rx="1.6" stroke="currentColor" stroke-width="1.6"/>
+              <rect x="11.3" y="11.3" width="6.2" height="6.2" rx="1.6" stroke="currentColor" stroke-width="1.6"/>
+            </svg>
+            <span>总览状态</span>
+          </button>
+          <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="wizard" id="tab-btn-wizard">
+            <svg class="ico" viewBox="0 0 20 20" width="16" height="16" fill="none" aria-hidden="true">
+              <path d="M10 2.5L12.1 7.2L17.2 7.8L13.4 11.3L14.4 16.4L10 13.8L5.6 16.4L6.6 11.3L2.8 7.8L7.9 7.2L10 2.5Z" stroke="currentColor" stroke-width="1.55" stroke-linejoin="round"/>
+            </svg>
+            <span>三步开箱引导</span>
+            <span id="wizard-dot" class="tab-dot" hidden aria-label="有未完成的引导项"></span>
+          </button>
+          <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="sandbox" id="tab-btn-sandbox">
+            <svg class="ico" viewBox="0 0 20 20" width="16" height="16" fill="none" aria-hidden="true">
+              <rect x="2.5" y="3.5" width="15" height="13" rx="3" stroke="currentColor" stroke-width="1.6"/>
+              <path d="M8.5 7.4L13.2 10L8.5 12.6V7.4Z" fill="currentColor"/>
+            </svg>
+            <span>试看台与记录</span>
+          </button>
+          <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="settings" id="tab-btn-settings">
+            <svg class="ico" viewBox="0 0 20 20" width="16" height="16" fill="none" aria-hidden="true">
+              <path d="M3.5 6H16.5M3.5 10H16.5M3.5 14H16.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+              <circle cx="7" cy="6" r="1.8" fill="var(--surface-card)" stroke="currentColor" stroke-width="1.5"/>
+              <circle cx="13" cy="10" r="1.8" fill="var(--surface-card)" stroke="currentColor" stroke-width="1.5"/>
+              <circle cx="8.5" cy="14" r="1.8" fill="var(--surface-card)" stroke="currentColor" stroke-width="1.5"/>
+            </svg>
+            <span>详细设置</span>
+          </button>
+        </nav>
+
+        <div class="topbar-actions">
+          <button id="btn-refresh-all" type="button" class="btn btn-secondary btn-sm" title="刷新全部状态">
+            <svg class="ico ico-refresh" viewBox="0 0 20 20" width="15" height="15" fill="none" aria-hidden="true">
+              <path d="M16.2 10A6.2 6.2 0 1 1 14.4 5.6L16.5 7.5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+              <path d="M16.5 3.6V7.5H12.6" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+            <span>刷新</span>
+          </button>
+        </div>
+      </div>
+    </header>
+
+    <!-- 主内容区 -->
+    <main class="main-container">
+      <!-- ==================== TAB 1: 总览状态 ==================== -->
+      <section id="panel-overview" class="tab-panel is-active" role="tabpanel" aria-labelledby="tab-btn-overview">
+        <!-- 就绪横幅 -->
+        <div id="readiness-banner" class="hero-banner is-loading">
+          <div class="hero-banner-main">
+            <div class="hero-title-row">
+              <span id="readiness-icon" class="hero-status-icon" aria-hidden="true"></span>
+              <div>
+                <h2 id="readiness-title" class="hero-title">正在连接视频观看服务…</h2>
+                <p id="readiness-desc" class="hero-desc">正在检查账号连接、视频大脑与私信通道状态</p>
+              </div>
+            </div>
+            <div id="readiness-pills" class="check-pills" aria-label="准备清单"></div>
+          </div>
+          <div class="hero-banner-cta">
+            <button id="btn-banner-cta" type="button" class="btn btn-primary">去引导配置</button>
+          </div>
+        </div>
+
+        <!-- 冷却熔断提醒（有熔断时显示） -->
+        <div id="breakers-banner" class="alert-card alert-warning" hidden>
+          <div class="alert-card-body">
+            <div class="alert-title-row">
+              <svg class="ico" viewBox="0 0 20 20" width="18" height="18" fill="none" aria-hidden="true">
+                <path d="M10 3L17.8 16.5H2.2L10 3Z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/>
+                <path d="M10 8V11.8M10 14.3H10.01" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>
+              </svg>
+              <strong>当前有平台处于安全冷却中</strong>
+            </div>
+            <ul id="breakers-list" class="breakers-list"></ul>
+          </div>
+          <button id="btn-reset-all-breakers" type="button" class="btn btn-warning btn-sm">一键解除冷却</button>
+        </div>
+
+        <!-- 双平台账号 + 私信通道卡片 -->
+        <div class="section-heading">
+          <h3>双平台账号与私信通道</h3>
+          <span class="section-note">扫码即可连接，手机确认后自动保持登录</span>
+        </div>
+
+        <div class="grid-2 platform-grid">
+          <!-- 抖音卡片 -->
+          <article class="card platform-card platform-douyin" id="card-platform-douyin">
+            <div class="platform-card-accent" aria-hidden="true"></div>
+            <div class="platform-header">
+              <div class="platform-identity">
+                <div class="platform-logo logo-douyin" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" width="20" height="20" fill="none">
+                    <path d="M15.2 4.5C15.8 6.4 17.2 7.7 19 8.1V10.9C17.5 10.8 16.2 10.3 15.2 9.5V14.7C15.2 17.7 12.8 20 9.8 20C6.9 20 4.5 17.6 4.5 14.7C4.5 11.7 6.9 9.3 9.9 9.3C10.3 9.3 10.7 9.4 11 9.5V12.4C10.7 12.2 10.3 12.1 9.9 12.1C8.4 12.1 7.3 13.2 7.3 14.7C7.3 16.1 8.4 17.2 9.9 17.2C11.4 17.2 12.4 16.2 12.4 14.5V4.5H15.2Z" fill="currentColor"/>
+                  </svg>
+                </div>
+                <div>
+                  <div class="platform-name-row">
+                    <h4>抖音</h4>
+                    <span id="dy-account-pill" class="status-pill pill-neutral">检查中</span>
+                  </div>
+                  <p class="platform-sub">支持视频/图文看懂、热榜推荐与站内私信卡片</p>
+                </div>
+              </div>
+              <div class="platform-actions">
+                <button id="btn-dy-login" type="button" class="btn btn-douyin btn-sm">扫码登录</button>
+                <button id="btn-dy-logout" type="button" class="btn btn-ghost btn-sm" hidden>退出</button>
+              </div>
+            </div>
+
+            <div class="account-box" id="dy-account-box">
+              <div class="avatar avatar-douyin" id="dy-avatar">抖</div>
+              <div class="account-meta">
+                <div class="account-name" id="dy-nickname">尚未登录抖音账号</div>
+                <div class="account-status-text" id="dy-status-text">建议使用专用小号扫码并与自己互关</div>
+              </div>
+            </div>
+
+            <div class="dm-strip">
+              <div class="dm-strip-info">
+                <span class="dm-strip-title">抖音私信通道</span>
+                <span id="dy-dm-badge" class="mini-badge">未开启</span>
+              </div>
+              <label class="switch" title="开启或关闭抖音私信通道">
+                <input type="checkbox" id="toggle-overview-dy-dm">
+                <span class="switch-track"><span class="switch-thumb"></span></span>
+              </label>
+            </div>
+          </article>
+
+          <!-- 哔哩哔哩卡片 -->
+          <article class="card platform-card platform-bilibili" id="card-platform-bilibili">
+            <div class="platform-card-accent" aria-hidden="true"></div>
+            <div class="platform-header">
+              <div class="platform-identity">
+                <div class="platform-logo logo-bilibili" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" width="20" height="20" fill="none">
+                    <path d="M8.5 5.2L10.3 7.2M15.5 5.2L13.7 7.2" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+                    <rect x="4" y="7.5" width="16" height="11.5" rx="3.5" stroke="currentColor" stroke-width="1.8"/>
+                    <path d="M8.8 12.2V14.2M15.2 12.2V14.2" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+                  </svg>
+                </div>
+                <div>
+                  <div class="platform-name-row">
+                    <h4>哔哩哔哩</h4>
+                    <span id="bili-account-pill" class="status-pill pill-neutral">检查中</span>
+                  </div>
+                  <p class="platform-sub">免浏览器直连 · 支持 AI 字幕、弹幕、热评与私信卡片</p>
+                </div>
+              </div>
+              <div class="platform-actions">
+                <button id="btn-bili-login" type="button" class="btn btn-bilibili btn-sm">扫码登录</button>
+                <button id="btn-bili-logout" type="button" class="btn btn-ghost btn-sm" hidden>退出</button>
+              </div>
+            </div>
+
+            <div class="account-box" id="bili-account-box">
+              <div class="avatar avatar-bilibili" id="bili-avatar">B</div>
+              <div class="account-meta">
+                <div class="account-name-row">
+                  <span class="account-name" id="bili-nickname">尚未登录 B 站账号</span>
+                  <span class="level-badge" id="bili-level" hidden></span>
+                </div>
+                <div class="account-status-text" id="bili-status-text">扫码登录即可读取完整字幕并开启 B 站私信</div>
+              </div>
+            </div>
+
+            <div class="dm-strip">
+              <div class="dm-strip-info">
+                <span class="dm-strip-title">B站私信通道</span>
+                <span id="bili-dm-badge" class="mini-badge">未开启</span>
+              </div>
+              <label class="switch" title="开启或关闭 B 站私信通道">
+                <input type="checkbox" id="toggle-overview-bili-dm">
+                <span class="switch-track"><span class="switch-thumb"></span></span>
+              </label>
+            </div>
+          </article>
+        </div>
+
+        <!-- 生态状态卡片（陪伴联动 + 视频大脑 + 今日用量） -->
+        <div class="grid-3 eco-grid">
+          <!-- 陪伴插件联动 -->
+          <article class="card info-card">
+            <div class="info-card-head">
+              <span class="info-icon icon-companion" aria-hidden="true">
+                <svg viewBox="0 0 20 20" width="18" height="18" fill="none">
+                  <path d="M10 16.5C10 16.5 3.5 12.4 3.5 7.5C3.5 5.4 5.1 3.8 7.1 3.8C8.4 3.8 9.4 4.5 10 5.5C10.6 4.5 11.6 3.8 12.9 3.8C14.9 3.8 16.5 5.4 16.5 7.5C16.5 12.4 10 16.5 10 16.5Z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/>
+                </svg>
+              </span>
+              <div>
+                <h4>陪伴插件联动</h4>
+                <span id="companion-pill" class="status-pill pill-neutral">检测中</span>
+              </div>
+            </div>
+            <div class="kv-list">
+              <div class="kv-row">
+                <span class="kv-label">联动状态</span>
+                <span class="kv-val" id="companion-version">—</span>
+              </div>
+              <div class="kv-row">
+                <span class="kv-label">已配对私聊对象</span>
+                <span class="kv-val" id="companion-paired">—</span>
+              </div>
+              <div class="kv-row">
+                <span class="kv-label">主动分享通路</span>
+                <span class="kv-val" id="companion-path">—</span>
+              </div>
+            </div>
+          </article>
+
+          <!-- 视频理解大脑 -->
+          <article class="card info-card">
+            <div class="info-card-head">
+              <span class="info-icon icon-brain" aria-hidden="true">
+                <svg viewBox="0 0 20 20" width="18" height="18" fill="none">
+                  <circle cx="10" cy="10" r="6.8" stroke="currentColor" stroke-width="1.6"/>
+                  <path d="M7.4 10C7.4 8.5 8.6 7.4 10 7.4C11.4 7.4 12.6 8.5 12.6 10C12.6 11.5 11.4 12.6 10 12.6" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+                  <circle cx="10" cy="10" r="1.2" fill="currentColor"/>
+                </svg>
+              </span>
+              <div class="info-card-head-grow">
+                <h4>视频理解大脑</h4>
+                <span id="model-pill" class="status-pill pill-neutral">检测中</span>
+              </div>
+              <button id="btn-goto-model" type="button" class="btn btn-ghost btn-xs">更换</button>
+            </div>
+            <div class="kv-list">
+              <div class="kv-row">
+                <span class="kv-label">看片主大脑</span>
+                <span class="kv-val kv-ellipsis" id="model-vision-name">—</span>
+              </div>
+              <div class="kv-row">
+                <span class="kv-label">当前聊天大脑</span>
+                <span class="kv-val kv-ellipsis" id="model-active-name">—</span>
+              </div>
+              <div class="kv-row">
+                <span class="kv-label">传输策略</span>
+                <span class="kv-val" id="model-stream-info">—</span>
+              </div>
+            </div>
+          </article>
+
+          <!-- 今日用量与额度 -->
+          <article class="card info-card">
+            <div class="info-card-head">
+              <span class="info-icon icon-usage" aria-hidden="true">
+                <svg viewBox="0 0 20 20" width="18" height="18" fill="none">
+                  <path d="M4 15.5V10.5M10 15.5V5.5M16 15.5V8.5" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+                </svg>
+              </span>
+              <div>
+                <h4>今日用量与分享</h4>
+                <span id="usage-date" class="muted-text text-xs">今日统计</span>
+              </div>
+            </div>
+            <div class="usage-bars">
+              <div class="meter-row">
+                <div class="meter-head">
+                  <span>今日看片</span>
+                  <strong id="usage-watches-text" class="tabular">0 / 20</strong>
+                </div>
+                <div class="meter-track"><div id="usage-watches-bar" class="meter-fill meter-primary" style="width: 0%"></div></div>
+              </div>
+              <div class="meter-row">
+                <div class="meter-head">
+                  <span>今日主动分享</span>
+                  <strong id="usage-shares-text" class="tabular">0 / 2</strong>
+                </div>
+                <div class="meter-track"><div id="usage-shares-bar" class="meter-fill meter-emerald" style="width: 0%"></div></div>
+              </div>
+            </div>
+            <div id="share-mode-summary" class="share-summary-chips"></div>
+          </article>
+        </div>
+
+        <!-- 快捷维护与自检栏 -->
+        <article class="card quick-bar-card">
+          <div class="quick-bar">
+            <div class="quick-bar-copy">
+              <h4>快捷操作与体检</h4>
+              <p>检查双平台连接、字幕/热评接口与视频大脑是否全线畅通</p>
+            </div>
+            <div class="quick-bar-actions">
+              <button id="btn-run-selftest" type="button" class="btn btn-primary btn-sm">一键全链路自检</button>
+              <button id="btn-clear-breakers-quick" type="button" class="btn btn-secondary btn-sm">解除冷却状态</button>
+              <button id="btn-open-sandbox-quick" type="button" class="btn btn-ghost btn-sm">去试看台 →</button>
+            </div>
+          </div>
+
+          <div id="selftest-panel" class="selftest-panel" hidden>
+            <div class="selftest-header">
+              <strong id="selftest-summary">自检结果</strong>
+              <button id="btn-close-selftest" type="button" class="btn btn-ghost btn-xs">收起</button>
+            </div>
+            <div id="selftest-checks" class="selftest-checks"></div>
+          </div>
+        </article>
+      </section>
+
+      <!-- ==================== TAB 2: 三步开箱引导 ==================== -->
+      <section id="panel-wizard" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-wizard" hidden>
+        <div class="card wizard-shell">
+          <!-- 步骤条 -->
+          <div class="stepper" role="tablist" aria-label="引导步骤">
+            <button type="button" class="step-pill is-active" data-step="1" id="step-pill-1">
+              <span class="step-num">1</span>
+              <span class="step-label">
+                <strong>扫码连接账号</strong>
+                <small>抖音 / B站任选</small>
+              </span>
+            </button>
+            <span class="step-connector" aria-hidden="true"></span>
+            <button type="button" class="step-pill" data-step="2" id="step-pill-2">
+              <span class="step-num">2</span>
+              <span class="step-label">
+                <strong>选大脑与聊天好友</strong>
+                <small>点选即保存</small>
+              </span>
+            </button>
+            <span class="step-connector" aria-hidden="true"></span>
+            <button type="button" class="step-pill" data-step="3" id="step-pill-3">
+              <span class="step-num">3</span>
+              <span class="step-label">
+                <strong>选分享方式并试看</strong>
+                <small>套用场景开箱用</small>
+              </span>
+            </button>
+          </div>
+
+          <!-- Step 1: 扫码连接账号 -->
+          <div id="wizard-step-1" class="wizard-pane is-active">
+            <div class="pane-intro">
+              <h3>第 1 步 · 手机扫码连接账号</h3>
+              <p>用手机 App 扫一扫即可完成连接，不用折腾任何复杂参数。只打算用其中一个平台？另一个可以直接跳过。</p>
+            </div>
+
+            <div class="grid-2 wizard-scan-grid">
+              <!-- 抖音扫码卡 -->
+              <div class="scan-card scan-card-douyin">
+                <div class="scan-card-top">
+                  <span class="platform-tag tag-douyin">抖音</span>
+                  <span id="wiz-dy-state" class="status-pill pill-neutral">未连接</span>
+                </div>
+                <div class="scan-card-account">
+                  <div class="avatar avatar-lg avatar-douyin" id="wiz-dy-avatar">抖</div>
+                  <div>
+                    <div class="account-name" id="wiz-dy-name">暂未登录抖音</div>
+                    <p class="muted-text text-sm" id="wiz-dy-desc">请用专用小号扫码并与自己互关，保护主号且私信更稳定</p>
+                  </div>
+                </div>
+                <div class="scan-card-actions">
+                  <button id="btn-wiz-dy-qr" type="button" class="btn btn-douyin">用抖音扫码登录</button>
+                  <button id="btn-wiz-dy-logout" type="button" class="btn btn-ghost btn-sm" hidden>退出切换</button>
+                </div>
+
+                <!-- 仅折叠在高级区内的应急方式 -->
+                <details class="advanced-accordion">
+                  <summary>扫码遇到问题？应急导入（高级）</summary>
+                  <div class="accordion-body">
+                    <p class="muted-text text-xs">如果二维码持续触发安全验证，可从已登录抖音网页版的浏览器复制完整登录凭证粘贴到下方进行应急导入。</p>
+                    <textarea id="wiz-dy-emergency-input" class="input textarea-sm" rows="3" placeholder="在此粘贴浏览器登录凭证…"></textarea>
+                    <div class="accordion-actions">
+                      <button id="btn-wiz-dy-emergency" type="button" class="btn btn-secondary btn-sm">验证并导入</button>
+                    </div>
+                  </div>
+                </details>
+              </div>
+
+              <!-- 哔哩哔哩扫码卡 -->
+              <div class="scan-card scan-card-bilibili">
+                <div class="scan-card-top">
+                  <span class="platform-tag tag-bilibili">哔哩哔哩</span>
+                  <span id="wiz-bili-state" class="status-pill pill-neutral">未连接</span>
+                </div>
+                <div class="scan-card-account">
+                  <div class="avatar avatar-lg avatar-bilibili" id="wiz-bili-avatar">B</div>
+                  <div>
+                    <div class="account-name-row">
+                      <span class="account-name" id="wiz-bili-name">暂未登录 B 站</span>
+                      <span class="level-badge" id="wiz-bili-level" hidden></span>
+                    </div>
+                    <p class="muted-text text-sm" id="wiz-bili-desc">纯直连免浏览器，扫码后即可读取完整字幕并开启 B 站私信</p>
+                  </div>
+                </div>
+                <div class="scan-card-actions">
+                  <button id="btn-wiz-bili-qr" type="button" class="btn btn-bilibili">用哔哩哔哩扫码登录</button>
+                  <button id="btn-wiz-bili-logout" type="button" class="btn btn-ghost btn-sm" hidden>退出切换</button>
+                </div>
+                <div class="scan-tip-box">
+                  <span>提示：不登录也能看懂 B 站公开视频；扫码登录后可解锁完整 AI 字幕与 B 站私信互动。</span>
+                </div>
+              </div>
+            </div>
+
+            <div class="wizard-footer">
+              <span class="muted-text text-sm">可随时返回本页补充或切换账号</span>
+              <div class="wizard-footer-btns">
+                <button type="button" class="btn btn-primary" data-goto-step="2">下一步：选大脑与好友 →</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Step 2: 选大脑 & 选聊天好友 -->
+          <div id="wizard-step-2" class="wizard-pane" hidden>
+            <div class="pane-intro">
+              <h3>第 2 步 · 挑选视频大脑与私信好友</h3>
+              <p>先挑一个擅长看画面的模型当「视频大脑」，再点选你想一起看视频、聊私信的好友并一键开启通道。</p>
+            </div>
+
+            <!-- 2A: 视频大脑卡片选择 -->
+            <div class="sub-block">
+              <div class="sub-block-head">
+                <div>
+                  <h4>① 挑选视频大脑</h4>
+                  <p class="muted-text text-sm">带「推荐看视频」标签的模型能直接看懂画面、字幕和声音</p>
+                </div>
+                <button id="btn-reload-providers" type="button" class="btn btn-ghost btn-xs">刷新模型列表</button>
+              </div>
+              <div id="provider-cards-grid" class="provider-grid">
+                <div class="skeleton-card"></div>
+                <div class="skeleton-card"></div>
+                <div class="skeleton-card"></div>
+              </div>
+            </div>
+
+            <!-- 2B: 好友卡片选择 & 私信开关 -->
+            <div class="sub-block">
+              <div class="sub-block-head">
+                <div>
+                  <h4>② 点选聊天好友 & 一键开启私信</h4>
+                  <p class="muted-text text-sm">只回复你勾选的好友，绝不打扰陌生人私信</p>
+                </div>
+                <button id="btn-reload-friends" type="button" class="btn btn-secondary btn-xs">刷新最近好友</button>
+              </div>
+
+              <div id="companion-targets-bar" class="companion-targets-bar" hidden></div>
+
+              <div class="grid-2 friend-panels-grid">
+                <!-- 抖音好友选择 -->
+                <div class="friend-panel panel-douyin">
+                  <div class="friend-panel-head">
+                    <span class="platform-tag tag-douyin">抖音私信好友</span>
+                    <span id="wiz-dy-selected-hint" class="selected-hint">未指定</span>
+                  </div>
+                  <div id="friends-list-douyin" class="friends-list"></div>
+                  <div class="manual-friend-row">
+                    <input id="manual-dy-friend" type="text" class="input input-sm" placeholder="最近没聊过？直接输入好友抖音昵称">
+                    <button id="btn-set-manual-dy" type="button" class="btn btn-secondary btn-sm">设为好友</button>
+                  </div>
+                  <div class="panel-toggle-footer">
+                    <div>
+                      <strong>开启抖音私信</strong>
+                      <small id="wiz-dy-dm-desc" class="muted-text">开启后可在抖音私信里直接聊天和收发视频</small>
+                    </div>
+                    <label class="switch">
+                      <input type="checkbox" id="toggle-wiz-dy-dm">
+                      <span class="switch-track"><span class="switch-thumb"></span></span>
+                    </label>
+                  </div>
+                </div>
+
+                <!-- B站好友选择 -->
+                <div class="friend-panel panel-bilibili">
+                  <div class="friend-panel-head">
+                    <span class="platform-tag tag-bilibili">B站私信好友</span>
+                    <span id="wiz-bili-selected-hint" class="selected-hint">未指定</span>
+                  </div>
+                  <div id="friends-list-bilibili" class="friends-list"></div>
+                  <div class="manual-friend-row">
+                    <input id="manual-bili-uid" type="text" class="input input-sm" placeholder="对方 B 站空间数字编号（如 123456）">
+                    <input id="manual-bili-name" type="text" class="input input-sm" placeholder="好友昵称（可选）">
+                    <button id="btn-set-manual-bili" type="button" class="btn btn-secondary btn-sm">设为好友</button>
+                  </div>
+                  <div class="panel-toggle-footer">
+                    <div>
+                      <strong>开启 B 站私信</strong>
+                      <small id="wiz-bili-dm-desc" class="muted-text">免浏览器常驻，支持文字、图片与原生视频卡片</small>
+                    </div>
+                    <label class="switch">
+                      <input type="checkbox" id="toggle-wiz-bili-dm">
+                      <span class="switch-track"><span class="switch-thumb"></span></span>
+                    </label>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div class="wizard-footer">
+              <button type="button" class="btn btn-ghost" data-goto-step="1">← 上一步</button>
+              <div class="wizard-footer-btns">
+                <button type="button" class="btn btn-primary" data-goto-step="3">下一步：选分享方式 →</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Step 3: 选分享方式 & 一键试看 -->
+          <div id="wizard-step-3" class="wizard-pane" hidden>
+            <div class="pane-intro">
+              <h3>第 3 步 · 选择分享方式，立刻试看一条</h3>
+              <p>挑一个最合你心意的陪伴方式一键生效，再粘贴任意一条抖音或 B 站链接验证效果。</p>
+            </div>
+
+            <!-- 场景预设卡 -->
+            <div class="preset-grid" id="preset-cards-grid">
+              <button type="button" class="preset-card" data-preset="qq_watch_only">
+                <div class="preset-top">
+                  <span class="preset-icon icon-qq">QQ</span>
+                  <span class="preset-tag">轻量省心</span>
+                </div>
+                <h4>QQ 轻体验：发链接就看懂</h4>
+                <p>在 QQ 发抖音或 B 站链接她马上看懂画面和热评；刷到好片也只在 QQ 跟你分享。</p>
+                <div class="preset-channels">QQ：文案分享 · 抖音：关闭 · B站：关闭</div>
+              </button>
+
+              <button type="button" class="preset-card" data-preset="dual_dm_companion">
+                <div class="preset-top">
+                  <span class="preset-icon icon-dual">双端</span>
+                  <span class="preset-tag tag-recommend">沉浸推荐</span>
+                </div>
+                <h4>双平台私信陪伴：像 QQ 一样聊</h4>
+                <p>抖音和 B 站私信里直接发原生视频卡片并聊感想，就像真在站内一起刷视频。</p>
+                <div class="preset-channels">QQ：关闭 · 抖音：卡片+聊天 · B站：卡片+聊天</div>
+              </button>
+
+              <button type="button" class="preset-card" data-preset="card_dm_chat_qq">
+                <div class="preset-top">
+                  <span class="preset-icon icon-cross">跨端</span>
+                  <span class="preset-tag">默契联动</span>
+                </div>
+                <h4>跨端默契：站内发卡片 + QQ 聊感想</h4>
+                <p>先把原视频卡片转到你的抖音/B 站私信，再回 QQ 自然跟你分享刚才刷到的看点。</p>
+                <div class="preset-channels">QQ：聊感想 · 抖音：发卡片 · B站：发卡片</div>
+              </button>
+
+              <button type="button" class="preset-card" data-preset="full_auto">
+                <div class="preset-top">
+                  <span class="preset-icon icon-auto">巡航</span>
+                  <span class="preset-tag">含定时刷片</span>
+                </div>
+                <h4>全自动日常陪伴：定时刷片主动分享</h4>
+                <p>开启后台定时逛热门与推荐流，挑到符合你喜好的视频自动看懂并按节奏分享。</p>
+                <div class="preset-channels">QQ / 抖音 / B站全链路 + 定时巡航开启</div>
+              </button>
+            </div>
+
+            <div id="preset-feedback" class="preset-feedback" hidden></div>
+
+            <!-- 三通道快速自定义 -->
+            <div class="channel-customizer">
+              <div class="channel-customizer-head">
+                <strong>也可以随时微调三个通道的分享方式</strong>
+                <button id="btn-save-wiz-channels" type="button" class="btn btn-secondary btn-xs">应用通道组合</button>
+              </div>
+              <div class="grid-3">
+                <label class="field">
+                  <span class="field-label">QQ 通道</span>
+                  <select id="wiz-mode-qq" class="select">
+                    <option value="off">不发送</option>
+                    <option value="message_only">只发陪伴感想</option>
+                    <option value="video_only">只发视频文件</option>
+                    <option value="video_and_message">发视频 + 聊感想</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span class="field-label">抖音私信通道</span>
+                  <select id="wiz-mode-douyin" class="select">
+                    <option value="off">不发送</option>
+                    <option value="card_only">只发原生视频卡片</option>
+                    <option value="message_only">只发私信文字</option>
+                    <option value="card_and_message">发视频卡片 + 聊感想</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span class="field-label">B站私信通道</span>
+                  <select id="wiz-mode-bilibili" class="select">
+                    <option value="off">不发送</option>
+                    <option value="card_only">只发原生视频卡片</option>
+                    <option value="message_only">只发私信文字</option>
+                    <option value="card_and_message">发视频卡片 + 聊感想</option>
+                  </select>
+                </label>
+              </div>
+            </div>
+
+            <!-- 终点线一键试看 -->
+            <div class="wiz-try-box">
+              <div class="wiz-try-head">
+                <h4>立即粘贴一条链接测试</h4>
+                <span class="muted-text text-sm">支持抖音分享口令、B站 BV 号或短链接</span>
+              </div>
+              <div class="wiz-try-input-row">
+                <input id="wiz-try-url" type="text" class="input" placeholder="粘贴任意抖音或哔哩哔哩链接 / 分享文案…">
+                <button id="btn-wiz-try-watch" type="button" class="btn btn-primary">立即试看</button>
+              </div>
+              <div id="wiz-try-result" class="watch-result-mount" hidden></div>
+            </div>
+
+            <div class="wizard-footer">
+              <button type="button" class="btn btn-ghost" data-goto-step="2">← 上一步</button>
+              <div class="wizard-footer-btns">
+                <button id="btn-wizard-finish" type="button" class="btn btn-primary">完成配置，回到总览</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== TAB 3: 试看台与记录 ==================== -->
+      <section id="panel-sandbox" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-sandbox" hidden>
+        <article class="card sandbox-card">
+          <div class="sandbox-head">
+            <div>
+              <h3>实时试看台</h3>
+              <p class="muted-text text-sm">粘贴任意抖音或哔哩哔哩视频链接、App 分享口令，直观查看画面理解、语音/字幕、配乐氛围与热评结果</p>
+            </div>
+            <span id="sandbox-detected-platform" class="platform-tag tag-neutral" hidden></span>
+          </div>
+
+          <div class="sandbox-form">
+            <textarea id="sandbox-url-input" class="input textarea-md" rows="3" placeholder="例如：https://v.douyin.com/... 或 https://b23.tv/... 或直接粘贴 App 里复制的整段分享文案"></textarea>
+            <div class="sandbox-controls">
+              <div class="depth-picker" role="radiogroup" aria-label="观看细致程度">
+                <span class="depth-label">细致度：</span>
+                <button type="button" class="seg-btn" data-depth="lean">极速省流</button>
+                <button type="button" class="seg-btn is-active" data-depth="standard">均衡推荐</button>
+                <button type="button" class="seg-btn" data-depth="deep">深度细看</button>
+              </div>
+              <div class="sandbox-submit-group">
+                <button id="btn-sandbox-clear" type="button" class="btn btn-ghost btn-sm">清空</button>
+                <button id="btn-sandbox-watch" type="button" class="btn btn-primary">
+                  <svg class="ico" viewBox="0 0 20 20" width="16" height="16" fill="none" aria-hidden="true">
+                    <path d="M6.5 4.8L15.2 10L6.5 15.2V4.8Z" fill="currentColor"/>
+                  </svg>
+                  <span>立即看懂</span>
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div id="sandbox-loading" class="loading-box" hidden>
+            <span class="spinner" aria-hidden="true"></span>
+            <div>
+              <strong>正在解析并观看视频…</strong>
+              <p class="muted-text text-sm">正在获取画面、音频/字幕与热评，通常需要 5～25 秒，请稍候</p>
+            </div>
+          </div>
+
+          <div id="sandbox-result" class="watch-result-mount" hidden></div>
+        </article>
+
+        <!-- 观看与分享记录墙 -->
+        <article class="card history-card">
+          <div class="history-head">
+            <div>
+              <h3>观看与分享记录</h3>
+              <p class="muted-text text-sm">最近看懂或主动分享过的作品都会缓存于此，重复聊起直接秒答</p>
+            </div>
+            <div class="history-toolbar">
+              <div class="filter-pills" role="group" aria-label="按平台筛选">
+                <button type="button" class="filter-btn is-active" data-history-platform="all">全部</button>
+                <button type="button" class="filter-btn" data-history-platform="douyin">抖音</button>
+                <button type="button" class="filter-btn" data-history-platform="bilibili">哔哩哔哩</button>
+              </div>
+              <input id="history-search" type="search" class="input input-sm history-search" placeholder="搜索标题 / 作者 / 内容…">
+              <button id="btn-refresh-history" type="button" class="btn btn-secondary btn-sm">刷新</button>
+            </div>
+          </div>
+
+          <div id="history-list" class="history-grid">
+            <div class="empty-state">正在读取历史记录…</div>
+          </div>
+        </article>
+      </section>
+
+      <!-- ==================== TAB 4: 详细设置 ==================== -->
+      <section id="panel-settings" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-settings" hidden>
+        <form id="settings-form" class="settings-layout" novalidate>
+          <!-- 1. 日常看片与对话注入 -->
+          <article class="card settings-section">
+            <div class="settings-section-head">
+              <h3>日常看片与对话体验</h3>
+              <p class="muted-text text-sm">控制在聊天里收到抖音或 B 站链接时，她如何自动看懂并融入对话</p>
+            </div>
+            <div class="settings-grid">
+              <label class="toggle-row">
+                <span class="toggle-copy">
+                  <strong>自动识别聊天中的视频链接</strong>
+                  <small>在 QQ、抖音或 B 站收到视频链接、分享口令或卡片时自动开始观看</small>
+                </span>
+                <span class="switch">
+                  <input type="checkbox" data-cfg="reactive.enable">
+                  <span class="switch-track"><span class="switch-thumb"></span></span>
+                </span>
+              </label>
+
+              <label class="toggle-row">
+                <span class="toggle-copy">
+                  <strong>看懂后自动告诉聊天大脑</strong>
+                  <small>把视频核心内容、画面看点和热评注入本轮回复，告别「打不开链接」</small>
+                </span>
+                <span class="switch">
+                  <input type="checkbox" data-cfg="reactive.auto_inject_on_link">
+                  <span class="switch-track"><span class="switch-thumb"></span></span>
+                </span>
+              </label>
+
+              <label class="toggle-row">
+                <span class="toggle-copy">
+                  <strong>附带代表性截图给聊天大脑</strong>
+                  <small>挑几张清晰画面一并传给当前对话，让回复更贴合细节与氛围</small>
+                </span>
+                <span class="switch">
+                  <input type="checkbox" data-cfg="reactive.inject_keyframes_to_chat">
+                  <span class="switch-track"><span class="switch-thumb"></span></span>
+                </span>
+              </label>
+
+              <label class="toggle-row">
+                <span class="toggle-copy">
+                  <strong>忽略群聊里的视频链接</strong>
+                  <small>开启后仅在私聊中自动看片，避免群聊刷屏消耗额度</small>
+                </span>
+                <span class="switch">
+                  <input type="checkbox" data-cfg="reactive.ignore_groups">
+                  <span class="switch-track"><span class="switch-thumb"></span></span>
+                </span>
+              </label>
+
+              <label class="toggle-row">
+                <span class="toggle-copy">
+                  <strong>顺便翻看热门评论</strong>
+                  <small>同步读取高赞评论，更好接住视频里的梗和大家讨论的热点</small>
+                </span>
+                <span class="switch">
+                  <input type="checkbox" data-cfg="extract.fetch_comments">
+                  <span class="switch-track"><span class="switch-thumb"></span></span>
+                </span>
+              </label>
+
+              <label class="toggle-row">
+                <span class="toggle-copy">
+                  <strong>读取 B 站官方 AI 字幕</strong>
+                  <small>自动获取 B 站视频字幕，看长视频、科普或口播内容更精准</small>
+                </span>
+                <span class="switch">
+                  <input type="checkbox" data-cfg="extract.fetch_bilibili_subtitles">
+                  <span class="switch-track"><span class="switch-thumb"></span></span>
+                </span>
+              </label>
+
+              <label class="toggle-row">
+                <span class="toggle-copy">
+                  <strong>读取 B 站精选弹幕氛围</strong>
+                  <small>捕捉高能弹幕与观众吐槽，更好理解 B 站视频里的笑点和名场面</small>
+                </span>
+                <span class="switch">
+                  <input type="checkbox" data-cfg="extract.fetch_bilibili_danmaku">
+                  <span class="switch-track"><span class="switch-thumb"></span></span>
+                </span>
+              </label>
+            </div>
+
+            <div class="grid-3 settings-fields-row">
+              <label class="field">
+                <span class="field-label">默认观看细致度</span>
+                <select class="select" data-cfg="extract.analysis_depth">
+                  <option value="lean">极速省流（更快更省额度）</option>
+                  <option value="standard">均衡推荐</option>
+                  <option value="deep">深度细看（细节更丰富）</option>
+                </select>
+              </label>
+              <label class="field">
+                <span class="field-label">对话最多附带截图张数</span>
+                <input type="number" class="input" min="0" max="6" data-cfg="reactive.max_chat_keyframes" data-type="int">
+              </label>
+              <label class="field">
+                <span class="field-label">读取热门评论条数</span>
+                <input type="number" class="input" min="0" max="20" data-cfg="extract.comments_count" data-type="int">
+              </label>
+            </div>
+          </article>
+
+          <!-- 2. 三通道主动分享矩阵 -->
+          <article class="card settings-section">
+            <div class="settings-section-head">
+              <h3>三通道分享矩阵与陪伴联动</h3>
+              <p class="muted-text text-sm">刷到值得分享的好视频时，自由决定 QQ、抖音私信、B 站私信各自发什么</p>
+            </div>
+
+            <div class="grid-3 settings-fields-row">
+              <label class="field">
+                <span class="field-label">QQ 通道分享方式</span>
+                <select class="select" data-cfg="proactive.qq_share_mode">
+                  <option value="off">不发送</option>
+                  <option value="message_only">只发陪伴感想</option>
+                  <option value="video_only">只发视频文件</option>
+                  <option value="video_and_message">发视频 + 聊感想</option>
+                </select>
+              </label>
+              <label class="field">
+                <span class="field-label">抖音私信分享方式</span>
+                <select class="select" data-cfg="proactive.douyin_share_mode">
+                  <option value="off">不发送</option>
+                  <option value="card_only">只发原生视频卡片</option>
+                  <option value="message_only">只发私信文字</option>
+                  <option value="card_and_message">发视频卡片 + 聊感想</option>
+                </select>
+              </label>
+              <label class="field">
+                <span class="field-label">B站私信分享方式</span>
+                <select class="select" data-cfg="proactive.bilibili_share_mode">
+                  <option value="off">不发送</option>
+                  <option value="card_only">只发原生视频卡片</option>
+                  <option value="message_only">只发私信文字</option>
+                  <option value="card_and_message">发视频卡片 + 聊感想</option>
+                </select>
+              </label>
+            </div>
+
+            <div class="grid-3 settings-fields-row">
+              <label class="field">
+                <span class="field-label">抖音分享好友昵称</span>
+                <input type="text" class="input" placeholder="精确填写互关好友抖音昵称" data-cfg="proactive.douyin_target_friend_name">
+              </label>
+              <label class="field">
+                <span class="field-label">B站分享好友昵称</span>
+                <input type="text" class="input" placeholder="便于记忆的称呼（可留空）" data-cfg="proactive.bilibili_target_name">
+              </label>
+              <label class="field">
+                <span class="field-label">B站分享好友空间编号</span>
+                <input type="text" class="input" placeholder="例如 123456（也可在引导页点选）" data-cfg="proactive.bilibili_target_uid">
+              </label>
+            </div>
+
+            <div class="settings-grid">
+              <label class="toggle-row">
+                <span class="toggle-copy">
+                  <strong>跨端默契衔接提示</strong>
+                  <small>在抖音或 B 站发完视频卡片后，回 QQ 聊天时自然知道「刚刚已经把视频转给你了」</small>
+                </span>
+                <span class="switch">
+                  <input type="checkbox" data-cfg="proactive.cross_channel_context_hint">
+                  <span class="switch-track"><span class="switch-thumb"></span></span>
+                </span>
+              </label>
+              <label class="toggle-row">
+                <span class="toggle-copy">
+                  <strong>QQ 分享感想时附带原链接</strong>
+                  <small>若已在抖音/B站发过视频卡片或已发视频文件，可关闭以保持消息清爽</small>
+                </span>
+                <span class="switch">
+                  <input type="checkbox" data-cfg="proactive.qq_message_include_url">
+                  <span class="switch-track"><span class="switch-thumb"></span></span>
+                </span>
+              </label>
+              <label class="toggle-row">
+                <span class="toggle-copy">
+                  <strong>抖音卡片发不出时自动改发链接</strong>
+                  <small>遇到特殊精选页不支持直接转发卡片时，自动改发私信链接避免遗漏</small>
+                </span>
+                <span class="switch">
+                  <input type="checkbox" data-cfg="proactive.douyin_card_fallback_to_link">
+                  <span class="switch-track"><span class="switch-thumb"></span></span>
+                </span>
+              </label>
+              <label class="toggle-row">
+                <span class="toggle-copy">
+                  <strong>B站卡片发不出时自动改发链接</strong>
+                  <small>遇到站内私信限制时自动回退发送视频链接文字</small>
+                </span>
+                <span class="switch">
+                  <input type="checkbox" data-cfg="proactive.bilibili_card_fallback_to_link">
+                  <span class="switch-track"><span class="switch-thumb"></span></span>
+                </span>
+              </label>
+              <label class="toggle-row">
+                <span class="toggle-copy">
+                  <strong>优先配合陪伴插件发送</strong>
+                  <small>自动尊重免打扰时段、每日打扰预算和角色人格风格</small>
+                </span>
+                <span class="switch">
+                  <input type="checkbox" data-cfg="companion.prefer_private_companion">
+                  <span class="switch-track"><span class="switch-thumb"></span></span>
+                </span>
+              </label>
+            </div>
+          </article>
+
+          <!-- 3. 定时自主刷片 -->
+          <article class="card settings-section">
+            <div class="settings-section-head">
+              <h3>定时自主刷片与兴趣偏好</h3>
+              <p class="muted-text text-sm">开启后她会在闲暇时自动逛一逛热门或推荐视频，挑到你喜欢的才来分享</p>
+            </div>
+
+            <div class="settings-grid">
+              <label class="toggle-row">
+                <span class="toggle-copy">
+                  <strong>启用后台定时自主刷片</strong>
+                  <small>默认关闭，建议先在试看台体验正常后再打开</small>
+                </span>
+                <span class="switch">
+                  <input type="checkbox" data-cfg="proactive.auto_browse_enabled">
+                  <span class="switch-track"><span class="switch-thumb"></span></span>
+                </span>
+              </label>
+              <label class="toggle-row">
+                <span class="toggle-copy">
+                  <strong>演练模式（只看不发送）</strong>
+                  <small>开启后仍会照常挑片并写下观后感记录，但不会真正推送消息打扰你</small>
+                </span>
+                <span class="switch">
+                  <input type="checkbox" data-cfg="proactive.dry_run">
+                  <span class="switch-track"><span class="switch-thumb"></span></span>
+                </span>
+              </label>
+            </div>
+
+            <div class="browse-platforms-row">
+              <span class="field-label">定时逛哪些平台</span>
+              <div class="check-group">
+                <label class="check-chip">
+                  <input type="checkbox" id="cfg-browse-douyin" value="douyin">
+                  <span>抖音</span>
+                </label>
+                <label class="check-chip">
+                  <input type="checkbox" id="cfg-browse-bilibili" value="bilibili">
+                  <span>哔哩哔哩</span>
+                </label>
+              </div>
+            </div>
+
+            <div class="grid-4 settings-fields-row">
+              <label class="field">
+                <span class="field-label">刷片基准间隔（分钟）</span>
+                <input type="number" class="input" min="15" max="1440" data-cfg="proactive.interval_minutes" data-type="int">
+              </label>
+              <label class="field">
+                <span class="field-label">随机浮动（分钟）</span>
+                <input type="number" class="input" min="0" max="240" data-cfg="proactive.jitter_minutes" data-type="int">
+              </label>
+              <label class="field">
+                <span class="field-label">每日看片上限（条）</span>
+                <input type="number" class="input" min="1" max="200" data-cfg="proactive.daily_watch_limit" data-type="int">
+              </label>
+              <label class="field">
+                <span class="field-label">每日主动分享上限（条）</span>
+                <input type="number" class="input" min="0" max="50" data-cfg="proactive.daily_share_limit" data-type="int">
+              </label>
+            </div>
+
+            <label class="field">
+              <span class="field-label">平时喜欢看的主题关键词（用逗号或换行分隔）</span>
+              <textarea class="input textarea-sm" rows="2" placeholder="例如：猫咪日常, 美食探店, 独立游戏, 治愈风景" data-cfg="proactive.interests" data-type="list"></textarea>
+            </label>
+          </article>
+
+          <!-- 4. 私信轮询与聊天节奏 -->
+          <article class="card settings-section">
+            <div class="settings-section-head">
+              <h3>私信监听名单与消息节奏</h3>
+              <p class="muted-text text-sm">设置允许私信互动的好友白名单以及模拟真人的回复间隔</p>
+            </div>
+            <div class="grid-2">
+              <div class="dm-config-box">
+                <div class="dm-config-head"><span class="platform-tag tag-douyin">抖音私信</span></div>
+                <label class="field">
+                  <span class="field-label">白名单好友昵称（逗号或换行分隔）</span>
+                  <textarea class="input textarea-sm" rows="2" placeholder="填写互关好友昵称" data-cfg="douyin_dm.watched_conversations" data-type="list"></textarea>
+                </label>
+                <div class="grid-2">
+                  <label class="field">
+                    <span class="field-label">聊天中检查间隔（秒）</span>
+                    <input type="number" class="input" min="2" max="60" data-cfg="douyin_dm.active_poll_seconds" data-type="int">
+                  </label>
+                  <label class="field">
+                    <span class="field-label">空闲检查间隔（秒）</span>
+                    <input type="number" class="input" min="5" max="120" data-cfg="douyin_dm.idle_poll_seconds" data-type="int">
+                  </label>
+                </div>
+                <div class="grid-2">
+                  <label class="field">
+                    <span class="field-label">连发停顿最短（秒）</span>
+                    <input type="number" class="input" step="0.1" min="0.2" max="10" data-cfg="douyin_dm.inter_bubble_delay_min_s" data-type="float">
+                  </label>
+                  <label class="field">
+                    <span class="field-label">连发停顿最长（秒）</span>
+                    <input type="number" class="input" step="0.1" min="0.5" max="15" data-cfg="douyin_dm.inter_bubble_delay_max_s" data-type="float">
+                  </label>
+                </div>
+              </div>
+
+              <div class="dm-config-box">
+                <div class="dm-config-head"><span class="platform-tag tag-bilibili">哔哩哔哩私信</span></div>
+                <label class="field">
+                  <span class="field-label">白名单好友空间编号（逗号或换行分隔）</span>
+                  <textarea class="input textarea-sm" rows="2" placeholder="例如 123456" data-cfg="bilibili_dm.watched_uids" data-type="list"></textarea>
+                </label>
+                <div class="grid-2">
+                  <label class="field">
+                    <span class="field-label">聊天中检查间隔（秒）</span>
+                    <input type="number" class="input" min="2" max="60" data-cfg="bilibili_dm.active_poll_seconds" data-type="int">
+                  </label>
+                  <label class="field">
+                    <span class="field-label">空闲检查间隔（秒）</span>
+                    <input type="number" class="input" min="5" max="120" data-cfg="bilibili_dm.idle_poll_seconds" data-type="int">
+                  </label>
+                </div>
+                <div class="grid-2">
+                  <label class="field">
+                    <span class="field-label">连发停顿最短（秒）</span>
+                    <input type="number" class="input" step="0.1" min="0.2" max="10" data-cfg="bilibili_dm.inter_bubble_delay_min_s" data-type="float">
+                  </label>
+                  <label class="field">
+                    <span class="field-label">连发停顿最长（秒）</span>
+                    <input type="number" class="input" step="0.1" min="0.5" max="15" data-cfg="bilibili_dm.inter_bubble_delay_max_s" data-type="float">
+                  </label>
+                </div>
+              </div>
+            </div>
+          </article>
+
+          <!-- 5. 高级参数（默认折叠） -->
+          <details class="card advanced-settings">
+            <summary class="advanced-settings-summary">
+              <div>
+                <strong>高级参数</strong>
+                <span class="muted-text text-sm">超时时间、流式加速、抽帧精度与冷却保护（默认参数已调优，一般无需修改）</span>
+              </div>
+              <span class="chevron" aria-hidden="true"></span>
+            </summary>
+            <div class="advanced-settings-body">
+              <div class="settings-grid">
+                <label class="toggle-row">
+                  <span class="toggle-copy">
+                    <strong>原生视频流式接收加速</strong>
+                    <small>边生成边接收，避免中转线路首字等待超时</small>
+                  </span>
+                  <span class="switch">
+                    <input type="checkbox" data-cfg="understanding.stream_native_video">
+                    <span class="switch-track"><span class="switch-thumb"></span></span>
+                  </span>
+                </label>
+                <label class="toggle-row">
+                  <span class="toggle-copy">
+                    <strong>优先尝试完整视频直看</strong>
+                    <small>若当前模型不支持直接看视频文件，会自动无缝降级为多张关键帧</small>
+                  </span>
+                  <span class="switch">
+                    <input type="checkbox" data-cfg="understanding.try_native_video">
+                    <span class="switch-track"><span class="switch-thumb"></span></span>
+                  </span>
+                </label>
+                <label class="toggle-row">
+                  <span class="toggle-copy">
+                    <strong>关键帧模式附带音频理解</strong>
+                    <small>在抽帧降级路径下同步传入声音轨道辅助听懂口播</small>
+                  </span>
+                  <span class="switch">
+                    <input type="checkbox" data-cfg="understanding.try_native_audio">
+                    <span class="switch-track"><span class="switch-thumb"></span></span>
+                  </span>
+                </label>
+                <label class="toggle-row">
+                  <span class="toggle-copy">
+                    <strong>允许抖音按需启用内置浏览器</strong>
+                    <small>用于抖音私信、推荐流与原生卡片分享；遇到安全验证会自动冷却</small>
+                  </span>
+                  <span class="switch">
+                    <input type="checkbox" data-cfg="browser.enable_browser_fallback">
+                    <span class="switch-track"><span class="switch-thumb"></span></span>
+                  </span>
+                </label>
+              </div>
+
+              <div class="grid-4 settings-fields-row">
+                <label class="field">
+                  <span class="field-label">流式块间空闲超时（秒）</span>
+                  <input type="number" class="input" min="5" max="120" data-cfg="understanding.stream_chunk_idle_timeout_s" data-type="int">
+                </label>
+                <label class="field">
+                  <span class="field-label">单次看片总超时（秒）</span>
+                  <input type="number" class="input" min="10" max="180" data-cfg="understanding.understanding_timeout_s" data-type="int">
+                </label>
+                <label class="field">
+                  <span class="field-label">对话内看片超时（秒）</span>
+                  <input type="number" class="input" min="10" max="180" data-cfg="reactive.request_timeout_s" data-type="int">
+                </label>
+                <label class="field">
+                  <span class="field-label">作品缓存有效期（小时）</span>
+                  <input type="number" class="input" min="1" max="168" data-cfg="reactive.cache_ttl_hours" data-type="int">
+                </label>
+              </div>
+
+              <div class="grid-4 settings-fields-row">
+                <label class="field">
+                  <span class="field-label">抽帧张数（0=自动）</span>
+                  <input type="number" class="input" min="0" max="24" data-cfg="extract.frames_target" data-type="int">
+                </label>
+                <label class="field">
+                  <span class="field-label">截图最大边长（0=自动）</span>
+                  <input type="number" class="input" min="0" max="1600" data-cfg="extract.frame_max_edge" data-type="int">
+                </label>
+                <label class="field">
+                  <span class="field-label">单视频体积上限（MB）</span>
+                  <input type="number" class="input" min="5" max="200" data-cfg="extract.max_video_bytes_mb" data-type="int">
+                </label>
+                <label class="field">
+                  <span class="field-label">单视频时长上限（秒）</span>
+                  <input type="number" class="input" min="15" max="900" data-cfg="extract.max_duration_s" data-type="int">
+                </label>
+              </div>
+
+              <div class="grid-4 settings-fields-row">
+                <label class="field">
+                  <span class="field-label">最小请求间隔（秒）</span>
+                  <input type="number" class="input" min="5" max="600" data-cfg="policy.min_gap_seconds" data-type="int">
+                </label>
+                <label class="field">
+                  <span class="field-label">安全验证冷却（分钟）</span>
+                  <input type="number" class="input" min="5" max="720" data-cfg="policy.captcha_cooldown_minutes" data-type="int">
+                </label>
+                <label class="field">
+                  <span class="field-label">登录失效冷却（分钟）</span>
+                  <input type="number" class="input" min="5" max="720" data-cfg="policy.login_wall_cooldown_minutes" data-type="int">
+                </label>
+                <label class="field">
+                  <span class="field-label">浏览器闲置关闭（秒）</span>
+                  <input type="number" class="input" min="30" max="3600" data-cfg="browser.idle_close_seconds" data-type="int">
+                </label>
+              </div>
+            </div>
+          </details>
+
+          <!-- 底部悬浮保存栏 -->
+          <div class="sticky-save-bar" id="settings-save-bar">
+            <div class="save-bar-status">
+              <span class="dirty-dot" id="settings-dirty-dot" hidden></span>
+              <span id="settings-dirty-text" class="muted-text text-sm">所有设置已与插件同步</span>
+            </div>
+            <div class="save-bar-actions">
+              <button id="btn-settings-reset" type="button" class="btn btn-ghost btn-sm" disabled>还原修改</button>
+              <button id="btn-settings-save" type="submit" class="btn btn-primary">保存设置</button>
+            </div>
+          </div>
+        </form>
+      </section>
+    </main>
+
+    <!-- ==================== 扫码登录弹窗 ==================== -->
+    <div id="qr-modal" class="modal-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="qr-modal-title">
+      <div class="modal-dialog qr-dialog">
+        <div class="modal-header">
+          <div class="modal-title-group">
+            <span id="qr-platform-tag" class="platform-tag tag-douyin">抖音</span>
+            <h3 id="qr-modal-title">手机扫码登录</h3>
+          </div>
+          <button id="btn-close-qr-modal" type="button" class="icon-close-btn" aria-label="关闭弹窗">✕</button>
+        </div>
+
+        <div class="modal-body qr-body">
+          <p id="qr-guide-text" class="qr-guide-text">请打开手机 App 扫一扫下方二维码并在手机上确认登录</p>
+
+          <div class="qr-stage">
+            <div id="qr-loading" class="qr-placeholder">
+              <span class="spinner" aria-hidden="true"></span>
+              <span>正在生成二维码…</span>
+            </div>
+            <div id="qr-image-frame" class="qr-image-frame" hidden>
+              <img id="qr-image" alt="登录二维码" width="216" height="216">
+              <div id="qr-overlay" class="qr-overlay" hidden>
+                <span id="qr-overlay-text">二维码已过期</span>
+                <button id="btn-qr-refresh-overlay" type="button" class="btn btn-primary btn-xs">刷新二维码</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="qr-status-bar">
+            <span id="qr-status-dot" class="pulse-dot"></span>
+            <span id="qr-status-text">等待生成二维码…</span>
+          </div>
+
+          <div id="qr-countdown-wrap" class="qr-countdown-wrap" hidden>
+            <div class="qr-countdown-track">
+              <div id="qr-countdown-bar" class="qr-countdown-bar" style="width: 100%"></div>
+            </div>
+            <span id="qr-countdown-text" class="muted-text text-xs tabular">剩余 180 秒</span>
+          </div>
+
+          <div class="qr-actions">
+            <button id="btn-qr-refresh" type="button" class="btn btn-secondary btn-sm">重新获取二维码</button>
+          </div>
+
+          <!-- 抖音应急方式（严格折叠，仅抖音弹窗显示） -->
+          <details id="qr-emergency-details" class="advanced-accordion" hidden>
+            <summary>扫码遇到问题？应急导入（高级）</summary>
+            <div class="accordion-body">
+              <p class="muted-text text-xs">若连续触发平台安全验证，可从已登录抖音网页版的浏览器复制登录凭证粘贴到此处导入。</p>
+              <textarea id="qr-emergency-input" class="input textarea-sm" rows="3" placeholder="在此粘贴浏览器登录凭证…"></textarea>
+              <div class="accordion-actions">
+                <button id="btn-qr-emergency-submit" type="button" class="btn btn-secondary btn-sm">验证并导入</button>
+              </div>
+            </div>
+          </details>
+        </div>
+      </div>
+    </div>
+
+    <!-- ==================== 轻量确认弹窗 ==================== -->
+    <div id="confirm-modal" class="modal-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="confirm-modal-title">
+      <div class="modal-dialog confirm-dialog">
+        <div class="modal-header">
+          <h3 id="confirm-modal-title">确认操作</h3>
+          <button id="btn-close-confirm-modal" type="button" class="icon-close-btn" aria-label="关闭弹窗">✕</button>
+        </div>
+        <div class="modal-body">
+          <p id="confirm-modal-message" class="confirm-message"></p>
+        </div>
+        <div class="modal-footer">
+          <button id="btn-confirm-cancel" type="button" class="btn btn-ghost btn-sm">取消</button>
+          <button id="btn-confirm-ok" type="button" class="btn btn-danger btn-sm">确认</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 全局轻提示 Toast 容器 -->
+    <div id="toast-container" class="toast-container" aria-live="polite" aria-atomic="true"></div>
+  </div>
+
+  <script src="./app.js"></script>
+</body>
+</html>

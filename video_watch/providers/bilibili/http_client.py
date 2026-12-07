@@ -1,0 +1,1267 @@
+"""Pure-HTTP Bilibili provider (b23 resolve, view, tags, WBI AI/CC subtitles, deflate danmaku, playurl, popular, search)."""
+
+from __future__ import annotations
+
+import html
+import logging
+import re
+import time
+import urllib.parse
+import xml.etree.ElementTree as ET
+import zlib
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Any
+
+import httpx
+
+from ...media.extractor import mux_dash_streams
+from ...models import (
+    BrowseCandidate,
+    HealthStatus,
+    HotTopic,
+    MediaRef,
+    VideoAuthor,
+    VideoComment,
+    VideoMedia,
+    VideoStats,
+    WatchConfig,
+)
+from ...url_parser import is_valid_bvid, parse_single_url
+from ..base import (
+    AuthExpiredError,
+    BilibiliTransportError,
+    InvalidMediaRefError,
+    MediaDownloadError,
+    MediaTooLargeError,
+    NotFoundError,
+    RateLimitError,
+)
+from .auth import BILI_DEFAULT_HEADERS, BILI_DESKTOP_UA, BilibiliAuthManager
+from .wbi import WbiSigner
+
+logger = logging.getLogger(__name__)
+
+BILI_VIEW_URL = "https://api.bilibili.com/x/web-interface/view"
+BILI_TAGS_URL = "https://api.bilibili.com/x/tag/archive/tags"
+BILI_PLAYER_WBI_V2_URL = "https://api.bilibili.com/x/player/wbi/v2"
+BILI_PLAYURL_WBI_URL = "https://api.bilibili.com/x/player/wbi/playurl"
+BILI_REPLY_WBI_URL = "https://api.bilibili.com/x/v2/reply/wbi/main"
+BILI_REPLY_FALLBACK_URL = "https://api.bilibili.com/x/v2/reply"
+BILI_DANMAKU_XML_TEMPLATE = "https://comment.bilibili.com/{cid}.xml"
+BILI_POPULAR_URL = "https://api.bilibili.com/x/web-interface/popular"
+BILI_SEARCH_WBI_URL = "https://api.bilibili.com/x/web-interface/wbi/search/type"
+BILI_HOT_SEARCH_WBI_URL = "https://api.bilibili.com/x/web-interface/wbi/search/square"
+BILI_HOT_SEARCH_FALLBACK_URL = "https://s.search.bilibili.com/main/hotword"
+BILI_OPUS_DYNAMIC_URL = "https://api.bilibili.com/x/polymer/web-dynamic/v1/detail"
+BILI_OPUS_DETAIL_URL = "https://api.bilibili.com/x/polymer/web-dynamic/v1/opus/detail"
+
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
+_CDN_HEADERS: dict[str, str] = {
+    "User-Agent": BILI_DESKTOP_UA,
+    "Referer": "https://www.bilibili.com/",
+}
+
+
+def strip_html_tags(text: str) -> str:
+    """Strip Bilibili search `<em class=\"keyword\">` highlights and unescape HTML entities."""
+    if not text:
+        return ""
+    cleaned = _HTML_TAG_RE.sub("", str(text))
+    return html.unescape(cleaned).strip()
+
+
+def normalize_bili_url(url: str) -> str:
+    """Normalize protocol-relative `//...` Bilibili asset/subtitle URLs to `https://`."""
+    cleaned = (url or "").strip()
+    if cleaned.startswith("//"):
+        return "https:" + cleaned
+    if cleaned.startswith("http://"):
+        return "https://" + cleaned[len("http://") :]
+    return cleaned
+
+
+def is_valid_ai_subtitle_url(sub_url: str, aid: int, cid: int) -> bool:
+    """Guard against Bilibili's 2026 stale/wrong-video AI subtitle bug.
+
+    For `/ai_subtitle/` URLs whose filename stem exceeds 32 chars, the stem MUST
+    begin with `f"{aid}{cid}"`.
+    """
+    url = normalize_bili_url(sub_url)
+    if not url:
+        return False
+    if "/ai_subtitle/" not in url:
+        return True
+    parsed = urllib.parse.urlparse(url)
+    stem = Path(parsed.path).stem
+    if len(stem) > 32 and aid > 0 and cid > 0:
+        return stem.startswith(f"{aid}{cid}")
+    return True
+
+
+def _format_sec(sec: float) -> str:
+    s = max(0, int(sec))
+    mins, rem = divmod(s, 60)
+    return f"{mins:02d}:{rem:02d}"
+
+
+def format_subtitle_lines(
+    body: Any,
+    *,
+    max_lines: int = 80,
+    max_chars: int = 3200,
+) -> list[str]:
+    """Convert Bilibili subtitle JSON `body[]` into compact, deduplicated lines."""
+    if not isinstance(body, list):
+        return []
+    lines: list[str] = []
+    total_chars = 0
+    last_text = ""
+    for entry in body:
+        if not isinstance(entry, Mapping):
+            continue
+        text = " ".join(str(entry.get("content") or "").split()).strip()
+        if not text or text == last_text:
+            continue
+        last_text = text
+        try:
+            ts = float(entry.get("from", 0.0) or 0.0)
+            line = f"[{_format_sec(ts)}] {text}"
+        except (TypeError, ValueError):
+            line = text
+        if total_chars + len(line) > max_chars:
+            break
+        lines.append(line)
+        total_chars += len(line)
+        if len(lines) >= max_lines:
+            break
+    return lines
+
+
+def parse_danmaku_xml(raw_bytes: bytes, *, max_items: int = 18) -> list[str]:
+    """Decompress raw-deflate (or plain) Bilibili danmaku XML and evenly sample lines."""
+    if not raw_bytes:
+        return []
+    xml_bytes = raw_bytes
+    stripped = raw_bytes.lstrip()
+    if not stripped.startswith(b"<"):
+        decompressed: bytes | None = None
+        for wbits in (-zlib.MAX_WBITS, zlib.MAX_WBITS, zlib.MAX_WBITS | 16):
+            try:
+                decompressed = zlib.decompress(raw_bytes, wbits)
+                break
+            except zlib.error:
+                continue
+        if decompressed is None:
+            return []
+        xml_bytes = decompressed
+
+    try:
+        root = ET.fromstring(xml_bytes.decode("utf-8", errors="replace"))
+    except ET.ParseError:
+        return []
+
+    entries: list[tuple[float, str]] = []
+    seen_texts: set[str] = set()
+    for elem in root.iter("d"):
+        txt = " ".join((elem.text or "").split()).strip()
+        if not txt or len(txt) < 2:
+            continue
+        norm_key = txt.lower()
+        if norm_key in seen_texts:
+            continue
+        seen_texts.add(norm_key)
+        p_attr = str(elem.attrib.get("p") or "")
+        sec = 0.0
+        if p_attr:
+            first_part = p_attr.split(",", 1)[0]
+            try:
+                sec = max(0.0, float(first_part))
+            except ValueError:
+                sec = 0.0
+        entries.append((sec, txt[:80]))
+
+    if not entries:
+        return []
+    entries.sort(key=lambda item: item[0])
+
+    cap = max(1, int(max_items))
+    if len(entries) <= cap:
+        selected = entries
+    else:
+        step = (len(entries) - 1) / float(cap - 1)
+        selected = [entries[round(i * step)] for i in range(cap)]
+
+    return [f"[{_format_sec(sec)}] {txt}" for sec, txt in selected]
+
+
+def _parse_duration_str_to_s(raw: Any) -> float:
+    if isinstance(raw, (int, float)):
+        return max(0.0, float(raw))
+    text = str(raw or "").strip()
+    if not text:
+        return 0.0
+    if text.isdigit():
+        return float(int(text))
+    parts = text.split(":")
+    try:
+        nums = [int(p) for p in parts]
+    except ValueError:
+        return 0.0
+    if len(nums) == 2:
+        return float(nums[0] * 60 + nums[1])
+    if len(nums) == 3:
+        return float(nums[0] * 3600 + nums[1] * 60 + nums[2])
+    return 0.0
+
+
+def _collect_durl_urls(durl_list: Any) -> list[str]:
+    urls: list[str] = []
+    seen: set[str] = set()
+    if not isinstance(durl_list, list):
+        return urls
+    for entry in durl_list:
+        if not isinstance(entry, Mapping):
+            continue
+        for candidate in (entry.get("url"), *(entry.get("backup_url") or ())):
+            if isinstance(candidate, str):
+                u = normalize_bili_url(candidate)
+                if u.startswith("https://") and u not in seen:
+                    seen.add(u)
+                    urls.append(u)
+    return urls
+
+
+def _pick_compact_dash_tracks(dash: Mapping[str, Any]) -> tuple[list[str], list[str]]:
+    """Select smallest H.264/AVC (<= 480p preferred) DASH video & smallest audio URLs."""
+    videos = [v for v in (dash.get("video") or []) if isinstance(v, Mapping)]
+    audios = [a for a in (dash.get("audio") or []) if isinstance(a, Mapping)]
+
+    def _vid_sort_key(v: Mapping[str, Any]) -> tuple[int, int, int]:
+        qn = int(v.get("id") or 999)
+        codecs = str(v.get("codecs") or "").lower()
+        is_avc = 0 if ("avc" in codecs or "h264" in codecs) else 1
+        over_480 = 0 if qn <= 32 else 1
+        bw = int(v.get("bandwidth") or 0)
+        return (over_480, is_avc, bw)
+
+    videos.sort(key=_vid_sort_key)
+    audios.sort(key=lambda a: int(a.get("bandwidth") or 0))
+
+    v_urls: list[str] = []
+    for v in videos[:2]:
+        for cand in (
+            v.get("baseUrl"),
+            v.get("base_url"),
+            *(v.get("backupUrl") or ()),
+            *(v.get("backup_url") or ()),
+        ):
+            if isinstance(cand, str):
+                u = normalize_bili_url(cand)
+                if u.startswith("https://") and u not in v_urls:
+                    v_urls.append(u)
+
+    a_urls: list[str] = []
+    for a in audios[:2]:
+        for cand in (
+            a.get("baseUrl"),
+            a.get("base_url"),
+            *(a.get("backupUrl") or ()),
+            *(a.get("backup_url") or ()),
+        ):
+            if isinstance(cand, str):
+                u = normalize_bili_url(cand)
+                if u.startswith("https://") and u not in a_urls:
+                    a_urls.append(u)
+
+    return v_urls, a_urls
+
+
+def _parse_bili_comments(payload: Mapping[str, Any], *, limit: int) -> list[VideoComment]:
+    data = payload.get("data")
+    if not isinstance(data, Mapping):
+        return []
+    raw_items: list[Mapping[str, Any]] = []
+    for key in ("top_replies", "replies"):
+        node = data.get(key)
+        if isinstance(node, list):
+            for item in node:
+                if isinstance(item, Mapping):
+                    raw_items.append(item)
+
+    comments: list[VideoComment] = []
+    seen: set[str] = set()
+    for item in raw_items:
+        rpid = str(item.get("rpid_str") or item.get("rpid") or "").strip()
+        content = item.get("content")
+        text = (
+            str(content.get("message") or "").strip()
+            if isinstance(content, Mapping)
+            else ""
+        )
+        if not text:
+            continue
+        dedup_key = rpid or text
+        if dedup_key in seen:
+            continue
+        seen.add(dedup_key)
+        member = item.get("member") if isinstance(item.get("member"), Mapping) else {}
+        reply_ctrl = (
+            item.get("reply_control")
+            if isinstance(item.get("reply_control"), Mapping)
+            else {}
+        )
+        comments.append(
+            VideoComment(
+                cid=rpid,
+                text=text,
+                author_name=str(member.get("uname") or "").strip(),
+                digg_count=int(item.get("like") or 0),
+                create_time=int(item.get("ctime") or 0),
+                ip_label=str(reply_ctrl.get("location") or "").replace("IP属地：", "").strip(),
+                reply_comment_total=int(item.get("rcount") or item.get("count") or 0),
+            )
+        )
+        if len(comments) >= limit:
+            break
+    return comments
+
+
+class BilibiliHttpClient:
+    """Pure-HTTP Bilibili video, opus, subtitle, danmaku, popular & search provider."""
+
+    platform = "bilibili"
+
+    def __init__(
+        self,
+        auth: BilibiliAuthManager,
+        config: WatchConfig | None = None,
+        *,
+        wbi_signer: WbiSigner | None = None,
+        http_client: httpx.AsyncClient | None = None,
+    ) -> None:
+        self.auth = auth
+        self.config = config or WatchConfig()
+        self.wbi_signer = wbi_signer or WbiSigner()
+        self._client = http_client
+        self._owns_client = http_client is None
+
+    def _get_client(self) -> httpx.AsyncClient:
+        if self._client is None:
+            self._client = httpx.AsyncClient(
+                headers=dict(BILI_DEFAULT_HEADERS),
+                follow_redirects=True,
+                timeout=self.config.http_timeout_s,
+            )
+            self._owns_client = True
+        return self._client
+
+    async def close(self) -> None:
+        if self._client is not None and self._owns_client:
+            await self._client.aclose()
+            self._client = None
+
+    async def __aenter__(self) -> BilibiliHttpClient:
+        return self
+
+    async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        await self.close()
+
+    # ------------------------------------------------------------------
+    # Core API Request Helper (buvid + WBI + 1x retry on 412/-352)
+    # ------------------------------------------------------------------
+
+    async def _api_get(
+        self,
+        url: str,
+        *,
+        params: Mapping[str, Any] | None = None,
+        signed: bool = False,
+        include_auth: bool = True,
+        raise_on_auth_expired: bool = False,
+    ) -> dict[str, Any]:
+        client = self._get_client()
+        await self.auth.ensure_buvid()
+        if self.auth.last_wbi_urls[0] and not self.wbi_signer.has_valid_keys:
+            self.wbi_signer.set_keys_from_urls(*self.auth.last_wbi_urls)
+
+        last_err: Exception | None = None
+        for attempt in range(2):
+            cookies = self.auth.get_cookies_dict(include_auth=include_auth)
+            headers = dict(BILI_DEFAULT_HEADERS)
+            if cookies:
+                headers["Cookie"] = "; ".join(f"{k}={v}" for k, v in cookies.items())
+
+            req_params: dict[str, Any] = dict(params or {})
+            if signed:
+                req_params = await self.wbi_signer.sign(
+                    req_params,
+                    client,
+                    headers=headers,
+                    cookies=cookies,
+                    force_refresh=(attempt > 0),
+                    timeout_s=self.config.http_timeout_s,
+                )
+
+            try:
+                resp = await client.get(
+                    url,
+                    params=req_params,
+                    headers=headers,
+                    timeout=self.config.http_timeout_s,
+                )
+            except httpx.HTTPError as exc:
+                last_err = BilibiliTransportError(f"Bilibili HTTP GET failed ({url}): {exc}")
+                if attempt == 0:
+                    continue
+                raise last_err from exc
+
+            if resp.status_code == 412:
+                self.wbi_signer.invalidate()
+                if attempt == 0:
+                    try:
+                        await self.auth.ensure_buvid(force_refresh=True)
+                    except Exception:
+                        pass
+                    continue
+                raise RateLimitError(f"Bilibili HTTP 412 risk control on {url}")
+
+            if resp.status_code == 404:
+                raise NotFoundError(f"Bilibili resource not found (HTTP 404): {url}")
+            if resp.status_code != 200:
+                raise BilibiliTransportError(
+                    f"Bilibili HTTP {resp.status_code} on {url}"
+                )
+
+            try:
+                payload = resp.json()
+            except ValueError as exc:
+                raise BilibiliTransportError(
+                    f"Bilibili returned invalid JSON on {url}"
+                ) from exc
+            if not isinstance(payload, Mapping):
+                raise BilibiliTransportError(
+                    f"Bilibili returned non-object JSON on {url}"
+                )
+
+            code = int(payload.get("code", 0) or 0)
+            message = str(payload.get("message") or payload.get("msg") or "")
+            if code == -352:
+                self.wbi_signer.invalidate()
+                if attempt == 0:
+                    try:
+                        await self.auth.ensure_buvid(force_refresh=True)
+                    except Exception:
+                        pass
+                    continue
+                raise RateLimitError(f"Bilibili WBI risk control (-352) on {url}: {message}")
+            if code == -412:
+                raise RateLimitError(f"Bilibili risk control (-412) on {url}: {message}")
+            if code == -101 and raise_on_auth_expired:
+                raise AuthExpiredError(f"Bilibili auth expired (-101): {message}")
+            if code in (-404, 62002, 62004, 62012):
+                raise NotFoundError(f"Bilibili video unavailable (code={code}): {message}")
+
+            return dict(payload)
+
+        if last_err is not None:
+            raise last_err
+        raise BilibiliTransportError(f"Bilibili request failed on {url}")
+
+    # ------------------------------------------------------------------
+    # URL / Short-Link Resolution
+    # ------------------------------------------------------------------
+
+    async def resolve_ref(self, ref_or_url: MediaRef | str) -> MediaRef:
+        """Resolve `b23.tv` / `bili2233.cn` short links or normalize a Bilibili ref."""
+        if isinstance(ref_or_url, MediaRef):
+            ref = ref_or_url
+        else:
+            parsed = parse_single_url(str(ref_or_url))
+            if parsed is None or parsed.platform != "bilibili":
+                raise InvalidMediaRefError(f"Not a valid Bilibili reference: {ref_or_url!r}")
+            ref = parsed
+
+        if not ref.is_short_link:
+            return ref
+
+        await self.auth.ensure_buvid()
+        client = self._get_client()
+        headers = dict(BILI_DEFAULT_HEADERS)
+        cookie_hdr = self.auth.get_cookie_header(include_auth=False)
+        if cookie_hdr:
+            headers["Cookie"] = cookie_hdr
+
+        try:
+            resp = await client.get(
+                ref.raw_url,
+                headers=headers,
+                follow_redirects=True,
+                timeout=self.config.http_timeout_s,
+            )
+        except httpx.HTTPError as exc:
+            raise BilibiliTransportError(
+                f"Failed to resolve Bilibili short link {ref.raw_url}: {exc}"
+            ) from exc
+
+        final_url = str(resp.url)
+        resolved = parse_single_url(final_url)
+        if resolved is None or resolved.platform != "bilibili" or resolved.is_short_link:
+            raise InvalidMediaRefError(
+                f"Bilibili short link did not redirect to a video/opus: {final_url}"
+            )
+        resolved.source = ref.source
+        if ref.title_hint and not resolved.title_hint:
+            resolved.title_hint = ref.title_hint
+        return resolved
+
+    # ------------------------------------------------------------------
+    # Media Detail, Subtitles, Danmaku & Playurl
+    # ------------------------------------------------------------------
+
+    async def _fetch_opus_media(self, ref: MediaRef) -> VideoMedia:
+        opus_id = (ref.media_id or "").strip()
+        if not opus_id:
+            raise InvalidMediaRefError("Missing Bilibili opus/dynamic ID")
+
+        data: Mapping[str, Any] | None = None
+        for url, params in (
+            (BILI_OPUS_DYNAMIC_URL, {"id": opus_id, "features": "itemOpusStyle"}),
+            (BILI_OPUS_DETAIL_URL, {"id": opus_id}),
+        ):
+            try:
+                payload = await self._api_get(url, params=params, signed=False)
+                if int(payload.get("code", -1)) == 0 and isinstance(payload.get("data"), Mapping):
+                    data = payload["data"]
+                    break
+            except NotFoundError:
+                raise
+            except Exception as exc:
+                logger.debug("Opus fetch attempt failed (%s): %s", url, exc)
+
+        if data is None:
+            raise NotFoundError(f"Bilibili opus/dynamic {opus_id} not found")
+
+        item = data.get("item") if isinstance(data.get("item"), Mapping) else data
+        modules = item.get("modules") if isinstance(item.get("modules"), Mapping) else {}
+        mod_author = modules.get("module_author") if isinstance(modules.get("module_author"), Mapping) else {}
+        mod_dyn = modules.get("module_dynamic") if isinstance(modules.get("module_dynamic"), Mapping) else {}
+        mod_stat = modules.get("module_stat") if isinstance(modules.get("module_stat"), Mapping) else {}
+
+        title = ""
+        desc = ""
+        image_urls: list[str] = []
+
+        desc_node = mod_dyn.get("desc")
+        if isinstance(desc_node, Mapping):
+            desc = str(desc_node.get("text") or "").strip()
+
+        major = mod_dyn.get("major") if isinstance(mod_dyn.get("major"), Mapping) else {}
+        opus_node = major.get("opus") if isinstance(major.get("opus"), Mapping) else {}
+        if opus_node:
+            title = str(opus_node.get("title") or "").strip()
+            summary_node = opus_node.get("summary")
+            if isinstance(summary_node, Mapping) and not desc:
+                desc = str(summary_node.get("text") or "").strip()
+            for pic in opus_node.get("pics") or ():
+                if isinstance(pic, Mapping) and pic.get("url"):
+                    u = normalize_bili_url(str(pic["url"]))
+                    if u and u not in image_urls:
+                        image_urls.append(u)
+
+        draw_node = major.get("draw") if isinstance(major.get("draw"), Mapping) else {}
+        for pic in draw_node.get("items") or ():
+            if isinstance(pic, Mapping) and pic.get("src"):
+                u = normalize_bili_url(str(pic["src"]))
+                if u and u not in image_urls:
+                    image_urls.append(u)
+
+        author = VideoAuthor(
+            uid=str(mod_author.get("mid") or ""),
+            nickname=str(mod_author.get("name") or "").strip(),
+            avatar_url=normalize_bili_url(str(mod_author.get("face") or "")),
+        )
+        stats = VideoStats(
+            digg_count=int((mod_stat.get("like") or {}).get("count") or 0)
+            if isinstance(mod_stat.get("like"), Mapping)
+            else 0,
+            comment_count=int((mod_stat.get("comment") or {}).get("count") or 0)
+            if isinstance(mod_stat.get("comment"), Mapping)
+            else 0,
+            share_count=int((mod_stat.get("forward") or {}).get("count") or 0)
+            if isinstance(mod_stat.get("forward"), Mapping)
+            else 0,
+        )
+
+        return VideoMedia(
+            platform="bilibili",
+            media_id=opus_id,
+            media_type="note",
+            title=title or ref.title_hint,
+            desc=desc,
+            share_url=f"https://www.bilibili.com/opus/{opus_id}",
+            author=author,
+            stats=stats,
+            cover_url=image_urls[0] if image_urls else "",
+            image_urls=image_urls,
+            transport_source="bili_http",
+        )
+
+    async def _fetch_tags(self, bvid: str) -> list[str]:
+        try:
+            payload = await self._api_get(BILI_TAGS_URL, params={"bvid": bvid}, signed=False)
+            if int(payload.get("code", -1)) != 0:
+                return []
+            tags: list[str] = []
+            for item in payload.get("data") or ():
+                if isinstance(item, Mapping):
+                    name = str(item.get("tag_name") or "").strip()
+                    if name and name not in tags:
+                        tags.append(name)
+            return tags
+        except Exception as exc:
+            logger.debug("Bilibili tags fetch skipped for %s: %s", bvid, exc)
+            return []
+
+    async def _fetch_comments(self, aid: int, *, limit: int) -> list[VideoComment]:
+        if aid <= 0 or limit <= 0:
+            return []
+        try:
+            payload = await self._api_get(
+                BILI_REPLY_WBI_URL,
+                params={"oid": aid, "type": 1, "mode": 3, "ps": limit},
+                signed=True,
+            )
+            if int(payload.get("code", -1)) == 0:
+                parsed = _parse_bili_comments(payload, limit=limit)
+                if parsed:
+                    return parsed
+        except Exception as exc:
+            logger.debug("Bilibili WBI reply fetch fell back for aid=%s: %s", aid, exc)
+
+        try:
+            payload = await self._api_get(
+                BILI_REPLY_FALLBACK_URL,
+                params={"oid": aid, "type": 1, "sort": 2, "ps": limit},
+                signed=False,
+            )
+            if int(payload.get("code", -1)) == 0:
+                return _parse_bili_comments(payload, limit=limit)
+        except Exception as exc:
+            logger.debug("Bilibili fallback reply fetch skipped for aid=%s: %s", aid, exc)
+        return []
+
+    async def _fetch_subtitles(self, aid: int, cid: int) -> list[str]:
+        """Fetch official CC or AI subtitles via WBI `/x/player/wbi/v2` with `aid+cid` guard."""
+        if aid <= 0 or cid <= 0:
+            return []
+        try:
+            payload = await self._api_get(
+                BILI_PLAYER_WBI_V2_URL,
+                params={"aid": aid, "cid": cid},
+                signed=True,
+            )
+            if int(payload.get("code", -1)) != 0:
+                return []
+            data = payload.get("data") if isinstance(payload.get("data"), Mapping) else {}
+            sub_node = data.get("subtitle") if isinstance(data.get("subtitle"), Mapping) else {}
+            sub_list = sub_node.get("subtitles")
+            if not isinstance(sub_list, list) or not sub_list:
+                return []
+
+            # Prefer Chinese subtitles (`zh-CN` / `ai-zh` / `zh-Hans`), validating `aid+cid` stem!
+            def _sub_priority(entry: Mapping[str, Any]) -> int:
+                lan = str(entry.get("lan") or "").lower()
+                if lan in ("zh-cn", "zh-hans"):
+                    return 0
+                if lan == "ai-zh":
+                    return 1
+                if lan.startswith("zh"):
+                    return 2
+                return 3
+
+            ordered = sorted(
+                [s for s in sub_list if isinstance(s, Mapping) and s.get("subtitle_url")],
+                key=_sub_priority,
+            )
+            client = self._get_client()
+            for entry in ordered:
+                raw_url = str(entry.get("subtitle_url") or "")
+                sub_url = normalize_bili_url(raw_url)
+                if not is_valid_ai_subtitle_url(sub_url, aid, cid):
+                    logger.debug(
+                        "Rejected mismatched Bilibili AI subtitle URL for aid=%s cid=%s: %s",
+                        aid,
+                        cid,
+                        sub_url,
+                    )
+                    continue
+                # Never send SESSDATA to subtitle CDN!
+                resp = await client.get(
+                    sub_url,
+                    headers=dict(_CDN_HEADERS),
+                    timeout=self.config.http_timeout_s,
+                )
+                if resp.status_code != 200:
+                    continue
+                sub_json = resp.json()
+                lines = format_subtitle_lines(
+                    sub_json.get("body") if isinstance(sub_json, Mapping) else None
+                )
+                if lines:
+                    return lines
+        except Exception as exc:
+            logger.debug("Bilibili subtitle fetch skipped for aid=%s cid=%s: %s", aid, cid, exc)
+        return []
+
+    async def _fetch_danmaku(self, cid: int, *, max_items: int = 18) -> list[str]:
+        if cid <= 0:
+            return []
+        try:
+            client = self._get_client()
+            resp = await client.get(
+                BILI_DANMAKU_XML_TEMPLATE.format(cid=cid),
+                headers=dict(_CDN_HEADERS),
+                timeout=self.config.http_timeout_s,
+            )
+            if resp.status_code != 200 or not resp.content:
+                return []
+            return parse_danmaku_xml(resp.content, max_items=max_items)
+        except Exception as exc:
+            logger.debug("Bilibili danmaku fetch skipped for cid=%s: %s", cid, exc)
+            return []
+
+    async def _fetch_playurl(
+        self, bvid: str, cid: int
+    ) -> tuple[list[str], list[str], list[str]]:
+        """Fetch compact single-file MP4 (`fnval=1, platform=html5`) or DASH fallback."""
+        lowbr_urls: list[str] = []
+        video_urls: list[str] = []
+        dash_audio_urls: list[str] = []
+
+        if not bvid or cid <= 0:
+            return lowbr_urls, video_urls, dash_audio_urls
+
+        for qn in (32, 16, 64):
+            try:
+                payload = await self._api_get(
+                    BILI_PLAYURL_WBI_URL,
+                    params={
+                        "bvid": bvid,
+                        "cid": cid,
+                        "qn": qn,
+                        "fnval": 1,
+                        "platform": "html5",
+                    },
+                    signed=True,
+                )
+                if int(payload.get("code", -1)) != 0:
+                    continue
+                data = payload.get("data") if isinstance(payload.get("data"), Mapping) else {}
+                urls = _collect_durl_urls(data.get("durl"))
+                if urls:
+                    if qn <= 32:
+                        lowbr_urls.extend(u for u in urls if u not in lowbr_urls)
+                    else:
+                        video_urls.extend(u for u in urls if u not in video_urls)
+                    break
+            except Exception as exc:
+                logger.debug("Bilibili playurl qn=%s failed for %s: %s", qn, bvid, exc)
+
+        if not lowbr_urls and not video_urls:
+            try:
+                payload = await self._api_get(
+                    BILI_PLAYURL_WBI_URL,
+                    params={
+                        "bvid": bvid,
+                        "cid": cid,
+                        "qn": 32,
+                        "fnval": 16,
+                    },
+                    signed=True,
+                )
+                if int(payload.get("code", -1)) == 0:
+                    data = payload.get("data") if isinstance(payload.get("data"), Mapping) else {}
+                    dash = data.get("dash")
+                    if isinstance(dash, Mapping):
+                        v_urls, a_urls = _pick_compact_dash_tracks(dash)
+                        lowbr_urls.extend(v_urls)
+                        dash_audio_urls.extend(a_urls)
+            except Exception as exc:
+                logger.debug("Bilibili DASH playurl fallback failed for %s: %s", bvid, exc)
+
+        return lowbr_urls, video_urls, dash_audio_urls
+
+    async def fetch_media(
+        self,
+        ref_or_url: MediaRef | str,
+        *,
+        include_comments: bool = True,
+        include_subtitles: bool | None = None,
+        include_danmaku: bool | None = None,
+    ) -> VideoMedia:
+        """Fetch full Bilibili video or opus metadata, comments, AI subtitles, danmaku, and play URLs."""
+        ref = await self.resolve_ref(ref_or_url)
+        if ref.media_hint == "opus":
+            return await self._fetch_opus_media(ref)
+
+        view_params: dict[str, Any] = {}
+        if ref.media_id and is_valid_bvid(ref.media_id):
+            view_params["bvid"] = ref.media_id
+        elif ref.aid > 0:
+            view_params["aid"] = ref.aid
+        else:
+            raise InvalidMediaRefError(f"Unsupported Bilibili reference: {ref.raw_url!r}")
+
+        payload = await self._api_get(BILI_VIEW_URL, params=view_params, signed=False)
+        code = int(payload.get("code", -1))
+        if code != 0:
+            raise BilibiliTransportError(
+                f"Bilibili /view returned code={code}: {payload.get('message', '')}"
+            )
+        data = payload.get("data")
+        if not isinstance(data, Mapping):
+            raise NotFoundError("Bilibili /view returned empty data")
+
+        bvid = str(data.get("bvid") or ref.media_id or "").strip()
+        aid = int(data.get("aid") or ref.aid or 0)
+        if not bvid:
+            raise NotFoundError("Bilibili /view missing bvid")
+
+        pages = [p for p in (data.get("pages") or []) if isinstance(p, Mapping)]
+        page_num = max(1, ref.page_num)
+        cid = int(data.get("cid") or 0)
+        duration_s = float(data.get("duration") or 0.0)
+        part_title = ""
+        if pages:
+            matched_page = None
+            for p in pages:
+                if int(p.get("page") or 0) == page_num:
+                    matched_page = p
+                    break
+            if matched_page is None and page_num <= len(pages):
+                matched_page = pages[page_num - 1]
+            if matched_page is not None:
+                cid = int(matched_page.get("cid") or cid or 0)
+                if matched_page.get("duration"):
+                    duration_s = float(matched_page["duration"])
+                if len(pages) > 1 and matched_page.get("part"):
+                    part_title = str(matched_page["part"]).strip()
+
+        owner = data.get("owner") if isinstance(data.get("owner"), Mapping) else {}
+        stat = data.get("stat") if isinstance(data.get("stat"), Mapping) else {}
+        title = str(data.get("title") or ref.title_hint or "").strip()
+        if part_title and part_title != title:
+            title = f"{title} [P{page_num}: {part_title}]"
+        desc = str(data.get("desc") or "").strip()
+        dynamic_text = str(data.get("dynamic") or "").strip()
+        tname = str(data.get("tname") or "").strip()
+
+        share_url = f"https://www.bilibili.com/video/{bvid}"
+        if page_num > 1:
+            share_url = f"{share_url}?p={page_num}"
+
+        media = VideoMedia(
+            platform="bilibili",
+            media_id=bvid,
+            media_type="video",
+            title=title,
+            desc=desc,
+            caption=dynamic_text,
+            share_url=share_url,
+            create_time=int(data.get("pubdate") or 0),
+            duration_ms=int(round(max(0.0, duration_s) * 1000)),
+            author=VideoAuthor(
+                uid=str(owner.get("mid") or ""),
+                nickname=str(owner.get("name") or "").strip(),
+                avatar_url=normalize_bili_url(str(owner.get("face") or "")),
+            ),
+            stats=VideoStats(
+                digg_count=int(stat.get("like") or 0),
+                comment_count=int(stat.get("reply") or 0),
+                share_count=int(stat.get("share") or 0),
+                collect_count=int(stat.get("favorite") or 0),
+                play_count=int(stat.get("view") or 0),
+                danmaku_count=int(stat.get("danmaku") or 0),
+                coin_count=int(stat.get("coin") or 0),
+            ),
+            cover_url=normalize_bili_url(str(data.get("pic") or "")),
+            aid=aid,
+            cid=cid,
+            bvid=bvid,
+            page_num=page_num,
+            tname=tname,
+            transport_source="bili_http",
+        )
+
+        # Fetch enrichments (tags, comments, AI/CC subtitles, danmaku, playurl).
+        media.tags = await self._fetch_tags(bvid)
+        if include_comments and self.config.comment_count > 0:
+            media.comments = await self._fetch_comments(
+                aid, limit=self.config.comment_count
+            )
+
+        want_subs = (
+            self.config.bili_include_subtitles
+            if include_subtitles is None
+            else bool(include_subtitles)
+        )
+        if want_subs:
+            media.subtitles = await self._fetch_subtitles(aid, cid)
+
+        want_dm = (
+            self.config.bili_include_danmaku
+            if include_danmaku is None
+            else bool(include_danmaku)
+        )
+        if want_dm:
+            media.danmaku = await self._fetch_danmaku(cid)
+
+        lowbr_urls, video_urls, dash_audio_urls = await self._fetch_playurl(bvid, cid)
+        media.lowbr_video_urls = lowbr_urls
+        media.video_urls = video_urls
+        media.dash_audio_urls = dash_audio_urls
+        return media
+
+    # ------------------------------------------------------------------
+    # Safe Media Downloads (ZERO SESSDATA sent to *.bilivideo.com CDN!)
+    # ------------------------------------------------------------------
+
+    async def _stream_cdn_file(
+        self,
+        urls: list[str],
+        dest_path: Path,
+        *,
+        max_bytes: int,
+    ) -> tuple[Path, int]:
+        client = self._get_client()
+        dest_path.parent.mkdir(parents=True, exist_ok=True)
+        last_error: Exception | None = None
+
+        for url in urls:
+            total = 0
+            try:
+                async with client.stream(
+                    "GET",
+                    url,
+                    headers=dict(_CDN_HEADERS),
+                    timeout=self.config.download_timeout_s,
+                ) as resp:
+                    if resp.status_code != 200:
+                        last_error = MediaDownloadError(
+                            f"Bilibili CDN HTTP {resp.status_code} for {url[:80]}"
+                        )
+                        continue
+                    content_len = resp.headers.get("content-length")
+                    if content_len and content_len.isdigit() and int(content_len) > max_bytes:
+                        raise MediaTooLargeError(
+                            f"Bilibili stream exceeds cap ({int(content_len)} > {max_bytes} bytes)"
+                        )
+                    with dest_path.open("wb") as fh:
+                        async for chunk in resp.aiter_bytes(chunk_size=65_536):
+                            if not chunk:
+                                continue
+                            total += len(chunk)
+                            if total > max_bytes:
+                                raise MediaTooLargeError(
+                                    f"Bilibili stream exceeded max_bytes ({max_bytes})"
+                                )
+                            fh.write(chunk)
+                if total >= 512:
+                    return dest_path, total
+                dest_path.unlink(missing_ok=True)
+                last_error = MediaDownloadError(f"Bilibili CDN returned tiny payload ({total}B)")
+            except MediaTooLargeError:
+                dest_path.unlink(missing_ok=True)
+                raise
+            except Exception as exc:
+                dest_path.unlink(missing_ok=True)
+                last_error = exc
+
+        raise MediaDownloadError(
+            f"All Bilibili CDN download URLs failed: {last_error}"
+        )
+
+    async def download_video(
+        self,
+        media: VideoMedia,
+        dest_path: str | Path,
+        *,
+        max_bytes: int | None = None,
+        prefer_lowbr: bool = True,
+    ) -> Path:
+        """Download compact MP4 (or mux DASH tracks) without sending SESSDATA to CDN."""
+        cap = max(1_000_000, int(max_bytes or self.config.max_download_bytes))
+        dst = Path(dest_path)
+        urls = media.preferred_download_urls(prefer_lowbr=prefer_lowbr)
+        if not urls:
+            raise MediaDownloadError(f"No Bilibili play URLs available for {media.media_id}")
+
+        if not media.dash_audio_urls:
+            saved_path, _ = await self._stream_cdn_file(urls, dst, max_bytes=cap)
+            return saved_path
+
+        # DASH fallback: download compact video + audio tracks separately and mux via FFmpeg.
+        vid_tmp = dst.with_suffix(".dash_v.m4s")
+        aud_tmp = dst.with_suffix(".dash_a.m4s")
+        try:
+            _, vid_bytes = await self._stream_cdn_file(urls, vid_tmp, max_bytes=cap)
+            remaining = max(512_000, cap - vid_bytes)
+            try:
+                await self._stream_cdn_file(
+                    list(media.dash_audio_urls), aud_tmp, max_bytes=remaining
+                )
+            except Exception as exc:
+                logger.debug("DASH audio download failed (%s); muxing video-only", exc)
+                aud_tmp.unlink(missing_ok=True)
+
+            await mux_dash_streams(
+                vid_tmp,
+                aud_tmp if aud_tmp.is_file() else None,
+                dst,
+                ffmpeg_bin=self.config.ffmpeg_path,
+            )
+            return dst
+        finally:
+            vid_tmp.unlink(missing_ok=True)
+            aud_tmp.unlink(missing_ok=True)
+
+    async def download_note_images(
+        self,
+        media: VideoMedia,
+        out_dir: str | Path,
+        *,
+        max_images: int | None = None,
+    ) -> list[Path]:
+        """Download Bilibili opus images without auth cookies."""
+        limit = max(1, int(max_images or self.config.max_note_images))
+        target_dir = Path(out_dir)
+        target_dir.mkdir(parents=True, exist_ok=True)
+        client = self._get_client()
+
+        paths: list[Path] = []
+        for idx, raw_url in enumerate(media.image_urls[:limit], start=1):
+            url = normalize_bili_url(raw_url)
+            if not url:
+                continue
+            try:
+                resp = await client.get(
+                    url,
+                    headers=dict(_CDN_HEADERS),
+                    timeout=self.config.http_timeout_s,
+                )
+                if resp.status_code != 200 or len(resp.content) < 128:
+                    continue
+                ctype = str(resp.headers.get("content-type") or "").lower()
+                ext = ".png" if "png" in ctype else ".webp" if "webp" in ctype else ".jpg"
+                out_file = target_dir / f"opus_{idx:02d}{ext}"
+                out_file.write_bytes(resp.content)
+                paths.append(out_file)
+            except Exception as exc:
+                logger.debug("Failed to download Bilibili opus image %s: %s", url, exc)
+        return paths
+
+    # ------------------------------------------------------------------
+    # Browse Discovery: Hot Search, Popular Feed & Keyword Search
+    # ------------------------------------------------------------------
+
+    async def fetch_hot_search(self, limit: int = 20) -> list[HotTopic]:
+        """Fetch live Bilibili hot search topics."""
+        cap = max(1, min(50, int(limit)))
+        topics: list[HotTopic] = []
+        try:
+            payload = await self._api_get(
+                BILI_HOT_SEARCH_WBI_URL,
+                params={"limit": cap},
+                signed=True,
+            )
+            if int(payload.get("code", -1)) == 0:
+                data = payload.get("data") if isinstance(payload.get("data"), Mapping) else {}
+                trending = data.get("trending") if isinstance(data.get("trending"), Mapping) else {}
+                raw_list = trending.get("list") or []
+                for idx, item in enumerate(raw_list, start=1):
+                    if not isinstance(item, Mapping):
+                        continue
+                    word = str(item.get("keyword") or item.get("show_name") or "").strip()
+                    if not word:
+                        continue
+                    topics.append(
+                        HotTopic(
+                            word=word,
+                            platform="bilibili",
+                            hot_value=int(item.get("heat_score") or 0),
+                            position=int(item.get("position") or idx),
+                            show_name=str(item.get("show_name") or word).strip(),
+                        )
+                    )
+                    if len(topics) >= cap:
+                        return topics
+        except Exception as exc:
+            logger.debug("Bilibili WBI hot search fell back: %s", exc)
+
+        try:
+            payload = await self._api_get(BILI_HOT_SEARCH_FALLBACK_URL, signed=False)
+            for idx, item in enumerate(payload.get("list") or (), start=1):
+                if not isinstance(item, Mapping):
+                    continue
+                word = str(item.get("keyword") or item.get("show_name") or "").strip()
+                if not word:
+                    continue
+                topics.append(
+                    HotTopic(
+                        word=word,
+                        platform="bilibili",
+                        position=idx,
+                        show_name=str(item.get("show_name") or word).strip(),
+                    )
+                )
+                if len(topics) >= cap:
+                    break
+        except Exception as exc:
+            logger.debug("Bilibili fallback hot search failed: %s", exc)
+        return topics
+
+    async def fetch_popular(
+        self,
+        *,
+        limit: int = 20,
+        page: int = 1,
+    ) -> list[BrowseCandidate]:
+        """Fetch Bilibili popular/trending video feed."""
+        cap = max(1, min(50, int(limit)))
+        payload = await self._api_get(
+            BILI_POPULAR_URL,
+            params={"ps": cap, "pn": max(1, int(page))},
+            signed=False,
+        )
+        if int(payload.get("code", -1)) != 0:
+            return []
+        data = payload.get("data") if isinstance(payload.get("data"), Mapping) else {}
+        candidates: list[BrowseCandidate] = []
+        for item in data.get("list") or ():
+            if not isinstance(item, Mapping):
+                continue
+            bvid = str(item.get("bvid") or "").strip()
+            if not is_valid_bvid(bvid):
+                continue
+            owner = item.get("owner") if isinstance(item.get("owner"), Mapping) else {}
+            stat = item.get("stat") if isinstance(item.get("stat"), Mapping) else {}
+            tname = str(item.get("tname") or "").strip()
+            candidates.append(
+                BrowseCandidate(
+                    platform="bilibili",
+                    media_id=bvid,
+                    media_type="video",
+                    title=str(item.get("title") or "").strip(),
+                    desc=str(item.get("desc") or item.get("title") or "").strip(),
+                    author_name=str(owner.get("name") or "").strip(),
+                    duration_s=float(item.get("duration") or 0.0),
+                    cover_url=normalize_bili_url(str(item.get("pic") or "")),
+                    share_url=f"https://www.bilibili.com/video/{bvid}",
+                    stats=VideoStats(
+                        digg_count=int(stat.get("like") or 0),
+                        comment_count=int(stat.get("reply") or 0),
+                        share_count=int(stat.get("share") or 0),
+                        collect_count=int(stat.get("favorite") or 0),
+                        play_count=int(stat.get("view") or 0),
+                        danmaku_count=int(stat.get("danmaku") or 0),
+                        coin_count=int(stat.get("coin") or 0),
+                    ),
+                    tags=[tname] if tname else [],
+                    source_channel="popular",
+                )
+            )
+            if len(candidates) >= cap:
+                break
+        return candidates
+
+    async def search_videos(
+        self,
+        keyword: str,
+        *,
+        limit: int = 15,
+        page: int = 1,
+    ) -> list[BrowseCandidate]:
+        """Search Bilibili videos via WBI-signed `/x/web-interface/wbi/search/type`."""
+        kw = (keyword or "").strip()
+        if not kw:
+            return []
+        cap = max(1, min(30, int(limit)))
+        payload = await self._api_get(
+            BILI_SEARCH_WBI_URL,
+            params={
+                "search_type": "video",
+                "keyword": kw,
+                "page": max(1, int(page)),
+                "page_size": cap,
+            },
+            signed=True,
+        )
+        if int(payload.get("code", -1)) != 0:
+            return []
+        data = payload.get("data") if isinstance(payload.get("data"), Mapping) else {}
+        candidates: list[BrowseCandidate] = []
+        for item in data.get("result") or ():
+            if not isinstance(item, Mapping):
+                continue
+            bvid = str(item.get("bvid") or "").strip()
+            if not is_valid_bvid(bvid):
+                continue
+            title = strip_html_tags(str(item.get("title") or ""))
+            desc = strip_html_tags(str(item.get("description") or title))
+            raw_tags = str(item.get("tag") or "")
+            tags = [t.strip() for t in raw_tags.split(",") if t.strip()]
+            candidates.append(
+                BrowseCandidate(
+                    platform="bilibili",
+                    media_id=bvid,
+                    media_type="video",
+                    title=title,
+                    desc=desc,
+                    author_name=str(item.get("author") or "").strip(),
+                    duration_s=_parse_duration_str_to_s(item.get("duration")),
+                    cover_url=normalize_bili_url(str(item.get("pic") or "")),
+                    share_url=f"https://www.bilibili.com/video/{bvid}",
+                    stats=VideoStats(
+                        digg_count=int(item.get("like") or 0),
+                        comment_count=int(item.get("review") or 0),
+                        collect_count=int(item.get("favorites") or 0),
+                        play_count=int(item.get("play") or 0),
+                        danmaku_count=int(item.get("video_review") or 0),
+                    ),
+                    tags=tags[:8],
+                    source_channel="search",
+                    keyword=kw,
+                )
+            )
+            if len(candidates) >= cap:
+                break
+        return candidates
+
+    async def health_check(self) -> HealthStatus:
+        started = time.perf_counter()
+        try:
+            b3, _ = await self.auth.ensure_buvid()
+            items = await self.fetch_popular(limit=1)
+            latency_ms = (time.perf_counter() - started) * 1000.0
+            return HealthStatus(
+                ok=True,
+                component="bilibili_http",
+                message=(
+                    f"OK (buvid={'ready' if b3 else 'missing'}, "
+                    f"logged_in={self.auth.is_logged_in()}, popular={len(items)})"
+                ),
+                latency_ms=round(latency_ms, 1),
+                details={
+                    "logged_in": self.auth.is_logged_in(),
+                    "has_buvid": bool(b3),
+                },
+            )
+        except Exception as exc:
+            latency_ms = (time.perf_counter() - started) * 1000.0
+            return HealthStatus(
+                ok=False,
+                component="bilibili_http",
+                message=str(exc),
+                latency_ms=round(latency_ms, 1),
+            )

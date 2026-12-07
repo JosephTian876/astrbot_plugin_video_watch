@@ -1,0 +1,1450 @@
+"""AstrBot built-in Dashboard Web API backend for astrbot_plugin_video_watch.
+
+Implements all 18 REST routes under `/astrbot_plugin_video_watch/<subpath>` matching the
+AstrBot 4.29.4 PluginView iframe bridge (`window.AstrBotPluginView.apiGet/apiPost`) contract:
+- Every route verifies an authenticated AstrBot Dashboard operator (`request.username`).
+- Every route returns the standard JSON envelope `{"status": "ok"|"error", "message": ..., "data": ...}`.
+- Never exposes `SESSDATA`, `bili_jct`, raw cookies, or API secrets in responses or logs.
+- Cleanly removes owned routes from `context.registered_web_apis` inside `unregister()`.
+"""
+
+from __future__ import annotations
+
+import base64
+import copy
+import functools
+import inspect
+import json
+import logging
+import tempfile
+import time
+from collections.abc import Callable, Mapping
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+from uuid import uuid4
+
+from ..companion.bridge import redact_identifier
+
+logger = logging.getLogger("astrbot_plugin_video_watch.web.api")
+
+PLUGIN_NAME = "astrbot_plugin_video_watch"
+API_PREFIX = f"/{PLUGIN_NAME}"
+
+QR_SESSION_TTL_S = 180.0
+MAX_QR_SESSIONS = 16
+
+_SCHEMA_PATH = Path(__file__).resolve().parent.parent.parent / "_conf_schema.json"
+
+PRESET_DEFINITIONS: dict[str, dict[str, Any]] = {
+    "qq_watch_only": {
+        "summary": "已切换为「QQ 轻体验」：发送抖音/B站链接即可自动看懂，主动分享默认仅在 QQ 发送文案。",
+        "patch": {
+            "reactive": {
+                "enable": True,
+                "auto_inject_on_link": True,
+            },
+            "proactive": {
+                "auto_browse_enabled": False,
+                "qq_share_mode": "message_only",
+                "qq_message_include_url": True,
+                "douyin_share_mode": "off",
+                "bilibili_share_mode": "off",
+                "cross_channel_context_hint": True,
+            },
+        },
+    },
+    "dual_dm_companion": {
+        "summary": "已切换为「双平台私信陪伴」：抖音与 B 站私信采用原生视频卡片 + 陪伴评价，像 QQ 一样聊视频。",
+        "patch": {
+            "reactive": {
+                "enable": True,
+                "auto_inject_on_link": True,
+            },
+            "proactive": {
+                "qq_share_mode": "off",
+                "douyin_share_mode": "card_and_message",
+                "bilibili_share_mode": "card_and_message",
+                "cross_channel_context_hint": True,
+            },
+        },
+    },
+    "card_dm_chat_qq": {
+        "summary": "已切换为「跨端默契」：抖音/B站私信发送原生视频卡片，QQ 自然聊感想并承接跨端语境。",
+        "patch": {
+            "reactive": {
+                "enable": True,
+                "auto_inject_on_link": True,
+            },
+            "proactive": {
+                "qq_share_mode": "message_only",
+                "qq_message_include_url": False,
+                "douyin_share_mode": "card_only",
+                "bilibili_share_mode": "card_only",
+                "cross_channel_context_hint": True,
+            },
+        },
+    },
+    "full_auto": {
+        "summary": "已切换为「全自动跨端陪伴」：开启双平台定时自主刷片，按 QQ × 抖音 × B 站三端矩阵联动分享。",
+        "patch": {
+            "reactive": {
+                "enable": True,
+                "auto_inject_on_link": True,
+            },
+            "proactive": {
+                "auto_browse_enabled": True,
+                "qq_share_mode": "message_only",
+                "qq_message_include_url": False,
+                "douyin_share_mode": "card_and_message",
+                "bilibili_share_mode": "card_and_message",
+                "cross_channel_context_hint": True,
+            },
+        },
+    },
+}
+
+_VISION_HINT_TOKENS: tuple[str, ...] = (
+    "gemini",
+    "gpt-4o",
+    "gpt-4.1",
+    "gpt-5",
+    "claude-3",
+    "claude-4",
+    "claude-sonnet",
+    "claude-opus",
+    "qwen-vl",
+    "qwen2-vl",
+    "qwen2.5-vl",
+    "glm-4v",
+    "glm-5",
+    "vl",
+    "vision",
+    "deepseek-v4",
+    "kimi",
+)
+
+
+def _load_schema_defaults() -> tuple[dict[str, dict[str, Any]], dict[str, set[str]]]:
+    """Load default config values and whitelisted leaf keys per section from _conf_schema.json."""
+    try:
+        raw = json.loads(_SCHEMA_PATH.read_text(encoding="utf-8"))
+    except Exception:
+        return {}, {}
+    defaults: dict[str, dict[str, Any]] = {}
+    allowed: dict[str, set[str]] = {}
+    if isinstance(raw, Mapping):
+        for sec_name, sec_obj in raw.items():
+            if not isinstance(sec_obj, Mapping):
+                continue
+            items = sec_obj.get("items")
+            if not isinstance(items, Mapping):
+                continue
+            sec_defaults: dict[str, Any] = {}
+            sec_keys: set[str] = set()
+            for key, meta in items.items():
+                if not isinstance(meta, Mapping):
+                    continue
+                sec_keys.add(str(key))
+                sec_defaults[str(key)] = copy.deepcopy(meta.get("default"))
+            defaults[str(sec_name)] = sec_defaults
+            allowed[str(sec_name)] = sec_keys
+    return defaults, allowed
+
+
+def _get_astrbot_web_request() -> Any:
+    """Resolve AstrBot's context-local `request` proxy lazily (testable without AstrBot)."""
+    try:
+        from astrbot.api.web import request as web_request
+
+        return web_request
+    except ImportError:
+        return None
+
+
+def _ok(data: Any, *, message: str = "") -> dict[str, Any]:
+    return {"status": "ok", "message": message, "data": data}
+
+
+def _err(message: str, *, code: str = "error", data: dict[str, Any] | None = None) -> dict[str, Any]:
+    payload = dict(data or {})
+    payload.setdefault("code", code)
+    return {"status": "error", "message": message, "data": payload}
+
+
+def _wrap_handler(handler: Callable[..., Any]) -> Callable[..., Any]:
+    """Ensure every route returns a clean JSON envelope and never leaks raw 500 tracebacks."""
+
+    @functools.wraps(handler)
+    async def _wrapped(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        try:
+            result = handler(*args, **kwargs)
+            if inspect.isawaitable(result):
+                result = await result
+            return result
+        except PermissionError as exc:
+            return _err(str(exc) or "未授权访问", code="unauthorized")
+        except ValueError as exc:
+            return _err(str(exc) or "参数无效", code="invalid_argument")
+        except Exception as exc:
+            logger.warning(
+                "[%s] Web API handler %s failed: %s: %s",
+                PLUGIN_NAME,
+                getattr(handler, "__name__", "unknown"),
+                type(exc).__name__,
+                exc,
+            )
+            return _err(f"操作失败：{exc}", code="internal_error")
+
+    owner = getattr(handler, "__self__", None)
+    if owner is not None:
+        try:
+            _wrapped.__self__ = owner  # type: ignore[attr-defined]
+        except Exception:
+            pass
+    return _wrapped
+
+
+def _read_provider_modalities(prov: Any) -> list[str]:
+    """Best-effort inspect modalities supported by an AstrBot Provider instance."""
+    for attr in ("modalities", "supported_modalities"):
+        raw = getattr(prov, attr, None)
+        if isinstance(raw, (list, tuple, set)):
+            vals = [str(x).strip().lower() for x in raw if str(x).strip()]
+            if vals:
+                return vals
+    cfg = getattr(prov, "provider_config", None)
+    if isinstance(cfg, Mapping):
+        raw = cfg.get("modalities")
+        if isinstance(raw, (list, tuple, set)):
+            vals = [str(x).strip().lower() for x in raw if str(x).strip()]
+            if vals:
+                return vals
+    meta = prov.meta() if callable(getattr(prov, "meta", None)) else None
+    model_name = str(
+        (cfg.get("model_config", {}) if isinstance(cfg, Mapping) else {}).get("model", "")
+        or getattr(prov, "model_name", "")
+        or getattr(meta, "model", "")
+        or ""
+    ).lower()
+    if any(tok in model_name for tok in _VISION_HINT_TOKENS):
+        if "gemini" in model_name:
+            return ["text", "image", "video", "audio"]
+        return ["text", "image"]
+    return ["text"]
+
+
+def _extract_provider_info(prov: Any, *, active_id: str = "") -> dict[str, Any]:
+    meta = prov.meta() if callable(getattr(prov, "meta", None)) else None
+    cfg = getattr(prov, "provider_config", None)
+    cfg_map = cfg if isinstance(cfg, Mapping) else {}
+    model_cfg = cfg_map.get("model_config") if isinstance(cfg_map.get("model_config"), Mapping) else {}
+    pid = str(getattr(meta, "id", "") or cfg_map.get("id") or "").strip()
+    ptype = str(getattr(meta, "type", "") or cfg_map.get("type") or "").strip()
+    model = str(
+        getattr(meta, "model", "")
+        or getattr(prov, "model_name", "")
+        or model_cfg.get("model", "")
+        or cfg_map.get("model", "")
+        or ""
+    ).strip()
+    modalities = _read_provider_modalities(prov)
+    recommended = bool(
+        "video" in modalities
+        or "image" in modalities
+        or any(tok in model.lower() for tok in _VISION_HINT_TOKENS)
+    )
+    return {
+        "id": pid,
+        "model": model,
+        "type": ptype,
+        "modalities": modalities,
+        "is_active": bool(pid and active_id and pid == active_id),
+        "recommended": recommended,
+    }
+
+
+class VideoWatchWebAPI:
+    """Owns and registers all 18 Dashboard Web API routes for `astrbot_plugin_video_watch`."""
+
+    def __init__(
+        self,
+        plugin: Any,
+        *,
+        request_getter: Callable[[], Any] | None = None,
+    ) -> None:
+        self.plugin = plugin
+        self._request_getter = request_getter or _get_astrbot_web_request
+        self._registered_routes: list[tuple[str, object]] = []
+        self._bili_qr_sessions: dict[str, dict[str, Any]] = {}
+        self._douyin_qr_sessions: dict[str, dict[str, Any]] = {}
+        self._schema_defaults, self._allowed_keys = _load_schema_defaults()
+
+    # ------------------------------------------------------------------
+    # Route Registration & Hot-Reload Cleanup
+    # ------------------------------------------------------------------
+
+    def route_specs(self) -> list[tuple[str, Callable[..., Any], list[str], str]]:
+        return [
+            (f"{API_PREFIX}/status", self.api_status, ["GET"], "Video watch overview status"),
+            (f"{API_PREFIX}/providers", self.api_providers, ["GET"], "List available AstrBot LLM & STT providers"),
+            (f"{API_PREFIX}/config", self.api_get_config, ["GET"], "Read structured plugin configuration"),
+            (f"{API_PREFIX}/config", self.api_save_config, ["POST"], "Update and hot-apply plugin configuration"),
+            (f"{API_PREFIX}/preset", self.api_apply_preset, ["POST"], "Apply guided setup scene preset"),
+            (f"{API_PREFIX}/auth/bilibili/qr/start", self.api_bili_qr_start, ["POST"], "Start Bilibili QR login"),
+            (f"{API_PREFIX}/auth/bilibili/qr/poll", self.api_bili_qr_poll, ["GET"], "Poll Bilibili QR login"),
+            (f"{API_PREFIX}/auth/bilibili/logout", self.api_bili_logout, ["POST"], "Logout Bilibili account"),
+            (f"{API_PREFIX}/auth/douyin/qr/start", self.api_douyin_qr_start, ["POST"], "Start Douyin QR login"),
+            (f"{API_PREFIX}/auth/douyin/qr/poll", self.api_douyin_qr_poll, ["GET"], "Poll Douyin QR login"),
+            (f"{API_PREFIX}/auth/douyin/logout", self.api_douyin_logout, ["POST"], "Logout Douyin account"),
+            (f"{API_PREFIX}/auth/douyin/cookie", self.api_douyin_cookie, ["POST"], "Emergency Douyin cookie import"),
+            (f"{API_PREFIX}/friends", self.api_friends, ["GET"], "List Douyin/Bilibili recent friends and companion targets"),
+            (f"{API_PREFIX}/platform/toggle", self.api_platform_toggle, ["POST"], "Create or toggle Douyin/Bilibili platform instance"),
+            (f"{API_PREFIX}/test/watch", self.api_test_watch, ["POST"], "Live video watch sandbox"),
+            (f"{API_PREFIX}/test/selftest", self.api_test_selftest, ["POST"], "Run structured plugin selftest"),
+            (f"{API_PREFIX}/breaker/reset", self.api_breaker_reset, ["POST"], "Reset circuit breaker"),
+            (f"{API_PREFIX}/history", self.api_history, ["GET"], "List watched/shared video history"),
+        ]
+
+    def register(self) -> int:
+        """Register all 18 routes on `plugin.context.register_web_api()`."""
+        ctx = getattr(self.plugin, "context", None)
+        register_fn = getattr(ctx, "register_web_api", None) if ctx is not None else None
+        if not callable(register_fn):
+            logger.info("[%s] Host does not expose register_web_api(); skipping Web API mount.", PLUGIN_NAME)
+            return 0
+
+        self.unregister()
+        registered_list = getattr(ctx, "registered_web_apis", None)
+        snapshot = list(registered_list) if isinstance(registered_list, list) else None
+        try:
+            for route, handler, methods, desc in self.route_specs():
+                wrapped = _wrap_handler(handler)
+                register_fn(route, wrapped, methods, desc)
+                self._registered_routes.append((route, wrapped))
+        except Exception:
+            if snapshot is not None and isinstance(registered_list, list):
+                registered_list[:] = snapshot
+                self._registered_routes.clear()
+            else:
+                self.unregister()
+            raise
+        return len(self._registered_routes)
+
+    def unregister(self) -> int:
+        """Remove owned routes from `context.registered_web_apis` for clean hot-reload."""
+        if not self._registered_routes:
+            return 0
+        ctx = getattr(self.plugin, "context", None)
+        registered_list = getattr(ctx, "registered_web_apis", None) if ctx is not None else None
+        owned = {(route, id(handler)) for route, handler in self._registered_routes}
+        removed = 0
+        if isinstance(registered_list, list):
+            before = len(registered_list)
+            registered_list[:] = [
+                item
+                for item in registered_list
+                if not (
+                    isinstance(item, tuple)
+                    and len(item) >= 2
+                    and (item[0], id(item[1])) in owned
+                )
+            ]
+            removed = before - len(registered_list)
+        self._registered_routes.clear()
+        return removed
+
+    # ------------------------------------------------------------------
+    # Request Helpers & Auth Guard
+    # ------------------------------------------------------------------
+
+    def _current_request(self) -> Any:
+        return self._request_getter()
+
+    def _require_operator(self) -> str:
+        req = self._current_request()
+        username = str(getattr(req, "username", "") or "").strip() if req is not None else ""
+        if not username:
+            raise PermissionError("未授权：请先登录 AstrBot 管理后台")
+        return username
+
+    async def _read_json_body(self) -> dict[str, Any]:
+        req = self._current_request()
+        if req is None:
+            return {}
+        json_fn = getattr(req, "json", None)
+        if callable(json_fn):
+            raw = json_fn(default={})
+            if inspect.isawaitable(raw):
+                raw = await raw
+            if isinstance(raw, Mapping):
+                return dict(raw)
+        return {}
+
+    def _query_param(self, key: str, default: str = "") -> str:
+        req = self._current_request()
+        if req is None:
+            return default
+        query = getattr(req, "query", None)
+        if query is None:
+            return default
+        getter = getattr(query, "get", None)
+        if callable(getter):
+            val = getter(key, default)
+            return str(val) if val is not None else default
+        return default
+
+    def _prune_qr_sessions(self, bucket: dict[str, dict[str, Any]]) -> None:
+        now = time.time()
+        expired_keys = [k for k, v in bucket.items() if now - float(v.get("created_at", 0)) > QR_SESSION_TTL_S * 2]
+        for k in expired_keys:
+            bucket.pop(k, None)
+        while len(bucket) > MAX_QR_SESSIONS:
+            oldest = min(bucket.items(), key=lambda kv: float(kv[1].get("created_at", 0)))[0]
+            bucket.pop(oldest, None)
+
+    # ------------------------------------------------------------------
+    # Config Merge & Introspection Helpers
+    # ------------------------------------------------------------------
+
+    def _build_full_config_view(self) -> dict[str, Any]:
+        raw_cfg = getattr(self.plugin, "config", None)
+        cfg_map = raw_cfg if isinstance(raw_cfg, Mapping) else {}
+        merged: dict[str, Any] = {}
+        for sec_name, sec_defaults in self._schema_defaults.items():
+            current_sec = cfg_map.get(sec_name)
+            sec_out = copy.deepcopy(sec_defaults)
+            if isinstance(current_sec, Mapping):
+                allowed = self._allowed_keys.get(sec_name, set())
+                for k, v in current_sec.items():
+                    if k in allowed:
+                        sec_out[k] = copy.deepcopy(v)
+            merged[sec_name] = sec_out
+        return merged
+
+    async def _apply_config_patch(self, patch: Mapping[str, Any]) -> dict[str, Any]:
+        target_cfg = getattr(self.plugin, "config", None)
+        if not isinstance(target_cfg, Mapping):
+            target_cfg = {}
+            self.plugin.config = target_cfg
+
+        for sec_name, sec_patch in patch.items():
+            if sec_name not in self._allowed_keys or not isinstance(sec_patch, Mapping):
+                continue
+            allowed = self._allowed_keys[sec_name]
+            existing = target_cfg.get(sec_name)
+            if not isinstance(existing, dict):
+                existing = copy.deepcopy(self._schema_defaults.get(sec_name, {}))
+                target_cfg[sec_name] = existing
+            for k, v in sec_patch.items():
+                if k in allowed:
+                    existing[k] = copy.deepcopy(v)
+
+        saver = getattr(target_cfg, "save_config", None)
+        if callable(saver):
+            saver()
+
+        reloader = getattr(self.plugin, "apply_config_update", None)
+        if callable(reloader):
+            res = reloader()
+            if inspect.isawaitable(res):
+                await res
+
+        return self._build_full_config_view()
+
+    def _inspect_platform_status(self, platform_type: str, default_id: str, label: str) -> dict[str, Any]:
+        ctx = getattr(self.plugin, "context", None)
+        exists = False
+        plat_id = default_id
+        enabled = False
+        running = False
+
+        # 1. Check core config platform list
+        get_cfg = getattr(ctx, "get_config", None) if ctx is not None else None
+        if callable(get_cfg):
+            try:
+                core_cfg = get_cfg()
+                platforms = core_cfg.get("platform") if isinstance(core_cfg, Mapping) else None
+                if isinstance(platforms, list):
+                    for entry in platforms:
+                        if isinstance(entry, Mapping) and str(entry.get("type", "")).strip() == platform_type:
+                            exists = True
+                            plat_id = str(entry.get("id") or default_id)
+                            enabled = bool(entry.get("enable", False))
+                            break
+            except Exception:
+                pass
+
+        # 2. Check live running status via platform_manager
+        pm = getattr(ctx, "platform_manager", None) if ctx is not None else None
+        if pm is not None:
+            get_stats = getattr(pm, "get_all_stats", None)
+            if callable(get_stats):
+                try:
+                    stats = get_stats()
+                    items = stats.get("platforms", []) if isinstance(stats, Mapping) else []
+                    for item in items:
+                        if not isinstance(item, Mapping):
+                            continue
+                        if (
+                            str(item.get("type", "")).strip() == platform_type
+                            or str(item.get("id", "")).strip() == plat_id
+                        ):
+                            exists = True
+                            if item.get("id"):
+                                plat_id = str(item["id"])
+                            st = str(item.get("status", "")).lower()
+                            if st == "running":
+                                running = True
+                                enabled = True
+                except Exception:
+                    pass
+            get_insts = getattr(pm, "get_insts", None)
+            if callable(get_insts) and not running:
+                try:
+                    for inst in get_insts() or ():
+                        meta = inst.meta() if callable(getattr(inst, "meta", None)) else None
+                        if getattr(meta, "name", "") == platform_type:
+                            exists = True
+                            plat_id = str(getattr(meta, "id", "") or plat_id)
+                            st = str(getattr(getattr(inst, "status", ""), "value", getattr(inst, "status", ""))).lower()
+                            if st == "running":
+                                running = True
+                                enabled = True
+                except Exception:
+                    pass
+
+        return {
+            "exists": exists,
+            "id": plat_id,
+            "enabled": enabled,
+            "running": running,
+            "label": label,
+        }
+
+    def _active_chat_provider_id(self) -> str:
+        ctx = getattr(self.plugin, "context", None)
+        getter = getattr(ctx, "get_using_provider", None) if ctx is not None else None
+        if callable(getter):
+            try:
+                prov = getter()
+                if prov is not None:
+                    meta = prov.meta() if callable(getattr(prov, "meta", None)) else None
+                    pid = str(getattr(meta, "id", "") or "").strip()
+                    if pid:
+                        return pid
+            except Exception:
+                pass
+        return ""
+
+    # ------------------------------------------------------------------
+    # 1. GET /status
+    # ------------------------------------------------------------------
+
+    async def api_status(self) -> dict[str, Any]:
+        self._require_operator()
+        ensure = getattr(self.plugin, "_ensure_initialized", None)
+        if callable(ensure):
+            await ensure()
+
+        cfg = self._build_full_config_view()
+        pro = cfg.get("proactive", {})
+        und = cfg.get("understanding", {})
+        dy_dm = cfg.get("douyin_dm", {})
+        bi_dm = cfg.get("bilibili_dm", {})
+
+        # Douyin account snapshot
+        shared_browser = getattr(self.plugin, "shared_browser", None)
+        dm_client = getattr(self.plugin, "dm_client", None)
+        dy_snap = shared_browser.status_snapshot() if shared_browser is not None else {}
+        dy_logged = bool(dy_snap.get("is_logged_in", False))
+        dy_captcha = bool(dy_snap.get("captcha_tripped", False))
+        dy_uid = str(
+            (getattr(dm_client, "self_uid", "") if dm_client is not None else "")
+            or dy_snap.get("self_uid", "")
+            or ""
+        )
+        dy_nick = str(
+            (getattr(dm_client, "self_nickname", "") if dm_client is not None else "")
+            or dy_snap.get("self_nickname", "")
+            or ("已登录抖音小号" if dy_logged else "")
+        )
+        dy_avatar = str(
+            (getattr(dm_client, "self_avatar", "") if dm_client is not None else "")
+            or dy_snap.get("self_avatar", "")
+            or ""
+        )
+        dy_status_text = (
+            "遇到安全验证，已暂停保护"
+            if dy_captcha
+            else ("已登录" if dy_logged else "未登录（免登录也可直接看链接）")
+        )
+
+        # Bilibili account snapshot (never exposes SESSDATA/bili_jct!)
+        bili_auth = getattr(self.plugin, "bili_auth", None)
+        bili_info = bili_auth.get_account_info() if (bili_auth is not None and callable(getattr(bili_auth, "get_account_info", None))) else None
+        bili_logged = bool(getattr(bili_info, "is_logged_in", False)) if bili_info is not None else False
+        bili_uid = str(getattr(bili_info, "mid", "") or "") if bili_logged else ""
+        bili_nick = str(getattr(bili_info, "uname", "") or "") if bili_logged else ""
+        bili_avatar = str(getattr(bili_info, "face", "") or "") if bili_logged else ""
+        bili_level = int(getattr(bili_info, "level", 0) or 0) if bili_logged else 0
+        bili_need_refresh = bool(getattr(bili_info, "need_refresh", False)) if bili_logged else False
+        bili_status_text = (
+            "登录即将过期，建议重新扫码"
+            if (bili_logged and bili_need_refresh)
+            else ("已登录" if bili_logged else "未登录（免登录也可直接看链接）")
+        )
+
+        # Platform adapter statuses
+        dy_plat = self._inspect_platform_status("douyin", "douyin_main", "抖音私信")
+        bi_plat = self._inspect_platform_status("bilibili", "bilibili_main", "B站私信")
+
+        # Companion bridge status
+        bridge = getattr(self.plugin, "bridge", None)
+        bstat = bridge.status() if bridge is not None else {}
+
+        # Daily usage & breakers from SQLite store
+        store = getattr(self.plugin, "store", None)
+        today_str = datetime.now(timezone.utc).astimezone().strftime("%Y-%m-%d")
+        usage = await store.get_daily_usage() if store is not None else {"watches": 0, "shares": 0, "tokens_est": 0}
+        raw_breakers = await store.list_open_circuits() if store is not None else []
+        breakers = [
+            {
+                "key": str(item.get("key", "")),
+                "reason": str(item.get("reason", "")),
+                "remaining_s": max(0, int(item.get("remaining_s", 0) or 0)),
+            }
+            for item in raw_breakers
+        ]
+
+        active_provider_id = self._active_chat_provider_id()
+        vision_provider_id = str(und.get("vision_provider_id") or "")
+        model_ready = bool(vision_provider_id or active_provider_id)
+        account_ready = dy_logged or bili_logged
+        friend_ready = bool(
+            (dy_dm.get("watched_conversations") or [])
+            or (bi_dm.get("watched_uids") or [])
+            or pro.get("douyin_target_friend_name")
+            or pro.get("bilibili_target_uid")
+            or bstat.get("pairing_targets_count", 0) > 0
+        )
+        dm_ready = dy_plat["enabled"] or bi_plat["enabled"]
+        share_ready = any(
+            str(pro.get(k, "off")) != "off"
+            for k in ("qq_share_mode", "douyin_share_mode", "bilibili_share_mode")
+        )
+
+        return _ok(
+            {
+                "plugin_version": str(getattr(self.plugin, "PLUGIN_VERSION", "1.0.0")),
+                "accounts": {
+                    "douyin": {
+                        "logged_in": dy_logged,
+                        "nickname": dy_nick,
+                        "uid": dy_uid,
+                        "avatar": dy_avatar,
+                        "status_text": dy_status_text,
+                        "captcha_tripped": dy_captcha,
+                    },
+                    "bilibili": {
+                        "logged_in": bili_logged,
+                        "nickname": bili_nick,
+                        "uid": bili_uid,
+                        "avatar": bili_avatar,
+                        "level": bili_level,
+                        "status_text": bili_status_text,
+                        "need_refresh": bili_need_refresh,
+                    },
+                },
+                "platforms": {
+                    "douyin": dy_plat,
+                    "bilibili": bi_plat,
+                },
+                "companion": {
+                    "detected": bool(bstat.get("private_companion_loaded", False)),
+                    "version": str(bstat.get("private_companion_version", "") or ""),
+                    "paired_count": int(bstat.get("pairing_targets_count", 0) or 0),
+                    "path_1a_ready": bool(bstat.get("path_1a_available", False)),
+                },
+                "model": {
+                    "vision_provider_id": vision_provider_id,
+                    "active_provider_id": active_provider_id,
+                    "stream_native_video": bool(und.get("stream_native_video", True)),
+                    "stream_chunk_idle_timeout_s": int(und.get("stream_chunk_idle_timeout_s", 15) or 15),
+                    "understanding_timeout_s": int(und.get("understanding_timeout_s", 45) or 45),
+                },
+                "usage": {
+                    "date": str(usage.get("date", "") or today_str),
+                    "watches": int(usage.get("watches", 0) or 0),
+                    "shares": int(usage.get("shares", 0) or 0),
+                    "daily_watch_limit": int(pro.get("daily_watch_limit", 20) or 20),
+                    "daily_share_limit": int(pro.get("daily_share_limit", 2) or 0),
+                    "tokens_est": int(usage.get("tokens_est", 0) or 0),
+                },
+                "breakers": breakers,
+                "checklist": {
+                    "account_ready": account_ready,
+                    "model_ready": model_ready,
+                    "friend_ready": friend_ready,
+                    "dm_ready": dm_ready,
+                    "share_ready": share_ready,
+                },
+                "config_summary": {
+                    "qq_share_mode": str(pro.get("qq_share_mode", "message_only")),
+                    "douyin_share_mode": str(pro.get("douyin_share_mode", "off")),
+                    "bilibili_share_mode": str(pro.get("bilibili_share_mode", "off")),
+                    "auto_browse_enabled": bool(pro.get("auto_browse_enabled", False)),
+                },
+            }
+        )
+
+    # ------------------------------------------------------------------
+    # 2. GET /providers
+    # ------------------------------------------------------------------
+
+    async def api_providers(self) -> dict[str, Any]:
+        self._require_operator()
+        ctx = getattr(self.plugin, "context", None)
+        active_id = self._active_chat_provider_id()
+        chat_providers: list[dict[str, Any]] = []
+        stt_providers: list[dict[str, Any]] = []
+
+        get_all = getattr(ctx, "get_all_providers", None) if ctx is not None else None
+        if callable(get_all):
+            try:
+                for prov in get_all() or ():
+                    info = _extract_provider_info(prov, active_id=active_id)
+                    if info["id"]:
+                        chat_providers.append(info)
+            except Exception as exc:
+                logger.debug("get_all_providers failed: %s", exc)
+
+        get_stt = getattr(ctx, "get_all_stt_providers", None) if ctx is not None else None
+        if callable(get_stt):
+            try:
+                for prov in get_stt() or ():
+                    info = _extract_provider_info(prov)
+                    if info["id"]:
+                        stt_providers.append(
+                            {"id": info["id"], "model": info["model"], "type": info["type"]}
+                        )
+            except Exception as exc:
+                logger.debug("get_all_stt_providers failed: %s", exc)
+
+        return _ok({"chat_providers": chat_providers, "stt_providers": stt_providers})
+
+    # ------------------------------------------------------------------
+    # 3 & 4. GET / POST /config
+    # ------------------------------------------------------------------
+
+    async def api_get_config(self) -> dict[str, Any]:
+        self._require_operator()
+        return _ok(self._build_full_config_view())
+
+    async def api_save_config(self) -> dict[str, Any]:
+        self._require_operator()
+        body = await self._read_json_body()
+        if not body:
+            raise ValueError("配置更新内容不能为空")
+        updated = await self._apply_config_patch(body)
+        return _ok({"saved": True, "config": updated}, message="配置已保存并立即生效")
+
+    # ------------------------------------------------------------------
+    # 5. POST /preset
+    # ------------------------------------------------------------------
+
+    async def api_apply_preset(self) -> dict[str, Any]:
+        self._require_operator()
+        body = await self._read_json_body()
+        preset_key = str(body.get("preset") or "").strip()
+        if preset_key not in PRESET_DEFINITIONS:
+            raise ValueError(f"不支持的场景预设：{preset_key}")
+        spec = PRESET_DEFINITIONS[preset_key]
+        updated = await self._apply_config_patch(spec["patch"])
+        return _ok(
+            {"preset": preset_key, "summary": spec["summary"], "config": updated},
+            message=spec["summary"],
+        )
+
+    # ------------------------------------------------------------------
+    # 6, 7, 8. Bilibili QR Auth & Logout
+    # ------------------------------------------------------------------
+
+    async def api_bili_qr_start(self) -> dict[str, Any]:
+        self._require_operator()
+        ensure = getattr(self.plugin, "_ensure_initialized", None)
+        if callable(ensure):
+            await ensure()
+        bili_auth = getattr(self.plugin, "bili_auth", None)
+        if bili_auth is None:
+            return _err("B 站登录模块尚未初始化", code="bili_auth_unavailable")
+
+        qr_data = await bili_auth.start_qr_login()
+        qrcode_key = str(qr_data.get("qrcode_key") or "")
+        qr_png_bytes = qr_data.get("qr_png_bytes") or b""
+        expires_at = float(qr_data.get("expires_at") or (time.time() + QR_SESSION_TTL_S))
+        if not qrcode_key or not qr_png_bytes:
+            return _err("未能生成 B 站登录二维码，请稍后重试", code="bili_qr_failed")
+
+        session_id = f"bili_{uuid4().hex[:16]}"
+        self._prune_qr_sessions(self._bili_qr_sessions)
+        self._bili_qr_sessions[session_id] = {
+            "qrcode_key": qrcode_key,
+            "created_at": time.time(),
+            "expires_at": expires_at,
+        }
+        b64_png = base64.b64encode(bytes(qr_png_bytes)).decode("ascii")
+        return _ok(
+            {
+                "session_id": session_id,
+                "qr_data_uri": f"data:image/png;base64,{b64_png}",
+                "expires_in_s": max(10, int(expires_at - time.time())),
+                "status": "waiting",
+            }
+        )
+
+    async def api_bili_qr_poll(self) -> dict[str, Any]:
+        self._require_operator()
+        session_id = self._query_param("session_id").strip()
+        sess = self._bili_qr_sessions.get(session_id)
+        if not sess:
+            return _ok({"status": "expired", "message": "二维码会话已失效，请重新获取二维码"})
+        bili_auth = getattr(self.plugin, "bili_auth", None)
+        if bili_auth is None:
+            return _err("B 站登录模块尚未初始化", code="bili_auth_unavailable")
+
+        res = await bili_auth.poll_qr_login(sess["qrcode_key"])
+        status = str(res.get("status") or "error")
+        message = str(res.get("message") or "")
+        payload: dict[str, Any] = {"status": status, "message": message}
+        if status == "logged_in":
+            self._bili_qr_sessions.pop(session_id, None)
+            info = bili_auth.get_account_info() if callable(getattr(bili_auth, "get_account_info", None)) else None
+            if info is not None:
+                payload["account"] = {
+                    "uid": str(getattr(info, "mid", "") or ""),
+                    "nickname": str(getattr(info, "uname", "") or ""),
+                    "avatar": str(getattr(info, "face", "") or ""),
+                    "level": int(getattr(info, "level", 0) or 0),
+                }
+        elif status == "expired":
+            self._bili_qr_sessions.pop(session_id, None)
+        return _ok(payload)
+
+    async def api_bili_logout(self) -> dict[str, Any]:
+        self._require_operator()
+        bili_auth = getattr(self.plugin, "bili_auth", None)
+        if bili_auth is not None:
+            res = bili_auth.logout()
+            if inspect.isawaitable(res):
+                await res
+        self._bili_qr_sessions.clear()
+        return _ok({"logged_out": True}, message="已退出 B 站登录")
+
+    # ------------------------------------------------------------------
+    # 9, 10, 11, 12. Douyin QR Auth, Logout & Emergency Cookie Import
+    # ------------------------------------------------------------------
+
+    async def api_douyin_qr_start(self) -> dict[str, Any]:
+        self._require_operator()
+        ensure = getattr(self.plugin, "_ensure_initialized", None)
+        if callable(ensure):
+            await ensure()
+        shared_browser = getattr(self.plugin, "shared_browser", None)
+        watch_cfg = getattr(self.plugin, "watch_config", None)
+        if shared_browser is None or (watch_cfg is not None and not getattr(watch_cfg, "browser_enabled", True)):
+            return _err("抖音共享浏览器后端已关闭，请先开启浏览器支持", code="browser_disabled")
+
+        qr_bytes: bytes | None = None
+        login_res: Any = None
+        try:
+            cap_bytes = getattr(shared_browser, "capture_login_qr_bytes", None)
+            if callable(cap_bytes):
+                qr_bytes, login_res = await cap_bytes()
+            else:
+                tmp_path = Path(tempfile.gettempdir()) / f"vw_dy_qr_{uuid4().hex[:10]}.png"
+                try:
+                    login_res = await shared_browser.capture_login_qr(tmp_path)
+                    if tmp_path.is_file():
+                        qr_bytes = tmp_path.read_bytes()
+                finally:
+                    tmp_path.unlink(missing_ok=True)
+        except Exception as exc:
+            err_name = type(exc).__name__.lower()
+            if "captcha" in err_name or "captcha" in str(exc).lower():
+                store = getattr(self.plugin, "store", None)
+                if store is not None:
+                    await store.open_circuit("browser_captcha", str(exc), cooldown_seconds=7200)
+                return _ok(
+                    {
+                        "session_id": "",
+                        "qr_data_uri": "",
+                        "expires_in_s": 0,
+                        "status": "captcha",
+                        "message": "抖音登录页触发安全验证，已中止保护（绝不绕过验证码）。请稍后重试或使用应急方式。",
+                    }
+                )
+            return _err(f"获取抖音登录二维码失败：{exc}", code="douyin_qr_failed")
+
+        if login_res is not None and getattr(login_res, "ok", False) and not qr_bytes:
+            return _ok(
+                {
+                    "session_id": "",
+                    "qr_data_uri": "",
+                    "expires_in_s": 0,
+                    "status": "logged_in",
+                    "message": "抖音账号已处于登录状态，无需重复扫码",
+                }
+            )
+
+        if not qr_bytes:
+            reason = str(getattr(login_res, "reason", "") or "未能截取二维码画面")
+            return _err(f"获取抖音登录二维码失败：{reason}", code="douyin_qr_empty")
+
+        session_id = f"dy_{uuid4().hex[:16]}"
+        self._prune_qr_sessions(self._douyin_qr_sessions)
+        expires_at = time.time() + QR_SESSION_TTL_S
+        self._douyin_qr_sessions[session_id] = {
+            "created_at": time.time(),
+            "expires_at": expires_at,
+        }
+        b64_png = base64.b64encode(bytes(qr_bytes)).decode("ascii")
+        return _ok(
+            {
+                "session_id": session_id,
+                "qr_data_uri": f"data:image/png;base64,{b64_png}",
+                "expires_in_s": int(QR_SESSION_TTL_S),
+                "status": "waiting",
+                "message": "请使用抖音专用小号 App 扫描二维码",
+            }
+        )
+
+    async def api_douyin_qr_poll(self) -> dict[str, Any]:
+        self._require_operator()
+        session_id = self._query_param("session_id").strip()
+        sess = self._douyin_qr_sessions.get(session_id)
+        if not sess:
+            return _ok({"status": "expired", "message": "二维码会话已失效，请重新获取"})
+
+        shared_browser = getattr(self.plugin, "shared_browser", None)
+        if shared_browser is None:
+            return _err("抖音共享浏览器未初始化", code="browser_unavailable")
+
+        if getattr(shared_browser, "captcha_tripped", False):
+            self._douyin_qr_sessions.pop(session_id, None)
+            return _ok({"status": "captcha", "message": "登录过程触发安全验证，已暂停保护"})
+
+        if time.time() > float(sess.get("expires_at", 0)):
+            self._douyin_qr_sessions.pop(session_id, None)
+            return _ok({"status": "expired", "message": "二维码已过期，请点击刷新重新扫码"})
+
+        poll_res: Any = None
+        logged = False
+        try:
+            poll_once = getattr(shared_browser, "poll_login_once", None)
+            if callable(poll_once):
+                poll_res = await poll_once()
+                logged = bool(getattr(poll_res, "ok", False))
+                if not logged and str(getattr(poll_res, "reason", "")) == "browser_closed":
+                    self._douyin_qr_sessions.pop(session_id, None)
+                    return _ok({"status": "expired", "message": "登录窗口已关闭，请重新获取二维码"})
+            else:
+                try:
+                    logged = await shared_browser.check_login_session(launch_if_needed=False)
+                except TypeError:
+                    logged = await shared_browser.check_login_session()
+        except Exception as exc:
+            err_name = type(exc).__name__.lower()
+            if "captcha" in err_name or "captcha" in str(exc).lower():
+                self._douyin_qr_sessions.pop(session_id, None)
+                store = getattr(self.plugin, "store", None)
+                if store is not None:
+                    await store.open_circuit("browser_captcha", str(exc), cooldown_seconds=7200)
+                return _ok(
+                    {
+                        "status": "captcha",
+                        "message": "登录过程触发安全验证，已暂停保护（绝不绕过验证码）",
+                    }
+                )
+            return _ok({"status": "error", "message": f"检查登录态异常：{exc}"})
+
+        if logged:
+            self._douyin_qr_sessions.pop(session_id, None)
+            dm_client = getattr(self.plugin, "dm_client", None)
+            if dm_client is not None:
+                try:
+                    await dm_client.ensure_chat_ready()
+                except Exception:
+                    pass
+            dy_snap = (
+                shared_browser.status_snapshot()
+                if callable(getattr(shared_browser, "status_snapshot", None))
+                else {}
+            )
+            uid = str(
+                getattr(poll_res, "self_uid", "")
+                or (getattr(dm_client, "self_uid", "") if dm_client is not None else "")
+                or dy_snap.get("self_uid", "")
+                or ""
+            )
+            nick = str(
+                getattr(poll_res, "self_nickname", "")
+                or (getattr(dm_client, "self_nickname", "") if dm_client is not None else "")
+                or dy_snap.get("self_nickname", "")
+                or "已登录抖音小号"
+            )
+            avatar = str(
+                getattr(poll_res, "avatar", "")
+                or (getattr(dm_client, "self_avatar", "") if dm_client is not None else "")
+                or dy_snap.get("self_avatar", "")
+                or ""
+            )
+            return _ok(
+                {
+                    "status": "logged_in",
+                    "message": "抖音扫码登录成功",
+                    "account": {"uid": uid, "nickname": nick, "avatar": avatar},
+                }
+            )
+
+        return _ok({"status": "waiting", "message": "等待手机扫码并确认登录..."})
+
+    async def api_douyin_logout(self) -> dict[str, Any]:
+        self._require_operator()
+        shared_browser = getattr(self.plugin, "shared_browser", None)
+        if shared_browser is not None:
+            logout_fn = getattr(shared_browser, "logout", None)
+            if callable(logout_fn):
+                res = logout_fn()
+                if inspect.isawaitable(res):
+                    await res
+        self._douyin_qr_sessions.clear()
+        return _ok({"logged_out": True}, message="已退出抖音登录")
+
+    async def api_douyin_cookie(self) -> dict[str, Any]:
+        self._require_operator()
+        ensure = getattr(self.plugin, "_ensure_initialized", None)
+        if callable(ensure):
+            await ensure()
+        body = await self._read_json_body()
+        raw_cookie = str(body.get("raw_cookie") or "").strip()
+        if not raw_cookie:
+            raise ValueError("导入内容不能为空")
+        shared_browser = getattr(self.plugin, "shared_browser", None)
+        if shared_browser is None:
+            return _err("抖音共享浏览器未初始化", code="browser_unavailable")
+
+        try:
+            res = await shared_browser.import_cookies(raw_cookie)
+        except Exception as exc:
+            return _err(f"导入失败：{type(exc).__name__}", code="cookie_import_failed")
+
+        ok = bool(getattr(res, "ok", False))
+        if ok:
+            dm_client = getattr(self.plugin, "dm_client", None)
+            if dm_client is not None:
+                try:
+                    await dm_client.ensure_chat_ready()
+                except Exception:
+                    pass
+            dy_snap = (
+                shared_browser.status_snapshot()
+                if callable(getattr(shared_browser, "status_snapshot", None))
+                else {}
+            )
+            return _ok(
+                {
+                    "ok": True,
+                    "message": "抖音登录状态已导入并核验成功（已隐藏敏感信息）",
+                    "account": {
+                        "uid": str(
+                            getattr(res, "self_uid", "")
+                            or (getattr(dm_client, "self_uid", "") if dm_client is not None else "")
+                            or dy_snap.get("self_uid", "")
+                            or ""
+                        ),
+                        "nickname": str(
+                            getattr(res, "self_nickname", "")
+                            or (getattr(dm_client, "self_nickname", "") if dm_client is not None else "")
+                            or dy_snap.get("self_nickname", "")
+                            or "已验证抖音账号"
+                        ),
+                        "avatar": str(
+                            getattr(res, "avatar", "")
+                            or (getattr(dm_client, "self_avatar", "") if dm_client is not None else "")
+                            or dy_snap.get("self_avatar", "")
+                            or ""
+                        ),
+                    },
+                }
+            )
+        return _ok(
+            {
+                "ok": False,
+                "message": f"未能核验有效登录态（{getattr(res, 'reason', '请确认登录状态完整')}）",
+            }
+        )
+
+    # ------------------------------------------------------------------
+    # 13. GET /friends
+    # ------------------------------------------------------------------
+
+    async def api_friends(self) -> dict[str, Any]:
+        self._require_operator()
+        ensure = getattr(self.plugin, "_ensure_initialized", None)
+        if callable(ensure):
+            await ensure()
+
+        platform_req = self._query_param("platform", "all").strip().lower() or "all"
+        douyin_list: list[dict[str, str]] = []
+        bili_list: list[dict[str, str]] = []
+        seen_dy: set[str] = set()
+        seen_bi: set[str] = set()
+
+        cfg = self._build_full_config_view()
+
+        # Douyin recent conversations + configured fallback
+        if platform_req in ("all", "douyin"):
+            dm_client = getattr(self.plugin, "dm_client", None)
+            shared_browser = getattr(self.plugin, "shared_browser", None)
+            if (
+                dm_client is not None
+                and shared_browser is not None
+                and getattr(shared_browser, "is_logged_in", False)
+                and not getattr(shared_browser, "captcha_tripped", False)
+            ):
+                list_fn = getattr(dm_client, "list_recent_conversations", None)
+                if callable(list_fn):
+                    try:
+                        contacts = await list_fn(limit=25)
+                        for c in contacts or ():
+                            nick = str(getattr(c, "nickname", "") or "").strip()
+                            cid = str(getattr(c, "id", "") or nick).strip()
+                            if nick and nick not in seen_dy:
+                                seen_dy.add(nick)
+                                douyin_list.append(
+                                    {
+                                        "id": cid,
+                                        "nickname": nick,
+                                        "avatar": str(getattr(c, "avatar", "") or ""),
+                                        "subtitle": str(getattr(c, "subtitle", "") or "最近私信好友"),
+                                    }
+                                )
+                    except Exception as exc:
+                        logger.debug("Douyin list_recent_conversations skipped: %s", exc)
+
+            # Merge already configured watched friends so UI always shows selected entries
+            dy_cfg_names = list(cfg.get("douyin_dm", {}).get("watched_conversations") or [])
+            dy_target = str(cfg.get("proactive", {}).get("douyin_target_friend_name") or "").strip()
+            if dy_target:
+                dy_cfg_names.append(dy_target)
+            for name in dy_cfg_names:
+                cleaned = str(name).strip()
+                if cleaned and cleaned not in seen_dy:
+                    seen_dy.add(cleaned)
+                    douyin_list.append(
+                        {"id": cleaned, "nickname": cleaned, "avatar": "", "subtitle": "已配置好友"}
+                    )
+
+        # Bilibili recent DM friends + configured fallback
+        if platform_req in ("all", "bilibili"):
+            bili_dm = getattr(self.plugin, "bili_dm_client", None)
+            bili_auth = getattr(self.plugin, "bili_auth", None)
+            bili_logged = bool(
+                bili_auth is not None
+                and callable(getattr(bili_auth, "is_logged_in", None))
+                and bili_auth.is_logged_in()
+            )
+            if bili_dm is not None and bili_logged:
+                list_fn = getattr(bili_dm, "list_recent_friends", None)
+                if callable(list_fn):
+                    try:
+                        contacts = await list_fn(limit=30)
+                        for c in contacts or ():
+                            cid = str(getattr(c, "id", "") or "").strip()
+                            nick = str(getattr(c, "nickname", "") or "").strip() or f"B站好友 {redact_identifier(cid)}"
+                            if cid and cid not in seen_bi:
+                                seen_bi.add(cid)
+                                bili_list.append(
+                                    {
+                                        "id": cid,
+                                        "nickname": nick,
+                                        "avatar": str(getattr(c, "avatar", "") or ""),
+                                        "subtitle": str(getattr(c, "subtitle", "") or "最近私信好友"),
+                                    }
+                                )
+                    except Exception as exc:
+                        logger.debug("Bilibili list_recent_friends skipped: %s", exc)
+
+            bi_cfg_uids = list(cfg.get("bilibili_dm", {}).get("watched_uids") or [])
+            bi_target = str(cfg.get("proactive", {}).get("bilibili_target_uid") or "").strip()
+            bi_target_name = str(cfg.get("proactive", {}).get("bilibili_target_name") or "").strip()
+            if bi_target:
+                bi_cfg_uids.append(bi_target)
+            for uid in bi_cfg_uids:
+                cleaned = str(uid).strip()
+                if cleaned and cleaned not in seen_bi:
+                    seen_bi.add(cleaned)
+                    nick = bi_target_name if (cleaned == bi_target and bi_target_name) else f"已选好友 ({redact_identifier(cleaned)})"
+                    bili_list.append(
+                        {"id": cleaned, "nickname": nick, "avatar": "", "subtitle": "已配置好友"}
+                    )
+
+        bridge = getattr(self.plugin, "bridge", None)
+        companion_targets = bridge.list_companion_targets() if bridge is not None else []
+        return _ok(
+            {
+                "douyin": douyin_list,
+                "bilibili": bili_list,
+                "companion_targets": companion_targets,
+            }
+        )
+
+    # ------------------------------------------------------------------
+    # 14. POST /platform/toggle
+    # ------------------------------------------------------------------
+
+    async def api_platform_toggle(self) -> dict[str, Any]:
+        self._require_operator()
+        body = await self._read_json_body()
+        platform_type = str(body.get("platform") or "").strip().lower()
+        if platform_type not in ("douyin", "bilibili"):
+            raise ValueError("platform 仅支持 douyin 或 bilibili")
+        enable = bool(body.get("enable", False))
+        watched_friend = str(body.get("watched_friend") or "").strip()
+        watched_uid = str(body.get("watched_uid") or "").strip()
+
+        # 1. Also save watched friend / UID to plugin config when provided
+        patch: dict[str, Any] = {}
+        cur_cfg = self._build_full_config_view()
+        if platform_type == "douyin" and watched_friend:
+            cur_list = list(cur_cfg.get("douyin_dm", {}).get("watched_conversations") or [])
+            if watched_friend not in cur_list:
+                cur_list.insert(0, watched_friend)
+            patch["douyin_dm"] = {"watched_conversations": cur_list}
+            if not cur_cfg.get("proactive", {}).get("douyin_target_friend_name"):
+                patch["proactive"] = {"douyin_target_friend_name": watched_friend}
+        elif platform_type == "bilibili" and watched_uid:
+            cur_list = list(cur_cfg.get("bilibili_dm", {}).get("watched_uids") or [])
+            if watched_uid not in cur_list:
+                cur_list.insert(0, watched_uid)
+            patch["bilibili_dm"] = {"watched_uids": cur_list}
+            if not cur_cfg.get("proactive", {}).get("bilibili_target_uid"):
+                patch["proactive"] = {"bilibili_target_uid": watched_uid}
+        if patch:
+            await self._apply_config_patch(patch)
+
+        # 2. Mutate AstrBot core platform config & live-reload via platform_manager
+        ctx = getattr(self.plugin, "context", None)
+        get_cfg = getattr(ctx, "get_config", None) if ctx is not None else None
+        if not callable(get_cfg):
+            return _err("当前 AstrBot 宿主不支持从插件内管理平台实例", code="host_config_unavailable")
+
+        core_cfg = get_cfg()
+        platforms = core_cfg.get("platform")
+        if not isinstance(platforms, list):
+            platforms = []
+            core_cfg["platform"] = platforms
+
+        default_id = "douyin_main" if platform_type == "douyin" else "bilibili_main"
+        plat_cfg: dict[str, Any] | None = None
+        for entry in platforms:
+            if isinstance(entry, dict) and str(entry.get("type", "")).strip() == platform_type:
+                plat_cfg = entry
+                break
+
+        if plat_cfg is None:
+            if platform_type == "douyin":
+                plat_cfg = {
+                    "id": default_id,
+                    "type": "douyin",
+                    "enable": enable,
+                    "watched_conversations": [watched_friend] if watched_friend else [],
+                    "active_poll_seconds": 4,
+                    "idle_poll_seconds": 18,
+                    "burst_merge_seconds": 1.0,
+                }
+            else:
+                plat_cfg = {
+                    "id": default_id,
+                    "type": "bilibili",
+                    "enable": enable,
+                    "watched_uids": [watched_uid] if watched_uid else [],
+                    "active_poll_seconds": 4,
+                    "idle_poll_seconds": 18,
+                }
+            platforms.append(plat_cfg)
+        else:
+            plat_cfg["enable"] = enable
+            if platform_type == "douyin" and watched_friend:
+                existing = list(plat_cfg.get("watched_conversations") or [])
+                if watched_friend not in existing:
+                    existing.insert(0, watched_friend)
+                plat_cfg["watched_conversations"] = existing
+            elif platform_type == "bilibili" and watched_uid:
+                existing = list(plat_cfg.get("watched_uids") or [])
+                if watched_uid not in existing:
+                    existing.insert(0, watched_uid)
+                plat_cfg["watched_uids"] = existing
+
+        save_core = getattr(core_cfg, "save_config", None)
+        if callable(save_core):
+            save_core()
+
+        pm = getattr(ctx, "platform_manager", None)
+        if pm is not None:
+            if hasattr(pm, "platforms_config") and getattr(pm, "platforms_config", None) is not platforms:
+                try:
+                    pm.platforms_config = platforms
+                except Exception:
+                    pass
+            reload_fn = getattr(pm, "reload", None)
+            if callable(reload_fn):
+                await reload_fn(plat_cfg)
+            elif enable and callable(getattr(pm, "load_platform", None)):
+                await pm.load_platform(plat_cfg)
+            elif not enable and callable(getattr(pm, "terminate_platform", None)):
+                await pm.terminate_platform(plat_cfg["id"])
+
+        label = "抖音私信" if platform_type == "douyin" else "B站私信"
+        live_stat = self._inspect_platform_status(platform_type, plat_cfg["id"], label)
+        action_txt = "已开启" if enable else "已关闭"
+        return _ok(
+            {
+                "platform": platform_type,
+                "id": str(plat_cfg["id"]),
+                "enabled": enable,
+                "running": bool(live_stat["running"]),
+                "message": f"{label}通道{action_txt}",
+            },
+            message=f"{label}通道{action_txt}",
+        )
+
+    # ------------------------------------------------------------------
+    # 15. POST /test/watch
+    # ------------------------------------------------------------------
+
+    async def api_test_watch(self) -> dict[str, Any]:
+        self._require_operator()
+        ensure = getattr(self.plugin, "_ensure_initialized", None)
+        if callable(ensure):
+            await ensure()
+        body = await self._read_json_body()
+        url = str(body.get("url") or "").strip()
+        if not url:
+            raise ValueError("请先粘贴一条抖音或 B 站链接、分享文案或 BV 号")
+        depth = str(body.get("depth") or "standard").strip().lower()
+        if depth not in ("lean", "standard", "deep"):
+            depth = "standard"
+
+        reactive = getattr(self.plugin, "reactive", None)
+        if reactive is None:
+            return _err("观看服务尚未初始化", code="reactive_unavailable")
+
+        t0 = time.monotonic()
+        res = await reactive.watch_ref(
+            url,
+            depth=depth,
+            source_channel="web_sandbox",
+            collect_thumbs=False,
+        )
+        elapsed_s = round(time.monotonic() - t0, 2)
+        digest = res.digest
+        platform = str(getattr(digest, "platform", "douyin") or "douyin")
+        media_id = str(getattr(digest, "media_id", "") or getattr(digest, "aweme_id", "") or "")
+        share_url = str(getattr(digest, "share_url", "") or "")
+        return _ok(
+            {
+                "ok": True,
+                "platform": platform,
+                "media_id": media_id,
+                "title": str(getattr(digest, "title_or_desc", "") or ""),
+                "author": str(getattr(digest, "author_name", "") or ""),
+                "duration_s": round(float(getattr(digest, "duration_s", 0.0) or 0.0), 1),
+                "summary": str(getattr(digest, "summary", "") or ""),
+                "visual_highlights": list(getattr(digest, "visual_highlights", ()) or ()),
+                "spoken_points": list(getattr(digest, "spoken_points", ()) or ()),
+                "mood_and_bgm": str(getattr(digest, "mood_and_bgm", "") or ""),
+                "notable_comments": list(getattr(digest, "notable_comments", ()) or ()),
+                "mode_used": str(getattr(digest, "mode_used", "") or ""),
+                "confidence": str(getattr(digest, "confidence", "") or ""),
+                "elapsed_s": elapsed_s,
+                "share_url": share_url,
+            }
+        )
+
+    # ------------------------------------------------------------------
+    # 16. POST /test/selftest
+    # ------------------------------------------------------------------
+
+    async def api_test_selftest(self) -> dict[str, Any]:
+        self._require_operator()
+        ensure = getattr(self.plugin, "_ensure_initialized", None)
+        if callable(ensure):
+            await ensure()
+        structured = getattr(self.plugin, "run_structured_selftest", None)
+        if callable(structured):
+            data = await structured()
+            return _ok(data)
+        report_fn = getattr(self.plugin, "_run_selftest_report", None)
+        summary_text = await report_fn() if callable(report_fn) else "自检完成"
+        return _ok({"summary_text": summary_text, "checks": []})
+
+    # ------------------------------------------------------------------
+    # 17. POST /breaker/reset
+    # ------------------------------------------------------------------
+
+    async def api_breaker_reset(self) -> dict[str, Any]:
+        self._require_operator()
+        ensure = getattr(self.plugin, "_ensure_initialized", None)
+        if callable(ensure):
+            await ensure()
+        body = await self._read_json_body()
+        key = str(body.get("key") or "").strip()
+
+        store = getattr(self.plugin, "store", None)
+        if store is not None:
+            if key:
+                await store.reset_circuit(key)
+            else:
+                open_list = await store.list_open_circuits()
+                keys = {"browser_captcha", "browser_login_wall", "bilibili_rate_limit", "bilibili_auth_expired"}
+                for item in open_list:
+                    if item.get("key"):
+                        keys.add(str(item["key"]))
+                for k in keys:
+                    await store.reset_circuit(k)
+
+        shared_browser = getattr(self.plugin, "shared_browser", None)
+        if shared_browser is not None and callable(getattr(shared_browser, "clear_captcha", None)):
+            if not key or "captcha" in key or "browser" in key:
+                shared_browser.clear_captcha()
+
+        clear_bili = getattr(self.plugin, "clear_bilibili_adapter_breaker", None)
+        if callable(clear_bili) and (not key or "bili" in key):
+            clear_bili()
+
+        return _ok({"cleared": True}, message="已解除冷却保护")
+
+    # ------------------------------------------------------------------
+    # 18. GET /history
+    # ------------------------------------------------------------------
+
+    async def api_history(self) -> dict[str, Any]:
+        self._require_operator()
+        ensure = getattr(self.plugin, "_ensure_initialized", None)
+        if callable(ensure):
+            await ensure()
+        platform = self._query_param("platform", "all").strip().lower()
+        plat_filter = platform if platform in ("douyin", "bilibili") else None
+        try:
+            limit = max(1, min(100, int(self._query_param("limit", "30") or "30")))
+        except ValueError:
+            limit = 30
+
+        store = getattr(self.plugin, "store", None)
+        if store is None or not callable(getattr(store, "list_history", None)):
+            return _ok({"items": []})
+
+        items = await store.list_history(platform=plat_filter, limit=limit)
+        return _ok({"items": items})

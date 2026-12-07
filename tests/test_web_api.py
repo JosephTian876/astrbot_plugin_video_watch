@@ -1,0 +1,442 @@
+"""Tests for all 18 AstrBot built-in Dashboard Web API routes, auth guard, and route cleanup."""
+
+from __future__ import annotations
+
+import json
+import types
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from tests.test_companion_bridge import _sample_digest
+from video_watch.companion.bridge import CompanionBridge
+from video_watch.companion.reactive import WatchResult
+from video_watch.models import BiliAccountInfo, DmLoginResult, FriendContact, WatchConfig
+from video_watch.providers.base import CaptchaError
+from video_watch.store import WatchStore
+from video_watch.web.api import API_PREFIX, PRESET_DEFINITIONS, VideoWatchWebAPI
+
+
+class _FakeReq:
+    def __init__(
+        self,
+        *,
+        username: str = "admin",
+        query: dict[str, str] | None = None,
+        body: dict[str, Any] | None = None,
+    ) -> None:
+        self.username = username
+        self.query = dict(query or {})
+        self._body = dict(body or {})
+
+    async def json(self, default: Any = None) -> Any:
+        return self._body if self._body is not None else default
+
+
+class _FakeSaveableDict(dict):
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.save_count = 0
+
+    def save_config(self) -> None:
+        self.save_count += 1
+
+
+class _FakePlatformManager:
+    def __init__(self) -> None:
+        self.reloaded: list[dict[str, Any]] = []
+        self.running_types: set[str] = set()
+        self.platforms_config: list[dict[str, Any]] = []
+
+    async def reload(self, plat_cfg: dict[str, Any]) -> None:
+        self.reloaded.append(dict(plat_cfg))
+        if plat_cfg.get("enable"):
+            self.running_types.add(str(plat_cfg["type"]))
+        else:
+            self.running_types.discard(str(plat_cfg["type"]))
+
+    def get_all_stats(self) -> dict[str, Any]:
+        return {
+            "platforms": [
+                {"id": f"{t}_main", "type": t, "status": "running"}
+                for t in sorted(self.running_types)
+            ]
+        }
+
+
+class _FakeAstrBotContext:
+    def __init__(self) -> None:
+        self.registered_web_apis: list[tuple[str, Any, list[str], str]] = [
+            ("/other_plugin/ping", object(), ["GET"], "unrelated")
+        ]
+        self.core_cfg = _FakeSaveableDict({"platform": []})
+        self.platform_manager = _FakePlatformManager()
+
+    def register_web_api(self, route: str, handler: Any, methods: list[str], desc: str) -> None:
+        self.registered_web_apis.append((route, handler, methods, desc))
+
+    def get_config(self) -> _FakeSaveableDict:
+        return self.core_cfg
+
+    def get_all_providers(self) -> list[Any]:
+        p1 = types.SimpleNamespace(
+            meta=lambda: types.SimpleNamespace(id="gemini_main", model="gemini-3.6-flash", type="googlegenai"),
+            modalities=["text", "image", "video", "audio"],
+        )
+        p2 = types.SimpleNamespace(
+            meta=lambda: types.SimpleNamespace(id="text_only", model="plain-text-llm", type="openai_chat_completion"),
+            modalities=["text"],
+        )
+        return [p1, p2]
+
+    def get_all_stt_providers(self) -> list[Any]:
+        return [
+            types.SimpleNamespace(
+                meta=lambda: types.SimpleNamespace(id="whisper_stt", model="whisper-1", type="openai_stt")
+            )
+        ]
+
+    def get_using_provider(self) -> Any:
+        return self.get_all_providers()[0]
+
+
+class _FakeBiliAuthForWeb:
+    def __init__(self) -> None:
+        self.logged_in = False
+        self.poll_step = 0
+        self._sessdata = "SECRET_SESSDATA_DO_NOT_LEAK"
+        self._bili_jct = "SECRET_CSRF_DO_NOT_LEAK"
+
+    def is_logged_in(self) -> bool:
+        return self.logged_in
+
+    def get_account_info(self) -> BiliAccountInfo:
+        if not self.logged_in:
+            return BiliAccountInfo(logged_in=False)
+        return BiliAccountInfo(
+            logged_in=True,
+            uid=556677,
+            nickname="阿B小号",
+            avatar="https://i0.hdslb.com/face.jpg",
+            level=5,
+            need_refresh=False,
+            status_text="已登录",
+        )
+
+    async def start_qr_login(self) -> dict[str, Any]:
+        return {
+            "qrcode_key": "bili-qr-key-001",
+            "url": "https://passport.bilibili.com/h5-app/passport/login/scan?key=1",
+            "qr_png_bytes": b"\x89PNG\r\n\x1a\nFAKEQR",
+            "expires_at": 9999999999.0,
+        }
+
+    async def poll_qr_login(self, qrcode_key: str) -> dict[str, Any]:
+        self.poll_step += 1
+        if self.poll_step == 1:
+            return {"status": "scanned", "message": "已扫码，请确认"}
+        self.logged_in = True
+        return {"status": "logged_in", "message": "登录成功", "account": self.get_account_info().to_dict()}
+
+    async def logout(self) -> None:
+        self.logged_in = False
+
+
+class _FakeDouyinBrowserForWeb:
+    def __init__(self) -> None:
+        self.is_logged_in = False
+        self.captcha_tripped = False
+        self.cleared_captcha = False
+        self.poll_once_calls = 0
+        self.raise_captcha_on_poll = False
+
+    def status_snapshot(self) -> dict[str, Any]:
+        return {
+            "context_open": True,
+            "is_logged_in": self.is_logged_in,
+            "captcha_tripped": self.captcha_tripped,
+            "self_uid": "778899" if self.is_logged_in else "",
+            "self_nickname": "抖小号" if self.is_logged_in else "",
+            "self_avatar": "https://example.invalid/dy_avatar.jpg" if self.is_logged_in else "",
+        }
+
+    async def capture_login_qr_bytes(self) -> tuple[bytes | None, DmLoginResult]:
+        return b"\x89PNG\r\n\x1a\nDYQR", DmLoginResult(ok=True, platform="douyin")
+
+    async def poll_login_once(self) -> DmLoginResult:
+        self.poll_once_calls += 1
+        if self.raise_captcha_on_poll:
+            self.captcha_tripped = True
+            raise CaptchaError("post-scan slider challenge")
+        if self.is_logged_in:
+            return DmLoginResult(
+                ok=True,
+                platform="douyin",
+                self_uid="778899",
+                self_nickname="抖小号",
+                avatar="https://example.invalid/dy_avatar.jpg",
+                reason="logged_in",
+            )
+        return DmLoginResult(ok=False, platform="douyin", reason="waiting")
+
+    async def check_login_session(self, *, launch_if_needed: bool = False) -> bool:
+        return self.is_logged_in
+
+    async def import_cookies(self, raw_cookie: str) -> DmLoginResult:
+        self.is_logged_in = "sessionid=" in raw_cookie
+        return DmLoginResult(
+            ok=self.is_logged_in,
+            platform="douyin",
+            self_uid="778899",
+            self_nickname="抖小号",
+            avatar="https://example.invalid/dy_avatar.jpg",
+        )
+
+    async def logout(self) -> None:
+        self.is_logged_in = False
+
+    def clear_captcha(self) -> None:
+        self.captcha_tripped = False
+        self.cleared_captcha = True
+
+
+@pytest.mark.asyncio
+async def test_web_api_all_18_routes_auth_guard_secrets_and_unregister(tmp_path: Path) -> None:
+    store = WatchStore(tmp_path / "web.sqlite3")
+    await store.initialize()
+    await store.mark_watched("bilibili:BV1GJ411x7h7", _sample_digest("bilibili"))
+    await store.open_circuit("browser_captcha", "slider", cooldown_seconds=600)
+
+    ctx = _FakeAstrBotContext()
+    bili_auth = _FakeBiliAuthForWeb()
+    dy_browser = _FakeDouyinBrowserForWeb()
+    config_applied = {"count": 0}
+    bili_breaker_cleared = {"called": False}
+
+    class _FakePlugin:
+        PLUGIN_VERSION = "1.0.0"
+
+        def __init__(self) -> None:
+            self.context = ctx
+            self.config = _FakeSaveableDict()
+            self.watch_config = WatchConfig()
+            self.store = store
+            self.bridge = CompanionBridge(ctx, {})
+            self.bili_auth = bili_auth
+            self.shared_browser = dy_browser
+            self.dm_client = types.SimpleNamespace(
+                self_uid="778899",
+                self_nickname="抖小号",
+                self_avatar="",
+                ensure_chat_ready=self._noop,
+                list_recent_conversations=self._dy_friends,
+            )
+            self.bili_dm_client = types.SimpleNamespace(
+                list_recent_friends=self._bi_friends,
+            )
+            self.reactive = types.SimpleNamespace(watch_ref=self._watch_ref)
+
+        async def _noop(self) -> None:
+            return None
+
+        async def _dy_friends(self, limit: int = 25) -> list[FriendContact]:
+            return [FriendContact(platform="douyin", id="小明", nickname="小明", subtitle="最近聊天")]
+
+        async def _bi_friends(self, limit: int = 30) -> list[FriendContact]:
+            return [FriendContact(platform="bilibili", id="22222", nickname="小哔", subtitle="发了条视频")]
+
+        async def _watch_ref(self, url: str, **_kwargs: Any) -> WatchResult:
+            plat = "bilibili" if "BV" in url else "douyin"
+            return WatchResult(digest=_sample_digest(plat))
+
+        async def apply_config_update(self) -> None:
+            config_applied["count"] += 1
+
+        async def run_structured_selftest(self) -> dict[str, Any]:
+            return {
+                "summary_text": "全链路自检通过",
+                "checks": [{"name": "B站纯 HTTP 通道", "ok": True, "detail": "OK", "latency_ms": 42.0}],
+            }
+
+        def clear_bilibili_adapter_breaker(self) -> None:
+            bili_breaker_cleared["called"] = True
+
+    req_holder: dict[str, Any] = {"req": _FakeReq(username="admin")}
+    api = VideoWatchWebAPI(_FakePlugin(), request_getter=lambda: req_holder["req"])
+
+    try:
+        # 1. Registration & exact 18 routes under /astrbot_plugin_video_watch/...
+        count = api.register()
+        assert count == 18
+        assert len(ctx.registered_web_apis) == 19  # 1 unrelated + 18 ours
+        for route, _h, _m, _d in ctx.registered_web_apis[1:]:
+            assert route.startswith(f"{API_PREFIX}/")
+
+        # 2. Auth guard blocks unauthenticated request cleanly
+        req_holder["req"] = _FakeReq(username="")
+        wrapped_status = ctx.registered_web_apis[1][1]
+        unauth = await wrapped_status()
+        assert unauth["status"] == "error"
+        assert unauth["data"]["code"] == "unauthorized"
+
+        # Restore authenticated operator
+        req_holder["req"] = _FakeReq(username="admin")
+        all_responses: list[Any] = []
+
+        # 3. GET /status
+        r_status = await api.api_status()
+        all_responses.append(r_status)
+        assert r_status["status"] == "ok"
+        assert r_status["data"]["plugin_version"] == "1.0.0"
+        assert len(r_status["data"]["breakers"]) == 1
+
+        # 4. GET /providers
+        r_prov = await api.api_providers()
+        all_responses.append(r_prov)
+        assert len(r_prov["data"]["chat_providers"]) == 2
+        assert r_prov["data"]["chat_providers"][0]["recommended"] is True
+        assert r_prov["data"]["chat_providers"][0]["is_active"] is True
+        assert len(r_prov["data"]["stt_providers"]) == 1
+
+        # 5. GET & POST /config (whitelist enforced + save_config + hot-apply)
+        r_cfg = await api.api_get_config()
+        all_responses.append(r_cfg)
+        assert r_cfg["data"]["reactive"]["request_timeout_s"] == 45
+        req_holder["req"] = _FakeReq(
+            body={
+                "understanding": {"vision_provider_id": "gemini_main"},
+                "evil_section": {"SESSDATA": "blocked"},
+            }
+        )
+        r_save = await api.api_save_config()
+        all_responses.append(r_save)
+        assert r_save["data"]["saved"] is True
+        assert r_save["data"]["config"]["understanding"]["vision_provider_id"] == "gemini_main"
+        assert "evil_section" not in r_save["data"]["config"]
+        assert config_applied["count"] == 1
+
+        # 6. POST /preset (test all 4 presets)
+        for preset_name in PRESET_DEFINITIONS:
+            req_holder["req"] = _FakeReq(body={"preset": preset_name})
+            r_pre = await api.api_apply_preset()
+            all_responses.append(r_pre)
+            assert r_pre["status"] == "ok"
+            assert r_pre["data"]["preset"] == preset_name
+
+        # 7. Bilibili QR start -> poll (scanned -> logged_in) -> logout
+        req_holder["req"] = _FakeReq(body={})
+        r_bstart = await api.api_bili_qr_start()
+        all_responses.append(r_bstart)
+        assert r_bstart["data"]["qr_data_uri"].startswith("data:image/png;base64,")
+        sid = r_bstart["data"]["session_id"]
+
+        req_holder["req"] = _FakeReq(query={"session_id": sid})
+        r_bpoll1 = await api.api_bili_qr_poll()
+        all_responses.append(r_bpoll1)
+        assert r_bpoll1["data"]["status"] == "scanned"
+
+        r_bpoll2 = await api.api_bili_qr_poll()
+        all_responses.append(r_bpoll2)
+        assert r_bpoll2["data"]["status"] == "logged_in"
+        assert r_bpoll2["data"]["account"]["nickname"] == "阿B小号"
+
+        # 8. Douyin QR start -> poll_login_once (logged_in + captcha path!) -> cookie import (zero echo!)
+        req_holder["req"] = _FakeReq(body={})
+        r_dstart = await api.api_douyin_qr_start()
+        all_responses.append(r_dstart)
+        dy_sid = r_dstart["data"]["session_id"]
+        assert r_dstart["data"]["qr_data_uri"].startswith("data:image/png;base64,")
+
+        dy_browser.is_logged_in = True
+        req_holder["req"] = _FakeReq(query={"session_id": dy_sid})
+        r_dpoll = await api.api_douyin_qr_poll()
+        all_responses.append(r_dpoll)
+        assert dy_browser.poll_once_calls == 1
+        assert r_dpoll["data"]["status"] == "logged_in"
+        assert r_dpoll["data"]["account"]["uid"] == "778899"
+        assert r_dpoll["data"]["account"]["avatar"] == "https://example.invalid/dy_avatar.jpg"
+
+        # Verify post-scan CaptchaError in poll_login_once returns status=captcha and opens circuit!
+        dy_browser.is_logged_in = False
+        req_holder["req"] = _FakeReq(body={})
+        r_dstart2 = await api.api_douyin_qr_start()
+        dy_browser.raise_captcha_on_poll = True
+        req_holder["req"] = _FakeReq(query={"session_id": r_dstart2["data"]["session_id"]})
+        r_dpoll_cap = await api.api_douyin_qr_poll()
+        all_responses.append(r_dpoll_cap)
+        assert r_dpoll_cap["data"]["status"] == "captcha"
+        dy_browser.raise_captcha_on_poll = False
+        dy_browser.captcha_tripped = False
+
+        req_holder["req"] = _FakeReq(body={"raw_cookie": "sessionid=SUPER_SECRET_COOKIE_123;"})
+        r_dcookie = await api.api_douyin_cookie()
+        all_responses.append(r_dcookie)
+        assert r_dcookie["data"]["ok"] is True
+        assert r_dcookie["data"]["account"]["avatar"] == "https://example.invalid/dy_avatar.jpg"
+
+        # 9. GET /friends
+        req_holder["req"] = _FakeReq(query={"platform": "all"})
+        r_friends = await api.api_friends()
+        all_responses.append(r_friends)
+        assert r_friends["data"]["douyin"][0]["nickname"] == "小明"
+        assert r_friends["data"]["bilibili"][0]["id"] == "22222"
+
+        # 10. POST /platform/toggle (creates, syncs pm.platforms_config & reloads bilibili_main!)
+        ctx.core_cfg.pop("platform", None)  # Force fresh list initialization path
+        req_holder["req"] = _FakeReq(
+            body={"platform": "bilibili", "enable": True, "watched_uid": "22222"}
+        )
+        r_tog = await api.api_platform_toggle()
+        all_responses.append(r_tog)
+        assert r_tog["data"]["enabled"] is True
+        assert r_tog["data"]["running"] is True
+        assert ctx.core_cfg.save_count == 1
+        assert ctx.platform_manager.platforms_config is ctx.core_cfg["platform"]
+        assert len(ctx.platform_manager.reloaded) == 1
+
+        # 11. POST /test/watch & POST /test/selftest
+        req_holder["req"] = _FakeReq(body={"url": "https://www.bilibili.com/video/BV1GJ411x7h7", "depth": "lean"})
+        r_watch = await api.api_test_watch()
+        all_responses.append(r_watch)
+        assert r_watch["data"]["ok"] is True
+        assert r_watch["data"]["platform"] == "bilibili"
+
+        req_holder["req"] = _FakeReq(body={})
+        r_self = await api.api_test_selftest()
+        all_responses.append(r_self)
+        assert r_self["data"]["checks"][0]["ok"] is True
+
+        # 12. POST /breaker/reset
+        req_holder["req"] = _FakeReq(body={})
+        r_brk = await api.api_breaker_reset()
+        all_responses.append(r_brk)
+        assert r_brk["data"]["cleared"] is True
+        assert dy_browser.cleared_captcha is True
+        assert bili_breaker_cleared["called"] is True
+        assert await store.list_open_circuits() == []
+
+        # 13. GET /history
+        req_holder["req"] = _FakeReq(query={"platform": "bilibili", "limit": "10"})
+        r_hist = await api.api_history()
+        all_responses.append(r_hist)
+        assert len(r_hist["data"]["items"]) == 1
+        assert r_hist["data"]["items"][0]["media_id"] == "BV1GJ411x7h7"
+
+        # 14. Logout both accounts
+        req_holder["req"] = _FakeReq(body={})
+        assert (await api.api_bili_logout())["data"]["logged_out"] is True
+        assert (await api.api_douyin_logout())["data"]["logged_out"] is True
+
+        # 15. Secret hygiene check across EVERY Web API response!
+        blob = json.dumps(all_responses, ensure_ascii=False)
+        for secret in ("SECRET_SESSDATA_DO_NOT_LEAK", "SECRET_CSRF_DO_NOT_LEAK", "SUPER_SECRET_COOKIE_123"):
+            assert secret not in blob, f"Secret leaked in Web API response: {secret}"
+
+        # 16. Clean unregister preserves unrelated plugin routes
+        removed = api.unregister()
+        assert removed == 18
+        assert len(ctx.registered_web_apis) == 1
+        assert ctx.registered_web_apis[0][0] == "/other_plugin/ping"
+    finally:
+        await store.close()
