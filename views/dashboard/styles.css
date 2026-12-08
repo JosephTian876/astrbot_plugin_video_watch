@@ -2584,6 +2584,204 @@ a:hover {
   to { opacity: 1; transform: translateY(0); }
 }
 
+/* ==========================================================================
+   Role-State Browse Gate Preview Card & QQ-First Smart Flow (v1.1.0)
+   ========================================================================== */
+
+.role-gate-card {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.role-gate-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+
+.role-gate-title-group {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  min-width: 0;
+  flex: 1;
+}
+
+.icon-rolegate {
+  background: var(--info-soft);
+  color: var(--info);
+}
+
+.role-gate-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.rg-preview-mount {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.rg-empty-hint {
+  padding: 13px 15px;
+  border-radius: var(--radius-md);
+  background: var(--surface-subtle);
+  border: 1px dashed var(--border-strong);
+  font-size: 13px;
+  color: var(--text-muted);
+}
+
+.rg-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+}
+
+.rg-panel {
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--surface-subtle);
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.rg-panel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.rg-panel-head h5 {
+  margin: 0;
+  font-size: 13.5px;
+  font-weight: 700;
+}
+
+.rg-verdict-banner {
+  padding: 12px 14px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.rg-verdict-banner.is-share {
+  background: var(--success-soft);
+  border-color: var(--success-border);
+}
+
+.rg-verdict-banner.is-silent {
+  background: var(--info-soft);
+  border-color: var(--accent-border);
+}
+
+.rg-verdict-banner.is-block {
+  background: var(--warning-soft);
+  border-color: var(--warning-border);
+}
+
+.rg-verdict-title {
+  font-size: 14.5px;
+  font-weight: 700;
+}
+
+.rg-verdict-banner.is-share .rg-verdict-title { color: var(--success); }
+.rg-verdict-banner.is-silent .rg-verdict-title { color: var(--info); }
+.rg-verdict-banner.is-block .rg-verdict-title { color: var(--warning); }
+
+.rg-verdict-reason {
+  font-size: 13px;
+  color: var(--text-primary);
+  line-height: 1.5;
+}
+
+.rg-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.rg-kw-chip {
+  font-size: 12px;
+  font-weight: 600;
+  padding: 2px 9px;
+  border-radius: var(--radius-pill);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.rg-cal-list {
+  margin: 0;
+  padding-left: 16px;
+  font-size: 12.5px;
+  color: var(--text-secondary);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+/* Wizard Judge Row & QQ Smart Flow */
+.wiz-judge-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.3fr) auto;
+  gap: 12px;
+  align-items: end;
+  padding: 14px 16px;
+  border-radius: var(--radius-md);
+  background: var(--surface-subtle);
+  border: 1px solid var(--border-subtle);
+}
+
+.qq-flow-steps {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.qq-flow-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 9px 11px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-card);
+  border: 1px solid var(--border-subtle);
+}
+
+.qq-flow-item strong {
+  display: block;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.qq-flow-item small {
+  display: block;
+  font-size: 12px;
+  color: var(--text-muted);
+  margin-top: 1px;
+}
+
+.flow-step-badge {
+  font-size: 11px;
+  font-weight: 700;
+  padding: 2px 8px;
+  border-radius: var(--radius-pill);
+  background: var(--bili-sky-soft);
+  color: var(--bili-sky);
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+
 /* Responsive Breakpoints */
 @media (max-width: 960px) {
   .grid-3, .provider-grid {
@@ -2601,7 +2799,7 @@ a:hover {
   .main-container {
     padding: 16px 14px 40px;
   }
-  .grid-2, .grid-3, .grid-4, .provider-grid, .preset-grid, .history-grid, .result-sections, .selftest-checks {
+  .grid-2, .grid-3, .grid-4, .provider-grid, .preset-grid, .history-grid, .result-sections, .selftest-checks, .rg-grid, .wiz-judge-row {
     grid-template-columns: minmax(0, 1fr);
   }
   .hero-banner {

@@ -221,6 +221,8 @@ class VideoMedia:
     page_num: int = 1
     tname: str = ""
     transport_source: str = "http_fast"
+    estimated_video_bytes: int = 0
+    video_codec: str = ""
 
     @property
     def media_key(self) -> str:
@@ -319,6 +321,8 @@ class VideoMedia:
             "page_num": self.page_num,
             "tname": self.tname,
             "transport_source": self.transport_source,
+            "estimated_video_bytes": self.estimated_video_bytes,
+            "video_codec": self.video_codec,
         }
 
     @classmethod
@@ -365,6 +369,8 @@ class VideoMedia:
             page_num=max(1, _safe_int(data.get("page_num"), 1)),
             tname=str(data.get("tname", "")),
             transport_source=str(data.get("transport_source", "http_fast")),
+            estimated_video_bytes=max(0, _safe_int(data.get("estimated_video_bytes"))),
+            video_codec=str(data.get("video_codec", "")),
         )
 
 
@@ -842,11 +848,21 @@ class WatchConfig:
     bili_share_target_uid: str = ""
     bili_share_target_name: str = ""
     bili_card_fallback_to_link: bool = True
-    # 3-channel proactive share modes
+    # 3-channel proactive share modes & QQ-first Bilibili smart share
     qq_share_mode: str = "message_only"
+    bilibili_qq_share_mode: str = "smart_video_miniapp_link"
+    enable_qq_miniapp_card: bool = True
+    qq_video_max_duration_s: int = 180
+    max_bili_watch_duration_s: float = 1200.0
     douyin_share_mode: str = "off"
     bilibili_share_mode: str = "off"
     browse_platforms: tuple[str, ...] = ("douyin", "bilibili")
+    max_shares_per_session: int = 3
+    multi_share_gap_min_s: int = 90
+    multi_share_gap_max_s: int = 360
+    role_gate_mode: str = "auto"
+    record_watch_to_companion: bool = True
+    daily_activity_cap: int = 2
 
     @classmethod
     def from_mapping(cls, cfg: Mapping[str, Any] | None) -> WatchConfig:
@@ -865,6 +881,9 @@ class WatchConfig:
         browser = cfg.get("browser") if isinstance(cfg.get("browser"), Mapping) else {}
         proactive = (
             cfg.get("proactive") if isinstance(cfg.get("proactive"), Mapping) else {}
+        )
+        role_gate = (
+            cfg.get("role_gate") if isinstance(cfg.get("role_gate"), Mapping) else {}
         )
         policy = cfg.get("policy") if isinstance(cfg.get("policy"), Mapping) else {}
         douyin_dm = (
@@ -947,12 +966,28 @@ class WatchConfig:
             ("bilibili_target_name", "bili_share_target_name"),
             ("bilibili_card_fallback_to_link", "bili_card_fallback_to_link"),
             ("qq_share_mode", "qq_share_mode"),
+            ("bilibili_qq_share_mode", "bilibili_qq_share_mode"),
+            ("enable_qq_miniapp_card", "enable_qq_miniapp_card"),
+            ("qq_video_max_duration_s", "qq_video_max_duration_s"),
+            ("max_bili_watch_duration_s", "max_bili_watch_duration_s"),
             ("douyin_share_mode", "douyin_share_mode"),
             ("bilibili_share_mode", "bilibili_share_mode"),
             ("browse_platforms", "browse_platforms"),
+            ("max_shares_per_session", "max_shares_per_session"),
+            ("multi_share_gap_min_s", "multi_share_gap_min_s"),
+            ("multi_share_gap_max_s", "multi_share_gap_max_s"),
         ):
             if src_k in proactive and dst_k not in flat:
                 flat[dst_k] = proactive[src_k]
+
+        # Role gate
+        for src_k, dst_k in (
+            ("gate_mode", "role_gate_mode"),
+            ("record_watch_to_companion", "record_watch_to_companion"),
+            ("daily_activity_cap", "daily_activity_cap"),
+        ):
+            if src_k in role_gate and dst_k not in flat:
+                flat[dst_k] = role_gate[src_k]
 
         # Policy
         if (
@@ -1253,6 +1288,26 @@ class WatchConfig:
             qq_share_mode=str(
                 cfg.get("qq_share_mode", defaults.qq_share_mode) or defaults.qq_share_mode
             ).strip(),
+            bilibili_qq_share_mode=str(
+                cfg.get("bilibili_qq_share_mode", defaults.bilibili_qq_share_mode)
+                or defaults.bilibili_qq_share_mode
+            ).strip(),
+            enable_qq_miniapp_card=_safe_bool(
+                cfg.get("enable_qq_miniapp_card"), defaults.enable_qq_miniapp_card
+            ),
+            qq_video_max_duration_s=max(
+                15,
+                _safe_int(
+                    cfg.get("qq_video_max_duration_s"), defaults.qq_video_max_duration_s
+                ),
+            ),
+            max_bili_watch_duration_s=max(
+                60.0,
+                _safe_float(
+                    cfg.get("max_bili_watch_duration_s"),
+                    defaults.max_bili_watch_duration_s,
+                ),
+            ),
             douyin_share_mode=str(
                 cfg.get("douyin_share_mode", defaults.douyin_share_mode)
                 or defaults.douyin_share_mode
@@ -1262,6 +1317,42 @@ class WatchConfig:
                 or defaults.bilibili_share_mode
             ).strip(),
             browse_platforms=browse_plats,
+            max_shares_per_session=max(
+                1,
+                min(
+                    3,
+                    _safe_int(
+                        cfg.get("max_shares_per_session"), defaults.max_shares_per_session
+                    ),
+                ),
+            ),
+            multi_share_gap_min_s=max(
+                0,
+                _safe_int(
+                    cfg.get("multi_share_gap_min_s"), defaults.multi_share_gap_min_s
+                ),
+            ),
+            multi_share_gap_max_s=max(
+                max(
+                    0,
+                    _safe_int(
+                        cfg.get("multi_share_gap_min_s"), defaults.multi_share_gap_min_s
+                    ),
+                ),
+                _safe_int(
+                    cfg.get("multi_share_gap_max_s"), defaults.multi_share_gap_max_s
+                ),
+            ),
+            role_gate_mode=str(
+                cfg.get("role_gate_mode", defaults.role_gate_mode) or defaults.role_gate_mode
+            ).strip(),
+            record_watch_to_companion=_safe_bool(
+                cfg.get("record_watch_to_companion"), defaults.record_watch_to_companion
+            ),
+            daily_activity_cap=max(
+                0,
+                _safe_int(cfg.get("daily_activity_cap"), defaults.daily_activity_cap),
+            ),
         )
 
 

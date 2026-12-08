@@ -1,0 +1,1150 @@
+"""Two-tier LLM-judged role-state browse gate integrated with private_companion.
+
+Tier 0 runs zero-token deterministic guardrails (active physical sleep receipt,
+foreground reply in flight, and share-only lockout when silent browsing is off).
+Tier 1 invokes a lightweight generative LLM with a compact read-only snapshot of
+role_state, calendar, active role_life activities, chat context, and persona
+profile, returning a strictly validated JSON verdict with dynamic recheck delay,
+organic share count hint (0..3), mood keywords, and platform preference.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import re
+import time
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
+from typing import TYPE_CHECKING, Any, Literal
+
+from ..log_utils import get_logger
+
+if TYPE_CHECKING:
+    from .bridge import CompanionBridge
+
+logger = get_logger("astrbot_plugin_video_watch.companion.role_gate")
+
+GateMode = Literal["auto", "llm", "off"]
+PlatformPreference = Literal["douyin", "bilibili", "any"]
+DecisionTier = Literal[
+    "disabled",
+    "standalone",
+    "tier0",
+    "tier1_llm",
+    "cache",
+    "fallback_closed",
+    "fallback_open",
+]
+
+VALID_GATE_MODES: frozenset[str] = frozenset({"auto", "llm", "off"})
+VALID_PLATFORM_PREFERENCES: frozenset[str] = frozenset({"douyin", "bilibili", "any"})
+
+DEFAULT_MIN_RECHECK_MINUTES = 15
+DEFAULT_MAX_RECHECK_MINUTES = 360
+DEFAULT_STALE_STATE_MINUTES = 360
+DEFAULT_CACHE_TTL_MINUTES = 45
+DEFAULT_JUDGE_TIMEOUT_S = 15.0
+DEFAULT_MAX_SHARE_COUNT_HINT = 3
+
+_BACKOFF_SCHEDULE_MINUTES: tuple[int, ...] = (15, 30, 60)
+_THINK_TAG_RE = re.compile(r"<think>.*?</think>", re.IGNORECASE | re.DOTALL)
+_CODE_FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE)
+
+
+def _as_bool(value: Any, default: bool) -> bool:
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return default
+    return str(value).strip().lower() in ("1", "true", "yes", "on")
+
+
+def _as_int(value: Any, default: int, *, lo: int | None = None, hi: int | None = None) -> int:
+    try:
+        if isinstance(value, bool):
+            return default
+        parsed = int(round(float(value)))
+    except (TypeError, ValueError, OverflowError):
+        return default
+    if lo is not None:
+        parsed = max(lo, parsed)
+    if hi is not None:
+        parsed = min(hi, parsed)
+    return parsed
+
+
+def _as_float(value: Any, default: float, *, lo: float | None = None, hi: float | None = None) -> float:
+    try:
+        if isinstance(value, bool):
+            return default
+        parsed = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    if lo is not None:
+        parsed = max(lo, parsed)
+    if hi is not None:
+        parsed = min(hi, parsed)
+    return parsed
+
+
+def _as_str_list(value: Any, default: Sequence[str] = ()) -> list[str]:
+    if isinstance(value, (list, tuple, set)):
+        return [str(item).strip() for item in value if str(item).strip()]
+    return list(default)
+
+
+def _parse_iso_utc(raw: Any) -> datetime | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        parsed = datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def _extract_json_object(raw_text: str) -> dict[str, Any]:
+    """Extract the first balanced JSON object from an LLM completion string."""
+    cleaned = _THINK_TAG_RE.sub("", str(raw_text or "")).strip()
+    if cleaned.startswith("```"):
+        cleaned = _CODE_FENCE_RE.sub("", cleaned).strip()
+
+    try:
+        parsed = json.loads(cleaned)
+        if isinstance(parsed, dict):
+            return parsed
+    except json.JSONDecodeError:
+        pass
+
+    start = cleaned.find("{")
+    if start < 0:
+        raise ValueError("no JSON object found in judge response")
+
+    depth = 0
+    in_string = False
+    escaped = False
+    for idx in range(start, len(cleaned)):
+        ch = cleaned[idx]
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                candidate = cleaned[start : idx + 1]
+                parsed = json.loads(candidate)
+                if isinstance(parsed, dict):
+                    return parsed
+                raise ValueError("parsed top-level JSON value is not an object")
+
+    raise ValueError("unterminated JSON object in judge response")
+
+
+@dataclass(slots=True)
+class RoleGateConfig:
+    """Configuration for the LLM-judged role-state browse gate."""
+
+    gate_mode: GateMode = "auto"
+    judge_provider_id: str = ""
+    allow_silent_browse: bool = True
+    browse_only_when_shareable: bool = False
+    hard_block_on_sleep_execution: bool = True
+    hard_block_on_foreground_busy: bool = True
+    fail_closed_when_companion_connected: bool = True
+    judge_timeout_s: float = DEFAULT_JUDGE_TIMEOUT_S
+    cache_ttl_minutes: int = DEFAULT_CACHE_TTL_MINUTES
+    min_recheck_minutes: int = DEFAULT_MIN_RECHECK_MINUTES
+    max_recheck_minutes: int = DEFAULT_MAX_RECHECK_MINUTES
+    stale_state_minutes: int = DEFAULT_STALE_STATE_MINUTES
+    max_share_count_hint: int = DEFAULT_MAX_SHARE_COUNT_HINT
+    worldview_device_gate: bool = False
+    configured_interests: list[str] = field(default_factory=list)
+    available_platforms: list[str] = field(default_factory=lambda: ["douyin", "bilibili"])
+
+    @property
+    def silent_browse_permitted(self) -> bool:
+        return bool(self.allow_silent_browse) and not bool(self.browse_only_when_shareable)
+
+    @classmethod
+    def from_plugin_config(cls, config: Mapping[str, Any] | None) -> RoleGateConfig:
+        cfg = config if isinstance(config, Mapping) else {}
+        rg = cfg.get("role_gate") if isinstance(cfg.get("role_gate"), Mapping) else {}
+        pro = cfg.get("proactive") if isinstance(cfg.get("proactive"), Mapping) else {}
+        comp = cfg.get("companion") if isinstance(cfg.get("companion"), Mapping) else {}
+
+        def _pick(key: str, *alt_keys: str, default: Any = None) -> Any:
+            for src in (rg, pro, comp):
+                if key in src and src[key] is not None:
+                    return src[key]
+                for alt in alt_keys:
+                    if alt in src and src[alt] is not None:
+                        return src[alt]
+            return default
+
+        raw_mode = str(_pick("gate_mode", "role_gate_mode", default="auto") or "auto").strip().lower()
+        if raw_mode in ("enabled", "on", "true", "1"):
+            raw_mode = "auto"
+        elif raw_mode in ("disabled", "false", "0", "none"):
+            raw_mode = "off"
+        if raw_mode not in VALID_GATE_MODES:
+            raw_mode = "auto"
+
+        # Support explicit boolean toggle `enable` / `role_gate_enabled` if present
+        explicit_enable = _pick("enable", "role_gate_enabled", default=None)
+        if explicit_enable is not None and not _as_bool(explicit_enable, True):
+            raw_mode = "off"
+
+        min_recheck = _as_int(
+            _pick("min_recheck_minutes", default=DEFAULT_MIN_RECHECK_MINUTES),
+            DEFAULT_MIN_RECHECK_MINUTES,
+            lo=5,
+            hi=180,
+        )
+        max_recheck = _as_int(
+            _pick("max_recheck_minutes", default=DEFAULT_MAX_RECHECK_MINUTES),
+            DEFAULT_MAX_RECHECK_MINUTES,
+            lo=max(min_recheck, 30),
+            hi=720,
+        )
+
+        platforms = [
+            p.lower()
+            for p in _as_str_list(
+                pro.get("browse_platforms", rg.get("available_platforms")),
+                ("douyin", "bilibili"),
+            )
+            if p.lower() in ("douyin", "bilibili")
+        ]
+        if not platforms:
+            platforms = ["douyin", "bilibili"]
+
+        return cls(
+            gate_mode=raw_mode,  # type: ignore[arg-type]
+            judge_provider_id=str(
+                _pick("judge_provider_id", "role_gate_provider_id", default="") or ""
+            ).strip(),
+            allow_silent_browse=_as_bool(
+                _pick("allow_silent_browse", default=True),
+                True,
+            ),
+            browse_only_when_shareable=_as_bool(
+                _pick("browse_only_when_shareable", default=False),
+                False,
+            ),
+            hard_block_on_sleep_execution=_as_bool(
+                _pick("hard_block_on_sleep_execution", default=True),
+                True,
+            ),
+            hard_block_on_foreground_busy=_as_bool(
+                _pick("hard_block_on_foreground_busy", default=True),
+                True,
+            ),
+            fail_closed_when_companion_connected=_as_bool(
+                _pick("fail_closed_when_companion_connected", "fail_closed", default=True),
+                True,
+            ),
+            judge_timeout_s=_as_float(
+                _pick("judge_timeout_s", default=DEFAULT_JUDGE_TIMEOUT_S),
+                DEFAULT_JUDGE_TIMEOUT_S,
+                lo=3.0,
+                hi=60.0,
+            ),
+            cache_ttl_minutes=_as_int(
+                _pick("cache_ttl_minutes", default=DEFAULT_CACHE_TTL_MINUTES),
+                DEFAULT_CACHE_TTL_MINUTES,
+                lo=0,
+                hi=240,
+            ),
+            min_recheck_minutes=min_recheck,
+            max_recheck_minutes=max_recheck,
+            stale_state_minutes=_as_int(
+                _pick("stale_state_minutes", default=DEFAULT_STALE_STATE_MINUTES),
+                DEFAULT_STALE_STATE_MINUTES,
+                lo=30,
+                hi=2880,
+            ),
+            max_share_count_hint=_as_int(
+                _pick("max_share_count_hint", "max_shares_per_session", default=DEFAULT_MAX_SHARE_COUNT_HINT),
+                DEFAULT_MAX_SHARE_COUNT_HINT,
+                lo=0,
+                hi=3,
+            ),
+            worldview_device_gate=_as_bool(
+                _pick("worldview_device_gate", default=False),
+                False,
+            ),
+            configured_interests=_as_str_list(pro.get("interests"), ()),
+            available_platforms=platforms,
+        )
+
+
+@dataclass(slots=True)
+class RoleContextSnapshot:
+    """Bounded, read-only snapshot of private_companion state for browse-gate evaluation."""
+
+    companion_connected: bool
+    companion_version: str = ""
+    target_user_id_redacted: str = ""
+    target_user_id: str = ""
+    captured_at_iso: str = ""
+    local_time: dict[str, Any] = field(default_factory=dict)
+    role_profile: dict[str, str] = field(default_factory=dict)
+    role_state: dict[str, Any] = field(default_factory=dict)
+    sleep_execution: dict[str, Any] | None = None
+    life_lease: dict[str, Any] | None = None
+    schedule_simulation_mode: str = "orchestrated"
+    calendar_items: list[dict[str, Any]] = field(default_factory=list)
+    active_activities: list[dict[str, Any]] = field(default_factory=list)
+    recent_life: list[dict[str, Any]] = field(default_factory=list)
+    chat_context: dict[str, Any] = field(default_factory=dict)
+
+    def fingerprint(self) -> str:
+        """Compute a state fingerprint that invalidates cache on meaningful life/chat changes."""
+        local_iso = str(self.local_time.get("iso") or self.captured_at_iso or "")
+        time_bucket = ""
+        parsed = _parse_iso_utc(local_iso)
+        if parsed is not None:
+            time_bucket = f"{parsed.strftime('%Y-%m-%dT%H')}:{parsed.minute // 30}"
+
+        cal_sig = [
+            (
+                str(item.get("id") or item.get("title") or ""),
+                str(item.get("kind") or ""),
+                str(item.get("state") or ""),
+                str(item.get("start") or ""),
+                str(item.get("end") or ""),
+            )
+            for item in self.calendar_items[:12]
+        ]
+        act_sig = [
+            (
+                str(item.get("id") or item.get("description") or ""),
+                str(item.get("state") or ""),
+                str(item.get("kind") or ""),
+            )
+            for item in self.active_activities[:8]
+        ]
+        lease_sig = None
+        if isinstance(self.life_lease, Mapping):
+            lease_sig = (
+                str(self.life_lease.get("activity") or ""),
+                str(self.life_lease.get("locked_until") or ""),
+            )
+        sleep_sig = None
+        if isinstance(self.sleep_execution, Mapping):
+            sleep_sig = (
+                str(self.sleep_execution.get("state") or ""),
+                str(self.sleep_execution.get("planned_wake_at") or ""),
+            )
+
+        payload = {
+            "connected": self.companion_connected,
+            "target": self.target_user_id_redacted,
+            "state_rev": self.role_state.get("revision"),
+            "state_status": self.role_state.get("state"),
+            "sleep": sleep_sig,
+            "lease": lease_sig,
+            "cal": cal_sig,
+            "act": act_sig,
+            "last_input": self.chat_context.get("last_input_at"),
+            "fg_busy": bool(self.chat_context.get("foreground_busy")),
+            "denied": bool(self.chat_context.get("proactive_denied")),
+            "quiet": bool(self.chat_context.get("quiet_hours_active")),
+            "policy_reason": str(self.chat_context.get("proactive_policy_reason") or ""),
+            "unanswered_paused": bool(self.chat_context.get("unanswered_paused")),
+            "time_bucket": time_bucket,
+        }
+        raw = json.dumps(payload, sort_keys=True, ensure_ascii=True, separators=(",", ":"))
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
+
+    def is_share_channel_available(self, *, share_quota_remaining: int | None = None) -> tuple[bool, str]:
+        """Evaluate deterministic sharing availability from companion policy and local quota."""
+        chat = self.chat_context or {}
+        if chat.get("proactive_denied"):
+            return False, "proactive_denied"
+        policy_reason = str(chat.get("proactive_policy_reason") or "").strip()
+        if policy_reason:
+            return False, policy_reason
+        if chat.get("quiet_hours_active"):
+            return False, "proactive_quiet_hours"
+        if chat.get("unanswered_paused"):
+            return False, "unanswered_paused"
+        comp_limit = _as_int(chat.get("companion_daily_limit"), 0, lo=0)
+        comp_used = _as_int(chat.get("companion_daily_used"), 0, lo=0)
+        if comp_limit > 0 and comp_used >= comp_limit:
+            return False, "companion_daily_budget_reached"
+        if share_quota_remaining is not None and share_quota_remaining <= 0:
+            return False, "video_watch_daily_share_cap_reached"
+        if chat.get("share_channel_available") is False:
+            return False, "share_channel_unavailable"
+        return True, ""
+
+    def _is_role_state_stale(self, stale_state_minutes: int = DEFAULT_STALE_STATE_MINUTES) -> bool:
+        rs = self.role_state or {}
+        if rs.get("stale") is True:
+            return True
+        state_status = str(rs.get("state") or "unknown")
+        age_minutes = rs.get("age_minutes")
+        return (
+            state_status in ("disabled", "unknown")
+            or (isinstance(age_minutes, (int, float)) and age_minutes > stale_state_minutes)
+        )
+
+    def to_prompt_dict(
+        self,
+        *,
+        stale_state_minutes: int = DEFAULT_STALE_STATE_MINUTES,
+        configured_interests: Sequence[str] = (),
+        available_platforms: Sequence[str] = ("douyin", "bilibili"),
+        share_channel_available: bool = True,
+        share_block_reason: str = "",
+    ) -> dict[str, Any]:
+        """Serialize a lean, PII-free JSON payload (~350-600 tokens) for the Tier 1 LLM judge."""
+        rs = dict(self.role_state or {})
+        state_status = str(rs.get("state") or "unknown")
+        age_minutes = rs.get("age_minutes")
+        is_stale = self._is_role_state_stale(stale_state_minutes)
+
+        compact_state: dict[str, Any] = {
+            "state": state_status,
+            "stale": bool(is_stale),
+        }
+        if isinstance(age_minutes, (int, float)):
+            compact_state["age_minutes"] = int(age_minutes)
+        if is_stale:
+            compact_state["stale_note"] = (
+                "状态未维护或已超过时效阈值，切勿把过期的忙碌/困倦文案当成此刻事实，请以当前时间、日历与近期对话为主。"
+            )
+        for key in (
+            "energy",
+            "sleep",
+            "sleep_level",
+            "busy",
+            "busy_level",
+            "mood",
+            "mood_axes",
+            "hunger",
+            "hunger_level",
+            "health",
+            "health_level",
+            "location",
+            "room_category",
+            "outing_kind",
+            "presence",
+            "online_mode",
+            "conditions",
+        ):
+            val = rs.get(key)
+            if val is not None and val != "" and val != [] and val != {}:
+                compact_state[key] = val
+
+        compact_chat: dict[str, Any] = {
+            "share_channel_available": bool(share_channel_available),
+        }
+        if share_block_reason:
+            compact_chat["share_block_reason"] = share_block_reason
+        for key in (
+            "quiet_hours_active",
+            "quiet_window",
+            "minutes_since_last_user_msg",
+            "unanswered_proactive_count",
+            "unanswered_paused",
+            "companion_daily_used",
+            "companion_daily_limit",
+        ):
+            val = self.chat_context.get(key)
+            if val is not None and val != "":
+                compact_chat[key] = val
+        recent_turns = self.chat_context.get("recent_turns") or []
+        if recent_turns:
+            compact_chat["recent_turns"] = recent_turns[-4:]
+        self_utterances = self.chat_context.get("recent_self_utterances") or []
+        if self_utterances:
+            compact_chat["recent_self_utterances"] = self_utterances[-4:]
+
+        doc: dict[str, Any] = {
+            "local_time": dict(self.local_time or {}),
+            "role_state": compact_state,
+            "chat_context": compact_chat,
+            "available_platforms": list(available_platforms or ("douyin", "bilibili")),
+        }
+        if self.role_profile:
+            doc["role_profile"] = {
+                k: v for k, v in self.role_profile.items() if isinstance(v, str) and v.strip()
+            }
+        if self.sleep_execution:
+            doc["sleep_execution"] = {
+                k: v
+                for k, v in self.sleep_execution.items()
+                if k
+                in (
+                    "state",
+                    "kind",
+                    "planned_wake_at",
+                    "slept_minutes",
+                    "awake_minutes",
+                    "sleep_pressure",
+                    "sleep_debt_minutes",
+                )
+                and v is not None
+            }
+        if self.life_lease:
+            doc["life_lease"] = dict(self.life_lease)
+        if self.calendar_items:
+            doc["calendar"] = {
+                "mode": self.schedule_simulation_mode,
+                "items": self.calendar_items[:10],
+            }
+        if self.active_activities:
+            doc["active_activities"] = self.active_activities[:6]
+        if self.recent_life:
+            doc["recent_life"] = self.recent_life[:3]
+        if configured_interests:
+            doc["configured_interests"] = list(configured_interests)[:10]
+        return doc
+
+    def to_public_dict(
+        self,
+        *,
+        stale_state_minutes: int = DEFAULT_STALE_STATE_MINUTES,
+    ) -> dict[str, Any]:
+        """Sanitized, privacy-safe summary for Dashboard preview & diagnostics (no raw UIDs/chat text)."""
+        rs = self.role_state or {}
+        chat = self.chat_context or {}
+        state_status = str(rs.get("state") or "unknown")
+        is_stale = self._is_role_state_stale(stale_state_minutes)
+        public_role_state: dict[str, Any] = {
+            "state": state_status,
+            "stale": bool(is_stale),
+        }
+        for k in (
+            "age_minutes",
+            "energy",
+            "mood",
+            "sleep",
+            "sleep_level",
+            "busy",
+            "busy_level",
+            "location",
+            "room_category",
+            "outing_kind",
+            "presence",
+            "online_mode",
+        ):
+            val = rs.get(k)
+            if val is not None and val != "":
+                public_role_state[k] = val
+        return {
+            "companion_connected": self.companion_connected,
+            "companion_version": self.companion_version,
+            "target_redacted": self.target_user_id_redacted,
+            "local_time": dict(self.local_time or {}),
+            "role_name": str((self.role_profile or {}).get("name") or ""),
+            "role_state": public_role_state,
+            "sleep_execution_state": (
+                str(self.sleep_execution.get("state") or "")
+                if isinstance(self.sleep_execution, Mapping)
+                else ""
+            ),
+            "life_lease": dict(self.life_lease) if isinstance(self.life_lease, Mapping) else None,
+            "calendar_count": len(self.calendar_items),
+            "calendar_preview": [
+                {
+                    "kind": str(item.get("kind") or ""),
+                    "title": str(item.get("title") or "")[:60],
+                    "start": str(item.get("start") or ""),
+                    "end": str(item.get("end") or ""),
+                }
+                for item in self.calendar_items[:4]
+            ],
+            "active_activities_count": len(self.active_activities),
+            "foreground_busy": bool(chat.get("foreground_busy")),
+            "quiet_hours_active": bool(chat.get("quiet_hours_active")),
+            "proactive_denied": bool(chat.get("proactive_denied")),
+            "proactive_policy_reason": str(chat.get("proactive_policy_reason") or ""),
+            "minutes_since_last_user_msg": chat.get("minutes_since_last_user_msg"),
+            "unanswered_proactive_count": chat.get("unanswered_proactive_count"),
+        }
+
+
+@dataclass(slots=True)
+class RoleBrowseDecision:
+    """Result of evaluating whether the character can browse and/or share videos right now."""
+
+    allow_browse: bool
+    allow_share: bool
+    share_count_hint: int = 1
+    reason: str = ""
+    suggested_recheck_minutes: int = 90
+    mood_keywords: list[str] = field(default_factory=list)
+    platform_preference: PlatformPreference = "any"
+    tier: DecisionTier = "tier1_llm"
+    provider_used: str = ""
+    cached: bool = False
+    evaluated_at: float = 0.0
+    snapshot_fingerprint: str = ""
+    snapshot_summary: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def build_role_gate_prompts(
+    snapshot: RoleContextSnapshot,
+    config: RoleGateConfig,
+    *,
+    share_channel_available: bool = True,
+    share_block_reason: str = "",
+) -> tuple[str, str]:
+    """Build `(system_prompt, user_prompt)` for the Tier 1 lightweight LLM Judge."""
+    worldview_rule = (
+        "6. 若角色设定明确禁止或不符合使用短视频平台，可据此保守判定。"
+        if config.worldview_device_gate
+        else (
+            "6. 世界观与时代豁免：无论角色设定是古代、奇幻、科幻还是架空背景，"
+            "都只根据她的【日程安排、精力、情绪、空闲程度与社交时机】判断是否适合放松刷视频和分享，"
+            "绝不要因为“古代/异世界没有手机或抖音/B站”而拒绝。"
+        )
+    )
+    silent_rule = (
+        "4. 允许静默自刷：当角色本人有空且想放松，但当前处于勿扰时段、用户刚说过自己在忙/考试/开会、"
+        "或 `share_channel_available=false` 时，应返回 `allow_browse: true, allow_share: false, share_count_hint: 0`。"
+        if config.silent_browse_permitted
+        else (
+            "4. 当前未开启静默自刷：如果此刻不适合向对方分享（或 `share_channel_available=false`），"
+            "请直接返回 `allow_browse: false, allow_share: false, share_count_hint: 0`。"
+        )
+    )
+
+    system_prompt = (
+        "你是角色生活节奏门禁裁判。根据下方已核实的实时状态快照，从角色本人的生活作息与社交分寸出发，"
+        "判断她【此刻】是否适合打开短视频/视频平台（抖音或B站）刷一会儿，以及是否适合把刷到的视频顺手分享给对方。\n"
+        "判定原则：\n"
+        "1. 综合参考 local_time、role_state、sleep_execution、life_lease、calendar（区分 role_plan 角色安排、"
+        "commitment 双方约定、user_report 对方近况）、active_activities 与 chat_context。\n"
+        "2. 角色正在睡觉、上课/开会/考试/专心忙碌、外出赶路/聚会（life_lease 或日程明确占用且不宜玩手机）、"
+        "或精力极低/明显不适且需要休息时，应返回 `allow_browse: false`，并结合日程/预计结束时间给出合理的 `suggested_recheck_minutes`。\n"
+        "3. 如果 `role_state.stale` 为 true 或状态为 unknown/disabled，不要把过期的“忙碌/困倦”当成此刻状态，"
+        "主要参考 local_time、calendar、active_activities 和近期对话。\n"
+        f"{silent_rule}\n"
+        f"5. 动态自然分享条数 `share_count_hint`（0~{config.max_share_count_hint} 的整数）："
+        "`allow_share=false` 时必须为 0；普通随手分享给 1；只有在角色当下非常清闲、兴致高且对方近期聊天氛围轻松不忙时，"
+        "才自然给到 2（极少数特别闲聊兴致高时给 3），避免机械刷屏。\n"
+        f"{worldview_rule}\n"
+        "7. 仅输出一个严格合法的 JSON 对象，不要包含 Markdown 代码块、解释文字或多余字段。\n"
+        "输出 JSON 结构：\n"
+        '{"allow_browse": boolean, "allow_share": boolean, "share_count_hint": int(0..3), '
+        '"reason": "简短中文理由(<=80字)", "suggested_recheck_minutes": int(15..360), '
+        '"mood_keywords": ["最多3个符合当下心境与爱好的搜索/兴趣词"], '
+        '"platform_preference": "douyin" | "bilibili" | "any"}'
+    )
+
+    payload = snapshot.to_prompt_dict(
+        stale_state_minutes=config.stale_state_minutes,
+        configured_interests=config.configured_interests,
+        available_platforms=config.available_platforms,
+        share_channel_available=share_channel_available,
+        share_block_reason=share_block_reason,
+    )
+    user_prompt = (
+        "请根据以下实时角色状态快照输出 JSON 判定：\n"
+        + json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    )
+    return system_prompt, user_prompt
+
+
+def parse_role_gate_response(
+    raw_text: str,
+    config: RoleGateConfig,
+    *,
+    share_channel_available: bool = True,
+    share_quota_remaining: int | None = None,
+    provider_used: str = "",
+    snapshot_fingerprint: str = "",
+    snapshot_summary: dict[str, Any] | None = None,
+    evaluated_at: float = 0.0,
+) -> RoleBrowseDecision:
+    """Strictly parse, validate, and clamp a Tier 1 LLM Judge JSON response."""
+    data = _extract_json_object(raw_text)
+
+    if "allow_browse" not in data or not isinstance(data.get("allow_browse"), bool):
+        raise ValueError("judge response missing boolean allow_browse")
+    if "allow_share" not in data or not isinstance(data.get("allow_share"), bool):
+        raise ValueError("judge response missing boolean allow_share")
+
+    allow_browse = bool(data["allow_browse"])
+    allow_share = bool(data["allow_share"])
+
+    if not allow_browse:
+        allow_share = False
+    if not share_channel_available:
+        allow_share = False
+    if not allow_share and not config.silent_browse_permitted:
+        allow_browse = False
+
+    max_hint = max(0, min(3, int(config.max_share_count_hint)))
+    if share_quota_remaining is not None:
+        max_hint = min(max_hint, max(0, int(share_quota_remaining)))
+
+    if not allow_share or max_hint <= 0:
+        allow_share = False
+        share_count_hint = 0
+        if not config.silent_browse_permitted:
+            allow_browse = False
+    else:
+        raw_hint = data.get("share_count_hint", 1)
+        share_count_hint = _as_int(raw_hint, 1, lo=1, hi=max_hint)
+
+    recheck = _as_int(
+        data.get("suggested_recheck_minutes", 90),
+        90,
+        lo=config.min_recheck_minutes,
+        hi=config.max_recheck_minutes,
+    )
+
+    reason = " ".join(str(data.get("reason") or "").split())[:120]
+    if not reason:
+        reason = "状态评估完成" if allow_browse else "当前状态暂不适合刷视频"
+
+    raw_keywords = data.get("mood_keywords")
+    mood_keywords: list[str] = []
+    seen_kw: set[str] = set()
+    if isinstance(raw_keywords, (list, tuple)):
+        for item in raw_keywords:
+            kw = " ".join(str(item or "").split()).strip("# ")[:24]
+            low = kw.casefold()
+            if kw and low not in seen_kw:
+                seen_kw.add(low)
+                mood_keywords.append(kw)
+                if len(mood_keywords) >= 3:
+                    break
+
+    raw_pref = str(data.get("platform_preference") or "any").strip().lower()
+    if raw_pref in ("bili", "b站", "bilibili"):
+        pref: PlatformPreference = "bilibili"
+    elif raw_pref in ("dy", "抖音", "douyin"):
+        pref = "douyin"
+    elif raw_pref in VALID_PLATFORM_PREFERENCES:
+        pref = raw_pref  # type: ignore[assignment]
+    else:
+        pref = "any"
+
+    avail = set(config.available_platforms or ("douyin", "bilibili"))
+    if pref != "any" and avail and pref not in avail:
+        pref = "any"
+
+    return RoleBrowseDecision(
+        allow_browse=allow_browse,
+        allow_share=allow_share,
+        share_count_hint=share_count_hint,
+        reason=reason,
+        suggested_recheck_minutes=recheck,
+        mood_keywords=mood_keywords,
+        platform_preference=pref,
+        tier="tier1_llm",
+        provider_used=provider_used,
+        cached=False,
+        evaluated_at=evaluated_at,
+        snapshot_fingerprint=snapshot_fingerprint,
+        snapshot_summary=dict(snapshot_summary or {}),
+    )
+
+
+class RoleBrowseGate:
+    """Two-tier role-state browse gate with fingerprint caching and fail-closed/open semantics."""
+
+    def __init__(
+        self,
+        bridge: CompanionBridge,
+        context: Any | None = None,
+        config: RoleGateConfig | Mapping[str, Any] | None = None,
+        clock: Callable[[], float] | None = None,
+    ) -> None:
+        self.bridge = bridge
+        self.context = context if context is not None else getattr(bridge, "context", None)
+        self.config = (
+            config
+            if isinstance(config, RoleGateConfig)
+            else RoleGateConfig.from_plugin_config(config)
+        )
+        self._clock = clock or time.monotonic
+
+        self._cached_decision: RoleBrowseDecision | None = None
+        self._cache_expires_mono: float = 0.0
+        self._last_decision: RoleBrowseDecision | None = None
+        self._consecutive_errors: int = 0
+
+    def update_config(self, config: RoleGateConfig | Mapping[str, Any] | None) -> None:
+        self.config = (
+            config
+            if isinstance(config, RoleGateConfig)
+            else RoleGateConfig.from_plugin_config(config)
+        )
+        self.clear_cache()
+
+    def clear_cache(self) -> None:
+        self._cached_decision = None
+        self._cache_expires_mono = 0.0
+
+    def _next_error_backoff_minutes(self) -> int:
+        idx = min(max(0, self._consecutive_errors - 1), len(_BACKOFF_SCHEDULE_MINUTES) - 1)
+        raw = _BACKOFF_SCHEDULE_MINUTES[idx]
+        return max(self.config.min_recheck_minutes, min(self.config.max_recheck_minutes, raw))
+
+    def _compute_sleep_recheck_minutes(
+        self,
+        sleep_exec: Mapping[str, Any],
+        now_utc: datetime,
+    ) -> int:
+        planned_wake = _parse_iso_utc(sleep_exec.get("planned_wake_at"))
+        if planned_wake is not None:
+            delta_m = int(round((planned_wake - now_utc).total_seconds() / 60.0)) + 10
+            return max(
+                self.config.min_recheck_minutes,
+                min(self.config.max_recheck_minutes, delta_m),
+            )
+        return max(self.config.min_recheck_minutes, min(self.config.max_recheck_minutes, 60))
+
+    async def _invoke_judge_llm(
+        self,
+        *,
+        provider_id: str,
+        system_prompt: str,
+        user_prompt: str,
+    ) -> str:
+        ctx = self.context
+        llm_generate = getattr(ctx, "llm_generate", None) if ctx is not None else None
+        if not callable(llm_generate):
+            raise RuntimeError("astrbot_context_llm_generate_unavailable")
+
+        coro = llm_generate(
+            chat_provider_id=provider_id,
+            prompt=user_prompt,
+            system_prompt=system_prompt,
+        )
+        resp = await asyncio.wait_for(coro, timeout=float(self.config.judge_timeout_s))
+        text = str(getattr(resp, "completion_text", None) or "").strip()
+        if not text:
+            raise ValueError("empty completion_text from judge provider")
+        return text
+
+    async def evaluate(
+        self,
+        *,
+        user_id: str | None = None,
+        force_fresh: bool = False,
+        share_quota_remaining: int | None = None,
+        now: datetime | None = None,
+    ) -> RoleBrowseDecision:
+        """Evaluate whether browsing and/or sharing is appropriate right now."""
+        now_mono = self._clock()
+        now_utc = (
+            now.astimezone(timezone.utc)
+            if isinstance(now, datetime) and now.tzinfo is not None
+            else (now.replace(tzinfo=timezone.utc) if isinstance(now, datetime) else datetime.now(timezone.utc))
+        )
+
+        # 1. Gate disabled explicitly -> fail-open immediately
+        if self.config.gate_mode == "off":
+            share_ok = share_quota_remaining is None or share_quota_remaining > 0
+            decision = RoleBrowseDecision(
+                allow_browse=True,
+                allow_share=share_ok,
+                share_count_hint=1 if share_ok else 0,
+                reason="角色状态门禁已关闭，按默认定时策略放行",
+                suggested_recheck_minutes=max(self.config.min_recheck_minutes, 90),
+                tier="disabled",
+                evaluated_at=now_mono,
+            )
+            self._last_decision = decision
+            return decision
+
+        # 2. Collect read-only companion context snapshot
+        snapshot: RoleContextSnapshot | None = None
+        try:
+            snapshot = await self.bridge.collect_role_context_snapshot(
+                user_id=user_id,
+                now=now_utc,
+            )
+        except Exception as exc:
+            logger.warning("RoleBrowseGate snapshot collection failed: %s", exc)
+            snapshot = None
+
+        # Standalone mode (private_companion not installed / not loaded) -> fail-open
+        if snapshot is None or not snapshot.companion_connected:
+            share_ok = share_quota_remaining is None or share_quota_remaining > 0
+            decision = RoleBrowseDecision(
+                allow_browse=True,
+                allow_share=share_ok,
+                share_count_hint=1 if share_ok else 0,
+                reason="未检测到 private_companion，按独立模式默认放行",
+                suggested_recheck_minutes=max(self.config.min_recheck_minutes, 90),
+                tier="standalone",
+                evaluated_at=now_mono,
+            )
+            self._last_decision = decision
+            return decision
+
+        fp = snapshot.fingerprint()
+        pub_summary = snapshot.to_public_dict(
+            stale_state_minutes=self.config.stale_state_minutes,
+        )
+        share_ok, share_block_reason = snapshot.is_share_channel_available(
+            share_quota_remaining=share_quota_remaining
+        )
+
+        # 3. Tier 0 — Zero-token deterministic hard guardrails
+        sleep_exec = snapshot.sleep_execution
+        if (
+            self.config.hard_block_on_sleep_execution
+            and isinstance(sleep_exec, Mapping)
+            and str(sleep_exec.get("state") or "").strip().lower() == "sleeping"
+        ):
+            recheck_m = self._compute_sleep_recheck_minutes(sleep_exec, now_utc)
+            decision = RoleBrowseDecision(
+                allow_browse=False,
+                allow_share=False,
+                share_count_hint=0,
+                reason="角色当前处于睡眠执行中，暂不刷视频",
+                suggested_recheck_minutes=recheck_m,
+                tier="tier0",
+                evaluated_at=now_mono,
+                snapshot_fingerprint=fp,
+                snapshot_summary=pub_summary,
+            )
+            self._last_decision = decision
+            return decision
+
+        if self.config.hard_block_on_foreground_busy and snapshot.chat_context.get("foreground_busy"):
+            decision = RoleBrowseDecision(
+                allow_browse=False,
+                allow_share=False,
+                share_count_hint=0,
+                reason="角色正在前台回复消息中，稍后再判断",
+                suggested_recheck_minutes=self.config.min_recheck_minutes,
+                tier="tier0",
+                evaluated_at=now_mono,
+                snapshot_fingerprint=fp,
+                snapshot_summary=pub_summary,
+            )
+            self._last_decision = decision
+            return decision
+
+        if not share_ok and not self.config.silent_browse_permitted:
+            decision = RoleBrowseDecision(
+                allow_browse=False,
+                allow_share=False,
+                share_count_hint=0,
+                reason=f"当前不可分享（{share_block_reason or 'policy'}）且未开启静默自刷",
+                suggested_recheck_minutes=max(self.config.min_recheck_minutes, 60),
+                tier="tier0",
+                evaluated_at=now_mono,
+                snapshot_fingerprint=fp,
+                snapshot_summary=pub_summary,
+            )
+            self._last_decision = decision
+            return decision
+
+        # 4. State-fingerprint cache hit (only if not force_fresh)
+        if (
+            not force_fresh
+            and self.config.cache_ttl_minutes > 0
+            and self._cached_decision is not None
+            and self._cached_decision.snapshot_fingerprint == fp
+            and now_mono < self._cache_expires_mono
+        ):
+            cached = RoleBrowseDecision(
+                allow_browse=self._cached_decision.allow_browse,
+                allow_share=self._cached_decision.allow_share and share_ok,
+                share_count_hint=(
+                    self._cached_decision.share_count_hint if share_ok else 0
+                ),
+                reason=self._cached_decision.reason,
+                suggested_recheck_minutes=self._cached_decision.suggested_recheck_minutes,
+                mood_keywords=list(self._cached_decision.mood_keywords),
+                platform_preference=self._cached_decision.platform_preference,
+                tier="cache",
+                provider_used=self._cached_decision.provider_used,
+                cached=True,
+                evaluated_at=now_mono,
+                snapshot_fingerprint=fp,
+                snapshot_summary=pub_summary,
+            )
+            if not cached.allow_share and not self.config.silent_browse_permitted:
+                cached.allow_browse = False
+            self._last_decision = cached
+            return cached
+
+        # 5. Tier 1 — Lightweight generative LLM JSON Judge
+        provider_id = ""
+        try:
+            resolve_async = getattr(self.bridge, "resolve_judge_provider_id_async", None)
+            if callable(resolve_async):
+                provider_id = await resolve_async(
+                    user_id=snapshot.target_user_id or user_id,
+                    preferred_provider_id=self.config.judge_provider_id,
+                )
+            else:
+                provider_id = self.bridge.resolve_judge_provider_id(
+                    user_id=snapshot.target_user_id or user_id,
+                    preferred_provider_id=self.config.judge_provider_id,
+                )
+        except Exception as exc:
+            logger.warning("RoleBrowseGate provider resolution failed: %s", exc)
+            provider_id = ""
+
+        if not provider_id:
+            return self._handle_judge_failure(
+                reason="未找到可用的轻量判定模型提供商",
+                now_mono=now_mono,
+                fp=fp,
+                pub_summary=pub_summary,
+                share_ok=share_ok,
+            )
+
+        system_prompt, user_prompt = build_role_gate_prompts(
+            snapshot,
+            self.config,
+            share_channel_available=share_ok,
+            share_block_reason=share_block_reason,
+        )
+
+        try:
+            raw_text = await self._invoke_judge_llm(
+                provider_id=provider_id,
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+            )
+            decision = parse_role_gate_response(
+                raw_text,
+                self.config,
+                share_channel_available=share_ok,
+                share_quota_remaining=share_quota_remaining,
+                provider_used=provider_id,
+                snapshot_fingerprint=fp,
+                snapshot_summary=pub_summary,
+                evaluated_at=now_mono,
+            )
+        except Exception as exc:
+            logger.warning("RoleBrowseGate Tier 1 LLM judge failed (%s): %s", provider_id, exc)
+            return self._handle_judge_failure(
+                reason=f"状态裁判调用或解析失败（{type(exc).__name__}）",
+                now_mono=now_mono,
+                fp=fp,
+                pub_summary=pub_summary,
+                share_ok=share_ok,
+                provider_used=provider_id,
+            )
+
+        self._consecutive_errors = 0
+        self._last_decision = decision
+        if self.config.cache_ttl_minutes > 0:
+            ttl_m = min(int(self.config.cache_ttl_minutes), int(decision.suggested_recheck_minutes))
+            self._cached_decision = decision
+            self._cache_expires_mono = now_mono + max(60.0, float(ttl_m) * 60.0)
+        return decision
+
+    def _handle_judge_failure(
+        self,
+        *,
+        reason: str,
+        now_mono: float,
+        fp: str,
+        pub_summary: dict[str, Any],
+        share_ok: bool,
+        provider_used: str = "",
+    ) -> RoleBrowseDecision:
+        self._consecutive_errors += 1
+        backoff_m = self._next_error_backoff_minutes()
+
+        if self.config.fail_closed_when_companion_connected:
+            decision = RoleBrowseDecision(
+                allow_browse=False,
+                allow_share=False,
+                share_count_hint=0,
+                reason=f"{reason}，已安全拦截（{backoff_m}分钟后重试）",
+                suggested_recheck_minutes=backoff_m,
+                tier="fallback_closed",
+                provider_used=provider_used,
+                evaluated_at=now_mono,
+                snapshot_fingerprint=fp,
+                snapshot_summary=pub_summary,
+            )
+        else:
+            decision = RoleBrowseDecision(
+                allow_browse=True,
+                allow_share=share_ok,
+                share_count_hint=1 if share_ok else 0,
+                reason=f"{reason}，按配置降级放行",
+                suggested_recheck_minutes=backoff_m,
+                tier="fallback_open",
+                provider_used=provider_used,
+                evaluated_at=now_mono,
+                snapshot_fingerprint=fp,
+                snapshot_summary=pub_summary,
+            )
+        self._last_decision = decision
+        return decision
+
+    async def evaluate_role_gate_preview(
+        self,
+        *,
+        user_id: str | None = None,
+        share_quota_remaining: int | None = None,
+    ) -> dict[str, Any]:
+        """Force a fresh evaluation for Dashboard's '试测此刻状态判断' preview button."""
+        decision = await self.evaluate(
+            user_id=user_id,
+            force_fresh=True,
+            share_quota_remaining=share_quota_remaining,
+        )
+        return decision.to_dict()
+
+    def status(self) -> dict[str, Any]:
+        now_mono = self._clock()
+        cache_active = (
+            self._cached_decision is not None and now_mono < self._cache_expires_mono
+        )
+        return {
+            "gate_mode": self.config.gate_mode,
+            "judge_provider_id": self.config.judge_provider_id,
+            "allow_silent_browse": self.config.silent_browse_permitted,
+            "fail_closed": self.config.fail_closed_when_companion_connected,
+            "consecutive_errors": self._consecutive_errors,
+            "cache_active": cache_active,
+            "cache_remaining_s": (
+                round(max(0.0, self._cache_expires_mono - now_mono), 1)
+                if cache_active
+                else 0.0
+            ),
+            "last_decision": self._last_decision.to_dict() if self._last_decision else None,
+        }
+
+
+__all__ = [
+    "DecisionTier",
+    "GateMode",
+    "PlatformPreference",
+    "RoleBrowseDecision",
+    "RoleBrowseGate",
+    "RoleContextSnapshot",
+    "RoleGateConfig",
+    "VALID_GATE_MODES",
+    "VALID_PLATFORM_PREFERENCES",
+    "build_role_gate_prompts",
+    "parse_role_gate_response",
+]

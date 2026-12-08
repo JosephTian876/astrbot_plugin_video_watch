@@ -1,7 +1,7 @@
 {
   "reactive": {
     "description": "被动观看与对话注入",
-    "hint": "当用户在 QQ、抖音私信或 B 站私信中发送抖音/B站链接、分享文案、QQ 卡片或站内转发视频卡片时，自动提取并向当前对话注入已核实的视频/图文理解结果。",
+    "hint": "当用户在 QQ 或可选抖音私信中发送抖音/B站链接、分享文案、QQ 小程序卡片或站内转发视频卡片时，自动提取并向当前对话注入已核实的视频/图文理解结果。",
     "type": "object",
     "items": {
       "enable": {
@@ -45,6 +45,12 @@
         "hint": "开启后仅在私聊中自动注入抖音/B站观看内容。",
         "type": "bool",
         "default": false
+      },
+      "inject_recent_browse_memory": {
+        "description": "私聊注入近期自刷视频背景记忆",
+        "hint": "开启后在私聊请求中悄悄附带最近 24 小时自刷过的视频简短背景（≤280字），方便角色自然聊起刚刷过的内容。",
+        "type": "bool",
+        "default": true
       }
     }
   },
@@ -242,13 +248,13 @@
     }
   },
   "proactive": {
-    "description": "自主刷片与三端分享矩阵（QQ × 抖音 × B站）",
-    "hint": "支持 QQ、抖音私信、B 站私信三通道独立组合，复用同一份视频理解缓存。推荐在「视频观看中心」使用场景预设一键切换。",
+    "description": "自主刷片与 QQ 优先分享策略（QQ × 可选抖音私信）",
+    "hint": "B 站视频默认直接分享到 QQ（短片直发 MP4 → B站 QQ 小程序卡片 → 纯净链接），可选配合抖音私信通道并复用同一份视频理解缓存。推荐在「视频观看中心」一键切换场景预设。",
     "type": "object",
     "items": {
       "auto_browse_enabled": {
         "description": "启用后台定时自主刷片",
-        "hint": "安全默认值 false。开启后按间隔自动发现候选作品并按下方三端矩阵分享。",
+        "hint": "安全默认值 false。开启后配合角色状态门禁按动态节拍发现候选作品并分享。",
         "type": "bool",
         "default": false
       },
@@ -306,9 +312,9 @@
       },
       "daily_share_limit": {
         "description": "每日主动分享上限",
-        "hint": "每天最多主动推送分享的作品条数；设为 0 表示禁止主动分享（仅观看）。",
+        "hint": "每天最多主动推送分享的作品条数（默认 5 条，配合单轮动态多条分享与角色状态门禁）；设为 0 表示仅静默观看。",
         "type": "int",
-        "default": 2
+        "default": 5
       },
       "daily_watch_limit": {
         "description": "每日自主观看软上限",
@@ -323,8 +329,8 @@
         "default": false
       },
       "qq_share_mode": {
-        "description": "QQ 通道分享形态",
-        "hint": "off（不发QQ）/ message_only（陪伴文案+可选链接）/ video_only（直发MP4或图文）/ video_and_message（发视频+陪伴文案）。",
+        "description": "QQ 通道通用/抖音分享形态",
+        "hint": "off（不发QQ）/ message_only（陪伴文案+可选链接）/ video_only（直发MP4或图文）/ video_and_message（先发角色文案再发MP4，零孤儿视频）。B 站视频默认优先遵循下方「B 站视频 QQ 智能分享策略」。",
         "type": "string",
         "options": [
           "off",
@@ -334,17 +340,65 @@
         ],
         "default": "message_only"
       },
+      "bilibili_qq_share_mode": {
+        "description": "B 站视频 QQ 智能分享策略（默认直发 QQ）",
+        "hint": "smart_video_miniapp_link（推荐：① ≤3分钟短小H.264直发MP4+角色消息 → ② B站QQ小程序卡片+角色消息 → ③ 纯净B站链接+角色消息）/ smart_video_or_link（跳过小程序卡片，仅MP4或链接）/ link_only（始终纯净链接+角色消息）/ off（关闭B站自动发QQ）。",
+        "type": "string",
+        "options": [
+          "smart_video_miniapp_link",
+          "smart_video_or_link",
+          "link_only",
+          "off"
+        ],
+        "default": "smart_video_miniapp_link"
+      },
+      "enable_qq_miniapp_card": {
+        "description": "启用 B 站 QQ 小程序卡片（Tier 2）",
+        "hint": "当 B 站视频超出 QQ 直发时长或体积上限时，尝试通过 NapCat 原生签名接口发送官方 B 站小程序卡片（无需第三方签名服）；若当前协议端不支持或签名失败会自动无感回退到纯净链接。",
+        "type": "bool",
+        "default": true
+      },
       "qq_video_max_mb": {
         "description": "QQ 直发视频最大体积（MB）",
-        "hint": "超过该体积上限时自动降级为发送封面图 + 作品链接。",
+        "hint": "超过该体积上限时不再强行直发 MP4，自动转为 B 站 QQ 小程序卡片或纯净链接（不附带生硬的体积超限提示）。",
         "type": "int",
         "default": 40
       },
+      "qq_video_max_duration_s": {
+        "description": "QQ 直发视频最大时长（秒）",
+        "hint": "仅当视频时长 ≤ 该值（默认 180 秒 / 3 分钟）且为兼容 H.264 编码时才下载并直发 MP4 到 QQ；更长视频自动走小程序卡片或纯净链接。",
+        "type": "int",
+        "default": 180
+      },
+      "max_bili_watch_duration_s": {
+        "description": "B 站自主观看最大时长（秒）",
+        "hint": "B 站支持官方 AI 字幕与抽帧理解，自主刷片阶段可观看最长达 20 分钟（1200 秒）的视频；超过 QQ 直发时长的长视频仍可自然以卡片或链接分享。",
+        "type": "int",
+        "default": 1200
+      },
       "qq_message_include_url": {
         "description": "QQ 分享文案附带视频链接",
-        "hint": "开启后会在 QQ 主动分享文案中附上原始视频链接；若已在抖音/B站发过卡片或已直发视频，可按需关闭。",
+        "hint": "仅对通用/抖音 QQ 文本模式生效；B 站智能分级发送 MP4 或小程序卡片时会自动隐藏重复链接，仅在纯净链接兜底时附上一次链接。",
         "type": "bool",
         "default": true
+      },
+      "max_shares_per_session": {
+        "description": "单轮自主刷片最多连续分享条数",
+        "hint": "当角色状态门禁判定空闲且兴致高时，单轮最多逐条分享 1~3 条视频，模拟真人一条一条发给朋友的节奏。",
+        "type": "int",
+        "default": 3
+      },
+      "multi_share_gap_min_s": {
+        "description": "连续多条分享最小间隔（秒）",
+        "hint": "单轮连续分享多条视频时的最小随机停顿秒数；停顿期间若检测到用户在 QQ 发来新消息会立即停止后续发送。",
+        "type": "int",
+        "default": 90
+      },
+      "multi_share_gap_max_s": {
+        "description": "连续多条分享最大间隔（秒）",
+        "hint": "单轮连续分享多条视频时的最大随机停顿秒数。",
+        "type": "int",
+        "default": 360
       },
       "douyin_share_mode": {
         "description": "抖音私信通道分享形态",
@@ -376,39 +430,9 @@
         "type": "string",
         "default": ""
       },
-      "bilibili_share_mode": {
-        "description": "B 站私信通道分享形态",
-        "hint": "off（不发B站）/ card_only（纯HTTP发原生可点击视频卡片）/ message_only（私信陪伴文案+链接）/ card_and_message（原生卡片+私信陪伴评价）。",
-        "type": "string",
-        "options": [
-          "off",
-          "card_only",
-          "message_only",
-          "card_and_message"
-        ],
-        "default": "off"
-      },
-      "bilibili_card_fallback_to_link": {
-        "description": "B 站原生卡片失败时回退发链接",
-        "hint": "若 B 站视频卡片发送受限（或分享跨平台抖音视频到 B 站），自动回退为私信发链接文本。",
-        "type": "bool",
-        "default": true
-      },
-      "bilibili_target_uid": {
-        "description": "B 站分享目标好友标识（建议在可视化面板点选）",
-        "hint": "在「视频观看中心」好友卡片点选后会自动填充，一般无需手填。",
-        "type": "string",
-        "default": ""
-      },
-      "bilibili_target_name": {
-        "description": "B 站分享目标好友昵称",
-        "hint": "仅用于界面展示与核对，在「视频观看中心」点选好友时自动同步。",
-        "type": "string",
-        "default": ""
-      },
       "cross_channel_context_hint": {
         "description": "跨端联动语境提示",
-        "hint": "开启后，当在抖音或 B 站发完卡片且同时在 QQ 聊天时，会让陪伴模型自然承接「刚在那边把视频转给你了」。",
+        "hint": "开启后，当在抖音私信发完卡片且同时在 QQ 聊天时，会让陪伴模型自然承接「刚在那边把视频转给你了」。",
         "type": "bool",
         "default": true
       },
@@ -475,49 +499,100 @@
       }
     }
   },
-  "bilibili_dm": {
-    "description": "B 站私信平台适配器设置（免浏览器纯 HTTP）",
-    "hint": "纯 HTTP 协议零浏览器负担！推荐使用专用 B 站小号互关后，在「视频观看中心」扫码登录并直接点选好友开启私信。",
+  "role_gate": {
+    "description": "角色状态自主刷片门禁（联动 private_companion）",
+    "hint": "在自主刷片前读取角色当前作息、睡眠、忙碌度、近期日程与对话氛围，由轻量模型判断是否适合刷片、是否适合分享以及推荐刷片主题与条数。",
     "type": "object",
     "items": {
-      "watched_uids": {
-        "description": "B 站私信白名单好友列表",
-        "hint": "仅监听与回复此处列出的互关好友，绝不扫描陌生人私信（推荐在「视频观看中心」点选）。",
-        "type": "list",
-        "items": {
-          "type": "string"
-        },
-        "default": []
+      "gate_mode": {
+        "description": "门禁判断模式",
+        "hint": "auto（推荐：联动陪伴插件时启用 Tier 0 硬规则 + Tier 1 轻量模型判断，未装陪伴插件时自动放行）/ llm（始终执行模型判断）/ off（关闭门禁，仅按定时周期刷片）。",
+        "type": "string",
+        "options": [
+          "auto",
+          "llm",
+          "off"
+        ],
+        "default": "auto"
       },
-      "active_poll_seconds": {
-        "description": "活跃聊天轮询间隔（秒）",
-        "hint": "最近收到或发出 B 站私信后的快速轮询间隔（建议 3~6 秒）。",
+      "judge_provider_id": {
+        "description": "状态判断专用轻量模型（留空自动复用）",
+        "hint": "留空时优先复用 private_companion 配置的轻量任务模型，其次回退到视频视觉模型或当前对话模型。",
+        "type": "string",
+        "_special": "select_provider",
+        "default": ""
+      },
+      "allow_silent_browse": {
+        "description": "允许静默刷片（只看片不打扰）",
+        "hint": "当对方正在忙、处于免打扰时段或今日分享上限已满，但角色本人空闲时，允许自己悄悄刷片并记入角色记忆与日常，不发主动消息。",
+        "type": "bool",
+        "default": true
+      },
+      "browse_only_when_shareable": {
+        "description": "仅在可分享时才刷片",
+        "hint": "开启后会覆盖静默刷片设置：只有当主动分享通道可用且未达上限时才启动刷片。",
+        "type": "bool",
+        "default": false
+      },
+      "hard_block_on_sleep_execution": {
+        "description": "角色睡眠期绝对禁止刷片",
+        "hint": "Tier 0 零消耗硬保护：检测到 private_companion 正在执行物理睡眠日程时直接拦截，绝不半夜刷片。",
+        "type": "bool",
+        "default": true
+      },
+      "hard_block_on_foreground_busy": {
+        "description": "前台正在回复用户时暂缓刷片",
+        "hint": "Tier 0 零消耗硬保护：检测到角色正在前台回复聊天消息时自动延后复检。",
+        "type": "bool",
+        "default": true
+      },
+      "fail_closed_when_companion_connected": {
+        "description": "陪伴状态判断异常时保守暂停",
+        "hint": "已连接 private_companion 但状态判断模型调用失败时，保守跳过本轮刷片并稍后重试（未连接陪伴插件时默认放行）。",
+        "type": "bool",
+        "default": true
+      },
+      "cache_ttl_minutes": {
+        "description": "同状态判断缓存时长（分钟）",
+        "hint": "当角色状态快照指纹未变化时复用上次判断结果，减少重复轻量模型调用（设为 0 可禁用缓存）。",
         "type": "int",
-        "default": 4
+        "default": 45
       },
-      "idle_poll_seconds": {
-        "description": "静默空闲轮询间隔（秒）",
-        "hint": "无活跃聊天时自动放缓的轮询间隔（建议 15~25 秒）。",
+      "min_recheck_minutes": {
+        "description": "最短动态复检间隔（分钟）",
+        "hint": "模型建议下次复检时间的下限保护（默认 15 分钟）。",
         "type": "int",
-        "default": 18
+        "default": 15
       },
-      "inter_bubble_delay_min_s": {
-        "description": "多气泡发送最小间隔（秒）",
-        "hint": "连续发送多条气泡时的最小随机停顿（防风控且更自然）。",
-        "type": "float",
-        "default": 1.2
+      "max_recheck_minutes": {
+        "description": "最长动态复检间隔（分钟）",
+        "hint": "模型建议下次复检时间的上限保护（默认 360 分钟 / 6 小时）。",
+        "type": "int",
+        "default": 360
       },
-      "inter_bubble_delay_max_s": {
-        "description": "多气泡发送最大间隔（秒）",
-        "hint": "连续发送多条气泡时的最大随机停顿。",
-        "type": "float",
-        "default": 2.5
+      "worldview_device_gate": {
+        "description": "按世界观严格限制现代设备使用",
+        "hint": "默认关闭：避免古风/奇幻人设因“没有手机”而被永久拦截；仅当需要严格代入无电子设备设定时开启。",
+        "type": "bool",
+        "default": false
+      },
+      "record_watch_to_companion": {
+        "description": "将刷片经历写回陪伴记忆与角色日程（W2+W3）",
+        "hint": "刷片或静默看片后，向 private_companion 写入轻量个人记忆（W2）及已完成角色活动（W3，不占主动任务槽位、不触发重复推送），让日记与聊天自然记得看过什么。",
+        "type": "bool",
+        "default": true
+      },
+      "daily_activity_cap": {
+        "description": "每日写入角色日程（W3）条数上限",
+        "hint": "限制每天最多写入多少条刷片经历到角色日常活动表（默认 2 条），避免挤占角色日常日记空间。",
+        "type": "int",
+        "default": 2
       }
     }
   },
   "companion": {
     "description": "private_companion 陪伴插件联动",
-    "hint": "零侵入对接 astrbot_plugin_private_companion 主动联系管线，自动继承免打扰、每日预算、记忆与人格审查，并支持 QQ / 抖音 / B 站按平台分流。",
+    "hint": "零侵入对接 astrbot_plugin_private_companion 主动联系管线，自动继承免打扰、每日预算、记忆与人格审查，支持 QQ 优先及可选抖音私信按平台分流。",
     "type": "object",
     "items": {
       "prefer_private_companion": {

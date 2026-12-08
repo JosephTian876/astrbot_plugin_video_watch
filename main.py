@@ -40,6 +40,7 @@ if __package__:
         VideoWatchService,
         WatchResult,
     )
+    from .video_watch.companion.role_gate import RoleBrowseGate, RoleGateConfig
     from .video_watch.media import (
         VideoUnderstandingEngine,
         find_ffmpeg_tools,
@@ -55,16 +56,7 @@ if __package__:
     )
     from .video_watch.providers.bilibili import (
         BilibiliAuthManager,
-        BilibiliDmClient,
         BilibiliHttpClient,
-    )
-    from .video_watch.providers.bilibili import (
-        dm_adapter as _bili_adapter_module,  # registers @register_platform_adapter("bilibili")
-    )
-    from .video_watch.providers.bilibili.dm_adapter import (
-        bind_bilibili_runtime,
-        get_active_bilibili_adapter,
-        unbind_bilibili_runtime,
     )
     from .video_watch.providers.douyin import (
         BrowserXhrTransport,
@@ -104,6 +96,7 @@ else:
         VideoWatchService,
         WatchResult,
     )
+    from video_watch.companion.role_gate import RoleBrowseGate, RoleGateConfig
     from video_watch.media import (
         VideoUnderstandingEngine,
         find_ffmpeg_tools,
@@ -119,16 +112,7 @@ else:
     )
     from video_watch.providers.bilibili import (
         BilibiliAuthManager,
-        BilibiliDmClient,
         BilibiliHttpClient,
-    )
-    from video_watch.providers.bilibili import (
-        dm_adapter as _bili_adapter_module,  # registers @register_platform_adapter("bilibili")
-    )
-    from video_watch.providers.bilibili.dm_adapter import (
-        bind_bilibili_runtime,
-        get_active_bilibili_adapter,
-        unbind_bilibili_runtime,
     )
     from video_watch.providers.douyin import (
         BrowserXhrTransport,
@@ -148,12 +132,14 @@ else:
     from video_watch.url_parser import extract_media_refs_from_event
     from video_watch.web import VideoWatchWebAPI
 
-# Keep explicit references so static analyzers preserve adapter registration side effects.
-_ = (_douyin_adapter_module, _bili_adapter_module)
+# Keep explicit reference so static analyzers preserve Douyin adapter registration side effect.
+# NOTE: Bilibili DM platform adapter is intentionally retired in v1.1.0; all Bilibili watching
+# and sharing happen directly in QQ while BilibiliAuthManager + BilibiliHttpClient stay active.
+_ = _douyin_adapter_module
 
 PLUGIN_NAME = "astrbot_plugin_video_watch"
 LEGACY_PLUGIN_NAME = "astrbot_plugin_douyin_watch"
-PLUGIN_VERSION = "1.0.1"
+PLUGIN_VERSION = "1.1.0"
 
 
 def build_watch_config(
@@ -168,12 +154,12 @@ def build_watch_config(
     und = cfg.get("understanding") if isinstance(cfg.get("understanding"), Mapping) else {}
     brw = cfg.get("browser") if isinstance(cfg.get("browser"), Mapping) else {}
     pro = cfg.get("proactive") if isinstance(cfg.get("proactive"), Mapping) else {}
+    rg = cfg.get("role_gate") if isinstance(cfg.get("role_gate"), Mapping) else {}
     dy_dm = (
         cfg.get("douyin_dm")
         if isinstance(cfg.get("douyin_dm"), Mapping)
         else (cfg.get("dm") if isinstance(cfg.get("dm"), Mapping) else {})
     )
-    bi_dm = cfg.get("bilibili_dm") if isinstance(cfg.get("bilibili_dm"), Mapping) else {}
     pol = cfg.get("policy") if isinstance(cfg.get("policy"), Mapping) else {}
 
     def _int(d: Mapping[str, Any], key: str, default: int, lo: int = 0) -> int:
@@ -197,7 +183,7 @@ def build_watch_config(
     fetch_comments = _bool(ext, "fetch_comments", True)
     comments_count = _int(ext, "comments_count", 8, lo=0) if fetch_comments else 0
     daily_watch_limit = _int(pro, "daily_watch_limit", 20, lo=1)
-    daily_share_limit = _int(pro, "daily_share_limit", 2, lo=0)
+    daily_share_limit = _int(pro, "daily_share_limit", 5, lo=0)
     max_video_mb = _int(ext, "max_video_bytes_mb", 25, lo=1)
     max_duration_s = _int(ext, "max_duration_s", 120, lo=10)
     cache_ttl_hours = _int(reac, "cache_ttl_hours", 24, lo=0)
@@ -248,20 +234,24 @@ def build_watch_config(
         "dm_login_timeout_s": _int(dy_dm, "login_timeout_s", 180, lo=30),
         "dm_share_friend_name": str(pro.get("douyin_target_friend_name") or "").strip(),
         "dm_card_fallback_to_link": _bool(pro, "douyin_card_fallback_to_link", True),
-        # Bilibili DM & share settings
-        "bili_watched_uids": bi_dm.get("watched_uids") or [],
-        "bili_active_poll_seconds": _float(bi_dm, "active_poll_seconds", 4.0, lo=2.0),
-        "bili_idle_poll_seconds": _float(bi_dm, "idle_poll_seconds", 18.0, lo=5.0),
-        "bili_inter_bubble_delay_min_s": _float(bi_dm, "inter_bubble_delay_min_s", 1.2, lo=0.0),
-        "bili_inter_bubble_delay_max_s": _float(bi_dm, "inter_bubble_delay_max_s", 2.5, lo=0.0),
-        "bili_share_target_uid": str(pro.get("bilibili_target_uid") or "").strip(),
-        "bili_share_target_name": str(pro.get("bilibili_target_name") or "").strip(),
-        "bili_card_fallback_to_link": _bool(pro, "bilibili_card_fallback_to_link", True),
-        # 3-channel modes & browse platforms
+        # QQ-first Bilibili smart share, organic pacing & role-state gate
         "qq_share_mode": str(pro.get("qq_share_mode") or "message_only").strip(),
+        "bilibili_qq_share_mode": str(
+            pro.get("bilibili_qq_share_mode") or "smart_video_miniapp_link"
+        ).strip(),
+        "enable_qq_miniapp_card": _bool(pro, "enable_qq_miniapp_card", True),
+        "qq_video_max_duration_s": _int(pro, "qq_video_max_duration_s", 180, lo=15),
+        "max_bili_watch_duration_s": float(
+            _int(pro, "max_bili_watch_duration_s", 1200, lo=60)
+        ),
         "douyin_share_mode": str(pro.get("douyin_share_mode") or "off").strip(),
-        "bilibili_share_mode": str(pro.get("bilibili_share_mode") or "off").strip(),
         "browse_platforms": pro.get("browse_platforms") or ["douyin", "bilibili"],
+        "max_shares_per_session": min(3, _int(pro, "max_shares_per_session", 3, lo=1)),
+        "multi_share_gap_min_s": _int(pro, "multi_share_gap_min_s", 90, lo=0),
+        "multi_share_gap_max_s": _int(pro, "multi_share_gap_max_s", 360, lo=0),
+        "role_gate_mode": str(rg.get("gate_mode") or "auto").strip(),
+        "record_watch_to_companion": _bool(rg, "record_watch_to_companion", True),
+        "daily_activity_cap": _int(rg, "daily_activity_cap", 2, lo=0),
     }
     return WatchConfig.from_mapping(flat)
 
@@ -327,6 +317,7 @@ class VideoWatchPlugin(Star):
         self.bridge_config: CompanionBridgeConfig = CompanionBridgeConfig.from_plugin_config(
             self.config
         )
+        self.role_gate_config: RoleGateConfig = RoleGateConfig.from_plugin_config(self.config)
 
         self.store: WatchStore | None = None
         # Douyin stack
@@ -334,13 +325,14 @@ class VideoWatchPlugin(Star):
         self.shared_browser: SharedBrowserManager | None = None
         self.dm_client: DouyinDmClient | None = None
         self.browser_transport: BrowserXhrTransport | None = None
-        # Bilibili stack (100% pure HTTP)
+        # Bilibili stack (100% pure HTTP for auth, HD video, AI subtitles, popular & search; DM adapter retired)
         self.bili_auth: BilibiliAuthManager | None = None
         self.bili_http_client: BilibiliHttpClient | None = None
-        self.bili_dm_client: BilibiliDmClient | None = None
+        self.bili_dm_client: Any = None
 
         self.understand_engine: VideoUnderstandingEngine | None = None
         self.bridge: CompanionBridge = CompanionBridge(self.context, self.bridge_config)
+        self.role_gate: RoleBrowseGate | None = None
         self.reactive: VideoWatchService | None = None
         self.proactive: ProactiveBrowseOrchestrator | None = None
         self.web_api: VideoWatchWebAPI | None = None
@@ -374,18 +366,7 @@ class VideoWatchPlugin(Star):
             attach_fn = getattr(inst, "attach_shared_runtime", None)
             if not callable(attach_fn):
                 continue
-            if pname == "bilibili" and self.bili_auth is not None and self.bili_dm_client is not None:
-                try:
-                    attach_fn(
-                        self.bili_auth,
-                        self.bili_dm_client,
-                        watch_config=self.watch_config,
-                        temp_dir=self.data_dir / "tmp",
-                        peer_map_path=self.data_dir / "bili_peer_map.json",
-                    )
-                except Exception as exc:
-                    logger.warning("[%s] Failed to reattach live bilibili adapter: %s", PLUGIN_NAME, exc)
-            elif pname == "douyin" and self.shared_browser is not None and self.dm_client is not None:
+            if pname == "douyin" and self.shared_browser is not None and self.dm_client is not None:
                 try:
                     attach_fn(
                         self.shared_browser,
@@ -398,19 +379,8 @@ class VideoWatchPlugin(Star):
                     logger.warning("[%s] Failed to reattach live douyin adapter: %s", PLUGIN_NAME, exc)
 
     def clear_bilibili_adapter_breaker(self) -> None:
-        adapter = get_active_bilibili_adapter()
-        if adapter is not None:
-            adapter.clear_rate_limit()
-        pm = getattr(self.context, "platform_manager", None)
-        get_insts = getattr(pm, "get_insts", None) if pm is not None else None
-        if callable(get_insts):
-            try:
-                for inst in get_insts() or ():
-                    meta = inst.meta() if callable(getattr(inst, "meta", None)) else None
-                    if getattr(meta, "name", "") == "bilibili" and callable(getattr(inst, "clear_rate_limit", None)):
-                        inst.clear_rate_limit()
-            except Exception:
-                pass
+        """Backward-compatible no-op (Bilibili DM platform adapter retired in v1.1.0)."""
+        return None
 
     async def initialize(self) -> None:
         """Initialize legacy migration, SQLite store, Douyin + Bilibili stacks, adapters, and Web API."""
@@ -436,6 +406,7 @@ class VideoWatchPlugin(Star):
         self.reactive_config = ReactiveConfig.from_plugin_config(self.config)
         self.proactive_config = ProactiveConfig.from_plugin_config(self.config)
         self.bridge_config = CompanionBridgeConfig.from_plugin_config(self.config)
+        self.role_gate_config = RoleGateConfig.from_plugin_config(self.config)
 
         db_path = self.data_dir / "video_watch.sqlite3"
         self.store = WatchStore(db_path)
@@ -456,26 +427,21 @@ class VideoWatchPlugin(Star):
             peer_map_path=self.data_dir / "dm_peer_map.json",
         )
 
-        # 2. Bilibili stack (100% pure HTTP, zero browser)
+        # 2. Bilibili stack (100% pure HTTP for auth, HD video, AI subtitles, popular & search;
+        #    Bilibili DM platform adapter retired in v1.1.0 so AstrBot never spawns bilibili_main)
         self.bili_auth = BilibiliAuthManager(self.data_dir)
         self.bili_http_client = BilibiliHttpClient(self.bili_auth, self.watch_config)
-        self.bili_dm_client = BilibiliDmClient(
-            self.bili_auth,
-            self.watch_config,
-            http_client=self.bili_http_client,
-        )
-        bind_bilibili_runtime(
-            self.bili_auth,
-            self.bili_dm_client,
-            watch_config=self.watch_config,
-            temp_dir=self.data_dir / "tmp",
-            peer_map_path=self.data_dir / "bili_peer_map.json",
-        )
+        self.bili_dm_client = None
         self._reattach_live_platform_adapters()
 
-        # 3. Unified multimodal engine, companion bridge, reactive & proactive orchestrators
+        # 3. Unified multimodal engine, companion bridge, role gate, reactive & proactive orchestrators
         self.understand_engine = VideoUnderstandingEngine(self.context, self.watch_config)
         self.bridge = CompanionBridge(self.context, self.bridge_config)
+        self.role_gate = RoleBrowseGate(
+            bridge=self.bridge,
+            context=self.context,
+            config=self.role_gate_config,
+        )
         self.extension_api = VideoExtensionAPI(PLUGIN_VERSION, self.bridge)
 
         self.reactive = VideoWatchService(
@@ -500,10 +466,11 @@ class VideoWatchPlugin(Star):
             watch_config=self.watch_config,
             proactive_config=self.proactive_config,
             dm_client=self.dm_client,
-            bili_dm_client=self.bili_dm_client,
+            bili_dm_client=None,
+            role_gate=self.role_gate,
         )
 
-        # 4. Mount built-in AstrBot Dashboard Web API (18 endpoints)
+        # 4. Mount built-in AstrBot Dashboard Web API
         self.web_api = VideoWatchWebAPI(self)
         mounted_routes = self.web_api.register()
 
@@ -511,15 +478,16 @@ class VideoWatchPlugin(Star):
             self.proactive.start()
 
         logger.info(
-            "[%s] v%s initialized (data_dir=%s, web_routes=%d, auto_browse=%s, qq=%s, douyin=%s, bili=%s)",
+            "[%s] v%s initialized (data_dir=%s, web_routes=%d, auto_browse=%s, role_gate=%s, qq=%s, bili_qq=%s, douyin=%s)",
             PLUGIN_NAME,
             PLUGIN_VERSION,
             self.data_dir,
             mounted_routes,
             self.proactive_config.auto_browse_enabled,
+            self.role_gate_config.gate_mode,
             self.proactive_config.qq_share_mode,
+            self.proactive_config.bilibili_qq_share_mode,
             self.proactive_config.douyin_share_mode,
-            self.proactive_config.bilibili_share_mode,
         )
 
     async def apply_config_update(self) -> None:
@@ -530,16 +498,17 @@ class VideoWatchPlugin(Star):
         self.reactive_config = ReactiveConfig.from_plugin_config(self.config)
         self.proactive_config = ProactiveConfig.from_plugin_config(self.config)
         self.bridge_config = CompanionBridgeConfig.from_plugin_config(self.config)
+        self.role_gate_config = RoleGateConfig.from_plugin_config(self.config)
 
         self.bridge.config = self.bridge_config
+        if self.role_gate is not None:
+            self.role_gate.update_config(self.role_gate_config)
         if self.understand_engine is not None:
             self.understand_engine.config = self.watch_config
         if self.http_transport is not None:
             self.http_transport.config = self.watch_config
         if self.bili_http_client is not None:
             self.bili_http_client.config = self.watch_config
-        if self.bili_dm_client is not None:
-            self.bili_dm_client.config = self.watch_config
         if self.shared_browser is not None:
             self.shared_browser.config = self.watch_config
             if self.dm_client is not None:
@@ -551,14 +520,6 @@ class VideoWatchPlugin(Star):
                     temp_dir=self.data_dir / "tmp",
                     peer_map_path=self.data_dir / "dm_peer_map.json",
                 )
-        if self.bili_auth is not None and self.bili_dm_client is not None:
-            bind_bilibili_runtime(
-                self.bili_auth,
-                self.bili_dm_client,
-                watch_config=self.watch_config,
-                temp_dir=self.data_dir / "tmp",
-                peer_map_path=self.data_dir / "bili_peer_map.json",
-            )
         self._reattach_live_platform_adapters()
         if self.reactive is not None:
             self.reactive.watch_config = self.watch_config
@@ -566,6 +527,7 @@ class VideoWatchPlugin(Star):
         if self.proactive is not None:
             self.proactive.watch_config = self.watch_config
             self.proactive.proactive_config = self.proactive_config
+            self.proactive.role_gate = self.role_gate
             if self.proactive_config.auto_browse_enabled and not self.proactive.is_running:
                 self.proactive.start()
             elif not self.proactive_config.auto_browse_enabled and self.proactive.is_running:
@@ -580,7 +542,6 @@ class VideoWatchPlugin(Star):
                 logger.warning("[%s] Error unregistering web API routes: %s", PLUGIN_NAME, exc)
 
         unbind_shared_runtime()
-        unbind_bilibili_runtime()
 
         if self.proactive is not None:
             try:
@@ -593,7 +554,6 @@ class VideoWatchPlugin(Star):
             ("Douyin browser transport", self.browser_transport),
             ("Douyin shared browser", self.shared_browser),
             ("Douyin HTTP transport", self.http_transport),
-            ("Bilibili DM client", self.bili_dm_client),
             ("Bilibili HTTP client", self.bili_http_client),
             ("Bilibili auth manager", self.bili_auth),
             ("SQLite store", self.store),
@@ -1036,6 +996,7 @@ class VideoWatchPlugin(Star):
         bstat = self.bridge.status()
         pstat = self.proactive.status()
 
+        rgstat = self.role_gate.status() if self.role_gate is not None else {"gate_mode": "off"}
         lines: list[str] = [
             f"【视频观看插件状态 v{PLUGIN_VERSION}】",
             f"- 今日计数：观看 {usage['watches']}/{self.proactive_config.daily_watch_limit} | "
@@ -1043,12 +1004,17 @@ class VideoWatchPlugin(Star):
             f"估算 tokens {usage['tokens_est']}",
             f"- 被动注入：enable={self.reactive_config.enable}, auto_inject={self.reactive_config.auto_inject_on_link}, "
             f"keyframes={self.reactive_config.inject_keyframes_to_chat}(max={self.reactive_config.max_chat_keyframes}), "
+            f"recent_browse_memory={self.reactive_config.inject_recent_browse_memory}, "
             f"timeout={self.reactive_config.request_timeout_s:.0f}s",
+            f"- 角色状态门禁：mode={rgstat.get('gate_mode')}, silent_browse={pstat['allow_silent_browse']}, "
+            f"write_back={pstat['record_watch_to_companion']}(W3 cap={pstat['daily_activity_cap']}), "
+            f"next_recheck={pstat.get('next_recheck_minutes') or pstat['interval_minutes']}m",
             f"- 自主刷片：auto={pstat['auto_browse_enabled']}, running={pstat['loop_running']}, "
             f"platforms={pstat['browse_platforms']}, interval={pstat['interval_minutes']}m±{pstat['jitter_minutes']}m, "
-            f"dry_run={pstat['dry_run']}, last={pstat['last_status']}",
-            f"- 三端分享矩阵：QQ={pstat['qq_share_mode']} | 抖音={pstat['douyin_share_mode']} | "
-            f"B站={pstat['bilibili_share_mode']} | 跨端语境={pstat['cross_channel_context_hint']}",
+            f"max_per_session={pstat['max_shares_per_session']}, dry_run={pstat['dry_run']}, last={pstat['last_status']}",
+            f"- 分享策略：B站→QQ={pstat['bilibili_qq_share_mode']}(miniapp={pstat['enable_qq_miniapp_card']}, "
+            f"mp4≤{pstat['qq_video_max_duration_s']}s/{pstat['qq_video_max_mb']}MB) | "
+            f"通用QQ={pstat['qq_share_mode']} | 抖音私信={pstat['douyin_share_mode']}",
             f"- 陪伴联动：loaded={bstat['private_companion_loaded']}({bstat['private_companion_version']}), "
             f"path_1a={bstat['path_1a_available']}, platforms={bstat['target_platforms']}, "
             f"targets={bstat['pairing_targets_redacted']}, owner={bstat['source_owner']}",
@@ -1070,7 +1036,6 @@ class VideoWatchPlugin(Star):
             else {"context_open": False, "is_logged_in": False, "captcha_tripped": False}
         )
         dy_adapter = get_active_douyin_adapter()
-        bi_adapter = get_active_bilibili_adapter()
         bili_info = self.bili_auth.get_account_info() if self.bili_auth is not None else None
         pstat = self.proactive.status()
 
@@ -1079,26 +1044,23 @@ class VideoWatchPlugin(Star):
             if dy_adapter is not None
             else list(self.watch_config.dm_watched_conversations)
         )
-        bi_watched = (
-            bi_adapter.get_watched_uids()
-            if bi_adapter is not None
-            else list(self.watch_config.bili_watched_uids)
-        )
 
         lines: list[str] = [
-            f"【双平台私信与三端矩阵状态 v{PLUGIN_VERSION}】",
+            f"【双平台账号与 QQ 智能分享状态 v{PLUGIN_VERSION}】",
+            f"- B站账号（用于高清视频/AI字幕/热门刷片与防风控，分享均在 QQ 进行）："
+            f"logged_in={bool(bili_info and bili_info.logged_in)}, "
+            f"nickname={redact_identifier(bili_info.nickname) if (bili_info and bili_info.nickname) else '-'}, "
+            f"need_refresh={bool(bili_info and bili_info.need_refresh)}",
+            f"- B站→QQ 智能策略：{pstat['bilibili_qq_share_mode']} "
+            f"(MP4≤{pstat['qq_video_max_duration_s']}s/{pstat['qq_video_max_mb']}MB, "
+            f"小程序卡片={pstat['enable_qq_miniapp_card']})",
             f"- 抖音账号：running={bool(mgr_snap.get('context_open', False))}, "
             f"logged_in={bool(mgr_snap.get('is_logged_in', False))}, "
             f"captcha={bool(mgr_snap.get('captcha_tripped', False))}",
             f"- 抖音私信适配器：{'已激活 ' + dy_adapter.meta().id if dy_adapter is not None else '未启动'} "
             f"| 白名单={len(dy_watched)}人 {[redact_identifier(w) for w in dy_watched]}",
-            f"- B站账号：logged_in={bool(bili_info and bili_info.logged_in)}, "
-            f"nickname={redact_identifier(bili_info.nickname) if (bili_info and bili_info.nickname) else '-'}, "
-            f"need_refresh={bool(bili_info and bili_info.need_refresh)}",
-            f"- B站私信适配器：{'已激活 ' + bi_adapter.meta().id if bi_adapter is not None else '未启动'} "
-            f"| 白名单={len(bi_watched)}人 {[redact_identifier(u) for u in bi_watched]}",
-            f"- 三端分享矩阵：QQ={pstat['qq_share_mode']} | 抖音={pstat['douyin_share_mode']} | "
-            f"B站={pstat['bilibili_share_mode']} | 跨端语境={pstat['cross_channel_context_hint']}",
+            f"- 通用分享：QQ={pstat['qq_share_mode']} | 抖音={pstat['douyin_share_mode']} | "
+            f"跨端语境={pstat['cross_channel_context_hint']}",
         ]
         return "\n".join(lines)
 
@@ -1242,7 +1204,9 @@ class VideoWatchPlugin(Star):
             if st == "logged_in":
                 info = self.bili_auth.get_account_info()
                 nick = info.nickname or "已验证B站账号"
-                yield event.plain_result(f"B 站扫码登录成功（账号：{nick}）！可前往「视频观看中心」一键勾选好友开启 B 站私信。")
+                yield event.plain_result(
+                    f"B 站扫码登录成功（账号：{nick}）！将用于高清视频、AI 字幕、热门刷片与防风控，所有 B 站视频分享均在 QQ 中自动完成。"
+                )
                 return
             if st == "expired":
                 yield event.plain_result("B 站登录二维码已过期，请重试 /video bili_login 或在「视频观看中心」扫码。")
@@ -1291,7 +1255,7 @@ class VideoWatchPlugin(Star):
         assert self.proactive is not None
         kw = _extract_command_tail(event, ("video",), ("browse",), fallback=keyword)
         try:
-            res = await self.proactive.run_once(keyword=kw, respect_min_gap=False)
+            res = await self.proactive.run_once(keyword=kw, respect_min_gap=False, bypass_role_gate=True)
             yield event.plain_result(res.format_summary())
         except Exception as exc:
             yield event.plain_result(f"刷片执行失败：{exc}")
@@ -1379,7 +1343,7 @@ class VideoWatchPlugin(Star):
         await self._ensure_initialized()
         assert self.proactive is not None
         kw = _extract_command_tail(event, ("douyin",), ("browse",), fallback=keyword)
-        res = await self.proactive.run_once(keyword=kw, respect_min_gap=False)
+        res = await self.proactive.run_once(keyword=kw, respect_min_gap=False, bypass_role_gate=True)
         yield event.plain_result(res.format_summary())
 
     @filter.permission_type(filter.PermissionType.ADMIN)

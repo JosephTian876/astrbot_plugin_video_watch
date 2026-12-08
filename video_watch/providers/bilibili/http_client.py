@@ -15,7 +15,7 @@ from typing import Any
 
 import httpx
 
-from ...media.extractor import mux_dash_streams
+from ...media.extractor import MediaExtractionError, mux_dash_streams, probe_video
 from ...models import (
     BrowseCandidate,
     HealthStatus,
@@ -217,41 +217,105 @@ def _parse_duration_str_to_s(raw: Any) -> float:
     return 0.0
 
 
-def _collect_durl_urls(durl_list: Any) -> list[str]:
+def is_h264_codec(codec: str) -> bool:
+    """Return True if codec label is H.264/AVC or unspecified (safe for QQ playback)."""
+    low = (codec or "").strip().lower()
+    if not low:
+        return True
+    return any(tag in low for tag in ("h264", "avc", "x264"))
+
+
+def estimate_qq_video_feasibility(
+    media: VideoMedia,
+    *,
+    max_bytes: int,
+    max_duration_s: float = 180.0,
+    require_h264: bool = True,
+) -> tuple[bool, str]:
+    """Pre-check whether a Bilibili video is feasible for QQ direct H.264 MP4 delivery."""
+    if media.media_type == "note":
+        return False, "note_not_video"
+    if max_duration_s > 0 and media.duration_s > max_duration_s:
+        return False, f"duration_exceeded:{media.duration_s:.0f}s>{max_duration_s:.0f}s"
+    if not media.preferred_download_urls(prefer_lowbr=True):
+        return False, "no_play_urls"
+    if require_h264 and media.video_codec and not is_h264_codec(media.video_codec):
+        return False, f"non_h264_codec:{media.video_codec}"
+    if max_bytes > 0 and media.estimated_video_bytes > max_bytes:
+        return False, f"estimated_size_exceeded:{media.estimated_video_bytes}>{max_bytes}"
+    return True, "feasible"
+
+
+def _collect_durl_info(durl_list: Any) -> tuple[list[str], int, str]:
     urls: list[str] = []
     seen: set[str] = set()
+    total_size = 0
     if not isinstance(durl_list, list):
-        return urls
+        return urls, 0, ""
     for entry in durl_list:
         if not isinstance(entry, Mapping):
             continue
+        try:
+            total_size += max(0, int(entry.get("size") or 0))
+        except (TypeError, ValueError):
+            pass
         for candidate in (entry.get("url"), *(entry.get("backup_url") or ())):
             if isinstance(candidate, str):
                 u = normalize_bili_url(candidate)
                 if u.startswith("https://") and u not in seen:
                     seen.add(u)
                     urls.append(u)
+    codec = "avc" if urls else ""
+    return urls, total_size, codec
+
+
+def _collect_durl_urls(durl_list: Any) -> list[str]:
+    urls, _size, _codec = _collect_durl_info(durl_list)
     return urls
 
 
-def _pick_compact_dash_tracks(dash: Mapping[str, Any]) -> tuple[list[str], list[str]]:
-    """Select smallest H.264/AVC (<= 480p preferred) DASH video & smallest audio URLs."""
+def _normalize_dash_codec(track: Mapping[str, Any]) -> str:
+    codecs = str(track.get("codecs") or "").lower()
+    try:
+        codecid = int(track.get("codecid") or 0)
+    except (TypeError, ValueError):
+        codecid = 0
+    if "avc" in codecs or "h264" in codecs or codecid == 7:
+        return "avc"
+    if "hev" in codecs or "hvc" in codecs or "h265" in codecs or codecid == 12:
+        return "hevc"
+    if "av01" in codecs or "av1" in codecs or codecid == 13:
+        return "av01"
+    return codecs[:16]
+
+
+def _pick_compact_dash_tracks_with_meta(
+    dash: Mapping[str, Any],
+    *,
+    duration_s: float = 0.0,
+) -> tuple[list[str], list[str], int, str]:
+    """Select smallest H.264/AVC (strictly preferred over HEVC/AV1 for QQ playback) DASH tracks."""
     videos = [v for v in (dash.get("video") or []) if isinstance(v, Mapping)]
     audios = [a for a in (dash.get("audio") or []) if isinstance(a, Mapping)]
 
     def _vid_sort_key(v: Mapping[str, Any]) -> tuple[int, int, int]:
         qn = int(v.get("id") or 999)
-        codecs = str(v.get("codecs") or "").lower()
-        is_avc = 0 if ("avc" in codecs or "h264" in codecs) else 1
+        norm_codec = _normalize_dash_codec(v)
+        is_avc = 0 if norm_codec == "avc" else 1
         over_480 = 0 if qn <= 32 else 1
         bw = int(v.get("bandwidth") or 0)
-        return (over_480, is_avc, bw)
+        # Strictly prefer H.264/AVC so QQ never renders HEVC/AV1 black screens!
+        return (is_avc, over_480, bw)
 
     videos.sort(key=_vid_sort_key)
     audios.sort(key=lambda a: int(a.get("bandwidth") or 0))
 
+    avc_videos = [v for v in videos if _normalize_dash_codec(v) == "avc"]
+    chosen_videos = avc_videos[:2] if avc_videos else videos[:2]
+    chosen_codec = _normalize_dash_codec(chosen_videos[0]) if chosen_videos else ""
+
     v_urls: list[str] = []
-    for v in videos[:2]:
+    for v in chosen_videos:
         for cand in (
             v.get("baseUrl"),
             v.get("base_url"),
@@ -276,6 +340,20 @@ def _pick_compact_dash_tracks(dash: Mapping[str, Any]) -> tuple[list[str], list[
                 if u.startswith("https://") and u not in a_urls:
                     a_urls.append(u)
 
+    eff_dur = float(dash.get("duration") or duration_s or 0.0)
+    v_bw = int(chosen_videos[0].get("bandwidth") or 0) if chosen_videos else 0
+    a_bw = int(audios[0].get("bandwidth") or 0) if audios else 0
+    est_bytes = (
+        int(((v_bw + a_bw) * eff_dur / 8.0) * 1.05)
+        if (eff_dur > 0 and v_bw > 0)
+        else 0
+    )
+    return v_urls, a_urls, est_bytes, chosen_codec
+
+
+def _pick_compact_dash_tracks(dash: Mapping[str, Any]) -> tuple[list[str], list[str]]:
+    """Select smallest H.264/AVC DASH video & smallest audio URLs."""
+    v_urls, a_urls, _est, _codec = _pick_compact_dash_tracks_with_meta(dash)
     return v_urls, a_urls
 
 
@@ -733,16 +811,18 @@ class BilibiliHttpClient:
             logger.debug("Bilibili danmaku fetch skipped for cid=%s: %s", cid, exc)
             return []
 
-    async def _fetch_playurl(
-        self, bvid: str, cid: int
-    ) -> tuple[list[str], list[str], list[str]]:
-        """Fetch compact single-file MP4 (`fnval=1, platform=html5`) or DASH fallback."""
+    async def _fetch_playurl_with_meta(
+        self, bvid: str, cid: int, *, duration_s: float = 0.0
+    ) -> tuple[list[str], list[str], list[str], int, str]:
+        """Fetch compact single-file H.264 MP4 (`fnval=1, platform=html5`) or DASH fallback + size/codec metadata."""
         lowbr_urls: list[str] = []
         video_urls: list[str] = []
         dash_audio_urls: list[str] = []
+        estimated_bytes = 0
+        video_codec = ""
 
         if not bvid or cid <= 0:
-            return lowbr_urls, video_urls, dash_audio_urls
+            return lowbr_urls, video_urls, dash_audio_urls, estimated_bytes, video_codec
 
         for qn in (32, 16, 64):
             try:
@@ -760,12 +840,14 @@ class BilibiliHttpClient:
                 if int(payload.get("code", -1)) != 0:
                     continue
                 data = payload.get("data") if isinstance(payload.get("data"), Mapping) else {}
-                urls = _collect_durl_urls(data.get("durl"))
+                urls, durl_size, durl_codec = _collect_durl_info(data.get("durl"))
                 if urls:
                     if qn <= 32:
                         lowbr_urls.extend(u for u in urls if u not in lowbr_urls)
                     else:
                         video_urls.extend(u for u in urls if u not in video_urls)
+                    estimated_bytes = durl_size
+                    video_codec = durl_codec or "avc"
                     break
             except Exception as exc:
                 logger.debug("Bilibili playurl qn=%s failed for %s: %s", qn, bvid, exc)
@@ -786,12 +868,25 @@ class BilibiliHttpClient:
                     data = payload.get("data") if isinstance(payload.get("data"), Mapping) else {}
                     dash = data.get("dash")
                     if isinstance(dash, Mapping):
-                        v_urls, a_urls = _pick_compact_dash_tracks(dash)
+                        v_urls, a_urls, dash_est, dash_codec = _pick_compact_dash_tracks_with_meta(
+                            dash, duration_s=duration_s
+                        )
                         lowbr_urls.extend(v_urls)
                         dash_audio_urls.extend(a_urls)
+                        estimated_bytes = dash_est
+                        video_codec = dash_codec
             except Exception as exc:
                 logger.debug("Bilibili DASH playurl fallback failed for %s: %s", bvid, exc)
 
+        return lowbr_urls, video_urls, dash_audio_urls, estimated_bytes, video_codec
+
+    async def _fetch_playurl(
+        self, bvid: str, cid: int
+    ) -> tuple[list[str], list[str], list[str]]:
+        """Fetch compact single-file MP4 (`fnval=1, platform=html5`) or DASH fallback."""
+        lowbr_urls, video_urls, dash_audio_urls, _est, _codec = await self._fetch_playurl_with_meta(
+            bvid, cid
+        )
         return lowbr_urls, video_urls, dash_audio_urls
 
     async def fetch_media(
@@ -919,10 +1014,18 @@ class BilibiliHttpClient:
         if want_dm:
             media.danmaku = await self._fetch_danmaku(cid)
 
-        lowbr_urls, video_urls, dash_audio_urls = await self._fetch_playurl(bvid, cid)
+        (
+            lowbr_urls,
+            video_urls,
+            dash_audio_urls,
+            estimated_bytes,
+            video_codec,
+        ) = await self._fetch_playurl_with_meta(bvid, cid, duration_s=duration_s)
         media.lowbr_video_urls = lowbr_urls
         media.video_urls = video_urls
         media.dash_audio_urls = dash_audio_urls
+        media.estimated_video_bytes = estimated_bytes
+        media.video_codec = video_codec
         return media
 
     # ------------------------------------------------------------------
@@ -984,6 +1087,23 @@ class BilibiliHttpClient:
             f"All Bilibili CDN download URLs failed: {last_error}"
         )
 
+    def estimate_qq_video_feasibility(
+        self,
+        media: VideoMedia,
+        *,
+        max_bytes: int | None = None,
+        max_duration_s: float = 180.0,
+        require_h264: bool = True,
+    ) -> tuple[bool, str]:
+        """Pre-check whether a Bilibili VideoMedia is compact & H.264-compatible for QQ Video send."""
+        cap = int(max_bytes) if max_bytes is not None else int(self.config.max_download_bytes)
+        return estimate_qq_video_feasibility(
+            media,
+            max_bytes=cap,
+            max_duration_s=max_duration_s,
+            require_h264=require_h264,
+        )
+
     async def download_video(
         self,
         media: VideoMedia,
@@ -991,16 +1111,44 @@ class BilibiliHttpClient:
         *,
         max_bytes: int | None = None,
         prefer_lowbr: bool = True,
+        require_h264: bool = False,
+        existing_path: str | Path | None = None,
     ) -> Path:
-        """Download compact MP4 (or mux DASH tracks) without sending SESSDATA to CDN."""
+        """Download compact MP4 (or mux DASH tracks) without sending SESSDATA to CDN.
+
+        When `require_h264=True`, non-H.264/AVC streams (e.g. HEVC/AV1) are rejected
+        cleanly so QQ clients never render a black screen. When `existing_path` points
+        to an already-downloaded file within `max_bytes`, it is reused directly.
+        """
         cap = max(1_000_000, int(max_bytes or self.config.max_download_bytes))
         dst = Path(dest_path)
+
+        if require_h264 and media.video_codec and not is_h264_codec(media.video_codec):
+            raise MediaDownloadError(
+                f"Bilibili stream codec '{media.video_codec}' is not H.264/AVC (QQ incompatible)"
+            )
+
+        if existing_path is not None:
+            cand_existing = Path(existing_path)
+            if cand_existing.is_file():
+                existing_size = cand_existing.stat().st_size
+                if 512 <= existing_size <= cap:
+                    if require_h264:
+                        await self._verify_h264_if_probeable(cand_existing)
+                    return cand_existing
+
         urls = media.preferred_download_urls(prefer_lowbr=prefer_lowbr)
         if not urls:
             raise MediaDownloadError(f"No Bilibili play URLs available for {media.media_id}")
 
         if not media.dash_audio_urls:
             saved_path, _ = await self._stream_cdn_file(urls, dst, max_bytes=cap)
+            if require_h264:
+                try:
+                    await self._verify_h264_if_probeable(saved_path)
+                except MediaDownloadError:
+                    saved_path.unlink(missing_ok=True)
+                    raise
             return saved_path
 
         # DASH fallback: download compact video + audio tracks separately and mux via FFmpeg.
@@ -1023,10 +1171,32 @@ class BilibiliHttpClient:
                 dst,
                 ffmpeg_bin=self.config.ffmpeg_path,
             )
+            if dst.is_file() and dst.stat().st_size > cap:
+                dst.unlink(missing_ok=True)
+                raise MediaTooLargeError(
+                    f"Muxed Bilibili MP4 exceeded max_bytes ({cap})"
+                )
+            if require_h264:
+                try:
+                    await self._verify_h264_if_probeable(dst)
+                except MediaDownloadError:
+                    dst.unlink(missing_ok=True)
+                    raise
             return dst
         finally:
             vid_tmp.unlink(missing_ok=True)
             aud_tmp.unlink(missing_ok=True)
+
+    async def _verify_h264_if_probeable(self, file_path: Path) -> None:
+        """If ffprobe is available and reports a real non-H.264 video codec, reject cleanly."""
+        try:
+            info = await probe_video(file_path, ffprobe_bin=self.config.ffprobe_path)
+        except MediaExtractionError:
+            return
+        if info.has_video and info.video_codec and not is_h264_codec(info.video_codec):
+            raise MediaDownloadError(
+                f"Downloaded Bilibili MP4 uses non-H.264 codec '{info.video_codec}' (QQ incompatible)"
+            )
 
     async def download_note_images(
         self,

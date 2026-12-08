@@ -680,13 +680,14 @@ def test_conf_schema_metadata_i18n_and_zero_dead_keys() -> None:
         "browser",
         "proactive",
         "douyin_dm",
-        "bilibili_dm",
+        "role_gate",
         "companion",
         "policy",
     ):
         assert section in schema, f"Missing schema section {section}"
+    assert "bilibili_dm" not in schema
 
-    # Verify provider card-pickers & v0.2.1 streaming defaults
+    # Verify provider card-pickers & v1.1.0 defaults
     assert schema["reactive"]["items"]["request_timeout_s"]["default"] == 45
     assert ReactiveConfig.from_plugin_config({}).request_timeout_s == 45.0
     assert schema["understanding"]["items"]["vision_provider_id"]["_special"] == "select_provider"
@@ -695,9 +696,12 @@ def test_conf_schema_metadata_i18n_and_zero_dead_keys() -> None:
     assert schema["understanding"]["items"]["stream_native_video"]["default"] is True
     assert schema["understanding"]["items"]["stream_chunk_idle_timeout_s"]["default"] == 15
     assert schema["proactive"]["items"]["qq_share_mode"]["default"] == "message_only"
+    assert schema["proactive"]["items"]["bilibili_qq_share_mode"]["default"] == "smart_video_miniapp_link"
     assert schema["proactive"]["items"]["douyin_share_mode"]["default"] == "off"
-    assert schema["proactive"]["items"]["bilibili_share_mode"]["default"] == "off"
+    assert "bilibili_share_mode" not in schema["proactive"]["items"]
     assert schema["proactive"]["items"]["browse_platforms"]["default"] == ["douyin", "bilibili"]
+    assert schema["role_gate"]["items"]["gate_mode"]["default"] == "auto"
+    assert schema["role_gate"]["items"]["judge_provider_id"]["_special"] == "select_provider"
 
     # Verify i18n titles (both views.* and pages.* for AstrBot 4.29.4 sidebar + iframe context)
     zh_obj = json.loads(zh_i18n.read_text(encoding="utf-8"))
@@ -709,9 +713,9 @@ def test_conf_schema_metadata_i18n_and_zero_dead_keys() -> None:
 
     meta_text = meta_path.read_text(encoding="utf-8")
     assert "name: astrbot_plugin_video_watch" in meta_text
-    assert "version: 1.0.1" in meta_text
+    assert "version: 1.1.0" in meta_text
     assert 'astrbot_version: ">=4.27.2"' in meta_text
-    assert 'PLUGIN_VERSION = "1.0.1"' in (PLUGIN_ROOT / "main.py").read_text(encoding="utf-8")
+    assert 'PLUGIN_VERSION = "1.1.0"' in (PLUGIN_ROOT / "main.py").read_text(encoding="utf-8")
 
     # Guarantee ZERO unreferenced leaf schema keys across non-test plugin Python code!
     source_blobs = [

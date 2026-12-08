@@ -7,25 +7,33 @@ encode and RunResult contracts.
 
 from __future__ import annotations
 
+import asyncio
+from contextlib import nullcontext
 import hashlib
 import importlib
 import inspect
 import json
 import logging
 import sys
+import time
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from uuid import uuid4
+from zoneinfo import ZoneInfo
 
 from ..log_utils import get_logger
+from .role_gate import RoleContextSnapshot
 
 logger = get_logger("astrbot_plugin_video_watch.companion.bridge")
 
 PRIVATE_COMPANION_STAR_NAME = "astrbot_plugin_private_companion"
 PRIVATE_COMPANION_MAIN_MODULE = "data.plugins.astrbot_plugin_private_companion.main"
+READONLY_CONTEXT_API_VERSION = "companion.readonly-context.v1"
+ROLE_CONTEXT_SNAPSHOT_SCHEMA = "companion.role-context-snapshot.v1"
+PROACTIVE_CONTACT_STATUS_SCHEMA = "companion.proactive-contact-status.v1"
 
 # Verified PURPOSES from private_companion companion_v2/proactive/configuration.py
 VALID_COMPANION_PURPOSES: frozenset[str] = frozenset(
@@ -268,6 +276,23 @@ class ShareTargetOutcome:
     source_id: str = ""
     opportunity_id: str = ""
     task_id: str = ""
+    contact_id: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(slots=True)
+class DeliveryWaitResult:
+    """Result of waiting for private_companion async delivery confirmation."""
+
+    status: Literal["delivered", "skipped", "failed", "timeout", "unavailable"]
+    delivered: bool
+    contact_id: str = ""
+    reason: str = ""
+    delivery_state: str = ""
+    judge_decision: str = ""
+    elapsed_s: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -506,8 +531,7 @@ class CompanionBridge:
         return "unknown"
 
     @staticmethod
-    def _load_v2_types(api: Any) -> _CompanionV2Types | None:
-        """Dynamically resolve companion_v2 dataclasses from the live module tree."""
+    def _v2_module_prefixes(api: Any) -> list[str]:
         prefixes: list[str] = ["companion_v2"]
         api_mod = getattr(type(api), "__module__", "") or ""
         if ".astrbot_host." in api_mod:
@@ -516,12 +540,30 @@ class CompanionBridge:
         if PRIVATE_COMPANION_STAR_NAME in sys.modules:
             prefixes.append(f"{PRIVATE_COMPANION_STAR_NAME}.companion_v2")
         prefixes.append(f"data.plugins.{PRIVATE_COMPANION_STAR_NAME}.companion_v2")
-
+        deduped: list[str] = []
         seen: set[str] = set()
         for prefix in prefixes:
-            if not prefix or prefix in seen:
+            if prefix and prefix not in seen:
+                seen.add(prefix)
+                deduped.append(prefix)
+        return deduped
+
+    @classmethod
+    def _import_v2_module(cls, api: Any, suffix: str) -> Any | None:
+        clean = str(suffix or "").lstrip(".")
+        if not clean:
+            return None
+        for prefix in cls._v2_module_prefixes(api):
+            try:
+                return importlib.import_module(f"{prefix}.{clean}")
+            except ImportError:
                 continue
-            seen.add(prefix)
+        return None
+
+    @classmethod
+    def _load_v2_types(cls, api: Any) -> _CompanionV2Types | None:
+        """Dynamically resolve companion_v2 dataclasses from the live module tree."""
+        for prefix in cls._v2_module_prefixes(api):
             try:
                 refs_mod = importlib.import_module(f"{prefix}.foundation.refs")
                 sources_mod = importlib.import_module(f"{prefix}.sources.models")
@@ -1151,7 +1193,24 @@ class CompanionBridge:
                                 task_id=task_id,
                             )
                         )
+                    elif result_ref.startswith("pre-compose-skip:"):
+                        gate_name = result_ref.split(":", 1)[1].strip() or "unknown"
+                        skipped += 1
+                        outcomes.append(
+                            ShareTargetOutcome(
+                                target_redacted=redacted,
+                                channel="private_companion",
+                                accepted=False,
+                                skipped=True,
+                                reason=f"pre_compose_skip:{gate_name}",
+                                source_id=source_id,
+                                opportunity_id=opp_id,
+                                task_id=task_id,
+                                contact_id="",
+                            )
+                        )
                     elif result_ref.startswith("contact-skipped:"):
+                        skipped_cid = result_ref.split(":", 1)[1].strip()
                         skipped += 1
                         outcomes.append(
                             ShareTargetOutcome(
@@ -1163,6 +1222,7 @@ class CompanionBridge:
                                 source_id=source_id,
                                 opportunity_id=opp_id,
                                 task_id=task_id,
+                                contact_id=skipped_cid,
                             )
                         )
                     else:
@@ -1176,6 +1236,7 @@ class CompanionBridge:
                                 source_id=source_id,
                                 opportunity_id=opp_id,
                                 task_id=task_id,
+                                contact_id=result_ref.strip(),
                             )
                         )
                 else:
@@ -1331,17 +1392,12 @@ class CompanionBridge:
             chain = self._build_video_chain(video_path)
             chain_kind = "video_mp4"
         else:
-            degrade_note = (
-                f"（视频超过 {max_mb}MB 限制，已转为封面+链接）"
-                if (video_path is not None and video_path.is_file() and video_path.stat().st_size > max_bytes)
-                else ""
-            )
             title = (
                 getattr(digest, "title_or_desc", "")
                 or getattr(digest, "summary", "")
                 or f"{platform_cn}作品 {media_id}"
             )
-            fallback_text = f"{str(title)[:120]} {degrade_note}\n{canonical_url}".strip()
+            fallback_text = f"{str(title)[:120]}\n{canonical_url}".strip()
             if cover_path is not None and cover_path.is_file():
                 chain = self._build_cover_and_text_chain(cover_path, fallback_text)
                 chain_kind = "cover_and_link"
@@ -1666,3 +1722,1576 @@ class CompanionBridge:
             return MessageChain([Image.fromFileSystem(str(cover_path)), Plain(text)])
         except ImportError:
             return {"type": "cover_and_text_chain", "cover": str(cover_path), "text": text}
+
+    # ------------------------------------------------------------------
+    # Read-Only Role State Snapshot, Judge Route, Delivery Wait & W2/W3
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _safe_tzinfo(timezone_name: str = "Asia/Shanghai") -> tuple[str, Any]:
+        tz_name = str(timezone_name or "Asia/Shanghai").strip() or "Asia/Shanghai"
+        try:
+            return tz_name, ZoneInfo(tz_name)
+        except Exception:
+            pass
+        if tz_name != "Asia/Shanghai":
+            try:
+                return "Asia/Shanghai", ZoneInfo("Asia/Shanghai")
+            except Exception:
+                pass
+        # Windows Python without `tzdata` package installed: preserve Asia/Shanghai UTC+8 offset
+        return "Asia/Shanghai", timezone(timedelta(hours=8))
+
+    @classmethod
+    def _format_local_time_info(cls, at_utc: datetime, timezone_name: str = "Asia/Shanghai") -> dict[str, Any]:
+        tz_name, zone = cls._safe_tzinfo(timezone_name)
+        local_dt = _ensure_utc(at_utc).astimezone(zone)
+        weekdays = ("周一", "周二", "周三", "周四", "周五", "周六", "周日")
+        hour = local_dt.hour
+        if 0 <= hour < 5:
+            period = "凌晨"
+        elif 5 <= hour < 8:
+            period = "早晨"
+        elif 8 <= hour < 12:
+            period = "上午"
+        elif 12 <= hour < 14:
+            period = "中午"
+        elif 14 <= hour < 18:
+            period = "下午"
+        elif 18 <= hour < 20:
+            period = "傍晚"
+        elif 20 <= hour < 23:
+            period = "晚上"
+        else:
+            period = "深夜"
+        return {
+            "iso": local_dt.isoformat(timespec="minutes"),
+            "timezone": tz_name,
+            "weekday": weekdays[local_dt.weekday()],
+            "hour": hour,
+            "period": period,
+        }
+
+    def _resolve_primary_target(
+        self,
+        api: Any,
+        user_id: str | None = None,
+        *,
+        prefer_platform: str = "aiocqhttp",
+    ) -> tuple[str, Any, Any, Any] | None:
+        """Resolve `(user_id, session, application, target_ctx)` for explicit or primary paired target."""
+        resolve_ctx = getattr(api, "mobile_target_context", None)
+        if not callable(resolve_ctx):
+            return None
+
+        candidates: list[str] = []
+        if user_id and str(user_id).strip():
+            candidates = [str(user_id).strip()]
+        else:
+            candidates = list(self.config.target_user_ids) or self._discover_pairing_targets(api)
+
+        fallback_match: tuple[str, Any, Any, Any] | None = None
+        for uid in candidates:
+            try:
+                triple = resolve_ctx(uid)
+            except Exception:
+                continue
+            if not (isinstance(triple, tuple) and len(triple) == 3):
+                continue
+            session, application, target_ctx = triple
+            if application is None or target_ctx is None:
+                continue
+            if user_id or not prefer_platform or self._matches_platform_filter(target_ctx, prefer_platform):
+                return uid, session, application, target_ctx
+            if fallback_match is None:
+                fallback_match = (uid, session, application, target_ctx)
+        return fallback_match
+
+    @staticmethod
+    async def _run_read_only(runtime: Any, func: Any) -> Any:
+        """Execute a synchronous read-only routine off-loop inside `read_only_snapshot` when available."""
+        def _wrapped() -> Any:
+            ro_ctx = getattr(runtime, "read_only_snapshot", None) if runtime is not None else None
+            if callable(ro_ctx):
+                with ro_ctx():
+                    return func()
+            return func()
+
+        run_async = getattr(runtime, "run_read_async", None) if runtime is not None else None
+        if callable(run_async):
+            return await run_async(_wrapped)
+        return await asyncio.to_thread(_wrapped)
+
+    def resolve_judge_provider_id(
+        self,
+        user_id: str | None = None,
+        *,
+        preferred_provider_id: str = "",
+    ) -> str:
+        """Resolve a lightweight AstrBot chat_provider_id for the role browse gate (sync)."""
+        if preferred_provider_id and str(preferred_provider_id).strip():
+            return str(preferred_provider_id).strip()
+
+        api, _source, _version = self.discover_api()
+        if api is not None:
+            route_fn = getattr(api, "task_model_route", None)
+            if callable(route_fn):
+                uid = str(user_id or "").strip()
+                if not uid:
+                    resolved = self._resolve_primary_target(api)
+                    uid = resolved[0] if resolved is not None else ""
+                if uid:
+                    for kind in ("proactive.judge", "proactive.plan", "role.state.maintain"):
+                        try:
+                            route = route_fn(uid, kind)
+                        except Exception:
+                            route = None
+                        if isinstance(route, Mapping):
+                            pid = str(route.get("provider") or route.get("fallback") or "").strip()
+                            if pid:
+                                return pid
+
+        if self.config.vision_provider_id:
+            return self.config.vision_provider_id
+
+        ctx = self.context
+        get_all = getattr(ctx, "get_all_providers", None) if ctx is not None else None
+        if callable(get_all):
+            try:
+                for prov in get_all() or ():
+                    meta = prov.meta() if callable(getattr(prov, "meta", None)) else None
+                    pid = getattr(meta, "id", None)
+                    if pid:
+                        return str(pid)
+            except Exception:
+                pass
+        return ""
+
+    async def resolve_judge_provider_id_async(
+        self,
+        user_id: str | None = None,
+        *,
+        preferred_provider_id: str = "",
+        umo: str = "",
+    ) -> str:
+        """Resolve a lightweight AstrBot chat_provider_id, falling back to active chat provider."""
+        if preferred_provider_id and str(preferred_provider_id).strip():
+            return str(preferred_provider_id).strip()
+
+        # Check private_companion task route first
+        api, _source, _version = self.discover_api()
+        if api is not None:
+            route_fn = getattr(api, "task_model_route", None)
+            if callable(route_fn):
+                uid = str(user_id or "").strip()
+                if not uid:
+                    resolved = self._resolve_primary_target(api)
+                    uid = resolved[0] if resolved is not None else ""
+                if uid:
+                    for kind in ("proactive.judge", "proactive.plan", "role.state.maintain"):
+                        try:
+                            route = route_fn(uid, kind)
+                        except Exception:
+                            route = None
+                        if isinstance(route, Mapping):
+                            pid = str(route.get("provider") or route.get("fallback") or "").strip()
+                            if pid:
+                                return pid
+
+        if self.config.vision_provider_id:
+            return self.config.vision_provider_id
+
+        ctx = self.context
+        get_current = getattr(ctx, "get_current_chat_provider_id", None) if ctx is not None else None
+        if callable(get_current):
+            try:
+                pid = await get_current(umo) if umo else await get_current("")
+                if pid:
+                    return str(pid)
+            except Exception:
+                pass
+
+        return self.resolve_judge_provider_id(user_id=user_id, preferred_provider_id="")
+
+    @staticmethod
+    def _supports_readonly_context_api(api: Any) -> bool:
+        return getattr(api, "readonly_context_api_version", None) == READONLY_CONTEXT_API_VERSION
+
+    def _resolve_readonly_user_id(
+        self,
+        api: Any,
+        *,
+        user_id: str | None = None,
+        prefer_platform: str = "aiocqhttp",
+    ) -> tuple[str, tuple[str, Any, Any, Any] | None]:
+        """Resolve primary private user_id plus optional internal target triple for fallback."""
+        resolved = self._resolve_primary_target(
+            api,
+            user_id=user_id,
+            prefer_platform=prefer_platform,
+        )
+        if resolved is not None:
+            return resolved[0], resolved
+
+        explicit_uid = str(user_id or "").strip()
+        if explicit_uid:
+            return explicit_uid, None
+
+        for cid in self.config.target_user_ids:
+            cleaned = str(cid or "").strip()
+            if cleaned:
+                return cleaned, None
+
+        candidates_fn = getattr(api, "mobile_pairing_candidates", None)
+        if callable(candidates_fn):
+            try:
+                for cid in candidates_fn() or ():
+                    cleaned = str(cid or "").strip()
+                    if cleaned:
+                        return cleaned, None
+            except Exception:
+                pass
+        return "", None
+
+    def _adapt_official_role_context_snapshot(
+        self,
+        raw: Mapping[str, Any],
+        *,
+        chosen_uid: str,
+        version: str,
+        fallback_now: datetime | None = None,
+    ) -> RoleContextSnapshot | None:
+        """Adapt a `companion.role-context-snapshot.v1` payload into `RoleContextSnapshot`."""
+        if raw.get("schema") != ROLE_CONTEXT_SNAPSHOT_SCHEMA:
+            return None
+        raw_role_state = raw.get("role_state")
+        raw_proactive = raw.get("proactive_status")
+        if not isinstance(raw_role_state, Mapping) or not isinstance(raw_proactive, Mapping):
+            return None
+
+        captured_at_raw = str(raw.get("captured_at") or "").strip()
+        at_utc: datetime | None = None
+        if captured_at_raw:
+            try:
+                parsed = datetime.fromisoformat(captured_at_raw.replace("Z", "+00:00"))
+                at_utc = _ensure_utc(parsed)
+            except (ValueError, TypeError):
+                at_utc = None
+        if at_utc is None:
+            at_utc = _ensure_utc(fallback_now) if isinstance(fallback_now, datetime) else datetime.now(timezone.utc)
+        captured_at_iso = captured_at_raw or at_utc.isoformat(timespec="seconds")
+
+        tz_name = str(raw.get("timezone") or "Asia/Shanghai").strip() or "Asia/Shanghai"
+        raw_profile = raw.get("role_profile")
+        role_profile: dict[str, str] = (
+            {
+                str(k): str(v).strip()
+                for k, v in raw_profile.items()
+                if isinstance(v, str) and v.strip()
+            }
+            if isinstance(raw_profile, Mapping)
+            else {}
+        )
+        raw_sleep = raw.get("sleep_execution")
+        sleep_execution = dict(raw_sleep) if isinstance(raw_sleep, Mapping) else None
+        raw_lease = raw.get("life_lease")
+        life_lease = dict(raw_lease) if isinstance(raw_lease, Mapping) else None
+
+        chat_context: dict[str, Any] = {
+            "foreground_busy": bool(raw_proactive.get("foreground_busy", False)),
+            "proactive_denied": bool(raw_proactive.get("proactive_denied", False)),
+            "proactive_policy_reason": str(raw_proactive.get("proactive_policy_reason") or ""),
+            "quiet_hours_active": bool(raw_proactive.get("quiet_hours_active", False)),
+            "quiet_window": str(raw_proactive.get("quiet_window") or ""),
+            "companion_daily_used": max(0, int(raw_proactive.get("daily_used") or 0)),
+            "companion_daily_limit": max(0, int(raw_proactive.get("daily_limit") or 0)),
+            "last_input_at": raw_proactive.get("last_input_at"),
+            "minutes_since_last_user_msg": raw_proactive.get("minutes_since_last_user_msg"),
+            "unanswered_proactive_count": max(0, int(raw_proactive.get("unanswered_proactive_count") or 0)),
+            "unanswered_paused": bool(raw_proactive.get("unanswered_paused", False)),
+            "share_channel_available": bool(raw_proactive.get("share_channel_available", True)),
+            "recent_turns": [],
+            "recent_self_utterances": [
+                dict(item)
+                for item in (raw.get("recent_self_utterances") or ())
+                if isinstance(item, Mapping)
+            ],
+        }
+
+        return RoleContextSnapshot(
+            companion_connected=True,
+            companion_version=version,
+            target_user_id_redacted=redact_identifier(chosen_uid),
+            target_user_id=chosen_uid,
+            captured_at_iso=captured_at_iso,
+            local_time=self._format_local_time_info(at_utc, tz_name),
+            role_profile=role_profile,
+            role_state=dict(raw_role_state),
+            sleep_execution=sleep_execution,
+            life_lease=life_lease,
+            schedule_simulation_mode=str(raw.get("schedule_mode") or "orchestrated"),
+            calendar_items=[
+                dict(item)
+                for item in (raw.get("calendar_items") or ())
+                if isinstance(item, Mapping)
+            ],
+            active_activities=[
+                dict(item)
+                for item in (raw.get("active_activities") or ())
+                if isinstance(item, Mapping)
+            ],
+            recent_life=[
+                dict(item)
+                for item in (raw.get("recent_life") or ())
+                if isinstance(item, Mapping)
+            ],
+            chat_context=chat_context,
+        )
+
+    async def collect_role_context_snapshot(
+        self,
+        user_id: str | None = None,
+        *,
+        now: datetime | None = None,
+    ) -> RoleContextSnapshot | None:
+        """Read a strictly read-only, bounded snapshot of private_companion state for RoleBrowseGate."""
+        api, _source, version = self.discover_api()
+        if api is None:
+            return None
+
+        chosen_uid, resolved = self._resolve_readonly_user_id(
+            api,
+            user_id=user_id,
+            prefer_platform="aiocqhttp",
+        )
+
+        # Prefer official `companion.readonly-context.v1` public extension API when available.
+        get_snap_fn = getattr(api, "get_role_context_snapshot", None)
+        if chosen_uid and self._supports_readonly_context_api(api) and callable(get_snap_fn):
+            try:
+                raw_snap = await get_snap_fn(
+                    chosen_uid,
+                    purpose=self.config.contact_purpose or "chat",
+                    now=now,
+                )
+                if isinstance(raw_snap, Mapping):
+                    adapted = self._adapt_official_role_context_snapshot(
+                        raw_snap,
+                        chosen_uid=chosen_uid,
+                        version=version,
+                        fallback_now=now,
+                    )
+                    if adapted is not None:
+                        return adapted
+                    logger.debug(
+                        "Official get_role_context_snapshot returned unexpected schema/shape; falling back."
+                    )
+            except Exception as exc:
+                logger.debug(
+                    "Official get_role_context_snapshot failed (%s); falling back to legacy read-only path.",
+                    exc,
+                )
+
+        if resolved is None:
+            return None
+
+        chosen_uid, _session, application, target_ctx = resolved
+        at = self._resolve_timestamp(application, now)
+        runtime = getattr(application, "runtime", None)
+
+        deps_mod = self._import_v2_module(api, "sources.dependencies")
+        validation_batch_fn = getattr(deps_mod, "validation_batch", None) if deps_mod is not None else None
+        native_turns_mod = self._import_v2_module(api, "conversation.native_turns")
+        foreground_busy_fn = (
+            getattr(native_turns_mod, "foreground_busy", None) if native_turns_mod is not None else None
+        )
+        continuity_mod = self._import_v2_module(api, "role_work.state.continuity")
+        read_utterances_fn = (
+            getattr(continuity_mod, "read_recent_self_utterances", None)
+            if continuity_mod is not None
+            else None
+        )
+        role_profile_mod = self._import_v2_module(api, "role_profile.context")
+        role_profile_cls = (
+            getattr(role_profile_mod, "ConversationRoleProfileContext", None)
+            if role_profile_mod is not None
+            else None
+        )
+        refs_mod = self._import_v2_module(api, "foundation.refs")
+        role_owner_cls = getattr(refs_mod, "RoleOwnerRef", None) if refs_mod is not None else None
+        rw_models_mod = self._import_v2_module(api, "role_work.models")
+        activity_state_enum = (
+            getattr(rw_models_mod, "RoleActivityState", None) if rw_models_mod is not None else None
+        )
+
+        def _sync_collect() -> dict[str, Any]:
+            vb_ctx = (
+                validation_batch_fn(runtime, at)
+                if callable(validation_batch_fn) and runtime is not None
+                else nullcontext()
+            )
+            with vb_ctx:
+                data: dict[str, Any] = {
+                    "role_state": {"state": "unknown"},
+                    "sleep_execution": None,
+                    "life_lease": None,
+                    "schedule_mode": "orchestrated",
+                    "calendar_items": [],
+                    "active_activities": [],
+                    "recent_life": [],
+                    "role_profile": {},
+                    "chat_context": {},
+                    "timezone_name": "Asia/Shanghai",
+                }
+
+                # 1. Live role_state + sleep_execution + life_lease (strictly read-only)
+                role_state_svc = getattr(application, "role_state", None)
+                state_settings: Mapping[str, Any] = {}
+                if role_state_svc is not None:
+                    settings_fn = getattr(role_state_svc, "settings", None)
+                    if callable(settings_fn):
+                        try:
+                            raw_settings = settings_fn(target_ctx)
+                            if isinstance(raw_settings, tuple) and raw_settings:
+                                state_settings = raw_settings[0] if isinstance(raw_settings[0], Mapping) else {}
+                            elif isinstance(raw_settings, Mapping):
+                                state_settings = raw_settings
+                        except Exception as exc:
+                            logger.debug("role_state.settings() skipped: %s", exc)
+
+                    read_fn = getattr(role_state_svc, "read", None)
+                    if callable(read_fn):
+                        raw_state = None
+                        try:
+                            raw_state = read_fn(target_ctx, at=at, injection=True)
+                        except TypeError:
+                            try:
+                                raw_state = read_fn(target_ctx, at=at)
+                            except Exception as exc:
+                                logger.debug("role_state.read() fallback skipped: %s", exc)
+                        except Exception as exc:
+                            logger.debug("role_state.read() skipped: %s", exc)
+
+                        if isinstance(raw_state, Mapping):
+                            rs_out: dict[str, Any] = {
+                                "state": str(raw_state.get("state") or "unknown"),
+                                "revision": raw_state.get("revision", 0),
+                            }
+                            updated_at = raw_state.get("updated_at")
+                            if isinstance(updated_at, str) and updated_at.strip():
+                                rs_out["updated_at"] = updated_at
+                                try:
+                                    upd_dt = datetime.fromisoformat(updated_at.replace("Z", "+00:00"))
+                                    if upd_dt.tzinfo is None:
+                                        upd_dt = upd_dt.replace(tzinfo=timezone.utc)
+                                    rs_out["age_minutes"] = max(
+                                        0, int(round((at - upd_dt.astimezone(timezone.utc)).total_seconds() / 60.0))
+                                    )
+                                except (ValueError, TypeError):
+                                    pass
+
+                            values = raw_state.get("values")
+                            if isinstance(values, Mapping):
+                                if isinstance(values.get("energy"), int):
+                                    rs_out["energy"] = values["energy"]
+                                for field_name in (
+                                    "hunger",
+                                    "hunger_level",
+                                    "health",
+                                    "health_level",
+                                    "sleep",
+                                    "sleep_level",
+                                    "busy",
+                                    "busy_level",
+                                    "location",
+                                    "room_category",
+                                    "outing_kind",
+                                    "presence",
+                                    "online_mode",
+                                ):
+                                    val = values.get(field_name)
+                                    if isinstance(val, str) and val.strip():
+                                        rs_out[field_name] = val.strip()[:120]
+                                mood_val = values.get("mood")
+                                if isinstance(mood_val, str) and mood_val.strip():
+                                    rs_out["mood"] = mood_val.strip()[:120]
+                                elif isinstance(mood_val, Mapping):
+                                    desc = mood_val.get("description")
+                                    if isinstance(desc, str) and desc.strip():
+                                        rs_out["mood"] = desc.strip()[:120]
+                                    axes = mood_val.get("axes")
+                                    if isinstance(axes, Mapping) and axes:
+                                        rs_out["mood_axes"] = {
+                                            str(k): round(float(v), 2)
+                                            for k, v in axes.items()
+                                            if isinstance(v, (int, float)) and not isinstance(v, bool)
+                                        }
+                                conds = []
+                                for item in values.get("conditions") or ():
+                                    if isinstance(item, Mapping):
+                                        text = str(item.get("text") or "").strip()[:120]
+                                        if text:
+                                            conds.append(
+                                                {
+                                                    "kind": str(item.get("kind") or "other"),
+                                                    "text": text,
+                                                }
+                                            )
+                                if conds:
+                                    rs_out["conditions"] = conds[:4]
+
+                            data["role_state"] = rs_out
+
+                            sleep_exec = raw_state.get("sleep_execution")
+                            if isinstance(sleep_exec, Mapping):
+                                data["sleep_execution"] = {
+                                    k: sleep_exec[k]
+                                    for k in (
+                                        "state",
+                                        "kind",
+                                        "timezone",
+                                        "started_at",
+                                        "planned_wake_at",
+                                        "ended_at",
+                                        "slept_minutes",
+                                        "target_minutes",
+                                        "awake_minutes",
+                                        "sleep_pressure",
+                                        "sleep_debt_minutes",
+                                        "wake_until",
+                                    )
+                                    if k in sleep_exec
+                                }
+                                if isinstance(sleep_exec.get("timezone"), str) and sleep_exec["timezone"].strip():
+                                    data["timezone_name"] = sleep_exec["timezone"].strip()
+
+                            lease = raw_state.get("life_lease") or raw_state.get("active_episode")
+                            if isinstance(lease, Mapping) and lease.get("activity"):
+                                data["life_lease"] = dict(lease)
+
+                # Fallback public snapshot for life_lease on hosts where role_state is disabled
+                if data["life_lease"] is None:
+                    snap_fn = getattr(api, "get_companion_snapshot", None)
+                    if callable(snap_fn):
+                        try:
+                            cont_snap = snap_fn(context=target_ctx, now=at)
+                            if isinstance(cont_snap, Mapping):
+                                lease = cont_snap.get("life_lease") or cont_snap.get("active_episode")
+                                if isinstance(lease, Mapping) and lease.get("activity"):
+                                    data["life_lease"] = dict(lease)
+                        except Exception:
+                            pass
+
+                # 2. Calendar occurrences (role_plan, commitment, user_report)
+                schedule_mode = str(state_settings.get("schedule_simulation_mode") or "orchestrated").strip()
+                data["schedule_mode"] = schedule_mode
+                calendar_svc = getattr(application, "calendar", None)
+                cal_enabled = state_settings.get("calendar_enabled", True) if state_settings else True
+                if calendar_svc is not None and cal_enabled and callable(getattr(calendar_svc, "occurrences", None)):
+                    if schedule_mode == "continuous":
+                        cal_start, cal_end = at - timedelta(hours=1), at + timedelta(hours=12)
+                    else:
+                        cal_start, cal_end = at - timedelta(hours=2), at + timedelta(hours=4)
+                    try:
+                        occ = calendar_svc.occurrences(target_ctx, start=cal_start, end=cal_end)
+                        raw_items = occ.get("items", ()) if isinstance(occ, Mapping) else ()
+                        parsed_cal: list[dict[str, Any]] = []
+                        for item in raw_items:
+                            if not isinstance(item, Mapping):
+                                continue
+                            kind = str(item.get("kind") or "")
+                            state_v = str(item.get("state") or "")
+                            if state_v == "cancelled":
+                                continue
+                            if kind in ("role_plan", "commitment") and state_v != "accepted":
+                                continue
+                            planning = item.get("planning") if isinstance(item.get("planning"), Mapping) else {}
+                            entry: dict[str, Any] = {
+                                "id": str(item.get("id") or "")[:64],
+                                "kind": kind,
+                                "state": state_v,
+                                "title": str(item.get("title") or "").strip()[:100],
+                                "start": str(item.get("start") or ""),
+                                "end": str(item.get("end") or ""),
+                            }
+                            detail = str(item.get("detail") or "").strip()[:120]
+                            if detail:
+                                entry["detail"] = detail
+                            presence = str(item.get("presence") or "").strip()[:16]
+                            if presence:
+                                entry["presence"] = presence
+                            interruptibility = str(planning.get("interruptibility") or "").strip()
+                            if interruptibility:
+                                entry["interruptibility"] = interruptibility
+                            if planning.get("fixed") is True:
+                                entry["fixed"] = True
+                            parsed_cal.append(entry)
+                            if len(parsed_cal) >= 10:
+                                break
+                        data["calendar_items"] = parsed_cal
+                    except Exception as exc:
+                        logger.debug("calendar.occurrences() skipped: %s", exc)
+
+                # 3. Active role_life activities (window + role-wide) & recent life highlights
+                seen_act_ids: set[str] = set()
+                active_acts: list[dict[str, Any]] = []
+                if role_state_svc is not None and callable(getattr(role_state_svc, "activity_context", None)):
+                    try:
+                        act_ctx = role_state_svc.activity_context(target_ctx)
+                        for item in (act_ctx.get("items") or ()) if isinstance(act_ctx, Mapping) else ():
+                            if not isinstance(item, Mapping):
+                                continue
+                            st = str(item.get("state") or "").lower()
+                            if st not in ("active", "paused"):
+                                continue
+                            aid = str(item.get("id") or "")
+                            if aid and aid in seen_act_ids:
+                                continue
+                            if aid:
+                                seen_act_ids.add(aid)
+                            active_acts.append(
+                                {
+                                    "id": aid[:64],
+                                    "state": st,
+                                    "kind": str(item.get("kind") or "activity"),
+                                    "description": str(item.get("description") or "").strip()[:120],
+                                    "started_at": str(item.get("started_at") or ""),
+                                    "due_at": item.get("due_at"),
+                                    "scope_origin": "window",
+                                }
+                            )
+                    except Exception as exc:
+                        logger.debug("role_state.activity_context() skipped: %s", exc)
+
+                role_life_svc = getattr(application, "role_life", None)
+                if (
+                    role_life_svc is not None
+                    and role_owner_cls is not None
+                    and activity_state_enum is not None
+                    and callable(getattr(role_life_svc, "recent_activities_for_role", None))
+                ):
+                    try:
+                        scope = getattr(target_ctx, "scope", None)
+                        role_obj = getattr(getattr(target_ctx, "role_binding", None), "role", None)
+                        if scope is not None and role_obj is not None:
+                            owner = role_owner_cls(
+                                scope.installation_id,
+                                scope.bot_id,
+                                role_obj.subject_id,
+                            )
+                            role_acts = role_life_svc.recent_activities_for_role(
+                                owner,
+                                state=activity_state_enum.ACTIVE,
+                                since=at - timedelta(hours=24),
+                                limit=8,
+                            )
+                            for act in role_acts or ():
+                                aid = str(getattr(act, "activity_id", "") or "")
+                                if aid and aid in seen_act_ids:
+                                    continue
+                                if aid:
+                                    seen_act_ids.add(aid)
+                                work = getattr(act, "work", None)
+                                due = getattr(work, "due_at", None) if work is not None else None
+                                active_acts.append(
+                                    {
+                                        "id": aid[:64],
+                                        "state": str(getattr(getattr(act, "state", None), "value", "active")),
+                                        "kind": str(getattr(work, "kind", None) or "activity"),
+                                        "description": str(getattr(act, "description", "") or "").strip()[:120],
+                                        "started_at": (
+                                            act.started_at.isoformat()
+                                            if isinstance(getattr(act, "started_at", None), datetime)
+                                            else ""
+                                        ),
+                                        "due_at": due.isoformat() if isinstance(due, datetime) else None,
+                                        "scope_origin": "role",
+                                    }
+                                )
+                    except Exception as exc:
+                        logger.debug("role_life.recent_activities_for_role() skipped: %s", exc)
+                data["active_activities"] = active_acts[:6]
+
+                life_ctx_svc = getattr(application, "life_context", None)
+                if life_ctx_svc is not None and callable(getattr(life_ctx_svc, "candidates", None)):
+                    try:
+                        cand = life_ctx_svc.candidates(target_ctx, at)
+                        recent_items: list[dict[str, Any]] = []
+                        for variants in getattr(cand, "variants", ())[:4]:
+                            if not variants:
+                                continue
+                            raw_payload = getattr(variants[0], "payload", "")
+                            try:
+                                p_obj = json.loads(raw_payload)
+                            except Exception:
+                                continue
+                            if not isinstance(p_obj, Mapping):
+                                continue
+                            entry = {"kind": str(p_obj.get("kind") or "")}
+                            for k in ("state", "description", "summary", "local_date"):
+                                v = p_obj.get(k)
+                                if isinstance(v, str) and v.strip():
+                                    entry[k] = v.strip()[:120]
+                            if len(entry) > 1:
+                                recent_items.append(entry)
+                            if len(recent_items) >= 3:
+                                break
+                        data["recent_life"] = recent_items
+                    except Exception as exc:
+                        logger.debug("life_context.candidates() skipped: %s", exc)
+
+                # 4. Proactive policy, quiet hours, daily budget, active chat, recent turns
+                chat: dict[str, Any] = {
+                    "foreground_busy": False,
+                    "proactive_denied": False,
+                    "proactive_policy_reason": "",
+                    "quiet_hours_active": False,
+                    "quiet_window": "",
+                    "share_channel_available": True,
+                    "companion_daily_used": 0,
+                    "companion_daily_limit": 0,
+                    "last_input_at": None,
+                    "minutes_since_last_user_msg": None,
+                    "unanswered_proactive_count": 0,
+                    "unanswered_paused": False,
+                    "recent_turns": [],
+                    "recent_self_utterances": [],
+                }
+
+                if callable(foreground_busy_fn) and runtime is not None:
+                    try:
+                        chat["foreground_busy"] = bool(
+                            foreground_busy_fn(runtime, target_ctx, at=at, role_wide=True)
+                        )
+                    except TypeError:
+                        try:
+                            chat["foreground_busy"] = bool(foreground_busy_fn(runtime, target_ctx, at=at))
+                        except Exception:
+                            pass
+                    except Exception:
+                        pass
+
+                proactive_svc = getattr(application, "proactive", None)
+                prefs = None
+                if proactive_svc is not None:
+                    if callable(getattr(proactive_svc, "proactive_denied", None)):
+                        try:
+                            chat["proactive_denied"] = self._check_proactive_denied(
+                                application, target_ctx, at
+                            )
+                        except Exception:
+                            pass
+
+                    prefs_svc = getattr(proactive_svc, "preferences", None)
+                    if prefs_svc is not None and callable(getattr(prefs_svc, "read", None)):
+                        try:
+                            prefs_out = prefs_svc.read(target_ctx, observed_at=at)
+                            if getattr(prefs_out, "is_success", False):
+                                prefs = prefs_out.unwrap()
+                            elif not hasattr(prefs_out, "is_success") and prefs_out is not None:
+                                prefs = prefs_out
+                        except Exception as exc:
+                            logger.debug("proactive.preferences.read() skipped: %s", exc)
+
+                    if prefs is not None:
+                        pvals = getattr(prefs, "values", {}) or {}
+                        q_tz = str(pvals.get("quiet_timezone") or "").strip()
+                        if q_tz:
+                            data["timezone_name"] = q_tz
+                        if pvals.get("quiet_enabled"):
+                            qs = str(pvals.get("quiet_start") or "")
+                            qe = str(pvals.get("quiet_end") or "")
+                            if qs and qe:
+                                chat["quiet_window"] = f"{qs}-{qe}"
+
+                        reason_fn = getattr(prefs, "reason", None)
+                        purpose_reason = ""
+                        if callable(reason_fn):
+                            try:
+                                purpose_reason = str(reason_fn(self.config.contact_purpose) or "")
+                            except Exception:
+                                purpose_reason = ""
+
+                        if purpose_reason == "proactive_quiet_hours":
+                            chat["quiet_hours_active"] = True
+                        if purpose_reason:
+                            chat["proactive_policy_reason"] = purpose_reason
+                        else:
+                            master_fn = getattr(prefs, "master_disabled", None)
+                            auto_fn = getattr(prefs, "automatic_reason", None)
+                            if callable(master_fn) and master_fn():
+                                chat["proactive_policy_reason"] = "proactive_disabled"
+                            elif callable(auto_fn):
+                                auto_r = auto_fn()
+                                if auto_r:
+                                    chat["proactive_policy_reason"] = str(auto_r)
+
+                        budget_svc = getattr(proactive_svc, "budget", None)
+                        if budget_svc is not None and callable(getattr(budget_svc, "delivery_usage", None)):
+                            try:
+                                usage_doc = budget_svc.delivery_usage(target_ctx, prefs, at)
+                                sess_doc = usage_doc.get("session", {}) if isinstance(usage_doc, Mapping) else {}
+                                chat["companion_daily_used"] = int(sess_doc.get("used") or 0)
+                                chat["companion_daily_limit"] = int(sess_doc.get("limit") or 0)
+                            except Exception as exc:
+                                logger.debug("proactive.budget.delivery_usage() skipped: %s", exc)
+
+                bg_hist = getattr(application, "background_history", None) or getattr(
+                    proactive_svc, "history", None
+                )
+                if bg_hist is not None:
+                    inter_fn = getattr(bg_hist, "interaction", None)
+                    if callable(inter_fn):
+                        try:
+                            inter = inter_fn(target_ctx, at, action="proactive.contact")
+                            if isinstance(inter, Mapping):
+                                last_in = inter.get("last_input_at")
+                                if isinstance(last_in, str) and last_in.strip():
+                                    chat["last_input_at"] = last_in.strip()
+                                    try:
+                                        in_dt = datetime.fromisoformat(last_in.strip().replace("Z", "+00:00"))
+                                        if in_dt.tzinfo is None:
+                                            in_dt = in_dt.replace(tzinfo=timezone.utc)
+                                        chat["minutes_since_last_user_msg"] = max(
+                                            0, int(round((at - in_dt.astimezone(timezone.utc)).total_seconds() / 60.0))
+                                        )
+                                    except (ValueError, TypeError):
+                                        pass
+                                unanswered = int(inter.get("contacts_since_last_input") or 0)
+                                chat["unanswered_proactive_count"] = unanswered
+                                if prefs is not None and callable(getattr(prefs, "unanswered_paused", None)):
+                                    chat["unanswered_paused"] = bool(prefs.unanswered_paused(unanswered))
+                        except Exception as exc:
+                            logger.debug("background_history.interaction() skipped: %s", exc)
+
+                    conv_hist = getattr(bg_hist, "conversation", None)
+                    if (
+                        conv_hist is not None
+                        and callable(getattr(conv_hist, "capture", None))
+                        and callable(getattr(conv_hist, "read", None))
+                    ):
+                        try:
+                            snap = conv_hist.capture(
+                                target_ctx, at, limit=6, max_chars=1200, action="proactive.contact"
+                            )
+                            items = conv_hist.read(snap, target_ctx, at, action="proactive.contact")
+                            turns: list[dict[str, str]] = []
+                            for msg in list(items or ())[-4:]:
+                                if not isinstance(msg, Mapping):
+                                    continue
+                                txt = " ".join(str(msg.get("text") or "").split())[:140]
+                                if not txt:
+                                    continue
+                                turns.append(
+                                    {
+                                        "role": str(msg.get("role") or "unknown"),
+                                        "at": str(msg.get("received_at") or msg.get("delivered_at") or ""),
+                                        "text": txt,
+                                    }
+                                )
+                            chat["recent_turns"] = turns
+                        except Exception as exc:
+                            logger.debug("background_history.conversation read skipped: %s", exc)
+
+                if callable(read_utterances_fn) and runtime is not None:
+                    try:
+                        utterances = read_utterances_fn(runtime, target_ctx, now=at, limit=4)
+                        chat["recent_self_utterances"] = [
+                            {
+                                "at": str(u.get("at") or ""),
+                                "scope_kind": str(u.get("scope_kind") or "private"),
+                                "text": str(u.get("text") or "")[:120],
+                            }
+                            for u in (utterances or ())
+                            if isinstance(u, Mapping) and str(u.get("text") or "").strip()
+                        ]
+                    except Exception:
+                        pass
+
+                chat["share_channel_available"] = not (
+                    chat["proactive_denied"]
+                    or bool(chat["proactive_policy_reason"])
+                    or chat["quiet_hours_active"]
+                    or chat["unanswered_paused"]
+                    or (
+                        chat["companion_daily_limit"] > 0
+                        and chat["companion_daily_used"] >= chat["companion_daily_limit"]
+                    )
+                )
+                data["chat_context"] = chat
+
+                # 5. Structured RoleProfile (compact, ~150 tokens)
+                if role_profile_cls is not None and runtime is not None:
+                    try:
+                        prof_snap = role_profile_cls(runtime).capture(target_ctx, at)
+                        fields = prof_snap.get("fields", {}) if isinstance(prof_snap, Mapping) else {}
+                        if isinstance(fields, Mapping):
+                            compact_profile: dict[str, str] = {}
+                            for key, cap in (
+                                ("name", 40),
+                                ("occupation", 80),
+                                ("personality", 140),
+                                ("daily_habits", 140),
+                                ("hobbies", 140),
+                                ("scenes", 100),
+                                ("boundaries", 100),
+                                ("worldview_adaptation", 40),
+                            ):
+                                val = " ".join(str(fields.get(key) or "").split()).strip()
+                                if val:
+                                    compact_profile[key] = val[:cap]
+                            data["role_profile"] = compact_profile
+                    except Exception as exc:
+                        logger.debug("RoleProfile capture skipped: %s", exc)
+
+                return data
+
+        collected = await self._run_read_only(runtime, _sync_collect)
+
+        # Fallback persona excerpt ONLY when structured RoleProfile is empty
+        role_profile: dict[str, str] = dict(collected.get("role_profile") or {})
+        if not role_profile:
+            try:
+                raw_instr = await self._resolve_role_instruction(
+                    api=api,
+                    application=application,
+                    target_ctx=target_ctx,
+                )
+                excerpt = " ".join(str(raw_instr or "").split())[:600]
+                if excerpt:
+                    role_profile["persona_excerpt"] = excerpt
+            except Exception:
+                pass
+
+        return RoleContextSnapshot(
+            companion_connected=True,
+            companion_version=version,
+            target_user_id_redacted=redact_identifier(chosen_uid),
+            target_user_id=chosen_uid,
+            captured_at_iso=at.isoformat(timespec="seconds"),
+            local_time=self._format_local_time_info(at, collected.get("timezone_name", "Asia/Shanghai")),
+            role_profile=role_profile,
+            role_state=dict(collected.get("role_state") or {}),
+            sleep_execution=collected.get("sleep_execution"),
+            life_lease=collected.get("life_lease"),
+            schedule_simulation_mode=str(collected.get("schedule_mode") or "orchestrated"),
+            calendar_items=list(collected.get("calendar_items") or ()),
+            active_activities=list(collected.get("active_activities") or ()),
+            recent_life=list(collected.get("recent_life") or ()),
+            chat_context=dict(collected.get("chat_context") or {}),
+        )
+
+    async def get_latest_user_input_at(
+        self,
+        user_id: str | None = None,
+        *,
+        now: datetime | None = None,
+    ) -> str | None:
+        """Read the latest observed private user message ISO timestamp (for mid-queue abort)."""
+        api, _source, _version = self.discover_api()
+        if api is None:
+            return None
+        resolved = self._resolve_primary_target(api, user_id=user_id, prefer_platform="aiocqhttp")
+        if resolved is None:
+            return None
+        _uid, _session, application, target_ctx = resolved
+        at = self._resolve_timestamp(application, now)
+        runtime = getattr(application, "runtime", None)
+        proactive_svc = getattr(application, "proactive", None)
+        bg_hist = getattr(application, "background_history", None) or getattr(
+            proactive_svc, "history", None
+        )
+        if bg_hist is None:
+            return None
+
+        def _read_latest() -> str | None:
+            latest_fn = getattr(bg_hist, "latest_observed_input", None)
+            if callable(latest_fn):
+                try:
+                    info = latest_fn(target_ctx, at, action="proactive.contact", by_admission=True)
+                    if isinstance(info, Mapping) and info.get("last_input_at"):
+                        return str(info["last_input_at"]).strip()
+                except Exception:
+                    pass
+            inter_fn = getattr(bg_hist, "interaction", None)
+            if callable(inter_fn):
+                try:
+                    info = inter_fn(target_ctx, at, action="proactive.contact")
+                    if isinstance(info, Mapping) and info.get("last_input_at"):
+                        return str(info["last_input_at"]).strip()
+                except Exception:
+                    pass
+            return None
+
+        try:
+            return await self._run_read_only(runtime, _read_latest)
+        except Exception as exc:
+            logger.debug("get_latest_user_input_at failed: %s", exc)
+            return None
+
+    async def wait_for_companion_delivery(
+        self,
+        user_id: str | None,
+        contact_id: str,
+        *,
+        timeout_s: float = 35.0,
+        poll_interval_s: float = 0.5,
+    ) -> DeliveryWaitResult:
+        """Poll read-only proactive_contacts + background_deliveries until delivered/skipped/failed.
+
+        Guarantees zero orphan QQ video/card attachments when private_companion skips a contact
+        asynchronously (e.g. PersonaJudge rejection) or fails platform send.
+        """
+        cid = str(contact_id or "").strip()
+        if not cid:
+            return DeliveryWaitResult(
+                status="unavailable",
+                delivered=False,
+                contact_id="",
+                reason="missing_contact_id",
+            )
+
+        api, _source, _version = self.discover_api()
+        if api is None:
+            return DeliveryWaitResult(
+                status="unavailable",
+                delivered=False,
+                contact_id=cid,
+                reason="private_companion_unavailable",
+            )
+
+        chosen_uid, resolved = self._resolve_readonly_user_id(
+            api,
+            user_id=user_id,
+            prefer_platform="aiocqhttp",
+        )
+        application = None
+        if resolved is not None:
+            application = resolved[2]
+        else:
+            controller = getattr(api, "controller", None)
+            session = getattr(controller, "session", None) or getattr(controller, "last_session", None)
+            application = getattr(session, "application", None)
+
+        runtime = getattr(application, "runtime", None) if application is not None else None
+        started = time.monotonic()
+        max_wait = max(0.2, float(timeout_s))
+        poll_gap = max(0.05, min(2.0, float(poll_interval_s)))
+        deadline = started + max_wait
+
+        # Prefer official `companion.readonly-context.v1` public extension API when available.
+        get_status_fn = getattr(api, "get_proactive_contact_status", None)
+        if chosen_uid and self._supports_readonly_context_api(api) and callable(get_status_fn):
+            use_legacy_fallback = False
+            last_state = ""
+            last_judge = ""
+            while True:
+                try:
+                    resp = await get_status_fn(chosen_uid, cid)
+                except Exception as exc:
+                    logger.debug(
+                        "Official get_proactive_contact_status failed for %s (%s); falling back.",
+                        cid,
+                        exc,
+                    )
+                    use_legacy_fallback = True
+                    break
+
+                if not (
+                    isinstance(resp, Mapping)
+                    and resp.get("schema") == PROACTIVE_CONTACT_STATUS_SCHEMA
+                    and isinstance(resp.get("status"), str)
+                ):
+                    logger.debug(
+                        "Official get_proactive_contact_status returned unexpected shape for %s; falling back.",
+                        cid,
+                    )
+                    use_legacy_fallback = True
+                    break
+
+                elapsed = round(max(0.0, time.monotonic() - started), 3)
+                status_val = str(resp.get("status") or "").strip().lower()
+                reason_val = str(resp.get("reason") or status_val or "").strip()
+                delivery_state = str(resp.get("delivery_state") or "").strip()
+                judge_decision = str(resp.get("judge_decision") or "").strip()
+                if delivery_state:
+                    last_state = delivery_state
+                if judge_decision:
+                    last_judge = judge_decision
+
+                if status_val == "delivered" or resp.get("delivered") is True:
+                    return DeliveryWaitResult(
+                        status="delivered",
+                        delivered=True,
+                        contact_id=cid,
+                        reason=reason_val or "delivered",
+                        delivery_state=delivery_state or "delivered",
+                        judge_decision=judge_decision or "send",
+                        elapsed_s=elapsed,
+                    )
+                if status_val == "skipped":
+                    return DeliveryWaitResult(
+                        status="skipped",
+                        delivered=False,
+                        contact_id=cid,
+                        reason=reason_val or "companion_skipped",
+                        delivery_state=delivery_state or "skipped",
+                        judge_decision=judge_decision or "drop",
+                        elapsed_s=elapsed,
+                    )
+                if status_val == "failed":
+                    return DeliveryWaitResult(
+                        status="failed",
+                        delivered=False,
+                        contact_id=cid,
+                        reason=reason_val or "failed",
+                        delivery_state=delivery_state or "failed",
+                        judge_decision=judge_decision,
+                        elapsed_s=elapsed,
+                    )
+                if status_val == "unavailable":
+                    if runtime is not None:
+                        use_legacy_fallback = True
+                        break
+                    return DeliveryWaitResult(
+                        status="unavailable",
+                        delivered=False,
+                        contact_id=cid,
+                        reason=reason_val or "companion_unavailable",
+                        delivery_state=delivery_state,
+                        judge_decision=judge_decision,
+                        elapsed_s=elapsed,
+                    )
+                if status_val not in ("pending", "not_found"):
+                    use_legacy_fallback = True
+                    break
+
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return DeliveryWaitResult(
+                        status="timeout",
+                        delivered=False,
+                        contact_id=cid,
+                        reason="delivery_wait_timeout",
+                        delivery_state=last_state or "pending",
+                        judge_decision=last_judge,
+                        elapsed_s=round(max(0.0, time.monotonic() - started), 3),
+                    )
+                await asyncio.sleep(min(poll_gap, remaining))
+
+            if not use_legacy_fallback:
+                return DeliveryWaitResult(
+                    status="timeout",
+                    delivered=False,
+                    contact_id=cid,
+                    reason="delivery_wait_timeout",
+                    delivery_state=last_state or "pending",
+                    judge_decision=last_judge,
+                    elapsed_s=round(max(0.0, time.monotonic() - started), 3),
+                )
+
+        if runtime is None:
+            return DeliveryWaitResult(
+                status="unavailable",
+                delivered=False,
+                contact_id=cid,
+                reason="companion_runtime_unavailable",
+            )
+
+        def _probe_once() -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
+            contact_row_dict: dict[str, Any] | None = None
+            delivery_rows: list[dict[str, Any]] = []
+
+            ro_ctx = getattr(runtime, "read_only_snapshot", None)
+            if callable(ro_ctx):
+                with ro_ctx() as conn:
+                    if conn is not None and callable(getattr(conn, "execute", None)):
+                        c_row = conn.execute(
+                            "SELECT record_json, body FROM proactive_contacts WHERE contact_id = ?",
+                            (cid,),
+                        ).fetchone()
+                        if c_row is not None:
+                            contact_row_dict = {
+                                "record_json": c_row["record_json"],
+                                "body": c_row["body"],
+                            }
+                        d_rows = conn.execute(
+                            """SELECT state, reason, delivered_at FROM background_deliveries
+                               WHERE owner = 'proactive.contact'
+                                 AND json_extract(request_json, '$.source_ref') = ?
+                               ORDER BY rowid ASC""",
+                            (cid,),
+                        ).fetchall()
+                        for r in d_rows:
+                            delivery_rows.append(
+                                {
+                                    "state": str(r["state"] or ""),
+                                    "reason": str(r["reason"] or ""),
+                                    "delivered_at": r["delivered_at"],
+                                }
+                            )
+                        return contact_row_dict, delivery_rows
+
+            read_one = getattr(runtime, "read_one", None)
+            read_all = getattr(runtime, "read_all", None)
+            if callable(read_one):
+                c_row = read_one(
+                    "SELECT record_json, body FROM proactive_contacts WHERE contact_id = ?",
+                    (cid,),
+                )
+                if c_row is not None:
+                    contact_row_dict = {
+                        "record_json": c_row["record_json"],
+                        "body": c_row["body"],
+                    }
+            if callable(read_all):
+                d_rows = read_all(
+                    """SELECT state, reason, delivered_at FROM background_deliveries
+                       WHERE owner = 'proactive.contact'
+                         AND json_extract(request_json, '$.source_ref') = ?
+                       ORDER BY rowid ASC""",
+                    (cid,),
+                )
+                for r in d_rows or ():
+                    delivery_rows.append(
+                        {
+                            "state": str(r["state"] or ""),
+                            "reason": str(r["reason"] or ""),
+                            "delivered_at": r["delivered_at"],
+                        }
+                    )
+            return contact_row_dict, delivery_rows
+
+        run_async = getattr(runtime, "run_read_async", None)
+        terminal_fail_states = frozenset({"failed", "cancelled", "expired", "dead_letter"})
+
+        while True:
+            try:
+                if callable(run_async):
+                    contact_row, deliveries = await run_async(_probe_once)
+                else:
+                    contact_row, deliveries = await asyncio.to_thread(_probe_once)
+            except Exception as exc:
+                logger.debug("wait_for_companion_delivery probe error for %s: %s", cid, exc)
+                contact_row, deliveries = None, []
+
+            elapsed = round(max(0.0, time.monotonic() - started), 3)
+            judge_decision = ""
+
+            if contact_row is not None:
+                raw_json = contact_row.get("record_json")
+                doc: dict[str, Any] = {}
+                if isinstance(raw_json, str) and raw_json.strip():
+                    try:
+                        parsed = json.loads(raw_json)
+                        if isinstance(parsed, dict):
+                            doc = parsed
+                    except json.JSONDecodeError:
+                        doc = {}
+                elif isinstance(raw_json, Mapping):
+                    doc = dict(raw_json)
+
+                decision_val = str(doc.get("decision") or "").strip().lower()
+                judge_obj = doc.get("judge") if isinstance(doc.get("judge"), Mapping) else {}
+                judge_decision = str(judge_obj.get("decision") or "")
+                judge_state = str(judge_obj.get("state") or "").strip().lower()
+
+                if decision_val == "skip" or (
+                    judge_state == "resolved" and judge_obj.get("allowed") is False
+                ):
+                    skip_reason = str(
+                        doc.get("skip_reason")
+                        or judge_obj.get("reason")
+                        or "companion_skipped"
+                    )
+                    return DeliveryWaitResult(
+                        status="skipped",
+                        delivered=False,
+                        contact_id=cid,
+                        reason=skip_reason,
+                        delivery_state="skipped",
+                        judge_decision=judge_decision or "drop",
+                        elapsed_s=elapsed,
+                    )
+
+            if deliveries:
+                states = [str(d.get("state") or "").strip().lower() for d in deliveries]
+                if any(st == "delivered" for st in states):
+                    return DeliveryWaitResult(
+                        status="delivered",
+                        delivered=True,
+                        contact_id=cid,
+                        reason="delivered",
+                        delivery_state="delivered",
+                        judge_decision=judge_decision or "send",
+                        elapsed_s=elapsed,
+                    )
+                if all(st in terminal_fail_states for st in states):
+                    fail_reason = next(
+                        (str(d.get("reason") or "") for d in deliveries if str(d.get("reason") or "").strip()),
+                        states[-1],
+                    )
+                    return DeliveryWaitResult(
+                        status="failed",
+                        delivered=False,
+                        contact_id=cid,
+                        reason=fail_reason,
+                        delivery_state=states[-1],
+                        judge_decision=judge_decision,
+                        elapsed_s=elapsed,
+                    )
+
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                last_state = str(deliveries[-1].get("state") or "") if deliveries else ""
+                return DeliveryWaitResult(
+                    status="timeout",
+                    delivered=False,
+                    contact_id=cid,
+                    reason="delivery_wait_timeout",
+                    delivery_state=last_state or "pending",
+                    judge_decision=judge_decision,
+                    elapsed_s=round(max(0.0, time.monotonic() - started), 3),
+                )
+            await asyncio.sleep(min(poll_gap, remaining))
+
+    async def record_watch_to_companion(
+        self,
+        digest: Any,
+        *,
+        silent: bool = True,
+        daily_activity_cap: int = 2,
+        user_id: str | None = None,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Record a watched video into private_companion via W2 (MemoryPushPort) + W3 (RoleActivity work=None).
+
+        Fail-open always: errors never disrupt video browsing or sharing.
+        - W2 pushes an idempotent `PUSH_PERSONA_LIFE` (`visibility="bot_self"`) record to `application.memory_push`.
+        - W3 records a `RoleActivity(..., work=None)` -> `COMPLETED` receipt in `application.role_life`,
+          rate-capped per local day (`daily_activity_cap`, default 2) so it enriches V2 diaries and
+          memory ingestion without crowding `MAX_ACTIVITIES=6` slots and without triggering duplicate
+          proactive contacts (`ActivityContactEvents` skips `work=None`).
+        """
+        result: dict[str, Any] = {
+            "ok": False,
+            "silent": bool(silent),
+            "w2_pushed": False,
+            "w2_memory_id": None,
+            "w3_recorded": False,
+            "w3_status": "skipped",
+            "w3_activity_id": "",
+        }
+        api, _source, _version = self.discover_api()
+        if api is None:
+            result["w3_status"] = "companion_unavailable"
+            return result
+
+        resolved = self._resolve_primary_target(api, user_id=user_id, prefer_platform="aiocqhttp")
+        if resolved is None:
+            result["w3_status"] = "target_unavailable"
+            return result
+
+        _uid, _session, application, target_ctx = resolved
+        at = self._resolve_timestamp(application, now)
+
+        platform = _digest_platform(digest)
+        platform_cn = _platform_cn_name(platform)
+        media_id = _digest_media_id(digest)
+        media_key = f"{platform}:{media_id}" if media_id else f"{platform}:unknown"
+        author = " ".join(str(getattr(digest, "author_name", "") or "").split())[:60]
+        title = " ".join(str(getattr(digest, "title_or_desc", "") or "").split())[:90]
+        summary = " ".join(str(getattr(digest, "summary", "") or "").split())[:260]
+        canonical_url = _digest_canonical_url(digest)
+
+        mode_label = "自己随手刷了" if silent else "刷到并分享了"
+        headline = title or summary[:40] or f"一条{platform_cn}视频"
+        description = f"{mode_label}一条{platform_cn}视频：{headline}"[:160]
+        checkpoint_parts = []
+        if author:
+            checkpoint_parts.append(f"作者：{author}")
+        if summary:
+            checkpoint_parts.append(f"内容：{summary}")
+        if canonical_url:
+            checkpoint_parts.append(f"链接：{canonical_url}")
+        checkpoint = "；".join(checkpoint_parts)[:800] or description
+
+        # ---- W2: MemoryPushPort (PUSH_PERSONA_LIFE, fail-open) ----
+        mem_push_port = getattr(application, "memory_push", None)
+        if mem_push_port is None:
+            for child in ("journal_writer", "proactive"):
+                nested = getattr(application, child, None)
+                cand = getattr(nested, "memory_push", None) if nested is not None else None
+                if callable(getattr(cand, "push", None)):
+                    mem_push_port = cand
+                    break
+
+        if mem_push_port is not None and callable(getattr(mem_push_port, "push", None)):
+            mp_mod = self._import_v2_module(api, "capabilities.memory_push")
+            if mp_mod is not None:
+                try:
+                    record_cls = getattr(mp_mod, "MemoryPushRecord")
+                    push_fn = getattr(mp_mod, "push_memory")
+                    id_fn = getattr(mp_mod, "push_memory_id")
+                    kind_life = getattr(mp_mod, "PUSH_PERSONA_LIFE", "persona_life")
+
+                    scope = getattr(target_ctx, "scope", None)
+                    role_obj = getattr(getattr(target_ctx, "role_binding", None), "role", None)
+                    role_anchor = (
+                        str(getattr(role_obj, "subject_id", "") or "")
+                        or str(getattr(target_ctx, "key", "") or "default")
+                    )
+                    plat_name = str(getattr(scope, "platform", "") or "")
+                    meta_items: list[tuple[str, object]] = [
+                        ("event_type", "video_watch"),
+                        ("action_label", "刷视频"),
+                        ("video_platform", platform),
+                        ("media_key", media_key),
+                        ("silent_browse", bool(silent)),
+                    ]
+                    if author:
+                        meta_items.append(("author", author))
+                    if role_anchor:
+                        meta_items.append(("role_id", role_anchor))
+
+                    exec_mod = self._import_v2_module(api, "execution.models")
+                    task_ctx_cls = getattr(exec_mod, "TaskContext", None) if exec_mod is not None else None
+                    push_ctx = (
+                        target_ctx
+                        if (task_ctx_cls is None or isinstance(target_ctx, task_ctx_cls))
+                        else None
+                    )
+                    mem_content = f"{description}。{checkpoint}"[:1000]
+                    record = record_cls(
+                        memory_id=id_fn(kind_life, "video_watch", role_anchor, media_key),
+                        content=mem_content,
+                        kind=kind_life,
+                        scope="unknown",
+                        session_id="private_companion_v2:video_watch",
+                        platform=plat_name,
+                        occurred_at=at.isoformat(timespec="seconds"),
+                        tags=("video_watch", platform, "persona_life"),
+                        metadata=tuple(meta_items),
+                        confidence=0.85,
+                        importance=0.38 if silent else 0.44,
+                        context=push_ctx,
+                        visibility="bot_self",
+                    )
+                    pushed_id = await push_fn(mem_push_port, record)
+                    if pushed_id:
+                        result["w2_pushed"] = True
+                        result["w2_memory_id"] = pushed_id
+                except Exception as exc:
+                    logger.debug("W2 MemoryPushPort write-back skipped: %s", exc)
+
+        # ---- W3: Native RoleActivity(work=None) -> COMPLETED (rate-capped) ----
+        cap = max(0, int(daily_activity_cap))
+        role_life = getattr(application, "role_life", None)
+        if cap <= 0:
+            result["w3_status"] = "cap_disabled"
+        elif role_life is None:
+            result["w3_status"] = "role_life_unavailable"
+        else:
+            rw_models = self._import_v2_module(api, "role_work.models")
+            refs_mod = self._import_v2_module(api, "foundation.refs")
+            if rw_models is None or refs_mod is None:
+                result["w3_status"] = "v2_models_unavailable"
+            else:
+                activity_cls = getattr(rw_models, "RoleActivity", None)
+                state_enum = getattr(rw_models, "RoleActivityState", None)
+                owner_cls = getattr(refs_mod, "RoleOwnerRef", None)
+                scope = getattr(target_ctx, "scope", None)
+                role_obj = getattr(getattr(target_ctx, "role_binding", None), "role", None)
+                role_id = str(getattr(role_obj, "subject_id", "") or "")
+                ctx_key = str(getattr(target_ctx, "key", "") or role_id or "default")
+
+                if activity_cls is None or state_enum is None or owner_cls is None or scope is None or not role_id:
+                    result["w3_status"] = "role_identity_unavailable"
+                else:
+                    _tz_label, zone = self._safe_tzinfo("Asia/Shanghai")
+                    local_day = at.astimezone(zone).date()
+                    day_start_utc = datetime(
+                        local_day.year, local_day.month, local_day.day, tzinfo=zone
+                    ).astimezone(timezone.utc)
+
+                    activity_id = f"video-watch-{_sha256_hex(f'{ctx_key}:{media_key}')[:24]}"
+                    result["w3_activity_id"] = activity_id
+
+                    def _write_w3_sync() -> str:
+                        owner = owner_cls(scope.installation_id, scope.bot_id, role_id)
+                        # Idempotency check
+                        if callable(getattr(role_life, "activity", None)):
+                            try:
+                                existing = role_life.activity(activity_id, owner=owner)
+                                if existing is not None:
+                                    return "already_recorded"
+                            except KeyError:
+                                pass
+
+                        # Persistent daily cap check
+                        today_count = 0
+                        recent_fn = getattr(role_life, "recent_activities_for_role", None)
+                        list_fn = getattr(role_life, "activities_for_role", None)
+                        if callable(recent_fn):
+                            recent = recent_fn(
+                                owner,
+                                state=state_enum.COMPLETED,
+                                since=day_start_utc,
+                                limit=50,
+                            )
+                            today_count = sum(
+                                1
+                                for item in (recent or ())
+                                if str(getattr(item, "activity_id", "")).startswith("video-watch-")
+                            )
+                        elif callable(list_fn):
+                            all_acts = list_fn(owner, state=state_enum.COMPLETED, limit=100)
+                            today_count = sum(
+                                1
+                                for item in (all_acts or ())
+                                if str(getattr(item, "activity_id", "")).startswith("video-watch-")
+                                and isinstance(getattr(item, "updated_at", None), datetime)
+                                and _ensure_utc(item.updated_at) >= day_start_utc
+                            )
+                        if today_count >= cap:
+                            return "daily_cap_reached"
+
+                        started_at = at - timedelta(seconds=30)
+                        act = activity_cls(
+                            activity_id=activity_id,
+                            role_id=role_id,
+                            scope=scope,
+                            started_at=started_at,
+                            state=state_enum.ACTIVE,
+                            description=description,
+                            checkpoint="",
+                            work=None,
+                        )
+                        role_life.add_activity(act)
+                        role_life.transition_activity(
+                            activity_id,
+                            owner=act.owner,
+                            expected_revision=1,
+                            state=state_enum.COMPLETED,
+                            operation_id=f"{activity_id}:completed",
+                            checkpoint=checkpoint,
+                            observed_at=at,
+                        )
+                        notify_fn = getattr(application, "notify", None)
+                        if callable(notify_fn):
+                            try:
+                                notify_fn()
+                            except Exception:
+                                pass
+                        return "recorded"
+
+                    try:
+                        w3_status = await asyncio.to_thread(_write_w3_sync)
+                        result["w3_status"] = w3_status
+                        result["w3_recorded"] = w3_status == "recorded"
+                    except Exception as exc:
+                        logger.debug("W3 RoleActivity write-back skipped: %s", exc)
+                        result["w3_status"] = f"error:{type(exc).__name__}"
+
+        result["ok"] = bool(result["w2_pushed"] or result["w3_recorded"] or result["w3_status"] == "already_recorded")
+        return result

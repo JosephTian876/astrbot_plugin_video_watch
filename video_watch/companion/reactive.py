@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import json
 import logging
 import os
 import re
@@ -69,6 +70,7 @@ CIRCUIT_BILI_RATE_LIMIT = "bilibili_rate_limit"
 CIRCUIT_BILI_AUTH_EXPIRED = "bilibili_auth_expired"
 
 _VIDEO_INJECT_MARKER = "【系统核实：视频作品已由专用视频观看插件完成解析】"
+_RECENT_BROWSE_MARKER = "【近期自刷视频背景】"
 _SAFE_KEY_RE = re.compile(r"[^A-Za-z0-9_-]+")
 
 
@@ -171,6 +173,10 @@ class ReactiveConfig:
     comments_count: int = 8
     captcha_cooldown_s: int = 7200
     login_wall_cooldown_s: int = 3600
+    inject_recent_browse_memory: bool = True
+    recent_browse_memory_hours: int = 24
+    recent_browse_memory_limit: int = 3
+    recent_browse_memory_max_chars: int = 280
 
     @property
     def cache_ttl_seconds(self) -> int:
@@ -180,6 +186,7 @@ class ReactiveConfig:
     def from_plugin_config(cls, config: Mapping[str, Any] | None) -> ReactiveConfig:
         cfg = config if isinstance(config, Mapping) else {}
         reac = cfg.get("reactive") if isinstance(cfg.get("reactive"), Mapping) else {}
+        rg = cfg.get("role_gate") if isinstance(cfg.get("role_gate"), Mapping) else {}
         ext = cfg.get("extract") if isinstance(cfg.get("extract"), Mapping) else {}
         pol = cfg.get("policy") if isinstance(cfg.get("policy"), Mapping) else {}
 
@@ -201,6 +208,8 @@ class ReactiveConfig:
             except (TypeError, ValueError):
                 return default
 
+        recent_mem_src = reac if "inject_recent_browse_memory" in reac else rg
+
         return cls(
             enable=_b(reac, "enable", True),
             auto_inject_on_link=_b(reac, "auto_inject_on_link", True),
@@ -213,6 +222,16 @@ class ReactiveConfig:
             comments_count=_i(ext, "comments_count", 8, lo=0),
             captcha_cooldown_s=_i(pol, "captcha_cooldown_minutes", 120, lo=1) * 60,
             login_wall_cooldown_s=_i(pol, "login_wall_cooldown_minutes", 60, lo=1) * 60,
+            inject_recent_browse_memory=_b(recent_mem_src, "inject_recent_browse_memory", True),
+            recent_browse_memory_hours=min(
+                72, _i(recent_mem_src, "recent_browse_memory_hours", 24, lo=1)
+            ),
+            recent_browse_memory_limit=min(
+                5, _i(recent_mem_src, "recent_browse_memory_limit", 3, lo=1)
+            ),
+            recent_browse_memory_max_chars=min(
+                400, _i(recent_mem_src, "recent_browse_memory_max_chars", 280, lo=100)
+            ),
         )
 
 
@@ -434,6 +453,103 @@ def build_reactive_override_block(
         sections.append(block)
 
     return "\n".join(sections).strip()
+
+
+def _format_relative_age(age_seconds: float) -> str:
+    mins = max(1, int(round(max(0.0, age_seconds) / 60.0)))
+    if mins < 60:
+        return f"约{mins}分钟前"
+    hours = max(1, int(round(mins / 60.0)))
+    return f"约{hours}小时前"
+
+
+def build_recent_browse_hint(
+    rows: list[Mapping[str, Any]],
+    *,
+    now_ts: float | None = None,
+    max_age_hours: int = 24,
+    max_items: int = 3,
+    max_chars: int = 280,
+    exclude_media_keys: set[str] | None = None,
+) -> str:
+    """Build a subtle, strictly bounded (<=280 chars) W1 hint for recently self-browsed videos."""
+    if not rows or max_items <= 0 or max_chars < 60:
+        return ""
+
+    now = time.time() if now_ts is None else float(now_ts)
+    cutoff = now - max(1, int(max_age_hours)) * 3600.0
+    excluded = exclude_media_keys or set()
+
+    qualifying: list[tuple[float, Mapping[str, Any]]] = []
+    for row in rows:
+        if not isinstance(row, Mapping):
+            continue
+        state = str(row.get("state") or "").strip().lower()
+        if state not in ("watched", "shared"):
+            continue
+        src = str(row.get("source_channel") or "").strip().lower()
+        if not src.startswith("proactive"):
+            continue
+        mkey = str(row.get("media_key") or "").strip()
+        if mkey and mkey in excluded:
+            continue
+        try:
+            updated_at = float(row.get("updated_at") or 0.0)
+        except (TypeError, ValueError):
+            continue
+        if updated_at < cutoff:
+            continue
+        qualifying.append((updated_at, row))
+
+    if not qualifying:
+        return ""
+
+    qualifying.sort(key=lambda item: item[0], reverse=True)
+    header = f"{_RECENT_BROWSE_MARKER}仅作背景，对方没问或话题无关时勿主动提及："
+    lines: list[str] = [header]
+    used = len(header)
+
+    for updated_at, row in qualifying[: max(1, int(max_items))]:
+        plat = str(row.get("platform") or "douyin").strip().lower()
+        plat_cn = "B站" if plat == "bilibili" else "抖音"
+        title = " ".join(str(row.get("title") or row.get("desc") or "").split())
+        summary = ""
+        raw_digest = row.get("digest_json")
+        if raw_digest:
+            try:
+                d_obj = json.loads(str(raw_digest))
+                if isinstance(d_obj, Mapping):
+                    summary = " ".join(str(d_obj.get("summary") or "").split())
+                    if not title:
+                        title = " ".join(str(d_obj.get("title_or_desc") or "").split())
+            except (json.JSONDecodeError, TypeError, ValueError):
+                pass
+
+        age_label = _format_relative_age(now - updated_at)
+        label = title[:22] if title else (summary[:22] or "视频")
+        snippet = summary[:44] if (summary and summary != title) else ""
+        entry = (
+            f"- {plat_cn}({age_label})《{label}》：{snippet}"
+            if snippet
+            else f"- {plat_cn}({age_label})《{label}》"
+        )
+        needed = 1 + len(entry)
+        if used + needed > max_chars:
+            remaining = max_chars - used - 1
+            if remaining >= 14 and len(lines) == 1:
+                lines.append(entry[: remaining - 1].rstrip() + "…")
+            elif remaining >= 18:
+                lines.append(entry[: remaining - 1].rstrip() + "…")
+            break
+        lines.append(entry)
+        used += needed
+
+    if len(lines) <= 1:
+        return ""
+    text = "\n".join(lines)
+    if len(text) > max_chars:
+        text = text[: max_chars - 1].rstrip() + "…"
+    return text
 
 
 class VideoWatchService:
@@ -861,94 +977,148 @@ class VideoWatchService:
                 self._inflight.pop(inflight_key, None)
 
     async def handle_llm_request(self, event: Any, req: Any) -> list[WatchResult]:
-        """`@filter.on_llm_request(priority=100000)` hook: watch Douyin & Bilibili refs and inject."""
-        if not self.reactive_config.enable or not self.reactive_config.auto_inject_on_link:
+        """`@filter.on_llm_request(priority=100000)` hook: watch Douyin & Bilibili refs and inject W1 hint."""
+        if not self.reactive_config.enable:
             return []
         if event is None or req is None:
             return []
-        if self.reactive_config.ignore_groups and _is_group_event(event):
+        is_group = _is_group_event(event)
+        if self.reactive_config.ignore_groups and is_group:
             return []
 
         existing_parts = getattr(req, "extra_user_content_parts", None)
+        already_video_injected = False
+        already_recent_injected = False
         if isinstance(existing_parts, list):
             for part in existing_parts:
-                if _VIDEO_INJECT_MARKER in _part_text_value(part):
-                    return []
+                txt = _part_text_value(part)
+                if _VIDEO_INJECT_MARKER in txt:
+                    already_video_injected = True
+                if _RECENT_BROWSE_MARKER in txt:
+                    already_recent_injected = True
 
-        refs = extract_media_refs_from_event(event)
-        if not refs:
-            return []
-
-        scope_key = _event_scope_key(event)
-        selected_refs: list[MediaRef] = []
-        seen_keys: set[str] = set()
-        for ref in refs:
-            key = ref.canonical_key
-            if key in seen_keys:
-                continue
-            seen_keys.add(key)
-            selected_refs.append(ref)
-            if len(selected_refs) >= MAX_REFS_PER_TURN:
-                break
-
-        deadline = time.monotonic() + float(self.reactive_config.request_timeout_s)
         results: list[WatchResult] = []
+        if self.reactive_config.auto_inject_on_link and not already_video_injected:
+            refs = extract_media_refs_from_event(event)
+            if refs:
+                scope_key = _event_scope_key(event)
+                selected_refs: list[MediaRef] = []
+                seen_keys: set[str] = set()
+                for ref in refs:
+                    key = ref.canonical_key
+                    if key in seen_keys:
+                        continue
+                    seen_keys.add(key)
+                    selected_refs.append(ref)
+                    if len(selected_refs) >= MAX_REFS_PER_TURN:
+                        break
 
-        for ref in selected_refs:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0.5:
-                logger.warning(
-                    "Video reactive watch budget exhausted (%.1fs); skipping %s",
-                    self.reactive_config.request_timeout_s,
-                    ref.canonical_key,
-                )
-                break
+                deadline = time.monotonic() + float(self.reactive_config.request_timeout_s)
 
-            was_recent = self.debounce.check_and_mark(ref.canonical_key, scope=scope_key)
-            try:
-                if was_recent and ref.media_id:
-                    mkey = make_media_key(ref.platform, ref.media_id)
-                    cached = await self.store.get_cached_digest(
-                        mkey, ttl_seconds=self.reactive_config.cache_ttl_seconds
-                    )
-                    if cached is not None:
-                        thumbs = self.thumb_cache.get_for_key(
-                            mkey, limit=self.reactive_config.max_chat_keyframes
+                for ref in selected_refs:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0.5:
+                        logger.warning(
+                            "Video reactive watch budget exhausted (%.1fs); skipping %s",
+                            self.reactive_config.request_timeout_s,
+                            ref.canonical_key,
                         )
-                        results.append(
-                            WatchResult(
-                                digest=cached,
-                                thumb_paths=thumbs,
-                                from_cache=True,
-                                ref=ref,
+                        break
+
+                    was_recent = self.debounce.check_and_mark(ref.canonical_key, scope=scope_key)
+                    try:
+                        if was_recent and ref.media_id:
+                            mkey = make_media_key(ref.platform, ref.media_id)
+                            cached = await self.store.get_cached_digest(
+                                mkey, ttl_seconds=self.reactive_config.cache_ttl_seconds
                             )
+                            if cached is not None:
+                                thumbs = self.thumb_cache.get_for_key(
+                                    mkey, limit=self.reactive_config.max_chat_keyframes
+                                )
+                                results.append(
+                                    WatchResult(
+                                        digest=cached,
+                                        thumb_paths=thumbs,
+                                        from_cache=True,
+                                        ref=ref,
+                                    )
+                                )
+                                continue
+                        watch_res = await asyncio.wait_for(
+                            self.watch_ref(ref, source_channel="reactive", collect_thumbs=True),
+                            timeout=remaining,
+                        )
+                        results.append(watch_res)
+                    except asyncio.TimeoutError:
+                        logger.warning(
+                            "Video reactive watch timed out after %.1fs for %s",
+                            self.reactive_config.request_timeout_s,
+                            ref.raw_url,
+                        )
+                        break
+                    except Exception as exc:
+                        logger.warning(
+                            "Video reactive watch failed for %s: %s",
+                            ref.raw_url,
+                            exc,
                         )
                         continue
-                watch_res = await asyncio.wait_for(
-                    self.watch_ref(ref, source_channel="reactive", collect_thumbs=True),
-                    timeout=remaining,
-                )
-                results.append(watch_res)
-            except asyncio.TimeoutError:
-                logger.warning(
-                    "Video reactive watch timed out after %.1fs for %s",
-                    self.reactive_config.request_timeout_s,
-                    ref.raw_url,
-                )
-                break
-            except Exception as exc:
-                logger.warning(
-                    "Video reactive watch failed for %s: %s",
-                    ref.raw_url,
-                    exc,
-                )
-                continue
 
-        if not results:
-            return []
+                if results:
+                    self._inject_into_request(event, req, results)
 
-        self._inject_into_request(event, req, results)
+        # W1: Subtle private-chat background memory of recently self-browsed videos (last 24h, <=280 chars)
+        if (
+            self.reactive_config.inject_recent_browse_memory
+            and not is_group
+            and not already_recent_injected
+        ):
+            await self._inject_recent_browse_memory(
+                req,
+                exclude_media_keys={r.digest.media_key for r in results},
+            )
+
         return results
+
+    async def _inject_recent_browse_memory(
+        self,
+        req: Any,
+        *,
+        exclude_media_keys: set[str] | None = None,
+    ) -> bool:
+        """Query recent proactive/silent browsed videos and attach a subtle <=280-char W1 hint."""
+        list_fn = getattr(self.store, "list_videos", None)
+        if not callable(list_fn):
+            return False
+        try:
+            rows = await list_fn(limit=15)
+        except Exception as exc:
+            logger.debug("W1 recent browse lookup skipped: %s", exc)
+            return False
+
+        clock_fn = getattr(self.store, "_clock", None)
+        now_ts = float(clock_fn()) if callable(clock_fn) else time.time()
+        hint = build_recent_browse_hint(
+            rows,
+            now_ts=now_ts,
+            max_age_hours=self.reactive_config.recent_browse_memory_hours,
+            max_items=self.reactive_config.recent_browse_memory_limit,
+            max_chars=self.reactive_config.recent_browse_memory_max_chars,
+            exclude_media_keys=exclude_media_keys,
+        )
+        if not hint:
+            return False
+
+        parts = getattr(req, "extra_user_content_parts", None)
+        if not isinstance(parts, list):
+            parts = []
+            try:
+                req.extra_user_content_parts = parts
+            except Exception:
+                return False
+        parts.append(_make_text_part(hint))
+        return True
 
     def _inject_into_request(
         self,

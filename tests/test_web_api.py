@@ -1,4 +1,4 @@
-"""Tests for all 18 AstrBot built-in Dashboard Web API routes, auth guard, and route cleanup."""
+"""Tests for all 19 AstrBot built-in Dashboard Web API routes, auth guard, and route cleanup."""
 
 from __future__ import annotations
 
@@ -266,10 +266,10 @@ async def test_web_api_all_18_routes_auth_guard_secrets_and_unregister(tmp_path:
     api = VideoWatchWebAPI(_FakePlugin(), request_getter=lambda: req_holder["req"])
 
     try:
-        # 1. Registration & exact 18 routes under /astrbot_plugin_video_watch/...
+        # 1. Registration & exact 19 routes under /astrbot_plugin_video_watch/...
         count = api.register()
-        assert count == 18
-        assert len(ctx.registered_web_apis) == 19  # 1 unrelated + 18 ours
+        assert count == 19
+        assert len(ctx.registered_web_apis) == 20  # 1 unrelated + 19 ours
         for route, _h, _m, _d in ctx.registered_web_apis[1:]:
             assert route.startswith(f"{API_PREFIX}/")
 
@@ -375,17 +375,24 @@ async def test_web_api_all_18_routes_auth_guard_secrets_and_unregister(tmp_path:
         assert r_dcookie["data"]["ok"] is True
         assert r_dcookie["data"]["account"]["avatar"] == "https://example.invalid/dy_avatar.jpg"
 
-        # 9. GET /friends
+        # 9. GET /friends (Douyin recent friends + empty bilibili list since Bilibili DM is retired)
         req_holder["req"] = _FakeReq(query={"platform": "all"})
         r_friends = await api.api_friends()
         all_responses.append(r_friends)
         assert r_friends["data"]["douyin"][0]["nickname"] == "小明"
-        assert r_friends["data"]["bilibili"][0]["id"] == "22222"
+        assert r_friends["data"]["bilibili"] == []
 
-        # 10. POST /platform/toggle (creates, syncs pm.platforms_config & reloads bilibili_main!)
+        # 10. POST /platform/toggle rejects retired bilibili DM cleanly, enables douyin_main cleanly!
+        req_holder["req"] = _FakeReq(body={"platform": "bilibili", "enable": True})
+        r_tog_bili = await api.api_platform_toggle()
+        all_responses.append(r_tog_bili)
+        assert r_tog_bili["status"] == "error"
+        assert r_tog_bili["data"]["code"] == "bilibili_dm_retired"
+        assert "QQ" in r_tog_bili["message"]
+
         ctx.core_cfg.pop("platform", None)  # Force fresh list initialization path
         req_holder["req"] = _FakeReq(
-            body={"platform": "bilibili", "enable": True, "watched_uid": "22222"}
+            body={"platform": "douyin", "enable": True, "watched_friend": "小明"}
         )
         r_tog = await api.api_platform_toggle()
         all_responses.append(r_tog)
@@ -435,7 +442,7 @@ async def test_web_api_all_18_routes_auth_guard_secrets_and_unregister(tmp_path:
 
         # 16. Clean unregister preserves unrelated plugin routes
         removed = api.unregister()
-        assert removed == 18
+        assert removed == 19
         assert len(ctx.registered_web_apis) == 1
         assert ctx.registered_web_apis[0][0] == "/other_plugin/ping"
     finally:

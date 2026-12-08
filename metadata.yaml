@@ -1,31 +1,31 @@
 name: astrbot_plugin_video_watch
 display_name: 视频陪伴 · 刷视频助手
 author: mofei-114
-version: 1.0.1
+version: 1.1.0
 repo: https://github.com/mofei-114/astrbot_plugin_video_watch
 astrbot_version: ">=4.27.2"
 category: AI 增强
-short_desc: 抖音 + 哔哩哔哩双平台视频多模态理解、免折腾可视化引导配置中心、原生私信平台适配器与三端陪伴分享插件
-desc: 一站式支持抖音与哔哩哔哩（B站）双平台视频/图文/AI字幕/弹幕/热评多模态理解，内置 AstrBot 原生「视频观看中心」可视化面板与三步扫码开箱引导；同时提供抖音（共享隐身浏览器 imapi）与 B 站（免浏览器纯 HTTP）原生私信平台适配器，支持 QQ × 抖音 × B 站三通道自由分享组合，零侵入联动 private_companion。
+short_desc: 抖音 + 哔哩哔哩双平台视频理解、角色状态自主刷片门禁、B站 QQ 智能直发与小程序卡片分享插件
+desc: 一站式支持抖音与哔哩哔哩（B站）双平台视频/图文/AI字幕/弹幕/热评多模态理解，内置 AstrBot 原生「视频观看中心」可视化面板；v1.1.0 新增基于角色实时状态与作息的自主刷片门禁（支持静默刷片与记忆/日程写回）、B站默认 QQ 智能三级分享链（短片H.264直发→QQ小程序卡片→纯净链接）及真人化动态多条节拍，零侵入联动 private_companion。
 description: |
-  视频陪伴 · 刷视频助手（astrbot_plugin_video_watch v1.0.1）。
-  - 可视化开箱体验：内置 AstrBot 插件页面「视频观看中心」，三步完成双平台扫码登录、视觉模型点选、聊天好友点选、一键开启私信通道与场景预设切换，全程无需手动查找或填写任何 Cookie、密钥或 UID。
-  - 双平台极速看片：自动识别 QQ、抖音私信、B 站私信中的抖音短链/长链/分享口令/QQ 卡片/转发卡片与 B 站 BV/av/b23.tv/opus/QQ 卡片/站内视频卡片；纯 HTTP 极速提取无水印流、B 站官方 AI 字幕/弹幕与高赞热评，采用流式原生视频（15s 块间空闲 + 45s 总超时双层防护）与四级自适应降级理解。
-  - 双原生私信平台适配器：内置 @register_platform_adapter("douyin")（共享唯一隐身 Edge 进程）与 @register_platform_adapter("bilibili")（纯 HTTP 零浏览器依赖），支持私信聊天、图片收发、转发视频卡片自动看片以及原生视频卡片分享。
-  - 三端陪伴联动：QQ × 抖音 × B 站独立配置分享形态，复用同一份 SQLite 理解缓存，零侵入对接 astrbot_plugin_private_companion 主动联系管线并自动继承免打扰、预算、记忆与人格审查。
+  视频陪伴 · 刷视频助手（astrbot_plugin_video_watch v1.1.0）。
+  - 角色状态刷片门禁：联动 private_companion 实时角色作息、心情、近期对话与防打扰状态，由轻量模型判断是否适合刷片、是否适合分享、推荐刷片主题与分享条数；支持用户忙碌或夜间时段「静默刷片」并写回角色近期看片记忆与日常活动。
+  - B站默认 QQ 智能三级分享：B站视频默认直接分享到 QQ，按「① 短小H.264直发MP4 + 角色消息 → ② NapCat 官方签名 B站 QQ 小程序卡片 + 角色消息 → ③ 纯净B站链接 + 角色消息」智能降级；先经角色消息投递确认再发视频/卡片，彻底杜绝孤儿视频、重复链接与生硬体积提示。
+  - 真人化动态节拍：支持单轮动态连续分享 1~3 条、随机自然间隔，并在用户新发消息或陪伴插件拦截时立即中止后续队列。
+  - 双平台极速看片与可视化中心：内置「视频观看中心」页面，支持 B 站扫码登录（用于高清视频 / AI 字幕 / 热门刷片与防风控，分享均在 QQ 进行）、视觉/判断模型点选与角色状态门禁试测；同时保留抖音原生私信平台适配器作为可选通道。
 help: |
-  推荐直接使用 AstrBot 后台内置的「视频观看中心」可视化页面完成全部配置与扫码登录！
+  推荐直接使用 AstrBot 后台内置的「视频观看中心」可视化页面完成全部配置、扫码登录与角色状态门禁试测！
 
   统一指令一览（/video，同时保留 /douyin 与 /bili 快捷别名）：
   - /video watch <链接、BV号或作品ID> ：手动观看并输出抖音/B站视频或图文解读摘要
   - /video hot [all|douyin|bilibili] [条数] ：查看抖音热搜与 B 站热门榜
   - /video browse [关键词] ：手动执行一次自主刷片发现（支持双平台）
-  - /video share <链接或关键词> [all|qq|douyin|bilibili] ：[管理员] 按三端分享矩阵测试推送
+  - /video share <链接或关键词> [all|qq|douyin] ：[管理员] 按 QQ / 抖音通道测试推送
   - /video douyin_login ：[管理员] 截取抖音登录二维码发到聊天扫码（请用专用小号）
-  - /video bili_login ：[管理员] 生成 B 站登录二维码发到聊天扫码（请用专用小号）
-  - /video dm_status ：查看抖音与 B 站私信登录态、白名单与三端分享矩阵状态
+  - /video bili_login ：[管理员] 生成 B 站登录二维码发到聊天扫码（用于高清视频/AI字幕/热门刷片与防风控）
+  - /video dm_status ：查看抖音/B站账号状态与 QQ 智能分享策略
   - /video selftest ：运行双平台全链路非破坏性自检
-  - /video status ：查看今日观看/分享计数、熔断器与陪伴联动状态
+  - /video status ：查看今日观看/分享计数、角色状态门禁、熔断器与陪伴联动状态
   - /video reset_breaker ：[管理员] 人工核验后手动解除验证码/限流熔断冷却
 
   对话工具（LLM Tools）：

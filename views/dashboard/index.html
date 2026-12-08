@@ -31,7 +31,7 @@
           <div class="brand-copy">
             <div class="brand-title-row">
               <h1 class="brand-title">视频观看中心</h1>
-              <span id="plugin-version" class="version-pill">v1.0.0</span>
+              <span id="plugin-version" class="version-pill">v1.1.0</span>
             </div>
             <p class="brand-subtitle">抖音 · 哔哩哔哩双平台陪伴看片控制台</p>
           </div>
@@ -188,7 +188,7 @@
                     <h4>哔哩哔哩</h4>
                     <span id="bili-account-pill" class="status-pill pill-neutral">检查中</span>
                   </div>
-                  <p class="platform-sub">免浏览器直连 · 支持 AI 字幕、弹幕、热评与私信卡片</p>
+                  <p class="platform-sub">B 站账号登录（用于高清视频 / AI 字幕 / 热门刷片与防风控，分享均在 QQ 进行）</p>
                 </div>
               </div>
               <div class="platform-actions">
@@ -204,19 +204,16 @@
                   <span class="account-name" id="bili-nickname">尚未登录 B 站账号</span>
                   <span class="level-badge" id="bili-level" hidden></span>
                 </div>
-                <div class="account-status-text" id="bili-status-text">扫码登录即可读取完整字幕并开启 B 站私信</div>
+                <div class="account-status-text" id="bili-status-text">扫码可解锁高清视频、AI 字幕与热门刷片防风控，收看与分享全部在 QQ 内完成</div>
               </div>
             </div>
 
             <div class="dm-strip">
               <div class="dm-strip-info">
-                <span class="dm-strip-title">B站私信通道</span>
-                <span id="bili-dm-badge" class="mini-badge">未开启</span>
+                <span class="dm-strip-title">QQ 智能分享</span>
+                <span id="bili-qq-mode-badge" class="mini-badge is-running">MP4 → 小程序卡片 → 链接</span>
               </div>
-              <label class="switch" title="开启或关闭 B 站私信通道">
-                <input type="checkbox" id="toggle-overview-bili-dm">
-                <span class="switch-track"><span class="switch-thumb"></span></span>
-              </label>
+              <button id="btn-goto-bili-qq-settings" type="button" class="btn btn-ghost btn-xs">调整策略</button>
             </div>
           </article>
         </div>
@@ -308,7 +305,7 @@
               <div class="meter-row">
                 <div class="meter-head">
                   <span>今日主动分享</span>
-                  <strong id="usage-shares-text" class="tabular">0 / 2</strong>
+                  <strong id="usage-shares-text" class="tabular">0 / 5</strong>
                 </div>
                 <div class="meter-track"><div id="usage-shares-bar" class="meter-fill meter-emerald" style="width: 0%"></div></div>
               </div>
@@ -316,6 +313,45 @@
             <div id="share-mode-summary" class="share-summary-chips"></div>
           </article>
         </div>
+
+        <!-- 角色状态门禁实时试测卡片 -->
+        <article class="card role-gate-card" id="card-role-gate">
+          <div class="role-gate-head">
+            <div class="role-gate-title-group">
+              <span class="info-icon icon-rolegate" aria-hidden="true">
+                <svg viewBox="0 0 20 20" width="18" height="18" fill="none">
+                  <circle cx="10" cy="10" r="7" stroke="currentColor" stroke-width="1.6"/>
+                  <path d="M10 6.2V10L12.8 11.8" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+                </svg>
+              </span>
+              <div>
+                <div class="platform-name-row">
+                  <h4>角色状态门禁 · 此刻适合刷视频吗？</h4>
+                  <span id="rg-mode-pill" class="status-pill pill-info">自动智能门禁</span>
+                  <span id="rg-silent-pill" class="mini-badge">允许静默自刷</span>
+                  <span id="rg-writeback-pill" class="mini-badge">记忆+日常写回</span>
+                </div>
+                <p class="platform-sub">读取陪伴角色实时作息、睡眠、忙碌度、日程与聊天氛围，由轻量大脑判断是否适合刷片及自然分享几条</p>
+              </div>
+            </div>
+            <div class="role-gate-actions">
+              <button id="btn-test-role-gate" type="button" class="btn btn-primary btn-sm">试测此刻状态判断</button>
+              <button id="btn-goto-role-gate-settings" type="button" class="btn btn-ghost btn-xs">门禁设置</button>
+            </div>
+          </div>
+
+          <div id="rg-loading" class="loading-box" hidden>
+            <span class="spinner" aria-hidden="true"></span>
+            <div>
+              <strong>正在读取角色此刻状态并请轻量裁判判断…</strong>
+              <p class="muted-text text-sm">不会触发真实刷片，也不会发送任何聊天消息</p>
+            </div>
+          </div>
+
+          <div id="rg-preview-mount" class="rg-preview-mount">
+            <div class="rg-empty-hint">点击「试测此刻状态判断」，即时查看陪伴角色实时状态快照与门禁裁判结论（纯只读预演，不打扰聊天）。</div>
+          </div>
+        </article>
 
         <!-- 快捷维护与自检栏 -->
         <article class="card quick-bar-card">
@@ -423,7 +459,7 @@
                       <span class="account-name" id="wiz-bili-name">暂未登录 B 站</span>
                       <span class="level-badge" id="wiz-bili-level" hidden></span>
                     </div>
-                    <p class="muted-text text-sm" id="wiz-bili-desc">纯直连免浏览器，扫码后即可读取完整字幕并开启 B 站私信</p>
+                    <p class="muted-text text-sm" id="wiz-bili-desc">B 站账号登录（用于高清视频 / AI 字幕 / 热门刷片与防风控，分享均在 QQ 进行）</p>
                   </div>
                 </div>
                 <div class="scan-card-actions">
@@ -431,7 +467,7 @@
                   <button id="btn-wiz-bili-logout" type="button" class="btn btn-ghost btn-sm" hidden>退出切换</button>
                 </div>
                 <div class="scan-tip-box">
-                  <span>提示：不登录也能看懂 B 站公开视频；扫码登录后可解锁完整 AI 字幕与 B 站私信互动。</span>
+                  <span>提示：无需额外 B 站私信账号，收看与分享全部在 QQ 内完成；扫码登录后可解锁高清视频、完整 AI 字幕与热门刷片防风控。</span>
                 </div>
               </div>
             </div>
@@ -467,23 +503,84 @@
               </div>
             </div>
 
-            <!-- 2B: 好友卡片选择 & 私信开关 -->
+            <!-- 2B: 角色状态裁判模型（可选） -->
             <div class="sub-block">
               <div class="sub-block-head">
                 <div>
-                  <h4>② 点选聊天好友 & 一键开启私信</h4>
-                  <p class="muted-text text-sm">只回复你勾选的好友，绝不打扰陌生人私信</p>
+                  <h4>② 角色状态门禁裁判大脑（可选）</h4>
+                  <p class="muted-text text-sm">自动刷片前读取陪伴状态，判断是否在睡觉或忙碌；留空将自动复用陪伴轻量模型</p>
                 </div>
-                <button id="btn-reload-friends" type="button" class="btn btn-secondary btn-xs">刷新最近好友</button>
+              </div>
+              <div class="wiz-judge-row">
+                <label class="field">
+                  <span class="field-label">门禁模式</span>
+                  <select id="wiz-rg-mode" class="select">
+                    <option value="auto">自动智能门禁（推荐）</option>
+                    <option value="llm">始终调用模型判断</option>
+                    <option value="off">关闭状态门禁</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span class="field-label">状态裁判轻量模型</span>
+                  <select id="wiz-rg-provider" class="select">
+                    <option value="">自动复用陪伴轻量模型（推荐）</option>
+                  </select>
+                </label>
+                <button id="btn-save-wiz-rg" type="button" class="btn btn-secondary btn-sm">应用门禁</button>
+              </div>
+            </div>
+
+            <!-- 2C: QQ 陪伴直连 & 抖音私信好友（可选） -->
+            <div class="sub-block">
+              <div class="sub-block-head">
+                <div>
+                  <h4>③ 聊天与分享通道（QQ 主场 · 抖音私信可选）</h4>
+                  <p class="muted-text text-sm">B 站全部在 QQ 内双向互动；如需额外在抖音私信里聊天，可在右侧点选互关好友并开启</p>
+                </div>
+                <button id="btn-reload-friends" type="button" class="btn btn-secondary btn-xs">刷新抖音好友</button>
               </div>
 
               <div id="companion-targets-bar" class="companion-targets-bar" hidden></div>
 
               <div class="grid-2 friend-panels-grid">
-                <!-- 抖音好友选择 -->
+                <!-- QQ 陪伴直连说明（B站默认通道） -->
+                <div class="friend-panel panel-qq">
+                  <div class="friend-panel-head">
+                    <span class="platform-tag tag-bilibili">QQ 陪伴主场（B站默认）</span>
+                    <span id="wiz-qq-companion-badge" class="status-pill pill-success">自动直连</span>
+                  </div>
+                  <div class="qq-flow-steps">
+                    <div class="qq-flow-item">
+                      <span class="flow-step-badge">① 优先</span>
+                      <div>
+                        <strong>短小视频直发 MP4 + 角色消息</strong>
+                        <small>≤3 分钟且体积适中的流畅视频直接发出，无生硬链接</small>
+                      </div>
+                    </div>
+                    <div class="qq-flow-item">
+                      <span class="flow-step-badge">② 其次</span>
+                      <div>
+                        <strong>B 站 QQ 小程序卡片 + 角色消息</strong>
+                        <small>较长视频自动发送官方 B 站小程序卡片，一点直达播放</small>
+                      </div>
+                    </div>
+                    <div class="qq-flow-item">
+                      <span class="flow-step-badge">③ 兜底</span>
+                      <div>
+                        <strong>纯净 B 站链接 + 角色消息</strong>
+                        <small>卡片不可用时自然附上干净链接，绝不出现重复链接</small>
+                      </div>
+                    </div>
+                  </div>
+                  <div class="scan-tip-box">
+                    <span>无需配置 B 站私信或单独绑定好友，自动沿用你在 QQ 里的陪伴私聊对话。</span>
+                  </div>
+                </div>
+
+                <!-- 抖音好友选择（可选） -->
                 <div class="friend-panel panel-douyin">
                   <div class="friend-panel-head">
-                    <span class="platform-tag tag-douyin">抖音私信好友</span>
+                    <span class="platform-tag tag-douyin">抖音私信好友（可选）</span>
                     <span id="wiz-dy-selected-hint" class="selected-hint">未指定</span>
                   </div>
                   <div id="friends-list-douyin" class="friends-list"></div>
@@ -494,34 +591,10 @@
                   <div class="panel-toggle-footer">
                     <div>
                       <strong>开启抖音私信</strong>
-                      <small id="wiz-dy-dm-desc" class="muted-text">开启后可在抖音私信里直接聊天和收发视频</small>
+                      <small id="wiz-dy-dm-desc" class="muted-text">开启后可在抖音私信里直接聊天和转发视频卡片</small>
                     </div>
                     <label class="switch">
                       <input type="checkbox" id="toggle-wiz-dy-dm">
-                      <span class="switch-track"><span class="switch-thumb"></span></span>
-                    </label>
-                  </div>
-                </div>
-
-                <!-- B站好友选择 -->
-                <div class="friend-panel panel-bilibili">
-                  <div class="friend-panel-head">
-                    <span class="platform-tag tag-bilibili">B站私信好友</span>
-                    <span id="wiz-bili-selected-hint" class="selected-hint">未指定</span>
-                  </div>
-                  <div id="friends-list-bilibili" class="friends-list"></div>
-                  <div class="manual-friend-row">
-                    <input id="manual-bili-uid" type="text" class="input input-sm" placeholder="对方 B 站空间数字编号（如 123456）">
-                    <input id="manual-bili-name" type="text" class="input input-sm" placeholder="好友昵称（可选）">
-                    <button id="btn-set-manual-bili" type="button" class="btn btn-secondary btn-sm">设为好友</button>
-                  </div>
-                  <div class="panel-toggle-footer">
-                    <div>
-                      <strong>开启 B 站私信</strong>
-                      <small id="wiz-bili-dm-desc" class="muted-text">免浏览器常驻，支持文字、图片与原生视频卡片</small>
-                    </div>
-                    <label class="switch">
-                      <input type="checkbox" id="toggle-wiz-bili-dm">
                       <span class="switch-track"><span class="switch-thumb"></span></span>
                     </label>
                   </div>
@@ -552,52 +625,61 @@
                   <span class="preset-tag">轻量省心</span>
                 </div>
                 <h4>QQ 轻体验：发链接就看懂</h4>
-                <p>在 QQ 发抖音或 B 站链接她马上看懂画面和热评；刷到好片也只在 QQ 跟你分享。</p>
-                <div class="preset-channels">QQ：文案分享 · 抖音：关闭 · B站：关闭</div>
+                <p>在 QQ 发抖音或 B 站链接她立刻看懂画面和热评；不开启后台定时刷片，手动分享直发 QQ。</p>
+                <div class="preset-channels">B站 → QQ智能三级 · 抖音私信：关闭 · 定时刷片：关</div>
               </button>
 
-              <button type="button" class="preset-card" data-preset="dual_dm_companion">
+              <button type="button" class="preset-card" data-preset="qq_smart_bili">
                 <div class="preset-top">
-                  <span class="preset-icon icon-dual">双端</span>
-                  <span class="preset-tag tag-recommend">沉浸推荐</span>
+                  <span class="preset-icon icon-cross">B→QQ</span>
+                  <span class="preset-tag tag-recommend">QQ 主场推荐</span>
                 </div>
-                <h4>双平台私信陪伴：像 QQ 一样聊</h4>
-                <p>抖音和 B 站私信里直接发原生视频卡片并聊感想，就像真在站内一起刷视频。</p>
-                <div class="preset-channels">QQ：关闭 · 抖音：卡片+聊天 · B站：卡片+聊天</div>
+                <h4>QQ 陪伴主力：B站智能三级直发 + 状态门禁</h4>
+                <p>B 站短片直发 MP4，长片自动发 QQ 小程序卡片或纯净链接，配合角色状态门禁与静默记忆写回。</p>
+                <div class="preset-channels">B站 → MP4/小程序卡片/链接 · 状态门禁：自动</div>
               </button>
 
               <button type="button" class="preset-card" data-preset="card_dm_chat_qq">
                 <div class="preset-top">
-                  <span class="preset-icon icon-cross">跨端</span>
+                  <span class="preset-icon icon-dual">跨端</span>
                   <span class="preset-tag">默契联动</span>
                 </div>
-                <h4>跨端默契：站内发卡片 + QQ 聊感想</h4>
-                <p>先把原视频卡片转到你的抖音/B 站私信，再回 QQ 自然跟你分享刚才刷到的看点。</p>
-                <div class="preset-channels">QQ：聊感想 · 抖音：发卡片 · B站：发卡片</div>
+                <h4>跨端默契：抖音发卡片 + B站直发 QQ</h4>
+                <p>刷到抖音视频通过抖音私信发原生卡片，B 站视频直发 QQ，并都在 QQ 里自然跟你聊感想。</p>
+                <div class="preset-channels">B站 → QQ智能三级 · 抖音：发卡片 · QQ：聊感想</div>
               </button>
 
               <button type="button" class="preset-card" data-preset="full_auto">
                 <div class="preset-top">
                   <span class="preset-icon icon-auto">巡航</span>
-                  <span class="preset-tag">含定时刷片</span>
+                  <span class="preset-tag">含动态巡航</span>
                 </div>
-                <h4>全自动日常陪伴：定时刷片主动分享</h4>
-                <p>开启后台定时逛热门与推荐流，挑到符合你喜好的视频自动看懂并按节奏分享。</p>
-                <div class="preset-channels">QQ / 抖音 / B站全链路 + 定时巡航开启</div>
+                <h4>全自动角色节奏陪伴：状态门禁动态刷片</h4>
+                <p>开启后台定时刷片，由状态门禁避开睡眠和忙碌，空闲时像真人一样一条一条自然分享 1~3 条。</p>
+                <div class="preset-channels">B站 → QQ智能三级 · 抖音：卡片+聊天 · 状态门禁+定时巡航</div>
               </button>
             </div>
 
             <div id="preset-feedback" class="preset-feedback" hidden></div>
 
-            <!-- 三通道快速自定义 -->
+            <!-- 分享策略快速自定义 -->
             <div class="channel-customizer">
               <div class="channel-customizer-head">
-                <strong>也可以随时微调三个通道的分享方式</strong>
+                <strong>也可以随时微调各通道的分享方式</strong>
                 <button id="btn-save-wiz-channels" type="button" class="btn btn-secondary btn-xs">应用通道组合</button>
               </div>
               <div class="grid-3">
                 <label class="field">
-                  <span class="field-label">QQ 通道</span>
+                  <span class="field-label">B 站视频发到 QQ 策略</span>
+                  <select id="wiz-mode-bili-qq" class="select">
+                    <option value="smart_video_miniapp_link">智能三级：短MP4 → 小程序卡片 → 链接（推荐）</option>
+                    <option value="smart_video_or_link">短MP4 或纯净链接（跳过小程序卡片）</option>
+                    <option value="link_only">始终发纯净链接 + 角色消息</option>
+                    <option value="off">关闭 B 站自动发 QQ</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span class="field-label">QQ 通用 / 抖音分享方式</span>
                   <select id="wiz-mode-qq" class="select">
                     <option value="off">不发送</option>
                     <option value="message_only">只发陪伴感想</option>
@@ -606,17 +688,8 @@
                   </select>
                 </label>
                 <label class="field">
-                  <span class="field-label">抖音私信通道</span>
+                  <span class="field-label">抖音私信通道（可选）</span>
                   <select id="wiz-mode-douyin" class="select">
-                    <option value="off">不发送</option>
-                    <option value="card_only">只发原生视频卡片</option>
-                    <option value="message_only">只发私信文字</option>
-                    <option value="card_and_message">发视频卡片 + 聊感想</option>
-                  </select>
-                </label>
-                <label class="field">
-                  <span class="field-label">B站私信通道</span>
-                  <select id="wiz-mode-bilibili" class="select">
                     <option value="off">不发送</option>
                     <option value="card_only">只发原生视频卡片</option>
                     <option value="message_only">只发私信文字</option>
@@ -802,6 +875,17 @@
                   <span class="switch-track"><span class="switch-thumb"></span></span>
                 </span>
               </label>
+
+              <label class="toggle-row">
+                <span class="toggle-copy">
+                  <strong>私聊记住近期自刷的视频</strong>
+                  <small>在私聊中悄悄带上最近 24 小时自己刷过的简短印象，聊起来自然记得看过什么</small>
+                </span>
+                <span class="switch">
+                  <input type="checkbox" data-cfg="reactive.inject_recent_browse_memory">
+                  <span class="switch-track"><span class="switch-thumb"></span></span>
+                </span>
+              </label>
             </div>
 
             <div class="grid-3 settings-fields-row">
@@ -824,16 +908,25 @@
             </div>
           </article>
 
-          <!-- 2. 三通道主动分享矩阵 -->
-          <article class="card settings-section">
+          <!-- 2. B站 QQ 智能分享 & 抖音跨端矩阵 -->
+          <article class="card settings-section" id="settings-sec-share">
             <div class="settings-section-head">
-              <h3>三通道分享矩阵与陪伴联动</h3>
-              <p class="muted-text text-sm">刷到值得分享的好视频时，自由决定 QQ、抖音私信、B 站私信各自发什么</p>
+              <h3>QQ 智能分享与抖音跨端策略</h3>
+              <p class="muted-text text-sm">B 站视频统一在 QQ 内完成双向观看与三级智能分享；抖音视频可选择发到 QQ 或抖音私信</p>
             </div>
 
             <div class="grid-3 settings-fields-row">
               <label class="field">
-                <span class="field-label">QQ 通道分享方式</span>
+                <span class="field-label">B 站视频发到 QQ 策略</span>
+                <select class="select" data-cfg="proactive.bilibili_qq_share_mode">
+                  <option value="smart_video_miniapp_link">智能三级：短MP4 → 小程序卡片 → 链接（推荐）</option>
+                  <option value="smart_video_or_link">短MP4 或纯净链接（跳过小程序卡片）</option>
+                  <option value="link_only">始终发纯净链接 + 角色消息</option>
+                  <option value="off">关闭 B 站自动发 QQ</option>
+                </select>
+              </label>
+              <label class="field">
+                <span class="field-label">QQ 通用 / 抖音分享方式</span>
                 <select class="select" data-cfg="proactive.qq_share_mode">
                   <option value="off">不发送</option>
                   <option value="message_only">只发陪伴感想</option>
@@ -842,7 +935,7 @@
                 </select>
               </label>
               <label class="field">
-                <span class="field-label">抖音私信分享方式</span>
+                <span class="field-label">抖音私信分享方式（可选）</span>
                 <select class="select" data-cfg="proactive.douyin_share_mode">
                   <option value="off">不发送</option>
                   <option value="card_only">只发原生视频卡片</option>
@@ -850,37 +943,42 @@
                   <option value="card_and_message">发视频卡片 + 聊感想</option>
                 </select>
               </label>
-              <label class="field">
-                <span class="field-label">B站私信分享方式</span>
-                <select class="select" data-cfg="proactive.bilibili_share_mode">
-                  <option value="off">不发送</option>
-                  <option value="card_only">只发原生视频卡片</option>
-                  <option value="message_only">只发私信文字</option>
-                  <option value="card_and_message">发视频卡片 + 聊感想</option>
-                </select>
-              </label>
             </div>
 
-            <div class="grid-3 settings-fields-row">
+            <div class="grid-4 settings-fields-row">
               <label class="field">
-                <span class="field-label">抖音分享好友昵称</span>
+                <span class="field-label">QQ 直发视频时长上限（秒）</span>
+                <input type="number" class="input" min="15" max="600" data-cfg="proactive.qq_video_max_duration_s" data-type="int">
+              </label>
+              <label class="field">
+                <span class="field-label">QQ 直发视频体积上限（MB）</span>
+                <input type="number" class="input" min="5" max="150" data-cfg="proactive.qq_video_max_mb" data-type="int">
+              </label>
+              <label class="field">
+                <span class="field-label">B 站自主观看时长上限（秒）</span>
+                <input type="number" class="input" min="60" max="3600" data-cfg="proactive.max_bili_watch_duration_s" data-type="int">
+              </label>
+              <label class="field">
+                <span class="field-label">抖音分享好友昵称（可选）</span>
                 <input type="text" class="input" placeholder="精确填写互关好友抖音昵称" data-cfg="proactive.douyin_target_friend_name">
-              </label>
-              <label class="field">
-                <span class="field-label">B站分享好友昵称</span>
-                <input type="text" class="input" placeholder="便于记忆的称呼（可留空）" data-cfg="proactive.bilibili_target_name">
-              </label>
-              <label class="field">
-                <span class="field-label">B站分享好友空间编号</span>
-                <input type="text" class="input" placeholder="例如 123456（也可在引导页点选）" data-cfg="proactive.bilibili_target_uid">
               </label>
             </div>
 
             <div class="settings-grid">
               <label class="toggle-row">
                 <span class="toggle-copy">
+                  <strong>启用 B 站 QQ 小程序卡片（次级智能降级）</strong>
+                  <small>当 B 站视频超过 QQ 直发时长或体积时，优先发送官方 B 站 QQ 小程序卡片；不支持时无感回退纯净链接</small>
+                </span>
+                <span class="switch">
+                  <input type="checkbox" data-cfg="proactive.enable_qq_miniapp_card">
+                  <span class="switch-track"><span class="switch-thumb"></span></span>
+                </span>
+              </label>
+              <label class="toggle-row">
+                <span class="toggle-copy">
                   <strong>跨端默契衔接提示</strong>
-                  <small>在抖音或 B 站发完视频卡片后，回 QQ 聊天时自然知道「刚刚已经把视频转给你了」</small>
+                  <small>在抖音私信发完视频卡片后，回 QQ 聊天时自然知道「刚刚已经把视频转给你了」</small>
                 </span>
                 <span class="switch">
                   <input type="checkbox" data-cfg="proactive.cross_channel_context_hint">
@@ -889,8 +987,8 @@
               </label>
               <label class="toggle-row">
                 <span class="toggle-copy">
-                  <strong>QQ 分享感想时附带原链接</strong>
-                  <small>若已在抖音/B站发过视频卡片或已发视频文件，可关闭以保持消息清爽</small>
+                  <strong>QQ 通用感想附带原链接</strong>
+                  <small>仅对通用/抖音文案模式生效；B 站直发 MP4 或小程序卡片时会自动隐藏重复链接</small>
                 </span>
                 <span class="switch">
                   <input type="checkbox" data-cfg="proactive.qq_message_include_url">
@@ -909,23 +1007,110 @@
               </label>
               <label class="toggle-row">
                 <span class="toggle-copy">
-                  <strong>B站卡片发不出时自动改发链接</strong>
-                  <small>遇到站内私信限制时自动回退发送视频链接文字</small>
-                </span>
-                <span class="switch">
-                  <input type="checkbox" data-cfg="proactive.bilibili_card_fallback_to_link">
-                  <span class="switch-track"><span class="switch-thumb"></span></span>
-                </span>
-              </label>
-              <label class="toggle-row">
-                <span class="toggle-copy">
                   <strong>优先配合陪伴插件发送</strong>
-                  <small>自动尊重免打扰时段、每日打扰预算和角色人格风格</small>
+                  <small>自动尊重免打扰时段、每日打扰预算、记忆与角色人格风格</small>
                 </span>
                 <span class="switch">
                   <input type="checkbox" data-cfg="companion.prefer_private_companion">
                   <span class="switch-track"><span class="switch-thumb"></span></span>
                 </span>
+              </label>
+            </div>
+          </article>
+
+          <!-- 3. 角色状态门禁与自然多条节奏 -->
+          <article class="card settings-section" id="settings-sec-role-gate">
+            <div class="settings-section-head">
+              <h3>角色状态门禁与自然分享节奏</h3>
+              <p class="muted-text text-sm">联动陪伴角色的作息、睡眠与忙碌状态决定此刻是否刷片，以及像真人一样一次分享几条</p>
+            </div>
+
+            <div class="grid-3 settings-fields-row">
+              <label class="field">
+                <span class="field-label">状态门禁模式</span>
+                <select class="select" data-cfg="role_gate.gate_mode">
+                  <option value="auto">自动智能门禁（联动陪伴时启用，推荐）</option>
+                  <option value="llm">始终调用轻量模型判断</option>
+                  <option value="off">关闭门禁（仅按定时周期刷片）</option>
+                </select>
+              </label>
+              <label class="field">
+                <span class="field-label">状态裁判轻量模型</span>
+                <select id="cfg-rg-judge-provider" class="select" data-cfg="role_gate.judge_provider_id">
+                  <option value="">自动复用陪伴轻量模型（推荐）</option>
+                </select>
+              </label>
+              <label class="field">
+                <span class="field-label">每日写入角色日程条数上限</span>
+                <input type="number" class="input" min="0" max="6" data-cfg="role_gate.daily_activity_cap" data-type="int">
+              </label>
+            </div>
+
+            <div class="settings-grid">
+              <label class="toggle-row">
+                <span class="toggle-copy">
+                  <strong>允许静默自刷（只看片不打扰）</strong>
+                  <small>当你正忙、处于勿扰时段或今日分享上限已满，但角色本人有空时，允许她悄悄看片并记入记忆</small>
+                </span>
+                <span class="switch">
+                  <input type="checkbox" data-cfg="role_gate.allow_silent_browse">
+                  <span class="switch-track"><span class="switch-thumb"></span></span>
+                </span>
+              </label>
+              <label class="toggle-row">
+                <span class="toggle-copy">
+                  <strong>仅在可分享时才刷片</strong>
+                  <small>开启后会关闭静默自刷：只在可以主动给你分享消息时才打开视频平台</small>
+                </span>
+                <span class="switch">
+                  <input type="checkbox" data-cfg="role_gate.browse_only_when_shareable">
+                  <span class="switch-track"><span class="switch-thumb"></span></span>
+                </span>
+              </label>
+              <label class="toggle-row">
+                <span class="toggle-copy">
+                  <strong>角色睡眠期绝对禁止刷片</strong>
+                  <small>检测到陪伴角色正处于物理睡眠日程中时直接拦截，绝不半夜刷片</small>
+                </span>
+                <span class="switch">
+                  <input type="checkbox" data-cfg="role_gate.hard_block_on_sleep_execution">
+                  <span class="switch-track"><span class="switch-thumb"></span></span>
+                </span>
+              </label>
+              <label class="toggle-row">
+                <span class="toggle-copy">
+                  <strong>前台正在回复消息时暂缓刷片</strong>
+                  <small>正在和你聊天回复时自动稍后再判断，避免打断对话节奏</small>
+                </span>
+                <span class="switch">
+                  <input type="checkbox" data-cfg="role_gate.hard_block_on_foreground_busy">
+                  <span class="switch-track"><span class="switch-thumb"></span></span>
+                </span>
+              </label>
+              <label class="toggle-row">
+                <span class="toggle-copy">
+                  <strong>把刷片经历写回角色记忆与日常（进入每日日记）</strong>
+                  <small>刷过或静默看过的视频会自然记入角色个人记忆与日常活动，不触发重复推送</small>
+                </span>
+                <span class="switch">
+                  <input type="checkbox" data-cfg="role_gate.record_watch_to_companion">
+                  <span class="switch-track"><span class="switch-thumb"></span></span>
+                </span>
+              </label>
+            </div>
+
+            <div class="grid-3 settings-fields-row">
+              <label class="field">
+                <span class="field-label">单轮最多动态连续分享条数（1~3）</span>
+                <input type="number" class="input" min="1" max="3" data-cfg="proactive.max_shares_per_session" data-type="int">
+              </label>
+              <label class="field">
+                <span class="field-label">连续分享最短停顿（秒）</span>
+                <input type="number" class="input" min="15" max="1800" data-cfg="proactive.multi_share_gap_min_s" data-type="int">
+              </label>
+              <label class="field">
+                <span class="field-label">连续分享最长停顿（秒）</span>
+                <input type="number" class="input" min="30" max="3600" data-cfg="proactive.multi_share_gap_max_s" data-type="int">
               </label>
             </div>
           </article>
@@ -999,67 +1184,35 @@
             </label>
           </article>
 
-          <!-- 4. 私信轮询与聊天节奏 -->
+          <!-- 5. 抖音私信轮询与聊天节奏（可选） -->
           <article class="card settings-section">
             <div class="settings-section-head">
-              <h3>私信监听名单与消息节奏</h3>
-              <p class="muted-text text-sm">设置允许私信互动的好友白名单以及模拟真人的回复间隔</p>
+              <h3>抖音私信监听名单与消息节奏（可选）</h3>
+              <p class="muted-text text-sm">仅在开启抖音私信通道时生效；B 站全部在 QQ 内完成收发，无需单独私信配置</p>
             </div>
-            <div class="grid-2">
-              <div class="dm-config-box">
-                <div class="dm-config-head"><span class="platform-tag tag-douyin">抖音私信</span></div>
+            <div class="dm-config-box">
+              <div class="dm-config-head"><span class="platform-tag tag-douyin">抖音私信</span></div>
+              <label class="field">
+                <span class="field-label">白名单好友昵称（逗号或换行分隔）</span>
+                <textarea class="input textarea-sm" rows="2" placeholder="填写互关好友昵称" data-cfg="douyin_dm.watched_conversations" data-type="list"></textarea>
+              </label>
+              <div class="grid-4">
                 <label class="field">
-                  <span class="field-label">白名单好友昵称（逗号或换行分隔）</span>
-                  <textarea class="input textarea-sm" rows="2" placeholder="填写互关好友昵称" data-cfg="douyin_dm.watched_conversations" data-type="list"></textarea>
+                  <span class="field-label">聊天中检查间隔（秒）</span>
+                  <input type="number" class="input" min="2" max="60" data-cfg="douyin_dm.active_poll_seconds" data-type="int">
                 </label>
-                <div class="grid-2">
-                  <label class="field">
-                    <span class="field-label">聊天中检查间隔（秒）</span>
-                    <input type="number" class="input" min="2" max="60" data-cfg="douyin_dm.active_poll_seconds" data-type="int">
-                  </label>
-                  <label class="field">
-                    <span class="field-label">空闲检查间隔（秒）</span>
-                    <input type="number" class="input" min="5" max="120" data-cfg="douyin_dm.idle_poll_seconds" data-type="int">
-                  </label>
-                </div>
-                <div class="grid-2">
-                  <label class="field">
-                    <span class="field-label">连发停顿最短（秒）</span>
-                    <input type="number" class="input" step="0.1" min="0.2" max="10" data-cfg="douyin_dm.inter_bubble_delay_min_s" data-type="float">
-                  </label>
-                  <label class="field">
-                    <span class="field-label">连发停顿最长（秒）</span>
-                    <input type="number" class="input" step="0.1" min="0.5" max="15" data-cfg="douyin_dm.inter_bubble_delay_max_s" data-type="float">
-                  </label>
-                </div>
-              </div>
-
-              <div class="dm-config-box">
-                <div class="dm-config-head"><span class="platform-tag tag-bilibili">哔哩哔哩私信</span></div>
                 <label class="field">
-                  <span class="field-label">白名单好友空间编号（逗号或换行分隔）</span>
-                  <textarea class="input textarea-sm" rows="2" placeholder="例如 123456" data-cfg="bilibili_dm.watched_uids" data-type="list"></textarea>
+                  <span class="field-label">空闲检查间隔（秒）</span>
+                  <input type="number" class="input" min="5" max="120" data-cfg="douyin_dm.idle_poll_seconds" data-type="int">
                 </label>
-                <div class="grid-2">
-                  <label class="field">
-                    <span class="field-label">聊天中检查间隔（秒）</span>
-                    <input type="number" class="input" min="2" max="60" data-cfg="bilibili_dm.active_poll_seconds" data-type="int">
-                  </label>
-                  <label class="field">
-                    <span class="field-label">空闲检查间隔（秒）</span>
-                    <input type="number" class="input" min="5" max="120" data-cfg="bilibili_dm.idle_poll_seconds" data-type="int">
-                  </label>
-                </div>
-                <div class="grid-2">
-                  <label class="field">
-                    <span class="field-label">连发停顿最短（秒）</span>
-                    <input type="number" class="input" step="0.1" min="0.2" max="10" data-cfg="bilibili_dm.inter_bubble_delay_min_s" data-type="float">
-                  </label>
-                  <label class="field">
-                    <span class="field-label">连发停顿最长（秒）</span>
-                    <input type="number" class="input" step="0.1" min="0.5" max="15" data-cfg="bilibili_dm.inter_bubble_delay_max_s" data-type="float">
-                  </label>
-                </div>
+                <label class="field">
+                  <span class="field-label">连发停顿最短（秒）</span>
+                  <input type="number" class="input" step="0.1" min="0.2" max="10" data-cfg="douyin_dm.inter_bubble_delay_min_s" data-type="float">
+                </label>
+                <label class="field">
+                  <span class="field-label">连发停顿最长（秒）</span>
+                  <input type="number" class="input" step="0.1" min="0.5" max="15" data-cfg="douyin_dm.inter_bubble_delay_max_s" data-type="float">
+                </label>
               </div>
             </div>
           </article>
@@ -1114,6 +1267,41 @@
                     <input type="checkbox" data-cfg="browser.enable_browser_fallback">
                     <span class="switch-track"><span class="switch-thumb"></span></span>
                   </span>
+                </label>
+                <label class="toggle-row">
+                  <span class="toggle-copy">
+                    <strong>陪伴状态判断异常时保守暂停</strong>
+                    <small>已连接陪伴插件但裁判模型临时异常时，保守跳过本轮刷片并稍后重试</small>
+                  </span>
+                  <span class="switch">
+                    <input type="checkbox" data-cfg="role_gate.fail_closed_when_companion_connected">
+                    <span class="switch-track"><span class="switch-thumb"></span></span>
+                  </span>
+                </label>
+                <label class="toggle-row">
+                  <span class="toggle-copy">
+                    <strong>按世界观严格限制现代设备使用</strong>
+                    <small>默认关闭：避免古风/奇幻人设因“没有手机”而被永久拦截</small>
+                  </span>
+                  <span class="switch">
+                    <input type="checkbox" data-cfg="role_gate.worldview_device_gate">
+                    <span class="switch-track"><span class="switch-thumb"></span></span>
+                  </span>
+                </label>
+              </div>
+
+              <div class="grid-3 settings-fields-row">
+                <label class="field">
+                  <span class="field-label">同状态判断缓存时长（分钟）</span>
+                  <input type="number" class="input" min="0" max="240" data-cfg="role_gate.cache_ttl_minutes" data-type="int">
+                </label>
+                <label class="field">
+                  <span class="field-label">最短动态复检间隔（分钟）</span>
+                  <input type="number" class="input" min="5" max="180" data-cfg="role_gate.min_recheck_minutes" data-type="int">
+                </label>
+                <label class="field">
+                  <span class="field-label">最长动态复检间隔（分钟）</span>
+                  <input type="number" class="input" min="30" max="720" data-cfg="role_gate.max_recheck_minutes" data-type="int">
                 </label>
               </div>
 

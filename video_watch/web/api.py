@@ -1,6 +1,6 @@
 """AstrBot built-in Dashboard Web API backend for astrbot_plugin_video_watch.
 
-Implements all 18 REST routes under `/astrbot_plugin_video_watch/<subpath>` matching the
+Implements all 19 REST routes under `/astrbot_plugin_video_watch/<subpath>` matching the
 AstrBot 4.29.4 PluginView iframe bridge (`window.AstrBotPluginView.apiGet/apiPost`) contract:
 - Every route verifies an authenticated AstrBot Dashboard operator (`request.username`).
 - Every route returns the standard JSON envelope `{"status": "ok"|"error", "message": ..., "data": ...}`.
@@ -24,7 +24,6 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from ..companion.bridge import redact_identifier
 from ..log_utils import get_logger
 
 logger = get_logger("astrbot_plugin_video_watch.web.api")
@@ -39,70 +38,106 @@ _SCHEMA_PATH = Path(__file__).resolve().parent.parent.parent / "_conf_schema.jso
 
 PRESET_DEFINITIONS: dict[str, dict[str, Any]] = {
     "qq_watch_only": {
-        "summary": "已切换为「QQ 轻体验」：发送抖音/B站链接即可自动看懂，主动分享默认仅在 QQ 发送文案。",
+        "summary": "已切换为「QQ 轻体验」：聊天发抖音/B站链接自动看懂，不开启定时刷片，B站手动分享走 QQ 智能三级策略。",
         "patch": {
             "reactive": {
                 "enable": True,
                 "auto_inject_on_link": True,
+                "inject_recent_browse_memory": True,
             },
             "proactive": {
                 "auto_browse_enabled": False,
                 "qq_share_mode": "message_only",
+                "bilibili_qq_share_mode": "smart_video_miniapp_link",
+                "enable_qq_miniapp_card": True,
                 "qq_message_include_url": True,
                 "douyin_share_mode": "off",
-                "bilibili_share_mode": "off",
                 "cross_channel_context_hint": True,
+            },
+            "role_gate": {
+                "gate_mode": "auto",
+                "allow_silent_browse": True,
+                "record_watch_to_companion": True,
             },
         },
     },
-    "dual_dm_companion": {
-        "summary": "已切换为「双平台私信陪伴」：抖音与 B 站私信采用原生视频卡片 + 陪伴评价，像 QQ 一样聊视频。",
+    "qq_smart_bili": {
+        "summary": "已切换为「QQ 陪伴主力」：B 站视频按短片 MP4 → QQ 小程序卡片 → 纯净链接智能发到 QQ，并启用角色状态门禁。",
         "patch": {
             "reactive": {
                 "enable": True,
                 "auto_inject_on_link": True,
+                "inject_recent_browse_memory": True,
             },
             "proactive": {
-                "qq_share_mode": "off",
-                "douyin_share_mode": "card_and_message",
-                "bilibili_share_mode": "card_and_message",
+                "auto_browse_enabled": False,
+                "qq_share_mode": "message_only",
+                "bilibili_qq_share_mode": "smart_video_miniapp_link",
+                "enable_qq_miniapp_card": True,
+                "qq_message_include_url": True,
+                "douyin_share_mode": "off",
                 "cross_channel_context_hint": True,
+            },
+            "role_gate": {
+                "gate_mode": "auto",
+                "allow_silent_browse": True,
+                "browse_only_when_shareable": False,
+                "record_watch_to_companion": True,
             },
         },
     },
     "card_dm_chat_qq": {
-        "summary": "已切换为「跨端默契」：抖音/B站私信发送原生视频卡片，QQ 自然聊感想并承接跨端语境。",
+        "summary": "已切换为「跨端默契」：抖音私信发送原生视频卡片，B 站视频直发 QQ（短片/小程序卡片/链接），并在 QQ 自然聊感想。",
         "patch": {
             "reactive": {
                 "enable": True,
                 "auto_inject_on_link": True,
+                "inject_recent_browse_memory": True,
             },
             "proactive": {
                 "qq_share_mode": "message_only",
+                "bilibili_qq_share_mode": "smart_video_miniapp_link",
+                "enable_qq_miniapp_card": True,
                 "qq_message_include_url": False,
                 "douyin_share_mode": "card_only",
-                "bilibili_share_mode": "card_only",
                 "cross_channel_context_hint": True,
+            },
+            "role_gate": {
+                "gate_mode": "auto",
+                "allow_silent_browse": True,
+                "record_watch_to_companion": True,
             },
         },
     },
     "full_auto": {
-        "summary": "已切换为「全自动跨端陪伴」：开启双平台定时自主刷片，按 QQ × 抖音 × B 站三端矩阵联动分享。",
+        "summary": "已切换为「全自动角色节奏陪伴」：开启双平台定时刷片与角色状态门禁，B 站智能三级发到 QQ，按自然节奏动态分享。",
         "patch": {
             "reactive": {
                 "enable": True,
                 "auto_inject_on_link": True,
+                "inject_recent_browse_memory": True,
             },
             "proactive": {
                 "auto_browse_enabled": True,
                 "qq_share_mode": "message_only",
+                "bilibili_qq_share_mode": "smart_video_miniapp_link",
+                "enable_qq_miniapp_card": True,
                 "qq_message_include_url": False,
                 "douyin_share_mode": "card_and_message",
-                "bilibili_share_mode": "card_and_message",
                 "cross_channel_context_hint": True,
+            },
+            "role_gate": {
+                "gate_mode": "auto",
+                "allow_silent_browse": True,
+                "browse_only_when_shareable": False,
+                "record_watch_to_companion": True,
             },
         },
     },
+}
+
+_LEGACY_PRESET_ALIASES: dict[str, str] = {
+    "dual_dm_companion": "card_dm_chat_qq",
 }
 
 _VISION_HINT_TOKENS: tuple[str, ...] = (
@@ -266,7 +301,7 @@ def _extract_provider_info(prov: Any, *, active_id: str = "") -> dict[str, Any]:
 
 
 class VideoWatchWebAPI:
-    """Owns and registers all 18 Dashboard Web API routes for `astrbot_plugin_video_watch`."""
+    """Owns and registers all 19 Dashboard Web API routes for `astrbot_plugin_video_watch`."""
 
     def __init__(
         self,
@@ -299,16 +334,17 @@ class VideoWatchWebAPI:
             (f"{API_PREFIX}/auth/douyin/qr/poll", self.api_douyin_qr_poll, ["GET"], "Poll Douyin QR login"),
             (f"{API_PREFIX}/auth/douyin/logout", self.api_douyin_logout, ["POST"], "Logout Douyin account"),
             (f"{API_PREFIX}/auth/douyin/cookie", self.api_douyin_cookie, ["POST"], "Emergency Douyin cookie import"),
-            (f"{API_PREFIX}/friends", self.api_friends, ["GET"], "List Douyin/Bilibili recent friends and companion targets"),
-            (f"{API_PREFIX}/platform/toggle", self.api_platform_toggle, ["POST"], "Create or toggle Douyin/Bilibili platform instance"),
+            (f"{API_PREFIX}/friends", self.api_friends, ["GET"], "List Douyin recent friends and companion targets"),
+            (f"{API_PREFIX}/platform/toggle", self.api_platform_toggle, ["POST"], "Create or toggle Douyin DM platform instance"),
             (f"{API_PREFIX}/test/watch", self.api_test_watch, ["POST"], "Live video watch sandbox"),
             (f"{API_PREFIX}/test/selftest", self.api_test_selftest, ["POST"], "Run structured plugin selftest"),
+            (f"{API_PREFIX}/test/role-gate", self.api_test_role_gate, ["POST"], "Preview LLM role-state browse gate judgment"),
             (f"{API_PREFIX}/breaker/reset", self.api_breaker_reset, ["POST"], "Reset circuit breaker"),
             (f"{API_PREFIX}/history", self.api_history, ["GET"], "List watched/shared video history"),
         ]
 
     def register(self) -> int:
-        """Register all 18 routes on `plugin.context.register_web_api()`."""
+        """Register all 19 routes on `plugin.context.register_web_api()`."""
         ctx = getattr(self.plugin, "context", None)
         register_fn = getattr(ctx, "register_web_api", None) if ctx is not None else None
         if not callable(register_fn):
@@ -522,14 +558,7 @@ class VideoWatchWebAPI:
         rate_limited = False
         last_error = ""
         act: Any = live_inst if callable(getattr(live_inst, "status_snapshot", None)) else None
-        if act is None and platform_type == "bilibili":
-            try:
-                from ..providers.bilibili.dm_adapter import get_active_bilibili_adapter
-
-                act = get_active_bilibili_adapter()
-            except Exception:
-                act = None
-        elif act is None and platform_type == "douyin":
+        if act is None and platform_type == "douyin":
             try:
                 from ..providers.douyin.dm_adapter import get_active_douyin_adapter
 
@@ -587,7 +616,7 @@ class VideoWatchWebAPI:
         pro = cfg.get("proactive", {})
         und = cfg.get("understanding", {})
         dy_dm = cfg.get("douyin_dm", {})
-        bi_dm = cfg.get("bilibili_dm", {})
+        rg_cfg = cfg.get("role_gate", {})
 
         # Douyin account snapshot
         shared_browser = getattr(self.plugin, "shared_browser", None)
@@ -626,18 +655,49 @@ class VideoWatchWebAPI:
         bili_level = int(getattr(bili_info, "level", 0) or 0) if bili_logged else 0
         bili_need_refresh = bool(getattr(bili_info, "need_refresh", False)) if bili_logged else False
         bili_status_text = (
-            "登录即将过期，建议重新扫码"
+            "登录即将过期，建议重新扫码（用于高清视频 / AI 字幕与防风控）"
             if (bili_logged and bili_need_refresh)
-            else ("已登录" if bili_logged else "未登录（免登录也可直接看链接）")
+            else (
+                "已登录 · 用于高清视频 / AI 字幕 / 热门刷片与防风控（分享均在 QQ 进行）"
+                if bili_logged
+                else "未登录（扫码可解锁高清视频、AI 字幕与防风控；免登录也可基础看片）"
+            )
         )
 
-        # Platform adapter statuses
+        # Platform adapter statuses (Bilibili DM adapter retired; only Douyin DM channel exposed)
         dy_plat = self._inspect_platform_status("douyin", "douyin_main", "抖音私信")
-        bi_plat = self._inspect_platform_status("bilibili", "bilibili_main", "B站私信")
 
         # Companion bridge status
         bridge = getattr(self.plugin, "bridge", None)
         bstat = bridge.status() if bridge is not None else {}
+
+        # Role-state browse gate status
+        role_gate = getattr(self.plugin, "role_gate", None)
+        rg_status: dict[str, Any] = (
+            dict(role_gate.status())
+            if (role_gate is not None and callable(getattr(role_gate, "status", None)))
+            else {
+                "gate_mode": str(rg_cfg.get("gate_mode", "auto")),
+                "judge_provider_id": str(rg_cfg.get("judge_provider_id", "")),
+                "allow_silent_browse": bool(rg_cfg.get("allow_silent_browse", True))
+                and not bool(rg_cfg.get("browse_only_when_shareable", False)),
+                "fail_closed": bool(rg_cfg.get("fail_closed_when_companion_connected", True)),
+                "consecutive_errors": 0,
+                "cache_active": False,
+                "cache_remaining_s": 0.0,
+                "last_decision": None,
+            }
+        )
+        rg_status.setdefault("record_watch_to_companion", bool(rg_cfg.get("record_watch_to_companion", True)))
+        rg_status.setdefault("daily_activity_cap", int(rg_cfg.get("daily_activity_cap", 2) or 2))
+        proactive = getattr(self.plugin, "proactive", None)
+        if proactive is not None and callable(getattr(proactive, "status", None)):
+            try:
+                pstat = proactive.status()
+                if isinstance(pstat, Mapping) and pstat.get("next_recheck_minutes") is not None:
+                    rg_status["next_recheck_minutes"] = pstat.get("next_recheck_minutes")
+            except Exception:
+                pass
 
         # Daily usage & breakers from SQLite store
         store = getattr(self.plugin, "store", None)
@@ -659,20 +719,18 @@ class VideoWatchWebAPI:
         account_ready = dy_logged or bili_logged
         friend_ready = bool(
             (dy_dm.get("watched_conversations") or [])
-            or (bi_dm.get("watched_uids") or [])
             or pro.get("douyin_target_friend_name")
-            or pro.get("bilibili_target_uid")
             or bstat.get("pairing_targets_count", 0) > 0
         )
-        dm_ready = dy_plat["enabled"] or bi_plat["enabled"]
+        dm_ready = dy_plat["enabled"]
         share_ready = any(
             str(pro.get(k, "off")) != "off"
-            for k in ("qq_share_mode", "douyin_share_mode", "bilibili_share_mode")
+            for k in ("qq_share_mode", "bilibili_qq_share_mode", "douyin_share_mode")
         )
 
         return _ok(
             {
-                "plugin_version": str(getattr(self.plugin, "PLUGIN_VERSION", "1.0.0")),
+                "plugin_version": str(getattr(self.plugin, "PLUGIN_VERSION", "1.1.0")),
                 "accounts": {
                     "douyin": {
                         "logged_in": dy_logged,
@@ -694,7 +752,6 @@ class VideoWatchWebAPI:
                 },
                 "platforms": {
                     "douyin": dy_plat,
-                    "bilibili": bi_plat,
                 },
                 "companion": {
                     "detected": bool(bstat.get("private_companion_loaded", False)),
@@ -702,19 +759,20 @@ class VideoWatchWebAPI:
                     "paired_count": int(bstat.get("pairing_targets_count", 0) or 0),
                     "path_1a_ready": bool(bstat.get("path_1a_available", False)),
                 },
+                "role_gate": rg_status,
                 "model": {
                     "vision_provider_id": vision_provider_id,
                     "active_provider_id": active_provider_id,
                     "stream_native_video": bool(und.get("stream_native_video", True)),
                     "stream_chunk_idle_timeout_s": int(und.get("stream_chunk_idle_timeout_s", 15) or 15),
-                    "understanding_timeout_s": int(und.get("understanding_timeout_s", 45) or 45),
+                    "understanding_timeout_s": int(und.get("understanding_timeout_s", 60) or 60),
                 },
                 "usage": {
                     "date": str(usage.get("date", "") or today_str),
                     "watches": int(usage.get("watches", 0) or 0),
                     "shares": int(usage.get("shares", 0) or 0),
                     "daily_watch_limit": int(pro.get("daily_watch_limit", 20) or 20),
-                    "daily_share_limit": int(pro.get("daily_share_limit", 2) or 0),
+                    "daily_share_limit": int(pro.get("daily_share_limit", 5) if pro.get("daily_share_limit") is not None else 5),
                     "tokens_est": int(usage.get("tokens_est", 0) or 0),
                 },
                 "breakers": breakers,
@@ -727,8 +785,9 @@ class VideoWatchWebAPI:
                 },
                 "config_summary": {
                     "qq_share_mode": str(pro.get("qq_share_mode", "message_only")),
+                    "bilibili_qq_share_mode": str(pro.get("bilibili_qq_share_mode", "smart_video_miniapp_link")),
+                    "enable_qq_miniapp_card": bool(pro.get("enable_qq_miniapp_card", True)),
                     "douyin_share_mode": str(pro.get("douyin_share_mode", "off")),
-                    "bilibili_share_mode": str(pro.get("bilibili_share_mode", "off")),
                     "auto_browse_enabled": bool(pro.get("auto_browse_enabled", False)),
                 },
             }
@@ -792,9 +851,10 @@ class VideoWatchWebAPI:
     async def api_apply_preset(self) -> dict[str, Any]:
         self._require_operator()
         body = await self._read_json_body()
-        preset_key = str(body.get("preset") or "").strip()
+        raw_preset = str(body.get("preset") or "").strip()
+        preset_key = _LEGACY_PRESET_ALIASES.get(raw_preset, raw_preset)
         if preset_key not in PRESET_DEFINITIONS:
-            raise ValueError(f"不支持的场景预设：{preset_key}")
+            raise ValueError(f"不支持的场景预设：{raw_preset}")
         spec = PRESET_DEFINITIONS[preset_key]
         updated = await self._apply_config_patch(spec["patch"])
         return _ok(
@@ -1148,7 +1208,6 @@ class VideoWatchWebAPI:
         douyin_list: list[dict[str, str]] = []
         bili_list: list[dict[str, str]] = []
         seen_dy: set[str] = set()
-        seen_bi: set[str] = set()
 
         cfg = self._build_full_config_view()
 
@@ -1195,50 +1254,8 @@ class VideoWatchWebAPI:
                         {"id": cleaned, "nickname": cleaned, "avatar": "", "subtitle": "已配置好友"}
                     )
 
-        # Bilibili recent DM friends + configured fallback
-        if platform_req in ("all", "bilibili"):
-            bili_dm = getattr(self.plugin, "bili_dm_client", None)
-            bili_auth = getattr(self.plugin, "bili_auth", None)
-            bili_logged = bool(
-                bili_auth is not None
-                and callable(getattr(bili_auth, "is_logged_in", None))
-                and bili_auth.is_logged_in()
-            )
-            if bili_dm is not None and bili_logged:
-                list_fn = getattr(bili_dm, "list_recent_friends", None)
-                if callable(list_fn):
-                    try:
-                        contacts = await list_fn(limit=30)
-                        for c in contacts or ():
-                            cid = str(getattr(c, "id", "") or "").strip()
-                            nick = str(getattr(c, "nickname", "") or "").strip() or f"B站好友 {redact_identifier(cid)}"
-                            if cid and cid not in seen_bi:
-                                seen_bi.add(cid)
-                                bili_list.append(
-                                    {
-                                        "id": cid,
-                                        "nickname": nick,
-                                        "avatar": str(getattr(c, "avatar", "") or ""),
-                                        "subtitle": str(getattr(c, "subtitle", "") or "最近私信好友"),
-                                    }
-                                )
-                    except Exception as exc:
-                        logger.debug("Bilibili list_recent_friends skipped: %s", exc)
-
-            bi_cfg_uids = list(cfg.get("bilibili_dm", {}).get("watched_uids") or [])
-            bi_target = str(cfg.get("proactive", {}).get("bilibili_target_uid") or "").strip()
-            bi_target_name = str(cfg.get("proactive", {}).get("bilibili_target_name") or "").strip()
-            if bi_target:
-                bi_cfg_uids.append(bi_target)
-            for uid in bi_cfg_uids:
-                cleaned = str(uid).strip()
-                if cleaned and cleaned not in seen_bi:
-                    seen_bi.add(cleaned)
-                    nick = bi_target_name if (cleaned == bi_target and bi_target_name) else f"已选好友 ({redact_identifier(cleaned)})"
-                    bili_list.append(
-                        {"id": cleaned, "nickname": nick, "avatar": "", "subtitle": "已配置好友"}
-                    )
-
+        # Bilibili DM adapter has been retired (all Bilibili sharing happens in QQ);
+        # return an empty `bilibili` list for response-shape compatibility.
         bridge = getattr(self.plugin, "bridge", None)
         companion_targets = bridge.list_companion_targets() if bridge is not None else []
         return _ok(
@@ -1260,29 +1277,26 @@ class VideoWatchWebAPI:
             await ensure()
         body = await self._read_json_body()
         platform_type = str(body.get("platform") or "").strip().lower()
-        if platform_type not in ("douyin", "bilibili"):
-            raise ValueError("platform 仅支持 douyin 或 bilibili")
+        if platform_type == "bilibili":
+            return _err(
+                "B站已统一在 QQ 内完成双向分享与观看，不再启用独立 B 站私信通道",
+                code="bilibili_dm_retired",
+            )
+        if platform_type != "douyin":
+            raise ValueError("platform 仅支持 douyin")
         enable = bool(body.get("enable", False))
         watched_friend = str(body.get("watched_friend") or "").strip()
-        watched_uid = str(body.get("watched_uid") or "").strip()
 
-        # 1. Also save watched friend / UID to plugin config when provided
+        # 1. Also save watched friend to plugin config when provided
         patch: dict[str, Any] = {}
         cur_cfg = self._build_full_config_view()
-        if platform_type == "douyin" and watched_friend:
+        if watched_friend:
             cur_list = list(cur_cfg.get("douyin_dm", {}).get("watched_conversations") or [])
             if watched_friend not in cur_list:
                 cur_list.insert(0, watched_friend)
             patch["douyin_dm"] = {"watched_conversations": cur_list}
             if not cur_cfg.get("proactive", {}).get("douyin_target_friend_name"):
                 patch["proactive"] = {"douyin_target_friend_name": watched_friend}
-        elif platform_type == "bilibili" and watched_uid:
-            cur_list = list(cur_cfg.get("bilibili_dm", {}).get("watched_uids") or [])
-            if watched_uid not in cur_list:
-                cur_list.insert(0, watched_uid)
-            patch["bilibili_dm"] = {"watched_uids": cur_list}
-            if not cur_cfg.get("proactive", {}).get("bilibili_target_uid"):
-                patch["proactive"] = {"bilibili_target_uid": watched_uid}
         if patch:
             await self._apply_config_patch(patch)
 
@@ -1298,46 +1312,31 @@ class VideoWatchWebAPI:
             platforms = []
             core_cfg["platform"] = platforms
 
-        default_id = "douyin_main" if platform_type == "douyin" else "bilibili_main"
+        default_id = "douyin_main"
         plat_cfg: dict[str, Any] | None = None
         for entry in platforms:
-            if isinstance(entry, dict) and str(entry.get("type", "")).strip() == platform_type:
+            if isinstance(entry, dict) and str(entry.get("type", "")).strip() == "douyin":
                 plat_cfg = entry
                 break
 
         if plat_cfg is None:
-            if platform_type == "douyin":
-                plat_cfg = {
-                    "id": default_id,
-                    "type": "douyin",
-                    "enable": enable,
-                    "watched_conversations": [watched_friend] if watched_friend else [],
-                    "active_poll_seconds": 4,
-                    "idle_poll_seconds": 18,
-                    "burst_merge_seconds": 1.0,
-                }
-            else:
-                plat_cfg = {
-                    "id": default_id,
-                    "type": "bilibili",
-                    "enable": enable,
-                    "watched_uids": [watched_uid] if watched_uid else [],
-                    "active_poll_seconds": 4,
-                    "idle_poll_seconds": 18,
-                }
+            plat_cfg = {
+                "id": default_id,
+                "type": "douyin",
+                "enable": enable,
+                "watched_conversations": [watched_friend] if watched_friend else [],
+                "active_poll_seconds": 4,
+                "idle_poll_seconds": 18,
+                "burst_merge_seconds": 1.0,
+            }
             platforms.append(plat_cfg)
         else:
             plat_cfg["enable"] = enable
-            if platform_type == "douyin" and watched_friend:
+            if watched_friend:
                 existing = list(plat_cfg.get("watched_conversations") or [])
                 if watched_friend not in existing:
                     existing.insert(0, watched_friend)
                 plat_cfg["watched_conversations"] = existing
-            elif platform_type == "bilibili" and watched_uid:
-                existing = list(plat_cfg.get("watched_uids") or [])
-                if watched_uid not in existing:
-                    existing.insert(0, watched_uid)
-                plat_cfg["watched_uids"] = existing
 
         save_core = getattr(core_cfg, "save_config", None)
         if callable(save_core):
@@ -1358,12 +1357,12 @@ class VideoWatchWebAPI:
             elif not enable and callable(getattr(pm, "terminate_platform", None)):
                 await pm.terminate_platform(plat_cfg["id"])
 
-        label = "抖音私信" if platform_type == "douyin" else "B站私信"
-        live_stat = self._inspect_platform_status(platform_type, plat_cfg["id"], label)
+        label = "抖音私信"
+        live_stat = self._inspect_platform_status("douyin", plat_cfg["id"], label)
         action_txt = "已开启" if enable else "已关闭"
         return _ok(
             {
-                "platform": platform_type,
+                "platform": "douyin",
                 "id": str(plat_cfg["id"]),
                 "enabled": enable,
                 "running": bool(live_stat["running"]),
@@ -1443,7 +1442,50 @@ class VideoWatchWebAPI:
         return _ok({"summary_text": summary_text, "checks": []})
 
     # ------------------------------------------------------------------
-    # 17. POST /breaker/reset
+    # 17. POST /test/role-gate
+    # ------------------------------------------------------------------
+
+    async def api_test_role_gate(self) -> dict[str, Any]:
+        self._require_operator()
+        ensure = getattr(self.plugin, "_ensure_initialized", None)
+        if callable(ensure):
+            await ensure()
+
+        role_gate = getattr(self.plugin, "role_gate", None)
+        if role_gate is None or not callable(getattr(role_gate, "evaluate_role_gate_preview", None)):
+            return _err("角色状态门禁尚未初始化", code="role_gate_unavailable")
+
+        body = await self._read_json_body()
+        user_id = str(body.get("user_id") or "").strip() or None
+
+        cfg = self._build_full_config_view()
+        pro = cfg.get("proactive", {})
+        daily_share_limit = int(
+            pro.get("daily_share_limit", 5) if pro.get("daily_share_limit") is not None else 5
+        )
+        store = getattr(self.plugin, "store", None)
+        usage = await store.get_daily_usage() if store is not None else {"watches": 0, "shares": 0}
+        daily_shares_used = int(usage.get("shares", 0) or 0)
+        if "share_quota_remaining" in body and body.get("share_quota_remaining") is not None:
+            try:
+                share_quota_remaining = max(0, int(body["share_quota_remaining"]))
+            except (TypeError, ValueError):
+                share_quota_remaining = max(0, daily_share_limit - daily_shares_used)
+        else:
+            share_quota_remaining = max(0, daily_share_limit - daily_shares_used)
+
+        preview = await role_gate.evaluate_role_gate_preview(
+            user_id=user_id,
+            share_quota_remaining=share_quota_remaining,
+        )
+        result = dict(preview) if isinstance(preview, Mapping) else {}
+        result["daily_shares_used"] = daily_shares_used
+        result["daily_share_limit"] = daily_share_limit
+        result["share_quota_remaining"] = share_quota_remaining
+        return _ok(result)
+
+    # ------------------------------------------------------------------
+    # 18. POST /breaker/reset
     # ------------------------------------------------------------------
 
     async def api_breaker_reset(self) -> dict[str, Any]:

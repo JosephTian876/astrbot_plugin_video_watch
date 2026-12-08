@@ -1,9 +1,11 @@
-"""Multi-platform autonomous browsing (Douyin + Bilibili) and 3-channel (QQ × Douyin × Bilibili) share matrix."""
+"""Multi-platform autonomous browsing (Douyin + Bilibili), Role-State Browse Gate integration,
+smart QQ-first Bilibili 3-tier sharing (MP4 -> QQ Mini-App Ark -> Clean Link), and organic pacing.
+"""
 
 from __future__ import annotations
 
 import asyncio
-import logging
+import inspect
 import math
 import random
 import time
@@ -12,6 +14,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
+from ..log_utils import get_logger
 from ..media import async_media_workdir
 from ..models import (
     BrowseCandidate,
@@ -30,10 +33,18 @@ from ..providers.base import (
     VideoTransportError,
 )
 from ..providers.bilibili.dm_client import BilibiliDmClient
-from ..providers.bilibili.http_client import BilibiliHttpClient
+from ..providers.bilibili.http_client import (
+    BilibiliHttpClient,
+    estimate_qq_video_feasibility,
+)
 from ..providers.douyin.browser_xhr import BrowserXhrTransport
 from ..providers.douyin.dm_client import DouyinDmClient
 from ..providers.douyin.http_fast import HttpFastTransport
+from ..providers.qq_miniapp import (
+    pre_sign_bili_miniapp_ark,
+    send_qq_miniapp_ark,
+    send_qq_plain_link_fallback,
+)
 from ..store import WatchStore, make_content_hash
 from ..url_parser import (
     extract_media_refs_from_text,
@@ -43,6 +54,7 @@ from ..url_parser import (
 )
 from .bridge import (
     CompanionBridge,
+    DeliveryWaitResult,
     ShareOutcome,
     ShareTargetOutcome,
     _digest_canonical_url,
@@ -58,12 +70,17 @@ from .reactive import (
     CIRCUIT_BROWSER_LOGIN_WALL,
     VideoWatchService,
 )
-
-from ..log_utils import get_logger
+from .role_gate import RoleBrowseDecision, RoleBrowseGate
 
 logger = get_logger("astrbot_plugin_video_watch.companion.proactive")
 
 QqShareMode = Literal["off", "message_only", "video_only", "video_and_message"]
+BilibiliQqShareMode = Literal[
+    "smart_video_miniapp_link",
+    "smart_video_or_link",
+    "link_only",
+    "off",
+]
 DmShareMode = Literal["off", "card_only", "message_only", "card_and_message"]
 DouyinShareMode = DmShareMode
 BilibiliShareMode = DmShareMode
@@ -71,6 +88,9 @@ ChannelOverride = Literal["all", "qq", "douyin", "bilibili"]
 
 VALID_QQ_SHARE_MODES: frozenset[str] = frozenset(
     {"off", "message_only", "video_only", "video_and_message"}
+)
+VALID_BILIBILI_QQ_SHARE_MODES: frozenset[str] = frozenset(
+    {"smart_video_miniapp_link", "smart_video_or_link", "link_only", "off"}
 )
 VALID_DM_SHARE_MODES: frozenset[str] = frozenset(
     {"off", "card_only", "message_only", "card_and_message"}
@@ -88,9 +108,37 @@ _AD_SPAM_MARKERS: tuple[str, ...] = (
 )
 
 
+def choose_organic_session_share_count(
+    share_count_hint: int,
+    *,
+    max_shares_per_session: int = 3,
+    remaining_daily_cap: int = 5,
+    available_candidates: int = 1,
+    rng: random.Random | None = None,
+) -> int:
+    """Compute an organic per-session share target (`0..3`) bounded by hint, session cap, and daily cap."""
+    hard_cap = min(
+        max(0, int(max_shares_per_session)),
+        max(0, int(remaining_daily_cap)),
+        max(0, int(available_candidates)),
+        3,
+    )
+    hint = max(0, min(3, int(share_count_hint)))
+    if hard_cap <= 0 or hint <= 0:
+        return 0
+    eff_hint = min(hint, hard_cap)
+    if eff_hint <= 1:
+        return 1
+
+    picker = rng if rng is not None else random
+    if eff_hint == 2:
+        return int(picker.choices([1, 2], weights=[0.30, 0.70], k=1)[0])
+    return int(picker.choices([1, 2, 3], weights=[0.15, 0.45, 0.40], k=1)[0])
+
+
 @dataclass(slots=True)
 class ProactiveConfig:
-    """Configuration for autonomous multi-platform browsing and 3-channel sharing."""
+    """Configuration for autonomous multi-platform browsing, QQ-first Bilibili sharing, and organic pacing."""
 
     auto_browse_enabled: bool = False
     interval_minutes: int = 180
@@ -99,18 +147,34 @@ class ProactiveConfig:
     browse_sources: list[str] = field(default_factory=lambda: ["hot_search", "feed", "popular"])
     interests: list[str] = field(default_factory=list)
     max_candidates_per_run: int = 5
-    daily_share_limit: int = 2
+    daily_share_limit: int = 5
     daily_watch_limit: int = 20
     dry_run: bool = False
     min_gap_seconds: int = 30
     captcha_cooldown_s: int = 7200
     login_wall_cooldown_s: int = 3600
 
-    # 3-Channel Share Matrix (QQ × Douyin × Bilibili)
+    # QQ & Bilibili-to-QQ Smart Share Chain (default Bilibili -> QQ!)
     qq_share_mode: QqShareMode = "message_only"
+    bilibili_qq_share_mode: BilibiliQqShareMode = "smart_video_miniapp_link"
+    enable_qq_miniapp_card: bool = True
     qq_video_max_mb: int = 40
+    qq_video_max_duration_s: int = 180
+    max_bili_watch_duration_s: int = 1200
     qq_message_include_url: bool = True
 
+    # Organic Multi-Video Pacing ("一条一条")
+    max_shares_per_session: int = 3
+    multi_share_gap_min_s: int = 90
+    multi_share_gap_max_s: int = 360
+    companion_delivery_wait_s: float = 35.0
+
+    # Role Gate & Write-Back Integration
+    allow_silent_browse: bool = True
+    record_watch_to_companion: bool = True
+    daily_activity_cap: int = 2
+
+    # Optional Douyin & Bilibili DM channels
     douyin_share_mode: DouyinShareMode = "off"
     douyin_card_fallback_to_link: bool = True
     douyin_target_friend_name: str = ""
@@ -127,6 +191,7 @@ class ProactiveConfig:
     def from_plugin_config(cls, config: Mapping[str, Any] | None) -> ProactiveConfig:
         cfg = config if isinstance(config, Mapping) else {}
         pro = cfg.get("proactive") if isinstance(cfg.get("proactive"), Mapping) else {}
+        rg = cfg.get("role_gate") if isinstance(cfg.get("role_gate"), Mapping) else {}
         pol = cfg.get("policy") if isinstance(cfg.get("policy"), Mapping) else {}
 
         def _b(d: Mapping[str, Any], key: str, default: bool) -> bool:
@@ -137,7 +202,17 @@ class ProactiveConfig:
 
         def _i(d: Mapping[str, Any], key: str, default: int, lo: int = 0) -> int:
             try:
+                if isinstance(d.get(key), bool):
+                    return default
                 return max(lo, int(d.get(key, default)))
+            except (TypeError, ValueError):
+                return default
+
+        def _f(d: Mapping[str, Any], key: str, default: float, lo: float = 0.0) -> float:
+            try:
+                if isinstance(d.get(key), bool):
+                    return default
+                return max(lo, float(d.get(key, default)))
             except (TypeError, ValueError):
                 return default
 
@@ -163,6 +238,14 @@ class ProactiveConfig:
         if qq_mode not in VALID_QQ_SHARE_MODES:
             qq_mode = "message_only"
 
+        bili_qq_mode = (
+            str(pro.get("bilibili_qq_share_mode") or "smart_video_miniapp_link")
+            .strip()
+            .lower()
+        )
+        if bili_qq_mode not in VALID_BILIBILI_QQ_SHARE_MODES:
+            bili_qq_mode = "smart_video_miniapp_link"
+
         dy_mode = str(pro.get("douyin_share_mode") or "off").strip().lower()
         if dy_mode not in VALID_DOUYIN_SHARE_MODES:
             dy_mode = "off"
@@ -170,6 +253,31 @@ class ProactiveConfig:
         bi_mode = str(pro.get("bilibili_share_mode") or "off").strip().lower()
         if bi_mode not in VALID_BILIBILI_SHARE_MODES:
             bi_mode = "off"
+
+        gap_min = _i(pro, "multi_share_gap_min_s", 90, lo=0)
+        gap_max = max(gap_min, _i(pro, "multi_share_gap_max_s", 360, lo=0))
+
+        browse_only_when_shareable = _b(
+            rg if "browse_only_when_shareable" in rg else pro,
+            "browse_only_when_shareable",
+            False,
+        )
+        allow_silent_raw = _b(
+            rg if "allow_silent_browse" in rg else pro,
+            "allow_silent_browse",
+            True,
+        )
+        record_watch = _b(
+            rg if "record_watch_to_companion" in rg else pro,
+            "record_watch_to_companion",
+            True,
+        )
+        daily_act_cap = _i(
+            rg if "daily_activity_cap" in rg else pro,
+            "daily_activity_cap",
+            2,
+            lo=0,
+        )
 
         return cls(
             auto_browse_enabled=_b(pro, "auto_browse_enabled", False),
@@ -179,15 +287,26 @@ class ProactiveConfig:
             browse_sources=sources,
             interests=_sl(pro, "interests", []),
             max_candidates_per_run=_i(pro, "max_candidates_per_run", 5, lo=1),
-            daily_share_limit=_i(pro, "daily_share_limit", 2, lo=0),
+            daily_share_limit=_i(pro, "daily_share_limit", 5, lo=0),
             daily_watch_limit=_i(pro, "daily_watch_limit", 20, lo=1),
             dry_run=_b(pro, "dry_run", False),
             min_gap_seconds=_i(pol, "min_gap_seconds", 30, lo=0),
             captcha_cooldown_s=_i(pol, "captcha_cooldown_minutes", 120, lo=1) * 60,
             login_wall_cooldown_s=_i(pol, "login_wall_cooldown_minutes", 60, lo=1) * 60,
             qq_share_mode=qq_mode,  # type: ignore[arg-type]
+            bilibili_qq_share_mode=bili_qq_mode,  # type: ignore[arg-type]
+            enable_qq_miniapp_card=_b(pro, "enable_qq_miniapp_card", True),
             qq_video_max_mb=_i(pro, "qq_video_max_mb", 40, lo=1),
+            qq_video_max_duration_s=_i(pro, "qq_video_max_duration_s", 180, lo=15),
+            max_bili_watch_duration_s=_i(pro, "max_bili_watch_duration_s", 1200, lo=60),
             qq_message_include_url=_b(pro, "qq_message_include_url", True),
+            max_shares_per_session=min(3, _i(pro, "max_shares_per_session", 3, lo=1)),
+            multi_share_gap_min_s=gap_min,
+            multi_share_gap_max_s=gap_max,
+            companion_delivery_wait_s=_f(pro, "companion_delivery_wait_s", 35.0, lo=1.0),
+            allow_silent_browse=allow_silent_raw and not browse_only_when_shareable,
+            record_watch_to_companion=record_watch,
+            daily_activity_cap=daily_act_cap,
             douyin_share_mode=dy_mode,  # type: ignore[arg-type]
             douyin_card_fallback_to_link=_b(pro, "douyin_card_fallback_to_link", True),
             douyin_target_friend_name=str(pro.get("douyin_target_friend_name") or "").strip(),
@@ -214,6 +333,10 @@ class BrowseRunResult:
     digest: VideoDigest | None = None
     share_outcome: ShareOutcome | None = None
     notes: list[str] = field(default_factory=list)
+    role_decision: RoleBrowseDecision | None = None
+    watched_count: int = 0
+    shared_count: int = 0
+    session_items: list[dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -227,6 +350,10 @@ class BrowseRunResult:
             "selected_media_id": self.selected_candidate.media_id if self.selected_candidate else "",
             "digest": self.digest.to_dict() if self.digest else None,
             "share_outcome": self.share_outcome.to_dict() if self.share_outcome else None,
+            "role_decision": self.role_decision.to_dict() if self.role_decision else None,
+            "watched_count": self.watched_count,
+            "shared_count": self.shared_count,
+            "session_items": list(self.session_items),
             "notes": list(self.notes),
         }
 
@@ -236,8 +363,20 @@ class BrowseRunResult:
             lines.append(f"关键词：{self.keyword}")
         if self.dry_run:
             lines.append("模式：演练（dry_run，不触发主动推送）")
+        if self.role_decision is not None:
+            rd = self.role_decision
+            lines.append(
+                f"角色门禁：allow_browse={rd.allow_browse}, allow_share={rd.allow_share}, "
+                f"share_hint={rd.share_count_hint}, recheck={rd.suggested_recheck_minutes}m, "
+                f"tier={rd.tier}（{rd.reason}）"
+            )
         lines.append(
             f"候选发现：{self.candidates_discovered} 条 → 初筛去重后：{self.candidates_after_triage} 条"
+            + (
+                f" | 本轮观看 {self.watched_count} 条 / 分享 {self.shared_count} 条"
+                if (self.watched_count or self.shared_count)
+                else ""
+            )
         )
         if self.hot_topics:
             top_words = " / ".join(t.word for t in self.hot_topics[:5])
@@ -260,7 +399,7 @@ class BrowseRunResult:
                     f"accepted={sub.accepted} skipped={sub.skipped} reason={sub.reason}"
                 )
         if self.notes:
-            lines.append("备注：" + "；".join(self.notes[:5]))
+            lines.append("备注：" + "；".join(self.notes[:6]))
         return "\n".join(lines).strip()
 
 
@@ -269,6 +408,8 @@ def score_browse_candidate(
     *,
     interests: list[str],
     max_duration_s: float = 300.0,
+    mood_keywords: list[str] | None = None,
+    preferred_platform: str = "any",
 ) -> tuple[bool, float, str]:
     """Stage 0 metadata triage: filter spam/oversize items and assign a relevance score."""
     if not candidate.media_id:
@@ -291,6 +432,13 @@ def score_browse_candidate(
 
     score = 0.0
 
+    matched_mood = 0
+    for kw in (mood_keywords or ()):
+        cleaned = kw.strip().lower()
+        if cleaned and cleaned in haystack:
+            matched_mood += 1
+            score += 4.0
+
     matched_interests = 0
     for kw in interests:
         cleaned = kw.strip().lower()
@@ -298,17 +446,27 @@ def score_browse_candidate(
             matched_interests += 1
             score += 3.0
 
+    pref = (preferred_platform or "any").strip().lower()
+    if pref in ("douyin", "bilibili") and candidate.platform == pref:
+        score += 2.0
+
     diggs = max(0, int(candidate.stats.digg_count))
     comments = max(0, int(candidate.stats.comment_count))
     plays = max(0, int(candidate.stats.play_count))
-    score += math.log10(diggs + 1) * 0.6 + math.log10(comments + 1) * 0.4 + math.log10(plays + 1) * 0.15
+    score += (
+        math.log10(diggs + 1) * 0.6
+        + math.log10(comments + 1) * 0.4
+        + math.log10(plays + 1) * 0.15
+    )
 
     if candidate.media_type == "note":
         score += 1.0
-    elif 8.0 <= candidate.duration_s <= 120.0:
+    elif 8.0 <= candidate.duration_s <= 180.0:
         score += 1.5
-    elif 0 < candidate.duration_s <= 240.0:
+    elif 180.0 < candidate.duration_s <= 600.0:
         score += 0.7
+    elif 600.0 < candidate.duration_s <= 1200.0:
+        score += 0.3
 
     if len((candidate.title or candidate.desc or "").strip()) >= 8:
         score += 0.5
@@ -316,12 +474,47 @@ def score_browse_candidate(
     if candidate.keyword:
         score += 0.8
 
-    reason = f"interests={matched_interests}" if matched_interests else "engagement"
+    reason_parts: list[str] = []
+    if matched_mood:
+        reason_parts.append(f"mood={matched_mood}")
+    if matched_interests:
+        reason_parts.append(f"interests={matched_interests}")
+    if pref in ("douyin", "bilibili") and candidate.platform == pref:
+        reason_parts.append(f"pref={pref}")
+    reason = ",".join(reason_parts) if reason_parts else "engagement"
     return True, round(score, 3), reason
 
 
+async def _invoke_download_video(
+    provider: Any,
+    media: VideoMedia,
+    dest_path: Path,
+    *,
+    max_bytes: int,
+    prefer_lowbr: bool,
+    require_h264: bool = False,
+) -> Path:
+    """Call `provider.download_video` passing `require_h264` only when supported by the provider."""
+    fn = provider.download_video
+    kwargs: dict[str, Any] = {
+        "max_bytes": max_bytes,
+        "prefer_lowbr": prefer_lowbr,
+    }
+    if require_h264:
+        try:
+            sig = inspect.signature(fn)
+            if "require_h264" in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            ):
+                kwargs["require_h264"] = True
+        except (TypeError, ValueError):
+            pass
+    return await fn(media, dest_path, **kwargs)
+
+
 class ProactiveBrowseOrchestrator:
-    """Schedules and executes autonomous Douyin + Bilibili browsing & 3-channel (QQ × Douyin × Bilibili) sharing."""
+    """Schedules and executes autonomous Douyin + Bilibili browsing, Role Gate evaluation,
+    QQ-first Bilibili smart sharing, and organic multi-video pacing."""
 
     def __init__(
         self,
@@ -336,7 +529,9 @@ class ProactiveBrowseOrchestrator:
         dm_client: DouyinDmClient | None = None,
         bili_http_client: BilibiliHttpClient | None = None,
         bili_dm_client: BilibiliDmClient | None = None,
+        role_gate: RoleBrowseGate | None = None,
         clock: Callable[[], float] | None = None,
+        rng: random.Random | None = None,
     ) -> None:
         self.http_transport = http_transport
         self.browser_transport = browser_transport
@@ -348,7 +543,9 @@ class ProactiveBrowseOrchestrator:
         self.dm_client = dm_client
         self.bili_http_client = bili_http_client
         self.bili_dm_client = bili_dm_client
+        self.role_gate = role_gate
         self._clock = clock or time.monotonic
+        self._rng = rng
 
         self._run_lock = asyncio.Lock()
         self._task: asyncio.Task[None] | None = None
@@ -356,6 +553,8 @@ class ProactiveBrowseOrchestrator:
         self._last_run_mono: float = 0.0
         self._last_status: str = "idle"
         self._interest_cursor: int = 0
+        self._next_recheck_minutes: int | None = None
+        self._last_role_decision: RoleBrowseDecision | None = None
 
     @property
     def is_running(self) -> bool:
@@ -367,13 +566,15 @@ class ProactiveBrowseOrchestrator:
         self._stop_event.clear()
         self._task = asyncio.create_task(self._background_loop(), name="video_watch_proactive")
         logger.info(
-            "Started video proactive browse loop (interval=%dm ±%dm, platforms=%s, qq=%s, douyin=%s, bili=%s, dry_run=%s)",
+            "Started video proactive browse loop (interval=%dm ±%dm, platforms=%s, qq=%s, bili_qq=%s, douyin=%s, bili_dm=%s, role_gate=%s, dry_run=%s)",
             self.proactive_config.interval_minutes,
             self.proactive_config.jitter_minutes,
             self.proactive_config.browse_platforms,
             self.proactive_config.qq_share_mode,
+            self.proactive_config.bilibili_qq_share_mode,
             self.proactive_config.douyin_share_mode,
             self.proactive_config.bilibili_share_mode,
+            self.role_gate.config.gate_mode if self.role_gate is not None else "none",
             self.proactive_config.dry_run,
         )
 
@@ -393,9 +594,15 @@ class ProactiveBrowseOrchestrator:
             logger.debug("Proactive browse task exited with error on stop: %s", exc)
 
     def _compute_next_delay_seconds(self) -> float:
+        picker = self._rng if self._rng is not None else random
+        if self._next_recheck_minutes is not None and self._next_recheck_minutes > 0:
+            base_m = float(self._next_recheck_minutes)
+            jitter_m = min(float(self.proactive_config.jitter_minutes), max(2.0, base_m * 0.2))
+            effective_m = base_m + (picker.uniform(-jitter_m * 0.6, jitter_m) if jitter_m > 0 else 0.0)
+            return max(60.0, effective_m * 60.0)
         base_m = float(self.proactive_config.interval_minutes)
         jitter_m = float(self.proactive_config.jitter_minutes)
-        effective_m = base_m + (random.uniform(-jitter_m, jitter_m) if jitter_m > 0 else 0.0)
+        effective_m = base_m + (picker.uniform(-jitter_m, jitter_m) if jitter_m > 0 else 0.0)
         return max(60.0, effective_m * 60.0)
 
     async def _background_loop(self) -> None:
@@ -410,12 +617,15 @@ class ProactiveBrowseOrchestrator:
                 if self._stop_event.is_set():
                     break
                 try:
-                    result = await self.run_once(respect_min_gap=True)
+                    result = await self.run_once(respect_min_gap=True, bypass_role_gate=False)
                     logger.info(
-                        "Scheduled video browse finished: status=%s discovered=%d triaged=%d",
+                        "Scheduled video browse finished: status=%s discovered=%d triaged=%d watched=%d shared=%d next_recheck=%sm",
                         result.status,
                         result.candidates_discovered,
                         result.candidates_after_triage,
+                        result.watched_count,
+                        result.shared_count,
+                        self._next_recheck_minutes or self.proactive_config.interval_minutes,
                     )
                 except asyncio.CancelledError:
                     raise
@@ -456,6 +666,89 @@ class ProactiveBrowseOrchestrator:
             return self.watch_config.bili_watched_uids[0]
         return ""
 
+    async def _confirm_companion_delivery(
+        self, msg_out: ShareOutcome
+    ) -> tuple[bool, str, DeliveryWaitResult | None]:
+        """Confirm that companion text actually reached the user before sending any QQ attachment.
+
+        Guarantees zero orphan videos / mini-app cards when `private_companion` asynchronously
+        skips (e.g. PersonaJudge rejection) or fails delivery.
+        """
+        if not msg_out.accepted:
+            return False, msg_out.reason or "companion_not_accepted", None
+        if msg_out.channel == "standalone":
+            return True, "standalone_delivered", None
+
+        accepted_contact_id = ""
+        for item in msg_out.outcomes:
+            if item.accepted and item.contact_id:
+                accepted_contact_id = item.contact_id
+                break
+
+        if not accepted_contact_id:
+            return True, "sync_accepted_no_contact_id", None
+
+        wait_fn = getattr(self.bridge, "wait_for_companion_delivery", None)
+        if not callable(wait_fn):
+            return True, "wait_not_available", None
+
+        wait_res = await wait_fn(
+            None,
+            accepted_contact_id,
+            timeout_s=self.proactive_config.companion_delivery_wait_s,
+        )
+        if wait_res.delivered:
+            return True, "delivered", wait_res
+        if wait_res.status == "unavailable" and wait_res.reason in (
+            "companion_runtime_unavailable",
+            "missing_contact_id",
+        ):
+            return True, f"sync_accepted:{wait_res.reason}", wait_res
+        return False, f"companion_delivery_{wait_res.status}:{wait_res.reason}", wait_res
+
+    def _resolve_channel_flags(
+        self,
+        *,
+        digest_platform: str,
+        channel_override: str,
+    ) -> tuple[bool, bool, bool]:
+        """Source-platform-aware channel routing (`want_douyin, want_bili, want_qq`).
+
+        Fixes platform-blind routing:
+        - Bilibili videos NEVER trigger Douyin DM unless `channel_override == "douyin"`.
+        - Douyin videos NEVER trigger Bilibili DM unless `channel_override == "bilibili"`.
+        - Bilibili videos default to QQ via `bilibili_qq_share_mode` unless explicitly routed
+          solely to Bilibili DM (`qq_share_mode == "off"` and `bilibili_share_mode != "off"`).
+        """
+        pcfg = self.proactive_config
+        eff = (channel_override or "all").strip().lower()
+        if eff not in ("all", "qq", "douyin", "bilibili"):
+            eff = "all"
+
+        if eff == "douyin":
+            return pcfg.douyin_share_mode != "off", False, False
+        if eff == "bilibili":
+            return False, pcfg.bilibili_share_mode != "off", False
+        if eff == "qq":
+            qq_active = pcfg.qq_share_mode != "off" or (
+                digest_platform == "bilibili" and pcfg.bilibili_qq_share_mode != "off"
+            )
+            return False, False, qq_active
+
+        # eff == "all": source-platform-aware routing
+        if digest_platform == "bilibili":
+            want_bili = pcfg.bilibili_share_mode != "off"
+            if want_bili and pcfg.qq_share_mode == "off":
+                want_qq = False
+            else:
+                want_qq = (pcfg.bilibili_qq_share_mode != "off") or (pcfg.qq_share_mode != "off")
+            return False, want_bili, want_qq
+
+        # Douyin video
+        want_douyin = pcfg.douyin_share_mode != "off"
+        want_qq = pcfg.qq_share_mode != "off"
+        return want_douyin, False, want_qq
+
     async def deliver_cross_channel_share(
         self,
         digest: VideoDigest,
@@ -465,14 +758,15 @@ class ProactiveBrowseOrchestrator:
         channel_override: ChannelOverride = "all",
         administrator_test: bool = False,
     ) -> ShareOutcome:
-        """Execute 3-channel (QQ × Douyin DM × Bilibili DM) share routing from one cached VideoDigest."""
-        eff_channel = (channel_override or "all").strip().lower()
-        if eff_channel not in ("all", "qq", "douyin", "bilibili"):
-            eff_channel = "all"
+        """Execute source-platform-aware sharing (QQ Smart Hybrid × Douyin DM × Bilibili DM)."""
+        digest_plat = _digest_platform(digest)
+        digest_mid = _digest_media_id(digest)
+        canonical_url = _digest_canonical_url(digest)
 
-        want_douyin = eff_channel in ("all", "douyin") and self.proactive_config.douyin_share_mode != "off"
-        want_bili = eff_channel in ("all", "bilibili") and self.proactive_config.bilibili_share_mode != "off"
-        want_qq = eff_channel in ("all", "qq") and self.proactive_config.qq_share_mode != "off"
+        want_douyin, want_bili, want_qq = self._resolve_channel_flags(
+            digest_platform=digest_plat,
+            channel_override=channel_override,
+        )
 
         if not want_douyin and not want_bili and not want_qq:
             return ShareOutcome(
@@ -481,10 +775,6 @@ class ProactiveBrowseOrchestrator:
                 reason="all_share_channels_off",
             )
 
-        canonical_url = _digest_canonical_url(digest)
-        digest_plat = _digest_platform(digest)
-        digest_mid = _digest_media_id(digest)
-
         combined_outcomes: list[ShareTargetOutcome] = []
         total_delivered = 0
         total_skipped = 0
@@ -492,7 +782,7 @@ class ProactiveBrowseOrchestrator:
         active_channels: list[str] = []
 
         # ------------------------------------------------------------------
-        # Step 1: Douyin DM Channel
+        # Step 1: Douyin DM Channel (optional)
         # ------------------------------------------------------------------
         douyin_card_sent = False
         if want_douyin:
@@ -523,7 +813,6 @@ class ProactiveBrowseOrchestrator:
                         )
                     )
                 elif digest_plat != "douyin":
-                    # Native Douyin hover-share only applies to Douyin aweme_id; cleanly fall back to link
                     fallback_recommended = True
                     combined_outcomes.append(
                         ShareTargetOutcome(
@@ -640,8 +929,10 @@ class ProactiveBrowseOrchestrator:
                         logger.warning("Douyin card_only link fallback failed: %s", exc)
 
             if dy_mode in ("message_only", "card_and_message"):
-                include_dy_url = True if dy_mode == "message_only" else (
-                    not douyin_card_sent and self.proactive_config.douyin_card_fallback_to_link
+                include_dy_url = (
+                    True
+                    if dy_mode == "message_only"
+                    else (not douyin_card_sent and self.proactive_config.douyin_card_fallback_to_link)
                 )
                 dy_note = (
                     "我刚在抖音把这条视频卡片分享给了对方"
@@ -676,7 +967,7 @@ class ProactiveBrowseOrchestrator:
                     )
 
         # ------------------------------------------------------------------
-        # Step 2: Bilibili DM Channel (pure HTTP native `msg_type=7` card!)
+        # Step 2: Bilibili DM Channel (optional legacy/advanced channel)
         # ------------------------------------------------------------------
         bili_card_sent = False
         if want_bili:
@@ -726,7 +1017,9 @@ class ProactiveBrowseOrchestrator:
                     )
                 else:
                     try:
-                        target_media = media if (media is not None and media.platform == "bilibili") else digest_mid
+                        target_media = (
+                            media if (media is not None and media.platform == "bilibili") else digest_mid
+                        )
                         card_res = await self.bili_dm_client.share_video_card(
                             bili_uid,
                             target_media,
@@ -825,8 +1118,10 @@ class ProactiveBrowseOrchestrator:
                         logger.warning("Bilibili card_only link fallback failed: %s", exc)
 
             if bi_mode in ("message_only", "card_and_message"):
-                include_bi_url = True if bi_mode == "message_only" else (
-                    not bili_card_sent and self.proactive_config.bilibili_card_fallback_to_link
+                include_bi_url = (
+                    True
+                    if bi_mode == "message_only"
+                    else (not bili_card_sent and self.proactive_config.bilibili_card_fallback_to_link)
                 )
                 bi_note = (
                     "我刚在B站私信里把这条视频卡片分享给了对方"
@@ -861,78 +1156,51 @@ class ProactiveBrowseOrchestrator:
                     )
 
         # ------------------------------------------------------------------
-        # Step 3: QQ Channel (media download always cleaned up in finally!)
+        # Step 3: QQ Channel (Smart 3-Tier Bilibili Chain + Zero-Orphan Ordering)
         # ------------------------------------------------------------------
         if want_qq:
             active_channels.append("qq")
-            qq_mode = self.proactive_config.qq_share_mode
-            qq_media_sent = False
-
-            if qq_mode in ("video_only", "video_and_message"):
-                qq_media_out = await self._send_qq_media_with_cleanup(digest=digest, media=media)
-                qq_media_sent = qq_media_out.accepted
-                total_delivered += qq_media_out.delivered_count
-                total_skipped += qq_media_out.skipped_count
-                total_failed += qq_media_out.failed_count
-                if qq_media_out.outcomes:
-                    combined_outcomes.extend(qq_media_out.outcomes)
-                else:
-                    combined_outcomes.append(
-                        ShareTargetOutcome(
-                            target_redacted="qq",
-                            channel="qq_media",
-                            accepted=False,
-                            reason=qq_media_out.reason,
-                        )
-                    )
-
-            if qq_mode in ("message_only", "video_and_message"):
-                context_bits: list[str] = []
-                plat_cn = _platform_cn_name(digest_plat)
-                if qq_mode == "video_and_message" and qq_media_sent:
-                    context_bits.append(f"我刚把这条{plat_cn}视频直接发到了QQ聊天里")
-                if douyin_card_sent and self.proactive_config.cross_channel_context_hint:
-                    context_bits.append("我刚在抖音私信里把这条视频卡片分享给了对方")
-                if bili_card_sent and self.proactive_config.cross_channel_context_hint:
-                    context_bits.append("我刚在B站私信里把这条视频卡片分享给了对方")
-                qq_note = "；".join(context_bits)
-
-                qq_msg_out = await self.bridge.submit_proactive_share(
-                    digest,
-                    reason=reason,
-                    platform_filter="aiocqhttp",
-                    include_url=self.proactive_config.qq_message_include_url,
-                    extra_context_note=qq_note,
-                    administrator_test=administrator_test,
-                )
-                total_delivered += qq_msg_out.delivered_count
-                total_skipped += qq_msg_out.skipped_count
-                total_failed += qq_msg_out.failed_count
-                if qq_msg_out.outcomes:
-                    for item in qq_msg_out.outcomes:
-                        item.channel = f"qq:{item.channel}"
-                        combined_outcomes.append(item)
-                else:
-                    combined_outcomes.append(
-                        ShareTargetOutcome(
-                            target_redacted="qq",
-                            channel=f"qq:{qq_msg_out.channel}",
-                            accepted=qq_msg_out.accepted,
-                            skipped=not qq_msg_out.accepted and qq_msg_out.failed_count == 0,
-                            reason=qq_msg_out.reason,
-                        )
-                    )
+            qq_out = await self._deliver_qq_share(
+                digest=digest,
+                media=media,
+                reason=reason,
+                douyin_card_sent=douyin_card_sent,
+                bili_card_sent=bili_card_sent,
+                administrator_test=administrator_test,
+            )
+            total_delivered += qq_out.delivered_count
+            total_skipped += qq_out.skipped_count
+            total_failed += qq_out.failed_count
+            combined_outcomes.extend(qq_out.outcomes)
 
         channel_label = "+".join(active_channels) if active_channels else "none"
         if total_delivered > 0:
             overall_reason = "ok"
         elif total_skipped > 0 and total_failed == 0:
+            skipped_reasons = [
+                o.reason for o in combined_outcomes if o.skipped and o.reason
+            ]
             overall_reason = (
-                combined_outcomes[0].reason if len(combined_outcomes) == 1 else "all_targets_skipped"
+                skipped_reasons[0]
+                if len(skipped_reasons) == 1
+                else (
+                    combined_outcomes[0].reason
+                    if len(combined_outcomes) == 1
+                    else "all_targets_skipped"
+                )
             )
         else:
+            failed_reasons = [
+                o.reason for o in combined_outcomes if (not o.accepted and not o.skipped and o.reason)
+            ]
             overall_reason = (
-                combined_outcomes[0].reason if len(combined_outcomes) == 1 else "delivery_failed"
+                failed_reasons[0]
+                if len(failed_reasons) == 1
+                else (
+                    combined_outcomes[0].reason
+                    if len(combined_outcomes) == 1
+                    else "delivery_failed"
+                )
             )
 
         return ShareOutcome(
@@ -944,6 +1212,670 @@ class ProactiveBrowseOrchestrator:
             failed_count=total_failed,
             outcomes=combined_outcomes,
         )
+
+    async def _deliver_qq_share(
+        self,
+        *,
+        digest: VideoDigest,
+        media: VideoMedia | None,
+        reason: str,
+        douyin_card_sent: bool,
+        bili_card_sent: bool,
+        administrator_test: bool,
+    ) -> ShareOutcome:
+        """Deliver QQ share with Smart 3-Tier Bilibili fallback and zero-orphan ordering.
+
+        Exact user-approved Bilibili-to-QQ priority:
+          Tier 1: Compact H.264 MP4 (<= qq_video_max_duration_s & <= qq_video_max_mb)
+                  + pure in-character message (NO URL in text).
+          Tier 2: NapCat Tencent-signed Bilibili QQ Mini-App card (`get_mini_app_ark`, `type="bili"`)
+                  + pure in-character message (NO URL in text).
+          Tier 3: Clean canonical Bilibili link inside pure in-character message
+                  (ZERO duplicate URL, ZERO robotic size-limit disclaimer).
+        Zero-orphan guarantee:
+          Pre-stage MP4 / pre-sign Mini-App Ark BEFORE composing -> submit pure character message FIRST ->
+          wait for `private_companion` delivery receipt -> ONLY send MP4/Mini-App after confirmed delivery.
+        """
+        digest_plat = _digest_platform(digest)
+        qq_mode = self.proactive_config.qq_share_mode
+
+        # Cross-channel chat-only mode when native card was already sent in Douyin/Bilibili DM
+        if (bili_card_sent or douyin_card_sent) and qq_mode == "message_only":
+            return await self._deliver_qq_text_only(
+                digest=digest,
+                reason=reason,
+                include_url=self.proactive_config.qq_message_include_url,
+                douyin_card_sent=douyin_card_sent,
+                bili_card_sent=bili_card_sent,
+                administrator_test=administrator_test,
+            )
+
+        # Pure media-only mode (no companion text)
+        if qq_mode == "video_only" and (digest_plat != "bilibili" or self.proactive_config.bilibili_qq_share_mode == "off"):
+            media_out = await self._send_qq_media_with_cleanup(digest=digest, media=media)
+            outcomes = list(media_out.outcomes) or [
+                ShareTargetOutcome(
+                    target_redacted="qq",
+                    channel="qq_media",
+                    accepted=media_out.accepted,
+                    reason=media_out.reason,
+                )
+            ]
+            return ShareOutcome(
+                accepted=media_out.accepted,
+                channel="qq",
+                reason=media_out.reason,
+                delivered_count=media_out.delivered_count,
+                skipped_count=media_out.skipped_count,
+                failed_count=media_out.failed_count,
+                outcomes=outcomes,
+            )
+
+        # Smart 3-Tier Bilibili -> QQ Chain
+        if digest_plat == "bilibili" and not bili_card_sent:
+            smart_mode = self.proactive_config.bilibili_qq_share_mode
+            if smart_mode == "off":
+                smart_mode = (
+                    "smart_video_or_link" if qq_mode == "video_and_message" else "link_only"
+                )
+            return await self._deliver_bili_qq_smart_chain(
+                digest=digest,
+                media=media,
+                reason=reason,
+                smart_mode=smart_mode,
+                administrator_test=administrator_test,
+            )
+
+        # Douyin -> QQ (zero-orphan for video_and_message, or message_only)
+        if qq_mode == "video_and_message":
+            return await self._deliver_douyin_qq_zero_orphan(
+                digest=digest,
+                media=media,
+                reason=reason,
+                douyin_card_sent=douyin_card_sent,
+                administrator_test=administrator_test,
+            )
+
+        return await self._deliver_qq_text_only(
+            digest=digest,
+            reason=reason,
+            include_url=self.proactive_config.qq_message_include_url,
+            douyin_card_sent=douyin_card_sent,
+            bili_card_sent=bili_card_sent,
+            administrator_test=administrator_test,
+        )
+
+    async def _deliver_qq_text_only(
+        self,
+        *,
+        digest: VideoDigest,
+        reason: str,
+        include_url: bool,
+        douyin_card_sent: bool,
+        bili_card_sent: bool,
+        administrator_test: bool,
+        extra_note: str = "",
+    ) -> ShareOutcome:
+        context_bits: list[str] = []
+        if extra_note.strip():
+            context_bits.append(extra_note.strip())
+        if douyin_card_sent and self.proactive_config.cross_channel_context_hint:
+            context_bits.append("我刚在抖音私信里把这条视频卡片分享给了对方")
+        if bili_card_sent and self.proactive_config.cross_channel_context_hint:
+            context_bits.append("我刚在B站私信里把这条视频卡片分享给了对方")
+        qq_note = "；".join(context_bits)
+
+        qq_msg_out = await self.bridge.submit_proactive_share(
+            digest,
+            reason=reason,
+            platform_filter="aiocqhttp",
+            include_url=include_url,
+            extra_context_note=qq_note,
+            administrator_test=administrator_test,
+        )
+        outcomes: list[ShareTargetOutcome] = []
+        if qq_msg_out.outcomes:
+            for item in qq_msg_out.outcomes:
+                item.channel = f"qq:{item.channel}"
+                outcomes.append(item)
+        else:
+            outcomes.append(
+                ShareTargetOutcome(
+                    target_redacted="qq",
+                    channel=f"qq:{qq_msg_out.channel}",
+                    accepted=qq_msg_out.accepted,
+                    skipped=not qq_msg_out.accepted and qq_msg_out.failed_count == 0,
+                    reason=qq_msg_out.reason,
+                )
+            )
+        return ShareOutcome(
+            accepted=qq_msg_out.accepted,
+            channel="qq",
+            reason=qq_msg_out.reason,
+            delivered_count=qq_msg_out.delivered_count,
+            skipped_count=qq_msg_out.skipped_count,
+            failed_count=qq_msg_out.failed_count,
+            outcomes=outcomes,
+        )
+
+    async def _deliver_bili_qq_smart_chain(
+        self,
+        *,
+        digest: VideoDigest,
+        media: VideoMedia | None,
+        reason: str,
+        smart_mode: BilibiliQqShareMode,
+        administrator_test: bool,
+    ) -> ShareOutcome:
+        """Execute Bilibili -> QQ Smart Hybrid 3-Tier Chain with strict zero-orphan guarantee."""
+        digest_mid = _digest_media_id(digest)
+        canonical_url = _digest_canonical_url(digest)
+        max_mb = max(1, int(self.proactive_config.qq_video_max_mb))
+        max_bytes = max_mb * 1_000_000
+        max_dur_s = float(max(15, int(self.proactive_config.qq_video_max_duration_s)))
+
+        try_mp4 = smart_mode in ("smart_video_miniapp_link", "smart_video_or_link")
+        try_miniapp = (
+            smart_mode == "smart_video_miniapp_link"
+            and self.proactive_config.enable_qq_miniapp_card
+        )
+
+        # Tier 3 direct shortcut when link_only
+        if not try_mp4 and not try_miniapp:
+            return await self._deliver_qq_text_only(
+                digest=digest,
+                reason=reason,
+                include_url=True,
+                douyin_card_sent=False,
+                bili_card_sent=False,
+                administrator_test=administrator_test,
+            )
+
+        qq_umos = self.bridge.resolve_qq_target_umos()
+
+        async with async_media_workdir(self.watch_config.temp_dir or None) as workdir:
+            resolved_media = media
+            if (
+                resolved_media is None
+                and self.bili_http_client is not None
+                and hasattr(self.bili_http_client, "fetch_media")
+            ):
+                try:
+                    resolved_media = await self.bili_http_client.fetch_media(
+                        digest_mid,
+                        include_comments=False,
+                        include_subtitles=False,
+                        include_danmaku=False,
+                    )
+                except Exception as exc:
+                    logger.debug("Bilibili metadata refetch skipped for %s: %s", digest_mid, exc)
+                    resolved_media = None
+
+            chosen_tier = "tier3_link"
+            staged_video_path: Path | None = None
+            staged_note_paths: list[Path] | None = None
+            staged_ark: dict[str, Any] | None = None
+
+            # ---- Phase 1A: Pre-check & Pre-download Tier 1 (compact H.264 MP4 or opus images) ----
+            if try_mp4 and resolved_media is not None and self.bili_http_client is not None:
+                if resolved_media.media_type == "note" and hasattr(
+                    self.bili_http_client, "download_note_images"
+                ):
+                    try:
+                        note_imgs = await self.bili_http_client.download_note_images(
+                            resolved_media,
+                            workdir / "qq_note",
+                            max_images=min(6, self.watch_config.max_note_images),
+                        )
+                        if note_imgs:
+                            staged_note_paths = note_imgs
+                            chosen_tier = "tier1_note"
+                    except Exception as exc:
+                        logger.debug("Bilibili note image pre-download skipped: %s", exc)
+                elif hasattr(self.bili_http_client, "download_video"):
+                    eff_dur_s = resolved_media.duration_s or float(digest.duration_s or 0.0)
+                    feasible, feas_reason = estimate_qq_video_feasibility(
+                        resolved_media,
+                        max_bytes=max_bytes,
+                        max_duration_s=max_dur_s,
+                        require_h264=True,
+                    )
+                    if feasible and eff_dur_s > max_dur_s > 0:
+                        feasible = False
+                        feas_reason = f"duration_exceeded:{eff_dur_s:.0f}s>{max_dur_s:.0f}s"
+
+                    if feasible:
+                        try:
+                            dl_path = await _invoke_download_video(
+                                self.bili_http_client,
+                                resolved_media,
+                                workdir / f"qq_bilibili_{digest_mid}.mp4",
+                                max_bytes=max_bytes,
+                                prefer_lowbr=self.watch_config.prefer_lowbr,
+                                require_h264=True,
+                            )
+                            if dl_path.is_file() and 0 < dl_path.stat().st_size <= max_bytes:
+                                staged_video_path = dl_path
+                                chosen_tier = "tier1_video"
+                            else:
+                                dl_path.unlink(missing_ok=True)
+                        except MediaTooLargeError as exc:
+                            logger.info(
+                                "Bilibili %s exceeded qq_video_max_mb=%dMB (%s); stepping to Tier 2/3.",
+                                digest_mid,
+                                max_mb,
+                                exc,
+                            )
+                        except Exception as exc:
+                            logger.info(
+                                "Bilibili %s Tier 1 H.264 MP4 unavailable (%s); stepping to Tier 2/3.",
+                                digest_mid,
+                                exc,
+                            )
+                    else:
+                        logger.info(
+                            "Bilibili %s skipped Tier 1 MP4 (%s); stepping to Tier 2/3.",
+                            digest_mid,
+                            feas_reason,
+                        )
+
+            # ---- Phase 1B: Pre-sign Tier 2 Bilibili QQ Mini-App Ark (ZERO QQ messages sent!) ----
+            if chosen_tier == "tier3_link" and try_miniapp and qq_umos:
+                bvid = (
+                    (resolved_media.bvid if resolved_media is not None else "")
+                    or digest_mid
+                ).strip()
+                cover_url = (
+                    resolved_media.cover_url if resolved_media is not None else ""
+                ).strip()
+                title = (
+                    (resolved_media.title if resolved_media is not None else "")
+                    or digest.title_or_desc
+                    or bvid
+                )
+                desc = (
+                    (resolved_media.desc if resolved_media is not None else "")
+                    or digest.summary
+                )
+                author = (
+                    (resolved_media.author.nickname if resolved_media is not None else "")
+                    or digest.author_name
+                )
+                ark_payload, sign_reason = await pre_sign_bili_miniapp_ark(
+                    self.bridge.context,
+                    target_umo=qq_umos[0],
+                    bvid=bvid,
+                    title=title,
+                    desc=desc,
+                    author_name=author,
+                    pic_url=cover_url,
+                )
+                if ark_payload is not None:
+                    staged_ark = ark_payload
+                    chosen_tier = "tier2_miniapp"
+                else:
+                    logger.info(
+                        "Bilibili %s Tier 2 QQ Mini-App pre-sign skipped (%s); falling back to Tier 3 clean link.",
+                        digest_mid,
+                        sign_reason,
+                    )
+
+            # ---- Phase 2: Submit Pure In-Character Message FIRST ----
+            if chosen_tier == "tier1_video":
+                include_url = False
+                extra_note = "我紧接着会把这条B站短视频直接发到QQ聊天里，不需要在文案里重复贴链接"
+            elif chosen_tier == "tier1_note":
+                include_url = False
+                extra_note = "我紧接着会把这条B站图文配图发到QQ聊天里，不需要在文案里重复贴链接"
+            elif chosen_tier == "tier2_miniapp":
+                include_url = False
+                extra_note = "我紧接着会把这条B站视频卡片发到QQ聊天里，不需要在文案里重复贴链接"
+            else:
+                include_url = True
+                extra_note = ""
+
+            msg_out = await self.bridge.submit_proactive_share(
+                digest,
+                reason=reason,
+                platform_filter="aiocqhttp",
+                include_url=include_url,
+                extra_context_note=extra_note,
+                administrator_test=administrator_test,
+            )
+
+            outcomes: list[ShareTargetOutcome] = []
+            if msg_out.outcomes:
+                for item in msg_out.outcomes:
+                    item.channel = f"qq:{item.channel}"
+                    outcomes.append(item)
+            else:
+                outcomes.append(
+                    ShareTargetOutcome(
+                        target_redacted="qq",
+                        channel=f"qq:{msg_out.channel}",
+                        accepted=msg_out.accepted,
+                        skipped=not msg_out.accepted and msg_out.failed_count == 0,
+                        reason=msg_out.reason,
+                    )
+                )
+
+            # If companion skipped/failed synchronously -> ZERO ORPHAN!
+            if not msg_out.accepted:
+                return ShareOutcome(
+                    accepted=False,
+                    channel="qq",
+                    reason=msg_out.reason,
+                    delivered_count=0,
+                    skipped_count=msg_out.skipped_count,
+                    failed_count=msg_out.failed_count,
+                    outcomes=outcomes,
+                )
+
+            # Tier 3 already included clean URL in the pure character message -> done!
+            if chosen_tier == "tier3_link":
+                return ShareOutcome(
+                    accepted=True,
+                    channel="qq",
+                    reason="tier3_clean_link",
+                    delivered_count=msg_out.delivered_count,
+                    skipped_count=msg_out.skipped_count,
+                    failed_count=msg_out.failed_count,
+                    outcomes=outcomes,
+                )
+
+            # ---- Phase 3: Wait for private_companion OneBot Delivery Receipt ----
+            confirmed, confirm_reason, wait_res = await self._confirm_companion_delivery(msg_out)
+            if not confirmed:
+                was_skipped = wait_res is not None and wait_res.status == "skipped"
+                for prev in outcomes:
+                    prev.accepted = False
+                outcomes.append(
+                    ShareTargetOutcome(
+                        target_redacted="qq",
+                        channel="qq_attachment_guard",
+                        accepted=False,
+                        skipped=was_skipped,
+                        reason=confirm_reason,
+                    )
+                )
+                return ShareOutcome(
+                    accepted=False,
+                    channel="qq",
+                    reason=confirm_reason,
+                    delivered_count=0,
+                    skipped_count=1 if was_skipped else msg_out.skipped_count,
+                    failed_count=0 if was_skipped else 1,
+                    outcomes=outcomes,
+                )
+
+            # ---- Phase 4: Send Staged Attachment (MP4 / Note Images / Mini-App Card) ----
+            delivered_total = msg_out.delivered_count
+            failed_total = msg_out.failed_count
+            attachment_ok = False
+            final_tier_reason = chosen_tier
+
+            if chosen_tier == "tier1_video" and staged_video_path is not None:
+                media_out = await self.bridge.send_qq_video_media(
+                    digest,
+                    media_file_path=staged_video_path,
+                    max_mb=max_mb,
+                )
+                attachment_ok = media_out.accepted
+                delivered_total += media_out.delivered_count
+                failed_total += media_out.failed_count
+                outcomes.extend(media_out.outcomes)
+                final_tier_reason = "tier1_video_mp4" if attachment_ok else "tier1_video_late_fallback"
+            elif chosen_tier == "tier1_note" and staged_note_paths:
+                media_out = await self.bridge.send_qq_video_media(
+                    digest,
+                    note_image_paths=staged_note_paths,
+                    max_mb=max_mb,
+                )
+                attachment_ok = media_out.accepted
+                delivered_total += media_out.delivered_count
+                failed_total += media_out.failed_count
+                outcomes.extend(media_out.outcomes)
+                final_tier_reason = "tier1_note_images" if attachment_ok else "tier1_note_late_fallback"
+            elif chosen_tier == "tier2_miniapp" and staged_ark is not None:
+                any_sent = False
+                for umo in qq_umos:
+                    ok, send_reason = await send_qq_miniapp_ark(
+                        self.bridge.context,
+                        target_umo=umo,
+                        ark_payload=staged_ark,
+                    )
+                    if ok:
+                        any_sent = True
+                        delivered_total += 1
+                        outcomes.append(
+                            ShareTargetOutcome(
+                                target_redacted=redact_identifier(umo),
+                                channel="qq_miniapp",
+                                accepted=True,
+                                reason=send_reason,
+                            )
+                        )
+                    else:
+                        failed_total += 1
+                        outcomes.append(
+                            ShareTargetOutcome(
+                                target_redacted=redact_identifier(umo),
+                                channel="qq_miniapp",
+                                accepted=False,
+                                reason=send_reason,
+                            )
+                        )
+                attachment_ok = any_sent
+                final_tier_reason = "tier2_miniapp_card" if attachment_ok else "tier2_miniapp_late_fallback"
+
+            # Late post-delivery attachment failure -> silently send clean URL so user still gets the video!
+            if not attachment_ok and canonical_url and qq_umos:
+                for umo in qq_umos:
+                    fb_ok = await send_qq_plain_link_fallback(
+                        self.bridge.context,
+                        target_umo=umo,
+                        url=canonical_url,
+                    )
+                    outcomes.append(
+                        ShareTargetOutcome(
+                            target_redacted=redact_identifier(umo),
+                            channel="qq_clean_link_fallback",
+                            accepted=fb_ok,
+                            reason="post_delivery_url_fallback" if fb_ok else "url_fallback_failed",
+                        )
+                    )
+                    if fb_ok:
+                        delivered_total += 1
+
+            return ShareOutcome(
+                accepted=True,
+                channel="qq",
+                reason=final_tier_reason,
+                delivered_count=delivered_total,
+                skipped_count=msg_out.skipped_count,
+                failed_count=failed_total,
+                outcomes=outcomes,
+            )
+
+    async def _deliver_douyin_qq_zero_orphan(
+        self,
+        *,
+        digest: VideoDigest,
+        media: VideoMedia | None,
+        reason: str,
+        douyin_card_sent: bool,
+        administrator_test: bool,
+    ) -> ShareOutcome:
+        """Zero-orphan delivery for Douyin videos when `qq_share_mode == 'video_and_message'`."""
+        digest_mid = _digest_media_id(digest)
+        canonical_url = _digest_canonical_url(digest)
+        max_mb = max(1, int(self.proactive_config.qq_video_max_mb))
+        max_bytes = max_mb * 1_000_000
+        max_dur_s = float(max(15, int(self.proactive_config.qq_video_max_duration_s)))
+        qq_umos = self.bridge.resolve_qq_target_umos()
+
+        async with async_media_workdir(self.watch_config.temp_dir or None) as workdir:
+            resolved_media = media
+            if resolved_media is None and hasattr(self.http_transport, "fetch_media"):
+                try:
+                    resolved_media = await self.http_transport.fetch_media(
+                        digest_mid,
+                        include_comments=False,
+                        comment_count=0,
+                    )
+                except Exception as exc:
+                    logger.debug("Douyin metadata refetch skipped for %s: %s", digest_mid, exc)
+                    resolved_media = None
+
+            staged_video_path: Path | None = None
+            staged_note_paths: list[Path] | None = None
+
+            if resolved_media is not None:
+                if resolved_media.media_type == "note" and hasattr(
+                    self.http_transport, "download_note_images"
+                ):
+                    try:
+                        imgs = await self.http_transport.download_note_images(
+                            resolved_media,
+                            workdir / "qq_note",
+                            max_images=min(6, self.watch_config.max_note_images),
+                        )
+                        if imgs:
+                            staged_note_paths = imgs
+                    except Exception as exc:
+                        logger.debug("Douyin QQ note pre-download failed: %s", exc)
+                elif hasattr(self.http_transport, "download_video"):
+                    eff_dur = resolved_media.duration_s or float(digest.duration_s or 0.0)
+                    if eff_dur <= max_dur_s or max_dur_s <= 0:
+                        try:
+                            dl = await self.http_transport.download_video(
+                                resolved_media,
+                                workdir / f"qq_douyin_{digest_mid}.mp4",
+                                max_bytes=max_bytes,
+                                prefer_lowbr=self.watch_config.prefer_lowbr,
+                            )
+                            if dl.is_file() and 0 < dl.stat().st_size <= max_bytes:
+                                staged_video_path = dl
+                            else:
+                                dl.unlink(missing_ok=True)
+                        except (MediaTooLargeError, Exception) as exc:
+                            logger.info("Douyin %s QQ MP4 pre-download skipped: %s", digest_mid, exc)
+
+            has_media = staged_video_path is not None or bool(staged_note_paths)
+            include_url = (not has_media) and self.proactive_config.qq_message_include_url
+            note_bits: list[str] = []
+            if has_media:
+                note_bits.append("我紧接着会把这条抖音视频直接发到QQ聊天里，不需要在文案里重复贴链接")
+            if douyin_card_sent and self.proactive_config.cross_channel_context_hint:
+                note_bits.append("我刚在抖音私信里把这条视频卡片分享给了对方")
+
+            msg_out = await self.bridge.submit_proactive_share(
+                digest,
+                reason=reason,
+                platform_filter="aiocqhttp",
+                include_url=include_url,
+                extra_context_note="；".join(note_bits),
+                administrator_test=administrator_test,
+            )
+            outcomes: list[ShareTargetOutcome] = []
+            if msg_out.outcomes:
+                for item in msg_out.outcomes:
+                    item.channel = f"qq:{item.channel}"
+                    outcomes.append(item)
+            else:
+                outcomes.append(
+                    ShareTargetOutcome(
+                        target_redacted="qq",
+                        channel=f"qq:{msg_out.channel}",
+                        accepted=msg_out.accepted,
+                        skipped=not msg_out.accepted and msg_out.failed_count == 0,
+                        reason=msg_out.reason,
+                    )
+                )
+
+            if not msg_out.accepted:
+                return ShareOutcome(
+                    accepted=False,
+                    channel="qq",
+                    reason=msg_out.reason,
+                    delivered_count=0,
+                    skipped_count=msg_out.skipped_count,
+                    failed_count=msg_out.failed_count,
+                    outcomes=outcomes,
+                )
+
+            if not has_media:
+                return ShareOutcome(
+                    accepted=True,
+                    channel="qq",
+                    reason="qq_text_link",
+                    delivered_count=msg_out.delivered_count,
+                    skipped_count=msg_out.skipped_count,
+                    failed_count=msg_out.failed_count,
+                    outcomes=outcomes,
+                )
+
+            confirmed, confirm_reason, wait_res = await self._confirm_companion_delivery(msg_out)
+            if not confirmed:
+                was_skipped = wait_res is not None and wait_res.status == "skipped"
+                for prev in outcomes:
+                    prev.accepted = False
+                outcomes.append(
+                    ShareTargetOutcome(
+                        target_redacted="qq",
+                        channel="qq_attachment_guard",
+                        accepted=False,
+                        skipped=was_skipped,
+                        reason=confirm_reason,
+                    )
+                )
+                return ShareOutcome(
+                    accepted=False,
+                    channel="qq",
+                    reason=confirm_reason,
+                    delivered_count=0,
+                    skipped_count=1 if was_skipped else msg_out.skipped_count,
+                    failed_count=0 if was_skipped else 1,
+                    outcomes=outcomes,
+                )
+
+            media_out = await self.bridge.send_qq_video_media(
+                digest,
+                media_file_path=staged_video_path,
+                note_image_paths=staged_note_paths,
+                max_mb=max_mb,
+            )
+            delivered_total = msg_out.delivered_count + media_out.delivered_count
+            failed_total = msg_out.failed_count + media_out.failed_count
+            outcomes.extend(media_out.outcomes)
+
+            if not media_out.accepted and canonical_url and qq_umos:
+                for umo in qq_umos:
+                    fb_ok = await send_qq_plain_link_fallback(
+                        self.bridge.context,
+                        target_umo=umo,
+                        url=canonical_url,
+                    )
+                    outcomes.append(
+                        ShareTargetOutcome(
+                            target_redacted=redact_identifier(umo),
+                            channel="qq_clean_link_fallback",
+                            accepted=fb_ok,
+                            reason="post_delivery_url_fallback" if fb_ok else "url_fallback_failed",
+                        )
+                    )
+                    if fb_ok:
+                        delivered_total += 1
+
+            return ShareOutcome(
+                accepted=True,
+                channel="qq",
+                reason="ok",
+                delivered_count=delivered_total,
+                skipped_count=msg_out.skipped_count,
+                failed_count=failed_total,
+                outcomes=outcomes,
+            )
 
     async def _send_qq_media_with_cleanup(
         self,
@@ -995,11 +1927,13 @@ class ProactiveBrowseOrchestrator:
                         logger.warning("QQ note image download failed for %s: %s", digest_mid, exc)
                 elif hasattr(provider, "download_video"):
                     try:
-                        video_path = await provider.download_video(
+                        video_path = await _invoke_download_video(
+                            provider,
                             resolved_media,
                             workdir / f"qq_{digest_plat}_{digest_mid}.mp4",
                             max_bytes=max_bytes,
                             prefer_lowbr=self.watch_config.prefer_lowbr,
+                            require_h264=(digest_plat == "bilibili"),
                         )
                     except MediaTooLargeError as exc:
                         logger.info(
@@ -1015,7 +1949,9 @@ class ProactiveBrowseOrchestrator:
                     cover_dst = workdir / f"qq_cover_{digest_plat}_{digest_mid}.jpg"
                     try:
                         if digest_plat == "bilibili" and hasattr(provider, "_stream_cdn_file"):
-                            await provider._stream_cdn_file([resolved_media.cover_url], cover_dst, max_bytes=4_000_000)
+                            await provider._stream_cdn_file(
+                                [resolved_media.cover_url], cover_dst, max_bytes=4_000_000
+                            )
                             cover_path = cover_dst
                         elif hasattr(provider, "_stream_download_file"):
                             cover_path = await provider._stream_download_file(
@@ -1040,6 +1976,8 @@ class ProactiveBrowseOrchestrator:
         *,
         keyword: str,
         limit: int,
+        mood_keywords: list[str] | None = None,
+        platform_preference: str = "any",
     ) -> tuple[list[BrowseCandidate], list[HotTopic], list[str]]:
         candidates: list[BrowseCandidate] = []
         hot_topics: list[HotTopic] = []
@@ -1064,6 +2002,8 @@ class ProactiveBrowseOrchestrator:
             and self.watch_config.browser_enabled
             and not browser_blocked
         )
+
+        pref = (platform_preference or "any").strip().lower()
 
         async def _safe_douyin_search(kw: str, n: int) -> list[BrowseCandidate]:
             nonlocal browser_blocked, can_browser
@@ -1114,13 +2054,29 @@ class ProactiveBrowseOrchestrator:
                 notes.append(f"B站搜索不可用：{exc}")
                 return []
 
+        async def _search_keyword_ordered(kw: str, n: int) -> list[BrowseCandidate]:
+            found: list[BrowseCandidate] = []
+            if pref == "douyin":
+                if can_browser:
+                    found.extend(await _safe_douyin_search(kw, n))
+                if want_bi:
+                    found.extend(await _safe_bili_search(kw, n))
+            else:
+                if want_bi:
+                    found.extend(await _safe_bili_search(kw, n))
+                if can_browser:
+                    found.extend(await _safe_douyin_search(kw, n))
+            return found
+
         if keyword.strip():
             kw = keyword.strip()
-            if want_bi:
-                candidates.extend(await _safe_bili_search(kw, limit))
-            if can_browser:
-                candidates.extend(await _safe_douyin_search(kw, limit))
+            candidates.extend(await _search_keyword_ordered(kw, limit))
             return candidates, hot_topics, notes
+
+        # Role-Gate mood keywords get searched first so candidates match her live mood!
+        cleaned_moods = [str(k).strip() for k in (mood_keywords or ()) if str(k).strip()][:2]
+        for mk in cleaned_moods:
+            candidates.extend(await _search_keyword_ordered(mk, max(2, limit // 2)))
 
         sources = list(self.proactive_config.browse_sources)
 
@@ -1179,19 +2135,80 @@ class ProactiveBrowseOrchestrator:
                 self._interest_cursor % len(self.proactive_config.interests)
             ]
             self._interest_cursor += 1
-            if want_bi:
-                candidates.extend(await _safe_bili_search(kw, limit))
-            if can_browser:
-                candidates.extend(await _safe_douyin_search(kw, limit))
+            candidates.extend(await _search_keyword_ordered(kw, limit))
         elif not candidates and hot_topics:
             top_word = hot_topics[0].word
             if top_word:
-                if want_bi:
-                    candidates.extend(await _safe_bili_search(top_word, limit))
-                if can_browser:
-                    candidates.extend(await _safe_douyin_search(top_word, limit))
+                candidates.extend(await _search_keyword_ordered(top_word, limit))
 
         return candidates, hot_topics, notes
+
+    async def _sleep_between_multi_shares(
+        self,
+        *,
+        baseline_user_input_at: str | None,
+    ) -> tuple[bool, str]:
+        """Organic human-like pause between queued videos; aborts early on stop or new user QQ message."""
+        lo = float(max(0, int(self.proactive_config.multi_share_gap_min_s)))
+        hi = float(max(lo, int(self.proactive_config.multi_share_gap_max_s)))
+        picker = self._rng if self._rng is not None else random
+        delay_s = picker.uniform(lo, hi) if hi > lo else lo
+
+        if delay_s <= 0:
+            latest = await self._safe_get_latest_user_input_at()
+            if latest and latest != baseline_user_input_at:
+                return False, "user_replied_during_queue"
+            return True, "ok"
+
+        deadline = self._clock() + delay_s
+        while True:
+            if self._stop_event.is_set():
+                return False, "loop_stopped"
+            remaining = deadline - self._clock()
+            if remaining <= 0:
+                break
+            chunk = min(remaining, 10.0)
+            try:
+                await asyncio.wait_for(self._stop_event.wait(), timeout=chunk)
+                return False, "loop_stopped"
+            except asyncio.TimeoutError:
+                pass
+            latest = await self._safe_get_latest_user_input_at()
+            if latest and latest != baseline_user_input_at:
+                return False, "user_replied_during_queue"
+
+        latest = await self._safe_get_latest_user_input_at()
+        if latest and latest != baseline_user_input_at:
+            return False, "user_replied_during_queue"
+        return True, "ok"
+
+    async def _safe_get_latest_user_input_at(self) -> str | None:
+        fn = getattr(self.bridge, "get_latest_user_input_at", None)
+        if not callable(fn):
+            return None
+        try:
+            val = await fn()
+            return str(val).strip() if val else None
+        except Exception:
+            return None
+
+    async def _safe_record_watch_to_companion(
+        self, digest: VideoDigest, *, silent: bool
+    ) -> dict[str, Any] | None:
+        if not self.proactive_config.record_watch_to_companion:
+            return None
+        fn = getattr(self.bridge, "record_watch_to_companion", None)
+        if not callable(fn):
+            return None
+        try:
+            return await fn(
+                digest,
+                silent=silent,
+                daily_activity_cap=self.proactive_config.daily_activity_cap,
+            )
+        except Exception as exc:
+            logger.debug("record_watch_to_companion skipped: %s", exc)
+            return None
 
     async def run_once(
         self,
@@ -1200,8 +2217,9 @@ class ProactiveBrowseOrchestrator:
         dry_run: bool | None = None,
         respect_min_gap: bool = False,
         channel_override: ChannelOverride = "all",
+        bypass_role_gate: bool = False,
     ) -> BrowseRunResult:
-        """Execute a single browse -> Stage 0 triage -> watch -> 3-channel share cycle."""
+        """Execute a Role-Gate -> browse -> Stage 0 triage -> watch -> organic multi-share / silent cycle."""
         eff_dry_run = self.proactive_config.dry_run if dry_run is None else bool(dry_run)
 
         async with self._run_lock:
@@ -1230,9 +2248,40 @@ class ProactiveBrowseOrchestrator:
                     ],
                 )
 
+            remaining_share_cap = max(
+                0, int(self.proactive_config.daily_share_limit) - int(usage["shares"])
+            )
+
+            # ---- Pre-Browse Role-State Gate (zero downloads / VLM calls when blocked!) ----
+            role_decision: RoleBrowseDecision | None = None
+            if self.role_gate is not None and not bypass_role_gate:
+                role_decision = await self.role_gate.evaluate(
+                    share_quota_remaining=remaining_share_cap
+                )
+                self._last_role_decision = role_decision
+                self._next_recheck_minutes = role_decision.suggested_recheck_minutes
+                if not role_decision.allow_browse:
+                    self._last_status = "role_gate_blocked"
+                    return BrowseRunResult(
+                        status="role_gate_blocked",
+                        keyword=keyword,
+                        dry_run=eff_dry_run,
+                        role_decision=role_decision,
+                        notes=[
+                            f"角色状态门禁暂缓刷片：{role_decision.reason}（建议 {role_decision.suggested_recheck_minutes} 分钟后复检）"
+                        ],
+                    )
+
+            mood_keywords = list(role_decision.mood_keywords) if role_decision is not None else []
+            platform_pref = (
+                role_decision.platform_preference if role_decision is not None else "any"
+            )
+
             raw_candidates, hot_topics, notes = await self._discover_candidates(
                 keyword=keyword,
                 limit=self.proactive_config.max_candidates_per_run,
+                mood_keywords=mood_keywords,
+                platform_preference=platform_pref,
             )
 
             seen_keys: set[str] = set()
@@ -1251,10 +2300,17 @@ class ProactiveBrowseOrchestrator:
                 if is_dup:
                     continue
 
+                item_max_dur = (
+                    float(self.proactive_config.max_bili_watch_duration_s)
+                    if cand.platform == "bilibili"
+                    else float(self.watch_config.max_video_duration_s)
+                )
                 ok, score, score_reason = score_browse_candidate(
                     cand,
                     interests=self.proactive_config.interests,
-                    max_duration_s=self.watch_config.max_video_duration_s,
+                    max_duration_s=item_max_dur,
+                    mood_keywords=mood_keywords,
+                    preferred_platform=platform_pref,
                 )
                 if not ok:
                     await self.store.mark_skipped(
@@ -1282,82 +2338,78 @@ class ProactiveBrowseOrchestrator:
                     hot_topics=hot_topics,
                     candidates_discovered=len(raw_candidates),
                     candidates_after_triage=0,
+                    role_decision=role_decision,
                     notes=notes or ["暂无新的未看过候选作品"],
                 )
 
-            best_score, best_reason, best = triaged[0]
-            await self.store.record_discovered(
-                best.media_key,
-                platform=best.platform,
-                media_type=best.media_type,
-                source_channel=best.source_channel,
-                content_hash=make_content_hash(best.author_name, best.title or best.desc),
-                author_name=best.author_name,
-                title=best.title,
-                desc=best.desc,
-                share_url=best.share_url,
+            # ---- Decide whether this run is dry_run, silent watch, or 1..N organic shares ----
+            silent_by_gate = (
+                role_decision is not None
+                and (not role_decision.allow_share or role_decision.share_count_hint <= 0)
+            )
+            share_capped = (
+                self.proactive_config.daily_share_limit <= 0 or remaining_share_cap <= 0
             )
 
-            try:
-                if best.media is not None:
-                    watch_res = await self.watch_service.watch_media(
-                        best.media,
-                        source_channel=f"proactive_{best.platform}",
-                        collect_thumbs=False,
+            if eff_dry_run or silent_by_gate or share_capped:
+                best_score, _best_reason, best = triaged[0]
+                watch_res = await self._watch_candidate(best)
+                if watch_res is None:
+                    self._last_status = "watch_failed"
+                    notes.append(f"观看候选 {best.media_key} 失败")
+                    return BrowseRunResult(
+                        status="watch_failed",
+                        keyword=keyword,
+                        dry_run=eff_dry_run,
+                        hot_topics=hot_topics,
+                        candidates_discovered=len(raw_candidates),
+                        candidates_after_triage=len(triaged),
+                        selected_candidate=best,
+                        role_decision=role_decision,
+                        notes=notes,
+                    )
+
+                if eff_dry_run:
+                    self._last_status = "watched_dry_run"
+                    return BrowseRunResult(
+                        status="watched_dry_run",
+                        keyword=keyword,
+                        dry_run=True,
+                        hot_topics=hot_topics,
+                        candidates_discovered=len(raw_candidates),
+                        candidates_after_triage=len(triaged),
+                        selected_candidate=best,
+                        digest=watch_res.digest,
+                        role_decision=role_decision,
+                        watched_count=1,
+                        shared_count=0,
+                        session_items=[
+                            {
+                                "media_key": best.media_key,
+                                "platform": best.platform,
+                                "action": "watched_dry_run",
+                            }
+                        ],
+                        notes=notes,
+                    )
+
+                # Record W2 + W3 memory for silent watch when allowed
+                if self.proactive_config.allow_silent_browse:
+                    await self._safe_record_watch_to_companion(watch_res.digest, silent=True)
+
+                if silent_by_gate:
+                    self._last_status = "watched_silent"
+                    notes.append(
+                        f"静默刷片完成（已记入角色记忆，未打扰对方：{role_decision.reason if role_decision else ''}）"
                     )
                 else:
-                    target_ref = best.share_url or best.media_id
-                    watch_res = await self.watch_service.watch_ref(
-                        target_ref,
-                        source_channel=f"proactive_{best.platform}",
-                        collect_thumbs=False,
+                    self._last_status = "watched_share_capped"
+                    notes.append(
+                        f"今日分享次数已达上限（{usage['shares']}/{self.proactive_config.daily_share_limit}），仅完成观看"
                     )
-            except Exception as exc:
-                await self.store.mark_failed(
-                    best.media_key,
-                    platform=best.platform,
-                    error=str(exc),
-                    media_type=best.media_type,
-                    source_channel=best.source_channel,
-                )
-                self._last_status = "watch_failed"
-                notes.append(f"观看候选 {best.media_key} 失败：{exc}")
-                return BrowseRunResult(
-                    status="watch_failed",
-                    keyword=keyword,
-                    dry_run=eff_dry_run,
-                    hot_topics=hot_topics,
-                    candidates_discovered=len(raw_candidates),
-                    candidates_after_triage=len(triaged),
-                    selected_candidate=best,
-                    notes=notes,
-                )
 
-            if eff_dry_run:
-                self._last_status = "watched_dry_run"
                 return BrowseRunResult(
-                    status="watched_dry_run",
-                    keyword=keyword,
-                    dry_run=True,
-                    hot_topics=hot_topics,
-                    candidates_discovered=len(raw_candidates),
-                    candidates_after_triage=len(triaged),
-                    selected_candidate=best,
-                    digest=watch_res.digest,
-                    notes=notes,
-                )
-
-            usage_after = await self.store.get_daily_usage()
-            if (
-                self.proactive_config.daily_share_limit <= 0
-                or usage_after["shares"] >= self.proactive_config.daily_share_limit
-            ):
-                self._last_status = "watched_share_capped"
-                notes.append(
-                    f"今日分享次数已达上限（{usage_after['shares']}/{self.proactive_config.daily_share_limit}），仅完成观看"
-                )
-                return BrowseRunResult(
-                    status="watched_share_capped",
+                    status=self._last_status,
                     keyword=keyword,
                     dry_run=False,
                     hot_topics=hot_topics,
@@ -1365,31 +2417,160 @@ class ProactiveBrowseOrchestrator:
                     candidates_after_triage=len(triaged),
                     selected_candidate=best,
                     digest=watch_res.digest,
+                    role_decision=role_decision,
+                    watched_count=1,
+                    shared_count=0,
+                    session_items=[
+                        {
+                            "media_key": best.media_key,
+                            "platform": best.platform,
+                            "action": self._last_status,
+                            "score": best_score,
+                        }
+                    ],
                     notes=notes,
                 )
 
-            share_reason = f"初筛评分 {best_score}（{best_reason}）"
-            share_out = await self.deliver_cross_channel_share(
-                watch_res.digest,
-                media=watch_res.media,
-                reason=share_reason,
-                channel_override=channel_override,
+            # ---- Dynamic Organic Multi-Video Session Target ("一条一条") ----
+            if role_decision is not None and not bypass_role_gate:
+                session_target = choose_organic_session_share_count(
+                    role_decision.share_count_hint,
+                    max_shares_per_session=self.proactive_config.max_shares_per_session,
+                    remaining_daily_cap=remaining_share_cap,
+                    available_candidates=len(triaged),
+                    rng=self._rng,
+                )
+            else:
+                # Manual / standalone / bypassed trigger stays crisp at 1 item
+                session_target = min(1, remaining_share_cap, len(triaged))
+
+            session_target = max(1, session_target)
+            baseline_user_input_at = (
+                await self._safe_get_latest_user_input_at() if session_target > 1 else None
             )
 
-            if share_out.accepted:
-                await self.store.mark_shared(
-                    best.media_key,
-                    platform=best.platform,
-                    digest=watch_res.digest,
-                    content_hash=make_content_hash(
-                        watch_res.digest.author_name,
-                        watch_res.digest.title_or_desc,
-                    ),
+            first_candidate: BrowseCandidate | None = None
+            first_digest: VideoDigest | None = None
+            first_share_out: ShareOutcome | None = None
+            watched_count = 0
+            shared_count = 0
+            session_items: list[dict[str, Any]] = []
+
+            for idx, (cand_score, cand_reason, cand) in enumerate(triaged[:session_target]):
+                if idx > 0:
+                    # Re-check caps and wait organically before sending next item
+                    cur_usage = await self.store.get_daily_usage()
+                    if (
+                        cur_usage["watches"] >= self.proactive_config.daily_watch_limit
+                        or cur_usage["shares"] >= self.proactive_config.daily_share_limit
+                    ):
+                        notes.append("达到每日观看或分享上限，结束本轮连续分享")
+                        break
+
+                    ok_continue, pause_reason = await self._sleep_between_multi_shares(
+                        baseline_user_input_at=baseline_user_input_at
+                    )
+                    if not ok_continue:
+                        if pause_reason == "user_replied_during_queue":
+                            notes.append("检测到用户在 QQ 发来新消息，立即停止后续连续分享")
+                        else:
+                            notes.append(f"多条分享队列中止（{pause_reason}）")
+                        break
+
+                if first_candidate is None:
+                    first_candidate = cand
+
+                watch_res = await self._watch_candidate(cand)
+                if watch_res is None:
+                    notes.append(f"观看候选 {cand.media_key} 失败")
+                    session_items.append(
+                        {
+                            "media_key": cand.media_key,
+                            "platform": cand.platform,
+                            "action": "watch_failed",
+                        }
+                    )
+                    if idx == 0 and session_target == 1:
+                        self._last_status = "watch_failed"
+                        return BrowseRunResult(
+                            status="watch_failed",
+                            keyword=keyword,
+                            dry_run=False,
+                            hot_topics=hot_topics,
+                            candidates_discovered=len(raw_candidates),
+                            candidates_after_triage=len(triaged),
+                            selected_candidate=cand,
+                            role_decision=role_decision,
+                            watched_count=0,
+                            shared_count=0,
+                            session_items=session_items,
+                            notes=notes,
+                        )
+                    continue
+
+                watched_count += 1
+                if first_digest is None:
+                    first_digest = watch_res.digest
+
+                share_reason = f"初筛评分 {cand_score}（{cand_reason}）"
+                share_out = await self.deliver_cross_channel_share(
+                    watch_res.digest,
+                    media=watch_res.media,
+                    reason=share_reason,
+                    channel_override=channel_override,
                 )
-                await self.store.increment_usage(shares=1)
+                if first_share_out is None:
+                    first_share_out = share_out
+
+                if share_out.accepted:
+                    await self.store.mark_shared(
+                        cand.media_key,
+                        platform=cand.platform,
+                        digest=watch_res.digest,
+                        content_hash=make_content_hash(
+                            watch_res.digest.author_name,
+                            watch_res.digest.title_or_desc,
+                        ),
+                    )
+                    await self.store.increment_usage(shares=1)
+                    shared_count += 1
+                    await self._safe_record_watch_to_companion(watch_res.digest, silent=False)
+                    session_items.append(
+                        {
+                            "media_key": cand.media_key,
+                            "platform": cand.platform,
+                            "action": "shared",
+                            "channel": share_out.channel,
+                            "reason": share_out.reason,
+                        }
+                    )
+                else:
+                    # Immediately abort remaining queue when companion skips/defers or delivery fails!
+                    if self.proactive_config.allow_silent_browse:
+                        await self._safe_record_watch_to_companion(watch_res.digest, silent=True)
+                    session_items.append(
+                        {
+                            "media_key": cand.media_key,
+                            "platform": cand.platform,
+                            "action": f"share_{share_out.reason}",
+                            "channel": share_out.channel,
+                            "reason": share_out.reason,
+                        }
+                    )
+                    if idx + 1 < session_target:
+                        notes.append(
+                            f"第 {idx + 1} 条分享未通过（{share_out.reason}），立即中止剩余 {session_target - idx - 1} 条队列"
+                        )
+                    break
+
+            if shared_count > 0:
                 self._last_status = "shared"
+            elif watched_count == 0:
+                self._last_status = "watch_failed"
+            elif first_share_out is not None:
+                self._last_status = f"share_{first_share_out.reason}"
             else:
-                self._last_status = f"share_{share_out.reason}"
+                self._last_status = "watched"
 
             return BrowseRunResult(
                 status=self._last_status,
@@ -1398,11 +2579,52 @@ class ProactiveBrowseOrchestrator:
                 hot_topics=hot_topics,
                 candidates_discovered=len(raw_candidates),
                 candidates_after_triage=len(triaged),
-                selected_candidate=best,
-                digest=watch_res.digest,
-                share_outcome=share_out,
+                selected_candidate=first_candidate,
+                digest=first_digest,
+                share_outcome=first_share_out,
+                role_decision=role_decision,
+                watched_count=watched_count,
+                shared_count=shared_count,
+                session_items=session_items,
                 notes=notes,
             )
+
+    async def _watch_candidate(self, cand: BrowseCandidate) -> Any | None:
+        """Record candidate discovery, watch via `watch_service`, and mark failed cleanly on error."""
+        await self.store.record_discovered(
+            cand.media_key,
+            platform=cand.platform,
+            media_type=cand.media_type,
+            source_channel=cand.source_channel,
+            content_hash=make_content_hash(cand.author_name, cand.title or cand.desc),
+            author_name=cand.author_name,
+            title=cand.title,
+            desc=cand.desc,
+            share_url=cand.share_url,
+        )
+        try:
+            if cand.media is not None:
+                return await self.watch_service.watch_media(
+                    cand.media,
+                    source_channel=f"proactive_{cand.platform}",
+                    collect_thumbs=False,
+                )
+            target_ref = cand.share_url or cand.media_id
+            return await self.watch_service.watch_ref(
+                target_ref,
+                source_channel=f"proactive_{cand.platform}",
+                collect_thumbs=False,
+            )
+        except Exception as exc:
+            await self.store.mark_failed(
+                cand.media_key,
+                platform=cand.platform,
+                error=str(exc),
+                media_type=cand.media_type,
+                source_channel=cand.source_channel,
+            )
+            logger.warning("Proactive watch failed for %s: %s", cand.media_key, exc)
+            return None
 
     async def share_url_or_keyword(
         self,
@@ -1414,7 +2636,10 @@ class ProactiveBrowseOrchestrator:
         """Manual `/video share <url|bvid|id|keyword> [all|qq|douyin|bilibili]` entry point."""
         cleaned = (target or "").strip()
         if not cleaned:
-            return BrowseRunResult(status="invalid_target", notes=["请提供抖音/B站链接、BV号、作品ID或关键词"])
+            return BrowseRunResult(
+                status="invalid_target",
+                notes=["请提供抖音/B站链接、BV号、作品ID或关键词"],
+            )
 
         is_direct = (
             is_valid_aweme_id(cleaned)
@@ -1428,6 +2653,7 @@ class ProactiveBrowseOrchestrator:
                 dry_run=False,
                 respect_min_gap=False,
                 channel_override=channel_override,
+                bypass_role_gate=True,
             )
 
         watch_res = await self.watch_service.watch_ref(
@@ -1449,6 +2675,7 @@ class ProactiveBrowseOrchestrator:
                 digest=watch_res.digest,
             )
             await self.store.increment_usage(shares=1)
+            await self._safe_record_watch_to_companion(watch_res.digest, silent=False)
 
         return BrowseRunResult(
             status="shared" if share_out.accepted else f"share_{share_out.reason}",
@@ -1457,6 +2684,8 @@ class ProactiveBrowseOrchestrator:
             candidates_after_triage=1,
             digest=watch_res.digest,
             share_outcome=share_out,
+            watched_count=1,
+            shared_count=1 if share_out.accepted else 0,
         )
 
     def status(self) -> dict[str, Any]:
@@ -1465,18 +2694,34 @@ class ProactiveBrowseOrchestrator:
             "loop_running": self.is_running,
             "interval_minutes": self.proactive_config.interval_minutes,
             "jitter_minutes": self.proactive_config.jitter_minutes,
+            "next_recheck_minutes": self._next_recheck_minutes,
             "browse_platforms": list(self.proactive_config.browse_platforms),
             "browse_sources": list(self.proactive_config.browse_sources),
             "daily_watch_limit": self.proactive_config.daily_watch_limit,
             "daily_share_limit": self.proactive_config.daily_share_limit,
             "dry_run": self.proactive_config.dry_run,
             "qq_share_mode": self.proactive_config.qq_share_mode,
+            "bilibili_qq_share_mode": self.proactive_config.bilibili_qq_share_mode,
+            "enable_qq_miniapp_card": self.proactive_config.enable_qq_miniapp_card,
             "qq_video_max_mb": self.proactive_config.qq_video_max_mb,
+            "qq_video_max_duration_s": self.proactive_config.qq_video_max_duration_s,
+            "max_bili_watch_duration_s": self.proactive_config.max_bili_watch_duration_s,
             "qq_message_include_url": self.proactive_config.qq_message_include_url,
+            "max_shares_per_session": self.proactive_config.max_shares_per_session,
+            "multi_share_gap_min_s": self.proactive_config.multi_share_gap_min_s,
+            "multi_share_gap_max_s": self.proactive_config.multi_share_gap_max_s,
+            "allow_silent_browse": self.proactive_config.allow_silent_browse,
+            "record_watch_to_companion": self.proactive_config.record_watch_to_companion,
+            "daily_activity_cap": self.proactive_config.daily_activity_cap,
             "douyin_share_mode": self.proactive_config.douyin_share_mode,
             "douyin_card_fallback_to_link": self.proactive_config.douyin_card_fallback_to_link,
             "bilibili_share_mode": self.proactive_config.bilibili_share_mode,
             "bilibili_card_fallback_to_link": self.proactive_config.bilibili_card_fallback_to_link,
             "cross_channel_context_hint": self.proactive_config.cross_channel_context_hint,
             "last_status": self._last_status,
+            "last_role_decision": (
+                self._last_role_decision.to_dict()
+                if self._last_role_decision is not None
+                else None
+            ),
         }
