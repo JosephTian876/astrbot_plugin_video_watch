@@ -26,6 +26,7 @@ import base64
 import inspect
 import json
 import logging
+import math
 import re
 import threading
 import time
@@ -208,6 +209,8 @@ class SilentMediaDropError(RuntimeError):
 class _AstrBotMediaDropHandler(logging.Handler):
     """Task-isolated logging handler watching AstrBot's `已移除图片并重试` drop signal."""
 
+    _vwatch_media_drop_handler: bool = True
+
     def emit(self, record: logging.LogRecord) -> None:
         events = _MEDIA_DROP_EVENTS.get()
         if events is None:
@@ -221,15 +224,42 @@ class _AstrBotMediaDropHandler(logging.Handler):
 
 
 def ensure_astrbot_media_drop_handler() -> logging.Handler:
-    """Idempotently attach the silent media-drop handler to `logging.getLogger('astrbot')`."""
+    """Idempotently attach the silent media-drop handler, purging any stale hot-reloaded instances."""
     global _MEDIA_DROP_HANDLER_INSTANCE
     with _MEDIA_DROP_HANDLER_LOCK:
         target_logger = logging.getLogger("astrbot")
         if _MEDIA_DROP_HANDLER_INSTANCE is None:
             _MEDIA_DROP_HANDLER_INSTANCE = _AstrBotMediaDropHandler()
+        for existing in list(target_logger.handlers):
+            if existing is _MEDIA_DROP_HANDLER_INSTANCE:
+                continue
+            if getattr(existing, "_vwatch_media_drop_handler", False):
+                try:
+                    target_logger.removeHandler(existing)
+                except Exception:
+                    pass
         if _MEDIA_DROP_HANDLER_INSTANCE not in target_logger.handlers:
             target_logger.addHandler(_MEDIA_DROP_HANDLER_INSTANCE)
         return _MEDIA_DROP_HANDLER_INSTANCE
+
+
+def detach_astrbot_media_drop_handler() -> int:
+    """Detach all plugin media-drop handlers from `logging.getLogger('astrbot')` (call on terminate)."""
+    global _MEDIA_DROP_HANDLER_INSTANCE
+    removed = 0
+    with _MEDIA_DROP_HANDLER_LOCK:
+        target_logger = logging.getLogger("astrbot")
+        for existing in list(target_logger.handlers):
+            if existing is _MEDIA_DROP_HANDLER_INSTANCE or getattr(
+                existing, "_vwatch_media_drop_handler", False
+            ):
+                try:
+                    target_logger.removeHandler(existing)
+                    removed += 1
+                except Exception:
+                    pass
+        _MEDIA_DROP_HANDLER_INSTANCE = None
+    return removed
 
 
 @contextmanager
@@ -890,29 +920,66 @@ def _build_user_prompt(
     )
 
 
+_CN_TIME_RE = re.compile(
+    r"^(?:(\d+(?:\.\d+)?)\s*(?:小时|时|h))?\s*"
+    r"(?:(\d+(?:\.\d+)?)\s*(?:分钟?|m))?\s*"
+    r"(?:(\d+(?:\.\d+)?)\s*(?:秒钟?|s))?$",
+    re.IGNORECASE,
+)
+_RANGE_SEP_RE = re.compile(r"\s*(?:-|–|—|~|～|到|至)\s*")
+_SCORE_STR_RE = re.compile(
+    r"^\s*(?:评分\s*[:：]?\s*)?([+-]?\d+(?:\.\d+)?)\s*(?:/\s*10(?:\.0+)?|分)?\s*$"
+)
+
+
 def _parse_timestamp_seconds(raw: Any) -> int | None:
     if raw is None or isinstance(raw, bool):
         return None
     if isinstance(raw, (int, float)):
-        return max(0, int(round(float(raw))))
-    s = str(raw).strip().strip("[]")
+        fval = float(raw)
+        if not math.isfinite(fval):
+            return None
+        return max(0, int(round(fval)))
+    s = str(raw).strip().strip("[]()")
     if not s:
         return None
-    if s.endswith("s") or s.endswith("秒"):
-        s = s[:-1].strip()
+    # Range strings such as "01:23-01:35" or "10s~20s" -> take the start bound.
+    if _RANGE_SEP_RE.search(s):
+        first_part = _RANGE_SEP_RE.split(s, maxsplit=1)[0].strip()
+        if first_part and first_part != s:
+            return _parse_timestamp_seconds(first_part)
+
+    # Chinese / compact unit strings such as "1分23秒", "1小时2分3秒", "45s".
+    m_cn = _CN_TIME_RE.fullmatch(s)
+    if m_cn and any(m_cn.groups()):
+        hrs = float(m_cn.group(1) or 0.0)
+        mins = float(m_cn.group(2) or 0.0)
+        secs = float(m_cn.group(3) or 0.0)
+        total = hrs * 3600.0 + mins * 60.0 + secs
+        if not math.isfinite(total):
+            return None
+        return max(0, int(round(total)))
+
+    num_candidate = s[:-1].strip() if s.endswith(("s", "S", "秒")) else s
     try:
-        return max(0, int(round(float(s))))
+        fval = float(num_candidate)
+        if not math.isfinite(fval):
+            return None
+        return max(0, int(round(fval)))
     except ValueError:
         pass
+
     parts = s.split(":")
     if len(parts) in (2, 3):
         try:
-            nums = [int(float(p)) for p in parts]
+            fnums = [float(p.strip()) for p in parts]
         except ValueError:
             return None
-        if len(nums) == 2:
-            return max(0, nums[0] * 60 + nums[1])
-        return max(0, nums[0] * 3600 + nums[1] * 60 + nums[2])
+        if not all(math.isfinite(x) for x in fnums):
+            return None
+        if len(fnums) == 2:
+            return max(0, int(round(fnums[0] * 60.0 + fnums[1])))
+        return max(0, int(round(fnums[0] * 3600.0 + fnums[1] * 60.0 + fnums[2])))
     return None
 
 
@@ -956,9 +1023,25 @@ def _parse_audio_status(raw: Any, *, mode_used: str) -> str:
 def _parse_self_score(raw: Any) -> float | None:
     if raw is None or isinstance(raw, bool):
         return None
-    try:
+    score: float | None = None
+    if isinstance(raw, (int, float)):
         score = float(raw)
-    except (TypeError, ValueError):
+    else:
+        s = str(raw).strip()
+        if not s:
+            return None
+        try:
+            score = float(s)
+        except ValueError:
+            m = _SCORE_STR_RE.fullmatch(s)
+            if m:
+                try:
+                    score = float(m.group(1))
+                except ValueError:
+                    return None
+            else:
+                return None
+    if score is None or not math.isfinite(score):
         return None
     if score < 1.0 or score > 10.0:
         return None
@@ -2136,6 +2219,7 @@ class VideoUnderstandingEngine:
                 workdir=workdir,
                 preset=preset,
                 max_output_tokens=max_out_tokens,
+                require_stt=bool(rescued_fallback is not None),
             )
             if tier3_digest is not None:
                 if (
@@ -2167,22 +2251,50 @@ class VideoUnderstandingEngine:
     ) -> dict[str, Any]:
         """Re-inspect a targeted `start_s..end_s` (<= 180s) video slice to answer a concrete question."""
         src = Path(video_path)
-        clamped_start = max(0.0, float(start_s))
-        clamped_end = min(
-            max(clamped_start + 1.0, float(end_s)),
-            clamped_start + 180.0,
-        )
+        raw_start = max(0.0, float(start_s))
+        raw_end = float(end_s)
         clean_q = (question or "").strip() or "请核查该片段中出现的关键画面与台词细节。"
         if not src.is_file():
+            fallback_end = min(max(raw_start + 1.0, raw_end), raw_start + 180.0)
             return {
                 "finding": "uncertain",
                 "evidence": f"本地视频文件不存在：{src.name}",
                 "moments": [],
-                "start_s": int(round(clamped_start)),
-                "end_s": int(round(clamped_end)),
+                "start_s": int(round(raw_start)),
+                "end_s": int(round(fallback_end)),
                 "mode_used": "failed",
                 "provider_id": "",
             }
+
+        # Probe actual video duration BEFORE constructing prompt & return bounds so VLM
+        # never sees unclamped timestamps that desync from the extracted clip.
+        actual_duration_s = 0.0
+        try:
+            probe = await probe_video(src, ffprobe_bin=self.config.ffprobe_path)
+            actual_duration_s = max(0.0, float(probe.duration_s))
+        except Exception:
+            actual_duration_s = max(0.0, float(media.duration_s))
+
+        clamped_start = raw_start
+        requested_end = raw_end
+        if actual_duration_s > 0.0:
+            if clamped_start >= actual_duration_s:
+                clamped_start = max(0.0, actual_duration_s - 1.0)
+            if requested_end > actual_duration_s:
+                requested_end = actual_duration_s
+
+        span = requested_end - clamped_start
+        if span <= 0.0:
+            span = min(
+                10.0,
+                (actual_duration_s - clamped_start)
+                if actual_duration_s > clamped_start
+                else 10.0,
+            )
+        seg_duration = max(1.0, min(180.0, span))
+        clamped_end = clamped_start + seg_duration
+        if actual_duration_s > 0.0:
+            clamped_end = min(clamped_end, actual_duration_s)
 
         plat = _platform_label(media)
         seg_meta = (
@@ -2555,6 +2667,7 @@ class VideoUnderstandingEngine:
         video_path: Path | None = None,
         duration_s: float = 0.0,
         workdir: Path | None = None,
+        require_stt: bool = False,
     ) -> VideoDigest | None:
         providers = self.select_vision_providers(require_audio=False)
         if not providers:
@@ -2605,6 +2718,13 @@ class VideoUnderstandingEngine:
                 transcript = stt_ad.text.strip()
             else:
                 transcript = raw_transcript
+
+        if require_stt and not transcript:
+            logger.debug(
+                "Skipping Tier 3 VLM call for %s during inaudible STT rescue because STT returned empty.",
+                media.media_key,
+            )
+            return None
 
         mode_used = "keyframes_stt" if transcript else "keyframes_only"
         confidence = "high" if (transcript or media.subtitles) else "medium"

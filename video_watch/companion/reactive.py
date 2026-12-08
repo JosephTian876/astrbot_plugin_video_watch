@@ -71,10 +71,16 @@ CIRCUIT_BILI_AUTH_EXPIRED = "bilibili_auth_expired"
 
 SHARE_HEADER = "对方刚发来一个视频（已通过专用视频观看插件看完），以下是视频内容记录："
 SELF_HEADER = "你最近自己看过的一些内容（不是对方发的）："
+SESSION_SHARE_FOLLOWUP_HEADER = "本轮对话刚聊过的视频记录（对方之前发过）："
 _VIDEO_INJECT_MARKER = SHARE_HEADER
 _RECENT_BROWSE_MARKER = SELF_HEADER
+_SESSION_SHARE_MARKER = SESSION_SHARE_FOLLOWUP_HEADER
 _FAILURE_INJECT_MARKER = "（是视频/卡片，不是图片），你这次点开没看成"
 _SAFE_KEY_RE = re.compile(r"[^A-Za-z0-9_-]+")
+
+SESSION_SHARE_TTL_SECONDS = 900.0  # 15-minute per-session follow-up continuity
+SESSION_SHARE_MAX_ITEMS = 2
+SESSION_SHARE_MAX_SCOPES = 200
 
 
 def _safe_thumb_prefix(media_key: str) -> str:
@@ -691,6 +697,157 @@ class VideoWatchService:
         self.thumb_cache = ThumbnailLruCache(thumb_cache_dir)
         self.debounce = UrlDebounceCache(ttl_seconds=watch_config.url_debounce_ttl_s)
         self._inflight: dict[str, asyncio.Task[WatchResult]] = {}
+        self._recent_session_shares: dict[str, list[dict[str, Any]]] = {}
+
+    def _now_ts(self) -> float:
+        clock_fn = getattr(self.store, "_clock", None)
+        return float(clock_fn()) if callable(clock_fn) else time.time()
+
+    def _prune_session_shares(self, scope_key: str, *, now_ts: float) -> list[dict[str, Any]]:
+        entries = self._recent_session_shares.get(scope_key)
+        if not entries:
+            return []
+        fresh = [
+            e for e in entries
+            if (now_ts - float(e.get("ts") or 0.0)) <= SESSION_SHARE_TTL_SECONDS
+        ]
+        if fresh:
+            self._recent_session_shares[scope_key] = fresh[-SESSION_SHARE_MAX_ITEMS:]
+        else:
+            self._recent_session_shares.pop(scope_key, None)
+        return fresh[-SESSION_SHARE_MAX_ITEMS:]
+
+    def _record_session_share_success(
+        self,
+        scope_key: str,
+        res: WatchResult,
+        *,
+        now_ts: float,
+    ) -> None:
+        digest = res.digest
+        mkey = digest.media_key or make_media_key(digest.platform, digest.media_id)
+        if digest.platform == "bilibili":
+            default_url = (
+                f"https://www.bilibili.com/opus/{digest.media_id}"
+                if digest.media_type == "note"
+                else f"https://www.bilibili.com/video/{digest.media_id}"
+            )
+        else:
+            default_url = (
+                f"https://www.douyin.com/{'note' if digest.media_type == 'note' else 'video'}/{digest.media_id}"
+            )
+        canonical_url = digest.share_url or (
+            res.media.canonical_url if res.media is not None else default_url
+        )
+        raw_url = res.ref.raw_url if res.ref is not None else ""
+
+        entries = self._prune_session_shares(scope_key, now_ts=now_ts)
+        # Newer successful watch supersedes any earlier entry or failed notice for the same video
+        filtered = [
+            e for e in entries
+            if e.get("media_key") != mkey
+            and (not raw_url or e.get("raw_url") != raw_url)
+            and (not canonical_url or e.get("url") != canonical_url)
+        ]
+        filtered.append(
+            {
+                "kind": "ok",
+                "media_key": mkey,
+                "platform": digest.platform,
+                "media_id": digest.media_id,
+                "title": digest.title_or_desc,
+                "author": digest.author_name,
+                "summary": digest.summary,
+                "impression": digest.impression,
+                "url": canonical_url,
+                "raw_url": raw_url,
+                "ts": now_ts,
+            }
+        )
+        self._recent_session_shares[scope_key] = filtered[-SESSION_SHARE_MAX_ITEMS:]
+        if len(self._recent_session_shares) > SESSION_SHARE_MAX_SCOPES:
+            oldest_scope = next(iter(self._recent_session_shares))
+            if oldest_scope != scope_key:
+                self._recent_session_shares.pop(oldest_scope, None)
+
+    def _record_session_share_failure(
+        self,
+        scope_key: str,
+        ref: MediaRef,
+        reason: str,
+        *,
+        now_ts: float,
+    ) -> None:
+        mkey = (
+            make_media_key(ref.platform, ref.media_id)
+            if ref.media_id
+            else ref.canonical_key
+        )
+        entries = self._prune_session_shares(scope_key, now_ts=now_ts)
+        # Never let a failure overwrite an already-succeeded watch for the same video
+        if any(e.get("kind") == "ok" and e.get("media_key") == mkey for e in entries):
+            return
+        filtered = [
+            e for e in entries
+            if e.get("media_key") != mkey and e.get("raw_url") != ref.raw_url
+        ]
+        filtered.append(
+            {
+                "kind": "failed",
+                "media_key": mkey,
+                "platform": ref.platform,
+                "media_id": ref.media_id or "",
+                "title": ref.title_hint,
+                "url": ref.canonical_url,
+                "raw_url": ref.raw_url,
+                "reason": reason,
+                "ts": now_ts,
+            }
+        )
+        self._recent_session_shares[scope_key] = filtered[-SESSION_SHARE_MAX_ITEMS:]
+
+    def _build_session_share_followup_block(
+        self,
+        scope_key: str,
+        *,
+        now_ts: float,
+    ) -> str:
+        entries = self._prune_session_shares(scope_key, now_ts=now_ts)
+        if not entries:
+            return ""
+        lines: list[str] = [SESSION_SHARE_FOLLOWUP_HEADER]
+        for entry in reversed(entries):
+            plat_cn = "B站" if entry.get("platform") == "bilibili" else "抖音"
+            age_label = _format_relative_age(now_ts - float(entry.get("ts") or now_ts))
+            title = _clip_at_boundary(str(entry.get("title") or ""), 48)
+            target_id = str(entry.get("media_id") or "")
+            url = str(entry.get("url") or "")
+            if entry.get("kind") == "ok":
+                author = str(entry.get("author") or "").strip()
+                snippet = _clip_at_boundary(
+                    str(entry.get("impression") or entry.get("summary") or ""),
+                    120,
+                )
+                meta_bits = [f"{plat_cn}({age_label})"]
+                if author:
+                    meta_bits.append(f"作者：{author}")
+                if target_id:
+                    meta_bits.append(f"标识：{target_id}")
+                head = " | ".join(meta_bits)
+                title_part = f"《{title}》" if title else "视频"
+                line = f"- {head} {title_part}"
+                if snippet:
+                    line += f"：{snippet}"
+                if url:
+                    line += f"（链接：{url}）"
+                lines.append(line)
+            else:
+                reason = str(entry.get("reason") or "暂时打不开")
+                title_part = f"《{title}》" if title else ""
+                lines.append(
+                    f"- {plat_cn}({age_label})对方发来的视频{title_part}当时没看成（{reason}）。"
+                )
+        return "\n".join(lines).strip() if len(lines) > 1 else ""
 
     def _active_chat_supports_images(self, event: Any) -> bool:
         ctx = self.context
@@ -1111,6 +1268,7 @@ class VideoWatchService:
         existing_parts = getattr(req, "extra_user_content_parts", None)
         already_video_injected = False
         already_recent_injected = False
+        already_session_share_injected = False
         if isinstance(existing_parts, list):
             for part in existing_parts:
                 txt = _part_text_value(part)
@@ -1118,13 +1276,17 @@ class VideoWatchService:
                     already_video_injected = True
                 if _RECENT_BROWSE_MARKER in txt:
                     already_recent_injected = True
+                if _SESSION_SHARE_MARKER in txt:
+                    already_session_share_injected = True
 
+        scope_key = _event_scope_key(event)
+        now_ts = self._now_ts()
         results: list[WatchResult] = []
         failures: list[tuple[MediaRef, str]] = []
+        seen_resolved_keys: set[str] = set()
         if self.reactive_config.auto_inject_on_link and not already_video_injected:
             refs = extract_media_refs_from_event(event)
             if refs:
-                scope_key = _event_scope_key(event)
                 selected_refs: list[MediaRef] = []
                 seen_keys: set[str] = set()
                 for ref in refs:
@@ -1157,6 +1319,10 @@ class VideoWatchService:
                                 mkey, ttl_seconds=self.reactive_config.cache_ttl_seconds
                             )
                             if cached is not None:
+                                resolved_key = cached.media_key or mkey
+                                if resolved_key in seen_resolved_keys:
+                                    continue
+                                seen_resolved_keys.add(resolved_key)
                                 thumbs = self.thumb_cache.get_for_key(
                                     mkey, limit=self.reactive_config.max_chat_keyframes
                                 )
@@ -1173,6 +1339,12 @@ class VideoWatchService:
                             self.watch_ref(ref, source_channel="reactive", collect_thumbs=True),
                             timeout=remaining,
                         )
+                        resolved_key = watch_res.digest.media_key or make_media_key(
+                            watch_res.digest.platform, watch_res.digest.media_id
+                        )
+                        if resolved_key in seen_resolved_keys:
+                            continue
+                        seen_resolved_keys.add(resolved_key)
                         if watch_res.digest.is_pure_ad:
                             failures.append((ref, "内容主要是推广广告"))
                         else:
@@ -1194,10 +1366,43 @@ class VideoWatchService:
                         failures.append((ref, _humanize_watch_failure_reason(exc)))
                         continue
 
+                # Drop redundant failures for any video that already succeeded in this turn
+                if results and failures:
+                    succeeded_ids = {r.digest.media_id for r in results if r.digest.media_id}
+                    failures = [
+                        (fref, freason)
+                        for fref, freason in failures
+                        if not (fref.media_id and fref.media_id in succeeded_ids)
+                    ]
+
                 if results:
                     self._inject_into_request(event, req, results)
+                    for item_res in results:
+                        self._record_session_share_success(scope_key, item_res, now_ts=now_ts)
                 if failures:
                     self._inject_failure_into_request(req, failures)
+                    for fref, freason in failures:
+                        self._record_session_share_failure(scope_key, fref, freason, now_ts=now_ts)
+
+        # Turn-2+ session follow-up continuity for recently shared/failed user videos (15m TTL)
+        if (
+            self.reactive_config.auto_inject_on_link
+            and not results
+            and not failures
+            and not already_video_injected
+            and not already_session_share_injected
+        ):
+            followup_text = self._build_session_share_followup_block(scope_key, now_ts=now_ts)
+            if followup_text:
+                parts = getattr(req, "extra_user_content_parts", None)
+                if not isinstance(parts, list):
+                    parts = []
+                    try:
+                        req.extra_user_content_parts = parts
+                    except Exception:
+                        parts = None
+                if isinstance(parts, list):
+                    parts.append(_make_text_part(followup_text))
 
         # W1: Freshness (<=30m) + Relevance (30m..72h) private-chat self-watch factual memory
         if (

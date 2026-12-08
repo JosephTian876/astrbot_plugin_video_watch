@@ -613,7 +613,7 @@
       const pendingCount = mockState.watchlist.filter((item) => item.state === "pending").length;
       const effectiveSttId = mockConfig.understanding.stt_provider_id || "whisper_default";
       return {
-        plugin_version: "1.2.0",
+        plugin_version: "1.2.1",
         stt_available: true,
         stt_provider_id: effectiveSttId,
         watchlist_pending_count: pendingCount,
@@ -808,7 +808,7 @@
         }
         if (clean === "preset") {
           const map = {
-            qq_watch_only: { qq: "message_only", biliQq: "smart_video_miniapp_link", dy: "off", auto: false, summary: "已切换为「QQ 轻体验」：聊天发链接即看懂，B 站手动分享走 QQ 智能三级策略。" },
+            qq_watch_only: { qq: "off", biliQq: "off", dy: "off", auto: false, summary: "已切换为「QQ 轻体验」：聊天发抖音/B站链接自动看懂，不开启定时刷片与主动推送。" },
             qq_smart_bili: { qq: "message_only", biliQq: "smart_video_miniapp_link", dy: "off", auto: false, summary: "已切换为「QQ 陪伴主力」：B 站短片直发 MP4 → QQ 小程序卡片 → 纯净链接，开启角色状态门禁。" },
             card_dm_chat_qq: { qq: "message_only", biliQq: "smart_video_miniapp_link", dy: "card_only", auto: false, summary: "已切换为「跨端默契」：抖音私信发卡片，B 站直发 QQ，并在 QQ 自然聊感想。" },
             full_auto: { qq: "message_only", biliQq: "smart_video_miniapp_link", dy: "card_and_message", auto: true, summary: "已切换为「全自动角色节奏陪伴」：开启状态门禁动态巡航与 B 站 QQ 智能分享。" },
@@ -973,14 +973,30 @@
         }
         if (clean === "comment-interact/run") {
           return {
+            status: "ok",
             dry_run: Boolean(body.dry_run),
-            fetched: 2,
-            actionable: 1,
-            replied: body.dry_run ? 0 : 1,
-            would_reply: 1,
-            skipped: 1,
-            gate_allowed: true,
-            gate_reason: "预览演练：角色当前空闲轻松，检测到 1 条待回复的友好 @ 提及（演练模式未真实发出评论）。",
+            fetched_count: 2,
+            actionable_count: 1,
+            replied_count: 1,
+            skipped_count: 1,
+            failed_count: 0,
+            gate: {
+              allow_reply: true,
+              max_replies_this_round: 2,
+              tone_hint: "轻松自然",
+              reason: "预览演练：角色当前空闲轻松，检测到 1 条待回复的友好 @ 提及（演练模式未真实发出评论）。",
+            },
+            items: [
+              {
+                rpid: 200099,
+                bvid: "BV1demo001",
+                sender_name: "路人阿橘",
+                incoming_text: "@演示B站小号 这只橘猫偷喝奶泡太可爱啦",
+                reply_text: "哈哈对呀，它喝完还一脸淡定地擦嘴，演得跟没事猫一样！",
+                decision: body.dry_run ? "dry_run_reply" : "reply",
+                reason: "友好日常互动",
+              },
+            ],
           };
         }
         if (clean === "breaker/reset") {
@@ -1282,22 +1298,22 @@
           state.watchlistPendingCount = statusData.watchlist_pending_count;
         }
       }
+      if (configData) {
+        state.config = normalizeConfigShape(configData);
+        syncSelectedFriendsFromConfig();
+      }
       if (providersData) {
         state.providers = {
           chat_providers: Array.isArray(providersData.chat_providers) ? providersData.chat_providers : [],
           stt_providers: Array.isArray(providersData.stt_providers) ? providersData.stt_providers : [],
           active_stt_provider_id: String(providersData.active_stt_provider_id || ""),
         };
-        populateJudgeProviderSelects();
-        populateSttProviderSelect();
       }
-      if (configData) {
-        state.config = normalizeConfigShape(configData);
-        if (!state.settingsDirty) {
-          state.configSnapshot = deepClone(state.config);
-          populateSettingsForm(state.config);
-        }
-        syncSelectedFriendsFromConfig();
+      populateJudgeProviderSelects();
+      populateSttProviderSelect();
+      if (configData && !state.settingsDirty) {
+        state.configSnapshot = deepClone(state.config);
+        populateSettingsForm(state.config);
       }
 
       renderOverview();
@@ -1337,11 +1353,18 @@
     state.selectedDyFriend = String(dyTarget || "").trim();
   }
 
-  function populateJudgeProviderSelects() {
+  function populateJudgeProviderSelects(forceFromConfig = false) {
     const providers = state.providers.chat_providers || [];
+    const cfgVal = String(
+      getNested(state.config, "role_gate.judge_provider_id", state.status?.role_gate?.judge_provider_id || "")
+    );
     const targets = [$("wiz-rg-provider"), $("cfg-rg-judge-provider")].filter(Boolean);
     for (const sel of targets) {
-      const currentVal = sel.value || String(getNested(state.config, "role_gate.judge_provider_id", ""));
+      const isSettingsSel = sel.id === "cfg-rg-judge-provider";
+      const preserveCurrent = !forceFromConfig
+        && sel.dataset.hydrated === "1"
+        && (isSettingsSel ? state.settingsDirty : sel.dataset.userEdited === "1");
+      const currentVal = preserveCurrent ? sel.value : cfgVal;
       sel.innerHTML = "";
       const defOpt = document.createElement("option");
       defOpt.value = "";
@@ -1361,10 +1384,11 @@
         sel.appendChild(extra);
       }
       sel.value = currentVal;
+      sel.dataset.hydrated = "1";
     }
   }
 
-  function populateSttProviderSelect() {
+  function populateSttProviderSelect(forceFromConfig = false) {
     const sel = $("cfg-stt-provider");
     const hint = $("stt-availability-hint");
     const sttList = Array.isArray(state.providers.stt_providers) ? state.providers.stt_providers : [];
@@ -1372,7 +1396,9 @@
     const sttAvailable = Boolean(sttList.length > 0 || mdl.stt_available || state.status?.stt_available);
 
     if (sel) {
-      const currentVal = sel.value || String(getNested(state.config, "understanding.stt_provider_id", ""));
+      const cfgVal = String(getNested(state.config, "understanding.stt_provider_id", ""));
+      const preserveCurrent = !forceFromConfig && state.settingsDirty && sel.dataset.hydrated === "1";
+      const currentVal = preserveCurrent ? sel.value : cfgVal;
       sel.innerHTML = "";
       const defOpt = document.createElement("option");
       defOpt.value = "";
@@ -1392,6 +1418,7 @@
         sel.appendChild(extra);
       }
       sel.value = currentVal;
+      sel.dataset.hydrated = "1";
     }
 
     if (hint) {
@@ -1720,8 +1747,8 @@
       state.commentInteract = {
         status: data?.status || null,
         interactions: Array.isArray(data?.interactions) ? data.interactions : [],
-        today_replies: Number(data?.today_replies || 0),
-        daily_reply_limit: Number(data?.daily_reply_limit || 10),
+        today_replies: Number(data?.today_replies ?? 0),
+        daily_reply_limit: Number(data?.daily_reply_limit ?? 10),
       };
       populateCommentInteractForm();
       renderCommentInteractHistory();
@@ -1745,9 +1772,13 @@
     listEl.innerHTML = items.map((item) => {
       const isAt = String(item.feed_kind || "").toLowerCase() === "at";
       const dec = String(item.decision || "").toLowerCase();
-      const decPill = dec === "replied" || dec === "reply"
+      const decPill = (dec === "replied" || dec === "reply")
         ? { text: "已回复", cls: "pill-success" }
-        : (dec === "dry_run" ? { text: "演练命中", cls: "pill-info" } : { text: "已跳过", cls: "pill-neutral" });
+        : ((dec === "dry_run" || dec === "dry_run_reply")
+          ? { text: "演练命中", cls: "pill-info" }
+          : ((dec === "failed" || dec === "error" || dec === "timeout")
+            ? { text: "发送失败", cls: "pill-danger" }
+            : { text: "已跳过", cls: "pill-neutral" }));
       const sender = item.sender_name || item.sender_mid || "B 站网友";
       const bvid = String(item.bvid || "").trim();
       return `
@@ -1837,27 +1868,95 @@
     }
     try {
       const res = await apiPost("comment-interact/run", { respect_role_gate: true, dry_run: true }, 45000);
-      const fetched = Number(res?.fetched ?? 0);
-      const actionable = Number(res?.actionable ?? 0);
-      const wouldReply = Number(res?.would_reply ?? res?.replied ?? 0);
-      const skipped = Number(res?.skipped ?? 0);
-      const gateReason = res?.gate_reason || res?.reason || "已完成一轮演练巡检（未真实发出任何评论）。";
+      const fetched = Number(res?.fetched_count ?? res?.fetched ?? 0);
+      const actionable = Number(res?.actionable_count ?? res?.actionable ?? 0);
+      const wouldReply = Number(res?.replied_count ?? res?.would_reply ?? res?.replied ?? 0);
+      const skipped = Number(res?.skipped_count ?? res?.skipped ?? 0);
+      const failed = Number(res?.failed_count ?? res?.failed ?? 0);
+      const runStatus = String(res?.status || "ok").toLowerCase();
+      const gateObj = res?.gate && typeof res.gate === "object" ? res.gate : null;
+      const gateBlocked = runStatus === "deferred_by_role_gate"
+        || (gateObj && gateObj.allow_reply === false)
+        || res?.gate_allowed === false;
+      const isAlertStatus = gateBlocked
+        || ["not_logged_in", "daily_cap_reached", "feed_error", "rate_limited", "auth_expired"].includes(runStatus);
+
+      const statusMeta = {
+        not_logged_in: {
+          title: "演练未执行 · 尚未登录 B 站账号",
+          reason: "请先在「01 总览」或「02 引导向导」中扫码登录 B 站账号后再试。",
+          toastType: "warning",
+          toastMsg: "请先扫码登录 B 站账号",
+        },
+        daily_cap_reached: {
+          title: "今日回复额度已达上限",
+          reason: "今天已达到设定的每日回复上限，明天会自动恢复额度。",
+          toastType: "warning",
+          toastMsg: "今日评论回复额度已用完",
+        },
+        feed_error: {
+          title: "拉取 B 站 @ / 回复消息失败",
+          reason: Array.isArray(res?.errors) && res.errors.length > 0
+            ? `拉取消息出错：${res.errors.join("；")}`
+            : (res?.error || "暂时无法读取 B 站消息列表，请稍后重试或检查登录状态。"),
+          toastType: "error",
+          toastMsg: "拉取 B 站评论消息失败",
+        },
+        deferred_by_role_gate: {
+          title: "角色状态门禁已拦截（此刻暂不回复）",
+          reason: gateObj?.reason || res?.gate_reason || res?.reason || "根据角色此刻状态，暂时不适合去评论区回复。",
+          toastType: "warning",
+          toastMsg: "角色状态门禁判定此刻暂不回复",
+        },
+        no_actionable_items: {
+          title: "评论区巡检演练完成 · 暂无待回复的新消息",
+          reason: fetched > 0
+            ? `已拉取 ${fetched} 条近期消息，均已处理、超出时间范围或不在回复范围内。`
+            : "近期没有收到新的 @ 提及或评论回复。",
+          toastType: "info",
+          toastMsg: "演练完成：暂无需要回复的新消息",
+        },
+      };
+      const meta = statusMeta[runStatus] || null;
+      const verdictTitle = meta
+        ? meta.title
+        : (gateBlocked ? "角色状态门禁已拦截（未真实发评）" : "评论区巡检演练结果（未真实发评）");
+      const gateReason = gateObj?.reason
+        || res?.gate_reason
+        || res?.reason
+        || (meta ? meta.reason : "已完成一轮演练巡检（未真实发出任何评论）。");
+      const previewItems = Array.isArray(res?.items)
+        ? res.items.filter((it) => it && it.decision === "dry_run_reply" && it.reply_text).slice(0, 3)
+        : [];
+
       if (mount) {
         mount.hidden = false;
         mount.innerHTML = `
-          <div class="rg-verdict-banner ${res?.gate_allowed === false ? "is-block" : "is-silent"}">
-            <div class="rg-verdict-title">评论区巡检演练结果（未真实发评）</div>
+          <div class="rg-verdict-banner ${isAlertStatus ? "is-block" : "is-silent"}">
+            <div class="rg-verdict-title">${escapeHtml(verdictTitle)}</div>
             <div class="rg-verdict-reason">${escapeHtml(gateReason)}</div>
             <div class="rg-chips" style="margin-top:4px">
               <span class="chip">拉取消息：${fetched} 条</span>
               <span class="chip">待评估：${actionable} 条</span>
               <span class="chip">拟回复：${wouldReply} 条</span>
               <span class="chip">已过滤/跳过：${skipped} 条</span>
+              ${failed > 0 ? `<span class="chip">失败：${failed} 条</span>` : ""}
             </div>
+            ${previewItems.length > 0 ? `
+              <div style="margin-top:8px;display:flex;flex-direction:column;gap:6px">
+                ${previewItems.map((it) => `
+                  <div class="ci-reply-box"><strong>拟回复 @${escapeHtml(it.sender_name || "网友")}：</strong>${escapeHtml(it.reply_text)}</div>
+                `).join("")}
+              </div>
+            ` : ""}
           </div>
         `;
       }
-      showToast("评论区巡检演练完成（未真实发评）", "success");
+      if (meta) {
+        showToast(meta.toastMsg, meta.toastType);
+      } else {
+        showToast(isAlertStatus ? "演练巡检受限（未真实发评）" : "评论区巡检演练完成（未真实发评）", isAlertStatus ? "warning" : "success");
+      }
       await loadCommentInteract(true);
     } catch (err) {
       if (mount) {
@@ -1925,7 +2024,7 @@
     const st = state.status;
     if (!st) return;
 
-    $("plugin-version").textContent = `v${st.plugin_version || "1.2.0"}`;
+    $("plugin-version").textContent = `v${st.plugin_version || "1.2.1"}`;
 
     // 1. Readiness Banner, Connection Pill & 4-KPI Strip
     const cl = st.checklist || {};
@@ -2172,10 +2271,20 @@
     silentPill.className = info.allow_silent_browse !== false ? "mini-badge is-running" : "mini-badge";
 
     const wbPill = $("rg-writeback-pill");
-    wbPill.textContent = info.record_watch_to_companion !== false
-      ? `记忆+日程写回（≤${Number(info.daily_activity_cap || 2)}条/日）`
-      : "未开启写回日常";
-    wbPill.className = info.record_watch_to_companion !== false ? "mini-badge is-running" : "mini-badge";
+    const rawCap = info.daily_activity_cap;
+    const cap = (rawCap !== null && rawCap !== undefined && rawCap !== "" && Number.isFinite(Number(rawCap)))
+      ? Math.max(0, Math.floor(Number(rawCap)))
+      : 2;
+    if (info.record_watch_to_companion === false) {
+      wbPill.textContent = "未开启写回日常";
+      wbPill.className = "mini-badge";
+    } else if (cap <= 0) {
+      wbPill.textContent = "仅本地记录（不写陪伴日记）";
+      wbPill.className = "mini-badge";
+    } else {
+      wbPill.textContent = `记忆+日程写回（≤${cap}条/日）`;
+      wbPill.className = "mini-badge is-running";
+    }
 
     const decisionToShow = state.roleGatePreview || info.last_decision || null;
     const mount = $("rg-preview-mount");
@@ -2241,7 +2350,7 @@
       : "无占用";
 
     const recentMsgMin = snap.minutes_since_last_user_msg;
-    const chatRecency = Number.isFinite(Number(recentMsgMin))
+    const chatRecency = (recentMsgMin !== null && recentMsgMin !== undefined && recentMsgMin !== "" && Number.isFinite(Number(recentMsgMin)))
       ? `${Math.round(Number(recentMsgMin))} 分钟前`
       : "暂无近期记录";
 
@@ -2249,8 +2358,8 @@
     const moodKeywords = Array.isArray(dec.mood_keywords) ? dec.mood_keywords.filter(Boolean) : [];
     const providerDisplay = dec.provider_used ? resolveProviderDisplayName(dec.provider_used) : "零消耗规则";
     const quotaText = isCommentMode
-      ? (dec.daily_reply_limit !== undefined ? `今日评论回复额度：${Number(dec.daily_replies_used || 0)} / ${Number(dec.daily_reply_limit || 10)}` : "")
-      : (dec.daily_share_limit !== undefined ? `今日分享额度：${Number(dec.daily_shares_used || 0)} / ${Number(dec.daily_share_limit || 0)}` : "");
+      ? (dec.daily_reply_limit !== undefined ? `今日评论回复额度：${Number(dec.daily_replies_used ?? 0)} / ${Number(dec.daily_reply_limit ?? 10)}` : "")
+      : (dec.daily_share_limit !== undefined ? `今日分享额度：${Number(dec.daily_shares_used ?? 0)} / ${Number(dec.daily_share_limit ?? 0)}` : "");
     const toneHint = String(dec.tone_hint || "").trim();
 
     const snapConnected = Boolean(snap.companion_connected);
@@ -2418,7 +2527,10 @@
     // Step 2 Role Gate quick selector & Douyin DM toggle
     $("wiz-rg-mode").value = String(getNested(state.config, "role_gate.gate_mode", st.role_gate?.gate_mode || "auto"));
     populateJudgeProviderSelects();
-    $("wiz-rg-provider").value = String(getNested(state.config, "role_gate.judge_provider_id", st.role_gate?.judge_provider_id || ""));
+    const wizRgProv = $("wiz-rg-provider");
+    if (wizRgProv && wizRgProv.dataset.userEdited !== "1") {
+      wizRgProv.value = String(getNested(state.config, "role_gate.judge_provider_id", st.role_gate?.judge_provider_id || ""));
+    }
     $("toggle-wiz-dy-dm").checked = Boolean(dyPlat.enabled);
 
     const qqBadge = $("wiz-qq-companion-badge");
@@ -2443,6 +2555,10 @@
     const gateOn = gateMode !== "off";
     const silentBrowse = Boolean(getNested(cfg, "role_gate.allow_silent_browse", true)) && !Boolean(getNested(cfg, "role_gate.browse_only_when_shareable", false));
     const writeback = Boolean(getNested(cfg, "role_gate.record_watch_to_companion", true));
+    const rawCap = getNested(cfg, "role_gate.daily_activity_cap", state.status?.role_gate?.daily_activity_cap);
+    const activityCap = (rawCap !== null && rawCap !== undefined && rawCap !== "" && Number.isFinite(Number(rawCap)))
+      ? Math.max(0, Math.floor(Number(rawCap)))
+      : 2;
     const useStt = getNested(cfg, "understanding.use_stt_fallback", state.status?.model?.use_stt_fallback) !== false;
     const adFilter = getNested(cfg, "understanding.enable_ad_filter", true) !== false;
 
@@ -2474,7 +2590,9 @@
           ? "【静默自刷】已开启：你忙或免打扰时她也能自己悄悄看 1 条并记在脑子里，不发消息打扰你。"
           : "【静默自刷】已关闭：只有在能直接发消息分享给你的时段才会打开视频。",
         writeback
-          ? "【陪伴日记】已开启：高分好片（≥6.5 分、非广告）会记进陪伴插件的日常活动与日记（每天最多 2 条）。"
+          ? (activityCap > 0
+            ? `【陪伴日记】已开启：高分好片（≥6.5 分、非广告）会记进陪伴插件的日常活动与日记（每天最多 ${activityCap} 条）。`
+            : "【陪伴日记】已设每日上限 0 条：当前仅本地记录，不会写入陪伴插件的日常日记。")
           : "【陪伴日记】已关闭：看片记录只留在本插件里，不会进入陪伴插件的日常日记。",
         useStt
           ? "【语音转文字】已开启：视觉模型听不到声音且视频没字幕时，自动把口播转成文字，不对着画面瞎猜。"
@@ -2684,8 +2802,8 @@
     if (!matched) {
       if (autoBrowse) matched = "full_auto";
       else if (dyMode === "card_only" && qqMode === "message_only") matched = "card_dm_chat_qq";
+      else if (dyMode === "off" && biliQqMode === "off" && qqMode === "off") matched = "qq_watch_only";
       else if (dyMode === "off" && biliQqMode === "smart_video_miniapp_link") matched = "qq_smart_bili";
-      else if (dyMode === "off" && qqMode === "message_only") matched = "qq_watch_only";
     }
 
     document.querySelectorAll(".preset-card").forEach((card) => {
@@ -2876,8 +2994,8 @@
     const form = $("settings-form");
     if (!form) return;
 
-    populateJudgeProviderSelects();
-    populateSttProviderSelect();
+    populateJudgeProviderSelects(true);
+    populateSttProviderSelect(true);
 
     form.querySelectorAll("[data-cfg]").forEach((el) => {
       const path = el.dataset.cfg;
@@ -3319,6 +3437,8 @@
     };
     try {
       const res = await apiPost("config", patch);
+      const wizRgProv = $("wiz-rg-provider");
+      if (wizRgProv) wizRgProv.dataset.userEdited = "";
       if (res?.config) {
         state.config = normalizeConfigShape(res.config);
         if (!state.settingsDirty) {
@@ -3346,14 +3466,26 @@
     if (loading) loading.hidden = false;
     if (customMount) {
       customMount.hidden = false;
-      customMount.innerHTML = `<div class="loading-box" style="margin-top:0"><span class="spinner" aria-hidden="true"></span><div><strong>正在读取角色此刻状态并评估是否适合回复 @ 互动…</strong><p class="muted-text text-sm">纯只读预演，绝不会真实发送评论</p></div></div>`;
+      const loadingTitle = isComment
+        ? "正在读取角色此刻状态并评估是否适合回复 @ 互动…"
+        : "正在读取角色此刻状态并请轻量裁判判断…";
+      const loadingSub = isComment
+        ? "纯只读预演，绝不会真实发送评论"
+        : "纯只读预演，不会触发真实刷片，也不会发送任何聊天消息";
+      customMount.innerHTML = `<div class="loading-box" style="margin-top:0"><span class="spinner" aria-hidden="true"></span><div><strong>${escapeHtml(loadingTitle)}</strong><p class="muted-text text-sm">${escapeHtml(loadingSub)}</p></div></div>`;
     }
 
     try {
       const payload = isComment ? { mode: "comment_reply", pending_count: 1 } : { mode: "browse" };
       const res = await apiPost("test/role-gate", payload, 35000);
       const decision = Object.assign({ mode }, res || {});
-      if (!customMount) state.roleGatePreview = decision;
+      const isWizardGate = customMount && customMount === $("wiz-gate-result");
+      if (!customMount || isWizardGate) {
+        state.roleGatePreview = decision;
+        const pill4 = $("step-pill-4");
+        if (pill4) pill4.classList.toggle("is-completed", true);
+        if (isWizardGate) renderRoleGateCard(state.status?.role_gate || {});
+      }
       if (mount) {
         mount.hidden = false;
         mount.innerHTML = renderRoleGateDecisionHtml(decision, true);
@@ -3722,6 +3854,9 @@
       } catch (err) {
         showToast(err.message || "刷新模型列表失败", "error");
       }
+    });
+    $("wiz-rg-provider").addEventListener("change", (ev) => {
+      ev.currentTarget.dataset.userEdited = "1";
     });
     $("btn-save-wiz-rg").addEventListener("click", handleSaveWizardRoleGate);
     $("provider-cards-grid").addEventListener("click", (ev) => {

@@ -258,9 +258,15 @@ class SharedBrowserManager:
         return profile_dir
 
     def _cancel_idle_timer(self) -> None:
-        if self._idle_task is not None and not self._idle_task.done():
-            self._idle_task.cancel()
+        task = self._idle_task
         self._idle_task = None
+        if task is not None and not task.done():
+            try:
+                current = asyncio.current_task()
+            except RuntimeError:
+                current = None
+            if task is not current:
+                task.cancel()
 
     def _schedule_idle_close(self) -> None:
         self._cancel_idle_timer()

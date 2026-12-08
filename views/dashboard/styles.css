@@ -1,6 +1,6 @@
 @charset "UTF-8";
 /* ==========================================================================
-   AstrBot 视频观看中心 · v1.2.0
+   AstrBot 视频观看中心 · v1.2.1
    视觉语言对齐 private_companion（庭院柔草绿 / 暖白纸面 / 夜读深靛）
    100% 自包含零外链 CDN · 零内联脚本 · WCAG AA+ 对比度
    ========================================================================== */
@@ -336,16 +336,24 @@ a:hover { text-decoration: underline; }
   content: "";
 }
 
+.connection-pill[data-state="ok"],
 .connection-pill[data-state="ready"] {
   color: var(--ok-ink);
   border-color: var(--ok-border);
   background: var(--ok-soft);
 }
 
+.connection-pill[data-state="warn"],
 .connection-pill[data-state="pending"] {
   color: var(--warn-ink);
   border-color: var(--warn-border);
   background: var(--warn-soft);
+}
+
+.connection-pill[data-state="offline"] {
+  color: var(--danger-ink);
+  border-color: var(--danger-border);
+  background: var(--danger-soft);
 }
 
 /* Numbered Pill Tabs matching private_companion */

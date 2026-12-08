@@ -268,7 +268,8 @@ async def test_role_gate_preview_endpoint_and_status_summary(tmp_path: Path) -> 
             req_holder["req"] = _FakeReq(username="admin", body={"preset": pname})
             r_pre = await api.api_apply_preset()
             assert r_pre["status"] == "ok"
-            assert r_pre["data"]["config"]["proactive"]["bilibili_qq_share_mode"] == "smart_video_miniapp_link"
+            expected_bili_mode = "off" if pname == "qq_watch_only" else "smart_video_miniapp_link"
+            assert r_pre["data"]["config"]["proactive"]["bilibili_qq_share_mode"] == expected_bili_mode
 
         # 6. POST /platform/toggle rejects bilibili with clear QQ message
         req_holder["req"] = _FakeReq(username="admin", body={"platform": "bilibili", "enable": True})

@@ -638,7 +638,27 @@ class DouyinPlatformAdapter(Platform):
         self._dm_client = dm_client
         self._cold_start_login_probed = False
         if watch_config is not None:
+            prev_watch_config = self._watch_config
             self._watch_config = watch_config
+            if isinstance(self.config, dict):
+                cleaned_convs = [
+                    str(x).strip()
+                    for x in (watch_config.dm_watched_conversations or ())
+                    if str(x).strip()
+                ]
+                # Sync Dashboard `douyin_dm.*` edits live into `self.config` so they are never
+                # shadowed by stale values written when `douyin_main` was first enabled.
+                if cleaned_convs or prev_watch_config is not None:
+                    self.config["watched_conversations"] = cleaned_convs
+
+                active_s = max(2.0, float(watch_config.dm_active_poll_seconds))
+                idle_s = max(5.0, float(watch_config.dm_idle_poll_seconds))
+                existing_active = self.config.get("active_poll_seconds")
+                existing_idle = self.config.get("idle_poll_seconds")
+                if prev_watch_config is not None or active_s != 4.0 or existing_active is None:
+                    self.config["active_poll_seconds"] = active_s
+                if prev_watch_config is not None or idle_s != 18.0 or existing_idle is None:
+                    self.config["idle_poll_seconds"] = idle_s
         if temp_dir is not None:
             self._temp_dir = temp_dir
         if peer_map_path is not None:

@@ -227,11 +227,13 @@ class FakeWatchService:
         self, target: str, *, source_channel: str = "", collect_thumbs: bool = False
     ) -> WatchResult:
         self.calls.append(("watch_ref", target, source_channel))
-        await self.store.increment_usage(watches=1)
         for key, pair in self.digest_map.items():
             if key in target or target in key:
                 digest, media = pair
+                if not getattr(digest, "is_pure_ad", False):
+                    await self.store.increment_usage(watches=1)
                 return WatchResult(digest=digest, media=media, from_cache=False)
+        await self.store.increment_usage(watches=1)
         bvid = target if target.startswith("BV") else "BV1xx411c7mD"
         return WatchResult(
             digest=_make_digest(bvid),
@@ -243,10 +245,12 @@ class FakeWatchService:
         self, media: VideoMedia, *, source_channel: str = "", collect_thumbs: bool = False
     ) -> WatchResult:
         self.calls.append(("watch_media", media.media_id, source_channel))
-        await self.store.increment_usage(watches=1)
         if media.media_id in self.digest_map:
             digest, mapped_media = self.digest_map[media.media_id]
+            if not getattr(digest, "is_pure_ad", False):
+                await self.store.increment_usage(watches=1)
             return WatchResult(digest=digest, media=mapped_media, from_cache=False)
+        await self.store.increment_usage(watches=1)
         return WatchResult(
             digest=_make_digest(
                 media.media_id,
@@ -956,7 +960,7 @@ async def test_main_v1_2_0_tools_config_and_comment_interactor_lifecycle(
     data_dir.mkdir(parents=True, exist_ok=True)
     main_mod = _install_fake_astrbot_stubs(monkeypatch, data_dir)
 
-    assert main_mod.PLUGIN_VERSION == "1.2.0"
+    assert main_mod.PLUGIN_VERSION == "1.2.1"
 
     raw_cfg: dict[str, Any] = {
         "understanding": {

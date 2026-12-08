@@ -46,7 +46,7 @@ DEFAULT_MIN_RECHECK_MINUTES = 15
 DEFAULT_MAX_RECHECK_MINUTES = 360
 DEFAULT_STALE_STATE_MINUTES = 360
 DEFAULT_CACHE_TTL_MINUTES = 45
-DEFAULT_JUDGE_TIMEOUT_S = 15.0
+DEFAULT_JUDGE_TIMEOUT_S = 25.0
 DEFAULT_MAX_SHARE_COUNT_HINT = 3
 DEFAULT_MIN_PROMOTE_SCORE = 6.5
 
@@ -945,6 +945,17 @@ class RoleBrowseGate:
         self._cached_comment_decision = None
         self._comment_cache_expires_mono = 0.0
 
+    def _is_companion_installed(self) -> bool:
+        """Return True if private_companion's live extension API is currently loaded."""
+        discover_fn = getattr(self.bridge, "discover_api", None)
+        if not callable(discover_fn):
+            return False
+        try:
+            api, _source, _version = discover_fn()
+            return api is not None
+        except Exception:
+            return False
+
     def _next_error_backoff_minutes(self) -> int:
         idx = min(max(0, self._consecutive_errors - 1), len(_BACKOFF_SCHEDULE_MINUTES) - 1)
         raw = _BACKOFF_SCHEDULE_MINUTES[idx]
@@ -1022,18 +1033,37 @@ class RoleBrowseGate:
 
         # 2. Collect read-only companion context snapshot
         snapshot: RoleContextSnapshot | None = None
+        snapshot_err = ""
         try:
             snapshot = await self.bridge.collect_role_context_snapshot(
                 user_id=user_id,
                 now=now_utc,
             )
         except Exception as exc:
-            logger.warning("RoleBrowseGate snapshot collection failed: %s", exc)
+            snapshot_err = type(exc).__name__
+            logger.warning(
+                "RoleBrowseGate snapshot collection failed: %s: %s",
+                type(exc).__name__,
+                exc,
+            )
             snapshot = None
 
-        # Standalone mode (private_companion not installed / not loaded) -> fail-open
+        # When private_companion IS installed/loaded, a failed/empty snapshot MUST follow fail-closed/open policy
         if snapshot is None or not snapshot.companion_connected:
             share_ok = share_quota_remaining is None or share_quota_remaining > 0
+            if self._is_companion_installed():
+                reason = (
+                    f"陪伴插件状态快照读取失败（{snapshot_err}）"
+                    if snapshot_err
+                    else "陪伴插件已加载但当前无法读取角色状态快照"
+                )
+                return self._handle_judge_failure(
+                    reason=reason,
+                    now_mono=now_mono,
+                    fp="",
+                    pub_summary={},
+                    share_ok=share_ok,
+                )
             decision = RoleBrowseDecision(
                 allow_browse=True,
                 allow_share=share_ok,
@@ -1195,7 +1225,12 @@ class RoleBrowseGate:
                 evaluated_at=now_mono,
             )
         except Exception as exc:
-            logger.warning("RoleBrowseGate Tier 1 LLM judge failed (%s): %s", provider_id, exc)
+            logger.warning(
+                "RoleBrowseGate Tier 1 LLM judge failed (%s): %s: %s",
+                provider_id,
+                type(exc).__name__,
+                exc,
+            )
             return self._handle_judge_failure(
                 reason=f"状态裁判调用或解析失败（{type(exc).__name__}）",
                 now_mono=now_mono,
@@ -1348,16 +1383,34 @@ class RoleBrowseGate:
 
         # 2. Collect read-only companion context snapshot
         snapshot: RoleContextSnapshot | None = None
+        snapshot_err = ""
         try:
             snapshot = await self.bridge.collect_role_context_snapshot(
                 user_id=user_id,
                 now=now_utc,
             )
         except Exception as exc:
-            logger.warning("RoleBrowseGate comment snapshot collection failed: %s", exc)
+            snapshot_err = type(exc).__name__
+            logger.warning(
+                "RoleBrowseGate comment snapshot collection failed: %s: %s",
+                type(exc).__name__,
+                exc,
+            )
             snapshot = None
 
         if snapshot is None or not snapshot.companion_connected:
+            if self._is_companion_installed():
+                reason = (
+                    f"陪伴插件状态快照读取失败（{snapshot_err}）"
+                    if snapshot_err
+                    else "陪伴插件已加载但当前无法读取角色状态快照"
+                )
+                return self._handle_comment_judge_failure(
+                    reason=reason,
+                    now_mono=now_mono,
+                    fp="",
+                    pub_summary={},
+                )
             decision = RoleCommentDecision(
                 allow_reply=True,
                 reason="未检测到 private_companion，按独立模式放行评论区互动",
@@ -1479,7 +1532,12 @@ class RoleBrowseGate:
                 evaluated_at=now_mono,
             )
         except Exception as exc:
-            logger.warning("RoleBrowseGate comment LLM judge failed (%s): %s", provider_id, exc)
+            logger.warning(
+                "RoleBrowseGate comment LLM judge failed (%s): %s: %s",
+                provider_id,
+                type(exc).__name__,
+                exc,
+            )
             return self._handle_comment_judge_failure(
                 reason=f"评论区状态裁判调用或解析失败（{type(exc).__name__}）",
                 now_mono=now_mono,

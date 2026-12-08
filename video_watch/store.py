@@ -11,9 +11,10 @@ import sqlite3
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import aiosqlite
 
@@ -305,8 +306,23 @@ def _infer_watchlist_platform_and_key(
     return plat, cleaned_key[:160]
 
 
+def _local_tzinfo(tz_name: str = "Asia/Shanghai") -> Any:
+    """Resolve Asia/Shanghai tzinfo with zero-tzdata UTC+8 fallback (matching bridge.py)."""
+    cleaned = str(tz_name or "Asia/Shanghai").strip() or "Asia/Shanghai"
+    try:
+        return ZoneInfo(cleaned)
+    except Exception:
+        pass
+    if cleaned != "Asia/Shanghai":
+        try:
+            return ZoneInfo("Asia/Shanghai")
+        except Exception:
+            pass
+    return timezone(timedelta(hours=8))
+
+
 def _default_date_str() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    return datetime.now(_local_tzinfo()).strftime("%Y-%m-%d")
 
 
 def _split_media_key(
@@ -1450,9 +1466,8 @@ class WatchStore:
         include_expired: bool = False,
         limit: int = 50,
     ) -> list[WatchlistItem]:
-        """List watchlist items (auto-expiring stale pending rows unless include_expired=True)."""
-        if not include_expired:
-            await self.expire_stale_watchlist()
+        """List watchlist items (always expiring stale pending rows first for consistency)."""
+        await self.expire_stale_watchlist()
         conn = self._require_conn()
         clauses: list[str] = []
         params: list[Any] = []
@@ -1969,12 +1984,13 @@ class WatchStore:
         return True
 
     async def count_comment_replies_today(self, *, date_str: str | None = None) -> int:
-        """Count actually posted comment replies (`decision = 'reply'`) for today."""
+        """Count actually posted comment replies (`decision = 'reply'`) for today (local Asia/Shanghai day)."""
         day = str(date_str or self._date_fn()).strip()
+        tz = _local_tzinfo()
         try:
-            dt = datetime.strptime(day, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+            dt = datetime.strptime(day, "%Y-%m-%d").replace(tzinfo=tz)
             day_start = dt.timestamp()
-            day_end = day_start + 86_400.0
+            day_end = (dt + timedelta(days=1)).timestamp()
         except ValueError:
             now = self._clock()
             day_start = now - 86_400.0

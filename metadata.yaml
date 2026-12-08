@@ -1,7 +1,7 @@
 name: astrbot_plugin_video_watch
 display_name: 视频陪伴 · 刷视频助手
 author: mofei-114
-version: 1.2.0
+version: 1.2.1
 repo: https://github.com/mofei-114/astrbot_plugin_video_watch
 astrbot_version: ">=4.27.2"
 category: AI 增强

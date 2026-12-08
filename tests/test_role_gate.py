@@ -1230,11 +1230,12 @@ async def test_w2_and_w3_writeback_idempotency_and_daily_cap(monkeypatch: pytest
     assert r2["w3_recorded"] is True
     assert r2["w3_status"] == "recorded"
 
-    # Third distinct video hits W3 daily cap=2 (W2 still pushes cleanly!)
+    # Third distinct video hits unified W2+W3 daily cap=2 (both W2 and W3 are capped!)
     r3 = await bridge.record_watch_to_companion(d3, silent=True, daily_activity_cap=2)
-    assert r3["w2_pushed"] is True
+    assert r3["w2_pushed"] is False
     assert r3["w3_recorded"] is False
     assert r3["w3_status"] == "daily_cap_reached"
+    assert len(harness.memory_push.records) == 2
     assert len(harness.role_life.activities) == 2
     assert harness.notify_count == 2
     harness.runtime.close()

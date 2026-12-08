@@ -21,18 +21,27 @@ _BVID_RE = re.compile(r"^BV[0-9A-Za-z]{10}$")
 _AVID_RE = re.compile(r"^av([0-9]{1,12})$", re.IGNORECASE)
 _OPUS_ID_RE = re.compile(r"^[0-9]{10,24}$")
 
-# Generic URL matcher for Douyin & Bilibili domains
+# Generic URL matcher for Douyin & Bilibili domains (exclude backslashes from double-escaped JSON)
 _DOUYIN_URL_RE = re.compile(
-    r"https?://(?:[a-zA-Z0-9-]+\.)?(?:douyin\.com|iesdouyin\.com)/[^\s<>\"'`\u3000\u3002\uff0c\uff01\uff1f\uff1b\uff1a\u3010\u3011\uff08\uff09\u300a\u300b\u201c\u201d\u2018\u2019]+",
+    r"https?://(?:[a-zA-Z0-9-]+\.)?(?:douyin\.com|iesdouyin\.com)/[^\s<>\"'`\\\u3000\u3002\uff0c\uff01\uff1f\uff1b\uff1a\u3010\u3011\uff08\uff09\u300a\u300b\u201c\u201d\u2018\u2019]+",
     re.IGNORECASE,
 )
 _BILI_URL_RE = re.compile(
-    r"https?://(?:(?:[a-zA-Z0-9-]+\.)?bilibili\.com|b23\.tv|bili2233\.cn)/[^\s<>\"'`\u3000\u3002\uff0c\uff01\uff1f\uff1b\uff1a\u3010\u3011\uff08\uff09\u300a\u300b\u201c\u201d\u2018\u2019]+",
+    r"https?://(?:(?:[a-zA-Z0-9-]+\.)?bilibili\.com|b23\.tv|bili2233\.cn)/[^\s<>\"'`\\\u3000\u3002\uff0c\uff01\uff1f\uff1b\uff1a\u3010\u3011\uff08\uff09\u300a\u300b\u201c\u201d\u2018\u2019]+",
     re.IGNORECASE,
 )
 
-# Standalone BV IDs in text (strict boundaries, avoiding embedded paths/tokens)
+# Standalone BV IDs & bare av IDs (>= 3 digits to avoid matching AV1/AV01 codec names)
 _BARE_BVID_RE = re.compile(r"(?<![A-Za-z0-9/._-])(BV1[0-9A-Za-z]{9})(?![A-Za-z0-9])")
+_BARE_AVID_RE = re.compile(
+    r"(?<![A-Za-z0-9/._-])av([1-9][0-9]{2,11})(?![A-Za-z0-9])",
+    re.IGNORECASE,
+)
+# Bilibili QQ/WeChat mini-program relative page routes (e.g. pages/video/video?bvid=... or ?avid=...)
+_BILI_MINIAPP_PATH_RE = re.compile(
+    r"pages/video/video\?[^\s<>\"'`\\\u3000]+",
+    re.IGNORECASE,
+)
 
 # Douyin path patterns
 _DOUYIN_PATH_PATTERNS: tuple[tuple[re.Pattern[str], MediaHint], ...] = (
@@ -51,7 +60,7 @@ _BILI_OPUS_RE = re.compile(r"/(?:opus|dynamic)/([0-9]{10,24})(?:/|$)")
 _BILI_T_DYNAMIC_RE = re.compile(r"^/([0-9]{10,24})(?:/|$)")
 _BILI_SHORT_HOSTS: frozenset[str] = frozenset(("b23.tv", "bili2233.cn"))
 
-_TRAILING_PUNCT = ".,;:!?)]}>\"'"
+_TRAILING_PUNCT = ".,;:!?)]}>\"'\\"
 
 _CARD_URL_KEYS: frozenset[str] = frozenset(
     (
@@ -59,6 +68,7 @@ _CARD_URL_KEYS: frozenset[str] = frozenset(
         "jumpurl",
         "jump_url",
         "url",
+        "path",
         "targeturl",
         "target_url",
         "preview",
@@ -72,7 +82,20 @@ _CARD_URL_KEYS: frozenset[str] = frozenset(
         "jump_uri",
     )
 )
-_CARD_TITLE_KEYS: tuple[str, ...] = ("title", "desc", "prompt")
+_CARD_TITLE_KEYS: tuple[str, ...] = ("desc", "title", "prompt")
+_GENERIC_CARD_TITLES: frozenset[str] = frozenset(
+    (
+        "哔哩哔哩",
+        "bilibili",
+        "b站",
+        "抖音",
+        "douyin",
+        "[qq小程序]哔哩哔哩",
+        "[qq小程序]抖音",
+        "qq小程序",
+        "微信小程序",
+    )
+)
 _CQ_JSON_RE = re.compile(r"\[CQ:json,[^\]]*data=([^\]]+)\]", re.IGNORECASE)
 
 
@@ -337,7 +360,7 @@ def parse_bilibili_url(
                 title_hint=title_hint.strip(),
                 page_num=page_num,
             )
-    for q_aid in query.get("aid", ()):
+    for q_aid in (*query.get("aid", ()), *query.get("avid", ())):
         if q_aid.isdigit() and int(q_aid) > 0:
             aid_int = int(q_aid)
             return MediaRef(
@@ -411,6 +434,7 @@ def extract_media_refs_from_text(
     # Collect URL matches in source text order across both platforms.
     url_spans: list[tuple[int, MediaRef]] = []
     bvid_seen_in_urls: set[str] = set()
+    aid_seen_in_urls: set[int] = set()
 
     for match in _DOUYIN_URL_RE.finditer(normalized):
         parsed = parse_douyin_url(match.group(0), source=source, title_hint=title_hint)
@@ -423,12 +447,62 @@ def extract_media_refs_from_text(
             url_spans.append((match.start(), parsed))
             if parsed.media_id and is_valid_bvid(parsed.media_id):
                 bvid_seen_in_urls.add(parsed.media_id)
+            if parsed.aid > 0:
+                aid_seen_in_urls.add(parsed.aid)
+
+    # Also detect Bilibili mini-program relative paths like `pages/video/video?bvid=...` or `?avid=...`.
+    for match in _BILI_MINIAPP_PATH_RE.finditer(normalized):
+        raw_path = _clean_matched_url(match.group(0))
+        q_str = raw_path.split("?", 1)[1] if "?" in raw_path else ""
+        q = parse_qs(q_str)
+        page_num = 1
+        if q.get("p"):
+            try:
+                page_num = max(1, int(q["p"][0]))
+            except (TypeError, ValueError):
+                page_num = 1
+        matched_ref: MediaRef | None = None
+        for q_bv in q.get("bvid", ()):
+            if is_valid_bvid(q_bv):
+                bv_clean = q_bv.strip()
+                if bv_clean not in bvid_seen_in_urls:
+                    bvid_seen_in_urls.add(bv_clean)
+                    matched_ref = MediaRef(
+                        platform="bilibili",
+                        raw_url=f"https://www.bilibili.com/video/{bv_clean}",
+                        media_id=bv_clean,
+                        media_hint="video",
+                        source=source,
+                        title_hint=title_hint.strip(),
+                        page_num=page_num,
+                    )
+                break
+        if matched_ref is None:
+            for q_aid in (*q.get("avid", ()), *q.get("aid", ())):
+                if q_aid.isdigit() and int(q_aid) > 0:
+                    aid_int = int(q_aid)
+                    if aid_int not in aid_seen_in_urls:
+                        aid_seen_in_urls.add(aid_int)
+                        matched_ref = MediaRef(
+                            platform="bilibili",
+                            raw_url=f"https://www.bilibili.com/video/av{aid_int}",
+                            media_id=f"av{aid_int}",
+                            media_hint="video",
+                            source=source,
+                            title_hint=title_hint.strip(),
+                            page_num=page_num,
+                            aid=aid_int,
+                        )
+                    break
+        if matched_ref is not None:
+            url_spans.append((match.start(), matched_ref))
 
     # Also detect bare BV IDs (e.g., "帮我看一下 BV1GJ411x7h7") not already captured inside a URL.
     for match in _BARE_BVID_RE.finditer(normalized):
         bvid = match.group(1)
         if bvid in bvid_seen_in_urls:
             continue
+        bvid_seen_in_urls.add(bvid)
         url_spans.append(
             (
                 match.start(),
@@ -439,6 +513,27 @@ def extract_media_refs_from_text(
                     media_hint="video",
                     source=source,
                     title_hint=title_hint.strip(),
+                ),
+            )
+        )
+
+    # Also detect bare av IDs (e.g., "帮我看下 av170001") not already captured inside a URL.
+    for match in _BARE_AVID_RE.finditer(normalized):
+        aid_int = int(match.group(1))
+        if aid_int in aid_seen_in_urls:
+            continue
+        aid_seen_in_urls.add(aid_int)
+        url_spans.append(
+            (
+                match.start(),
+                MediaRef(
+                    platform="bilibili",
+                    raw_url=f"https://www.bilibili.com/video/av{aid_int}",
+                    media_id=f"av{aid_int}",
+                    media_hint="video",
+                    source=source,
+                    title_hint=title_hint.strip(),
+                    aid=aid_int,
                 ),
             )
         )
@@ -465,14 +560,27 @@ def _decode_json_value(value: Any, *, max_depth: int = 3) -> Any:
     return current
 
 
+def _is_generic_card_title(text: str) -> bool:
+    low = (text or "").strip().lower()
+    if not low:
+        return True
+    return low in _GENERIC_CARD_TITLES
+
+
 def _collect_card_title(obj: Mapping[str, Any]) -> str:
+    """Prefer descriptive `desc` over generic platform names like `哔哩哔哩` or `[QQ小程序]哔哩哔哩`."""
+    fallback_generic = ""
     for key in _CARD_TITLE_KEYS:
         val = obj.get(key)
         if isinstance(val, str) and val.strip():
             cleaned = val.strip()
-            if not cleaned.startswith("http"):
+            if cleaned.startswith("http"):
+                continue
+            if not _is_generic_card_title(cleaned):
                 return cleaned[:160]
-    return ""
+            if not fallback_generic:
+                fallback_generic = cleaned[:160]
+    return fallback_generic
 
 
 def _walk_json_card(
@@ -496,7 +604,11 @@ def _walk_json_card(
         )
         return
     if isinstance(node, Mapping):
-        local_title = _collect_card_title(node) or inherited_title
+        local_candidate = _collect_card_title(node)
+        if local_candidate and (not _is_generic_card_title(local_candidate) or not inherited_title):
+            local_title = local_candidate
+        else:
+            local_title = inherited_title
         for key, val in node.items():
             key_l = str(key).lower()
             if isinstance(val, str):
@@ -507,6 +619,7 @@ def _walk_json_card(
                     or "bilibili" in val_l
                     or "b23.tv" in val_l
                     or "bili2233.cn" in val_l
+                    or "pages/video/video" in val_l
                     or val.strip().startswith("{")
                 ):
                     _walk_json_card(val, refs, inherited_title=local_title, depth=depth + 1)
@@ -518,6 +631,26 @@ def _walk_json_card(
             _walk_json_card(item, refs, inherited_title=inherited_title, depth=depth + 1)
 
 
+def _collapse_card_duplicate_shortlinks(refs: list[MediaRef]) -> list[MediaRef]:
+    """Within a single JSON card, drop redundant shortlinks when an explicit bvid/avid/aweme_id exists."""
+    explicit_platforms: dict[str, list[MediaRef]] = {}
+    for ref in refs:
+        if not ref.is_short_link:
+            explicit_platforms.setdefault(ref.platform, []).append(ref)
+
+    collapsed: list[MediaRef] = []
+    for ref in refs:
+        if ref.is_short_link and ref.platform in explicit_platforms:
+            # Propagate descriptive title_hint to the explicit ref if needed, then drop redundant shortlink.
+            if ref.title_hint and not _is_generic_card_title(ref.title_hint):
+                target = explicit_platforms[ref.platform][0]
+                if not target.title_hint or _is_generic_card_title(target.title_hint):
+                    target.title_hint = ref.title_hint
+            continue
+        collapsed.append(ref)
+    return collapsed
+
+
 def extract_media_refs_from_json_card(
     raw_data: str | Mapping[str, Any] | Any,
 ) -> list[MediaRef]:
@@ -527,7 +660,7 @@ def extract_media_refs_from_json_card(
     decoded = _decode_json_value(raw_data, max_depth=3)
     refs: list[MediaRef] = []
     _walk_json_card(decoded, refs)
-    return _dedupe_refs(refs)
+    return _collapse_card_duplicate_shortlinks(_dedupe_refs(refs))
 
 
 def _extract_from_segment(seg: Any, refs: list[MediaRef], *, depth: int = 0) -> None:

@@ -1069,7 +1069,7 @@ async def test_inspect_video_segment_gemini_streaming_and_frames_fallback(
     engine_a = VideoUnderstandingEngine(_FakeContext([gem_prov]), WatchConfig(stream_native_video=True))
     res_a = await engine_a.inspect_video_segment(
         fake_mp4,
-        _make_sample_media(),
+        _make_sample_media(duration_ms=600_000),
         start_s=120,
         end_s=500,  # > 180s span -> clamped to 120..300
         question="压力表指针最终停在多少Bar？",
@@ -1320,7 +1320,7 @@ async def test_bili_discovery_referer_cdn_isolation_risk_gate_and_heartbeat(
                     },
                 },
             )
-        if "/x/web-interface/dynamic/region" in url:
+        if "/x/web-interface/newlist" in url:
             return httpx.Response(
                 200,
                 json={

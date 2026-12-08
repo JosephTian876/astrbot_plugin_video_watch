@@ -706,45 +706,178 @@ class ProactiveBrowseOrchestrator:
             return self.watch_config.bili_watched_uids[0]
         return ""
 
-    async def _confirm_companion_delivery(
+    async def _confirm_companion_deliveries(
         self, msg_out: ShareOutcome
-    ) -> tuple[bool, str, DeliveryWaitResult | None]:
-        """Confirm that companion text actually reached the user before sending any QQ attachment.
+    ) -> tuple[bool, str, DeliveryWaitResult | None, set[str] | None]:
+        """Confirm per-target companion text delivery before sending any QQ attachment.
 
-        Guarantees zero orphan videos / mini-app cards when `private_companion` asynchronously
-        skips (e.g. PersonaJudge rejection) or fails delivery.
+        Returns `(confirmed, reason, last_wait_result, confirmed_target_ids)` where
+        `confirmed_target_ids` is:
+        - `None` when no per-target user IDs were reported (legacy/unfiltered single-target fallback)
+        - a `set[str]` containing ONLY the `target_user_id`s whose companion message actually delivered,
+          preventing orphan MP4/Mini-App/link fan-out to skipped targets in multi-target setups.
         """
         if not msg_out.accepted:
-            return False, msg_out.reason or "companion_not_accepted", None
+            return False, msg_out.reason or "companion_not_accepted", None, set()
+
+        accepted_items = [item for item in (msg_out.outcomes or ()) if item.accepted]
+        explicit_ids = {
+            str(getattr(item, "target_user_id", "") or "").strip()
+            for item in accepted_items
+            if str(getattr(item, "target_user_id", "") or "").strip()
+        }
+        has_any_uid_meta = any(
+            str(getattr(item, "target_user_id", "") or "").strip()
+            for item in (msg_out.outcomes or ())
+        )
+
         if msg_out.channel == "standalone":
-            return True, "standalone_delivered", None
+            return True, "standalone_delivered", None, (explicit_ids if has_any_uid_meta else None)
 
-        accepted_contact_id = ""
-        for item in msg_out.outcomes:
-            if item.accepted and item.contact_id:
-                accepted_contact_id = item.contact_id
-                break
-
-        if not accepted_contact_id:
-            return True, "sync_accepted_no_contact_id", None
+        wait_items = [item for item in accepted_items if item.contact_id]
+        if not wait_items:
+            return (
+                True,
+                "sync_accepted_no_contact_id",
+                None,
+                (explicit_ids if has_any_uid_meta else None),
+            )
 
         wait_fn = getattr(self.bridge, "wait_for_companion_delivery", None)
         if not callable(wait_fn):
-            return True, "wait_not_available", None
+            return (
+                True,
+                "wait_not_available",
+                None,
+                (explicit_ids if has_any_uid_meta else None),
+            )
 
-        wait_res = await wait_fn(
-            None,
-            accepted_contact_id,
-            timeout_s=self.proactive_config.companion_delivery_wait_s,
+        confirmed_ids: set[str] = set()
+        any_confirmed = False
+        last_ok_wait: DeliveryWaitResult | None = None
+        last_ok_reason = "delivered"
+        last_fail_wait: DeliveryWaitResult | None = None
+        last_fail_reason = "companion_delivery_failed"
+
+        for item in accepted_items:
+            uid = str(getattr(item, "target_user_id", "") or "").strip() or None
+            if not item.contact_id:
+                any_confirmed = True
+                if uid:
+                    confirmed_ids.add(uid)
+                continue
+
+            wait_res = await wait_fn(
+                uid,
+                item.contact_id,
+                timeout_s=self.proactive_config.companion_delivery_wait_s,
+            )
+            if wait_res.delivered:
+                any_confirmed = True
+                last_ok_wait = wait_res
+                last_ok_reason = "delivered"
+                if uid:
+                    confirmed_ids.add(uid)
+            elif wait_res.status == "unavailable" and wait_res.reason in (
+                "companion_runtime_unavailable",
+                "missing_contact_id",
+            ):
+                any_confirmed = True
+                last_ok_wait = wait_res
+                last_ok_reason = f"sync_accepted:{wait_res.reason}"
+                if uid:
+                    confirmed_ids.add(uid)
+            else:
+                item.accepted = False
+                item.skipped = wait_res.status == "skipped"
+                item.reason = f"companion_delivery_{wait_res.status}:{wait_res.reason}"
+                last_fail_wait = wait_res
+                last_fail_reason = item.reason
+
+        if any_confirmed:
+            return (
+                True,
+                last_ok_reason,
+                last_ok_wait,
+                (confirmed_ids if has_any_uid_meta else None),
+            )
+        return False, last_fail_reason, last_fail_wait, set()
+
+    async def _confirm_companion_delivery(
+        self, msg_out: ShareOutcome
+    ) -> tuple[bool, str, DeliveryWaitResult | None]:
+        """Backward-compatible 3-tuple wrapper over `_confirm_companion_deliveries`."""
+        confirmed, reason, wait_res, _confirmed_ids = await self._confirm_companion_deliveries(
+            msg_out
         )
-        if wait_res.delivered:
-            return True, "delivered", wait_res
-        if wait_res.status == "unavailable" and wait_res.reason in (
-            "companion_runtime_unavailable",
-            "missing_contact_id",
-        ):
-            return True, f"sync_accepted:{wait_res.reason}", wait_res
-        return False, f"companion_delivery_{wait_res.status}:{wait_res.reason}", wait_res
+        return confirmed, reason, wait_res
+
+    def _filter_confirmed_qq_umos(
+        self,
+        qq_umos: list[str],
+        confirmed_target_ids: set[str] | None,
+    ) -> list[str]:
+        """Filter QQ target UMOs down to only confirmed-delivered companion targets."""
+        if confirmed_target_ids is None:
+            return list(qq_umos)
+        if not confirmed_target_ids or not qq_umos:
+            return []
+
+        expanded_ids = set(confirmed_target_ids)
+        discover = getattr(self.bridge, "discover_api", None)
+        if callable(discover):
+            try:
+                api, _src, _ver = discover()
+                resolve_ctx = getattr(api, "mobile_target_context", None) if api is not None else None
+                if callable(resolve_ctx):
+                    for uid in list(confirmed_target_ids):
+                        try:
+                            triple = resolve_ctx(uid)
+                            if isinstance(triple, tuple) and len(triple) == 3:
+                                scope = getattr(triple[2], "scope", None)
+                                native_id = str(getattr(scope, "native_scope_id", "") or "").strip()
+                                if native_id:
+                                    expanded_ids.add(native_id)
+                        except Exception:
+                            continue
+            except Exception:
+                pass
+
+        matched: list[str] = []
+        for umo in qq_umos:
+            suffix = umo.rsplit(":", 1)[-1].strip()
+            if umo in expanded_ids or (suffix and suffix in expanded_ids):
+                matched.append(umo)
+        return matched
+
+    async def _invoke_send_qq_video_media(
+        self,
+        digest: VideoDigest,
+        *,
+        media_file_path: Path | None = None,
+        note_image_paths: list[Path] | None = None,
+        cover_image_path: Path | None = None,
+        max_mb: int = 40,
+        target_umos: list[str] | None = None,
+    ) -> ShareOutcome:
+        """Invoke `bridge.send_qq_video_media`, passing `target_umos` when supported."""
+        fn = self.bridge.send_qq_video_media
+        kwargs: dict[str, Any] = {
+            "media_file_path": media_file_path,
+            "note_image_paths": note_image_paths,
+            "cover_image_path": cover_image_path,
+            "max_mb": max_mb,
+        }
+        if target_umos is not None:
+            try:
+                sig = inspect.signature(fn)
+                if "target_umos" in sig.parameters or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                ):
+                    kwargs["target_umos"] = target_umos
+            except (TypeError, ValueError):
+                pass
+        return await fn(digest, **kwargs)
 
     def _resolve_channel_flags(
         self,
@@ -1219,9 +1352,9 @@ class ProactiveBrowseOrchestrator:
         if total_delivered > 0:
             overall_reason = "ok"
         elif total_skipped > 0 and total_failed == 0:
-            skipped_reasons = [
-                o.reason for o in combined_outcomes if o.skipped and o.reason
-            ]
+            skipped_reasons = list(
+                dict.fromkeys(o.reason for o in combined_outcomes if o.skipped and o.reason)
+            )
             overall_reason = (
                 skipped_reasons[0]
                 if len(skipped_reasons) == 1
@@ -1232,9 +1365,13 @@ class ProactiveBrowseOrchestrator:
                 )
             )
         else:
-            failed_reasons = [
-                o.reason for o in combined_outcomes if (not o.accepted and not o.skipped and o.reason)
-            ]
+            failed_reasons = list(
+                dict.fromkeys(
+                    o.reason
+                    for o in combined_outcomes
+                    if (not o.accepted and not o.skipped and o.reason)
+                )
+            )
             overall_reason = (
                 failed_reasons[0]
                 if len(failed_reasons) == 1
@@ -1635,8 +1772,10 @@ class ProactiveBrowseOrchestrator:
                     outcomes=outcomes,
                 )
 
-            # ---- Phase 3: Wait for private_companion OneBot Delivery Receipt ----
-            confirmed, confirm_reason, wait_res = await self._confirm_companion_delivery(msg_out)
+            # ---- Phase 3: Wait for private_companion OneBot Delivery Receipt (per-target!) ----
+            confirmed, confirm_reason, wait_res, confirmed_ids = (
+                await self._confirm_companion_deliveries(msg_out)
+            )
             if not confirmed:
                 was_skipped = wait_res is not None and wait_res.status == "skipped"
                 for prev in outcomes:
@@ -1660,17 +1799,38 @@ class ProactiveBrowseOrchestrator:
                     outcomes=outcomes,
                 )
 
-            # ---- Phase 4: Send Staged Attachment (MP4 / Note Images / Mini-App Card) ----
-            delivered_total = msg_out.delivered_count
-            failed_total = msg_out.failed_count
+            # ---- Phase 4: Send Staged Attachment ONLY to confirmed-delivered QQ targets ----
+            target_qq_umos = self._filter_confirmed_qq_umos(qq_umos, confirmed_ids)
+            confirmed_text_count = (
+                sum(1 for it in outcomes if it.accepted) if outcomes else msg_out.delivered_count
+            )
+            delivered_total = max(1, confirmed_text_count)
+            skipped_total = sum(1 for it in outcomes if it.skipped) if outcomes else msg_out.skipped_count
+            failed_total = (
+                sum(1 for it in outcomes if not it.accepted and not it.skipped)
+                if outcomes
+                else msg_out.failed_count
+            )
             attachment_ok = False
             final_tier_reason = chosen_tier
 
+            if not target_qq_umos and confirmed_ids is not None:
+                return ShareOutcome(
+                    accepted=True,
+                    channel="qq",
+                    reason="confirmed_no_matching_qq_umo",
+                    delivered_count=delivered_total,
+                    skipped_count=skipped_total,
+                    failed_count=failed_total,
+                    outcomes=outcomes,
+                )
+
             if chosen_tier == "tier1_video" and staged_video_path is not None:
-                media_out = await self.bridge.send_qq_video_media(
+                media_out = await self._invoke_send_qq_video_media(
                     digest,
                     media_file_path=staged_video_path,
                     max_mb=max_mb,
+                    target_umos=target_qq_umos if confirmed_ids is not None else None,
                 )
                 attachment_ok = media_out.accepted
                 delivered_total += media_out.delivered_count
@@ -1678,10 +1838,11 @@ class ProactiveBrowseOrchestrator:
                 outcomes.extend(media_out.outcomes)
                 final_tier_reason = "tier1_video_mp4" if attachment_ok else "tier1_video_late_fallback"
             elif chosen_tier == "tier1_note" and staged_note_paths:
-                media_out = await self.bridge.send_qq_video_media(
+                media_out = await self._invoke_send_qq_video_media(
                     digest,
                     note_image_paths=staged_note_paths,
                     max_mb=max_mb,
+                    target_umos=target_qq_umos if confirmed_ids is not None else None,
                 )
                 attachment_ok = media_out.accepted
                 delivered_total += media_out.delivered_count
@@ -1690,7 +1851,7 @@ class ProactiveBrowseOrchestrator:
                 final_tier_reason = "tier1_note_images" if attachment_ok else "tier1_note_late_fallback"
             elif chosen_tier == "tier2_miniapp" and staged_ark is not None:
                 any_sent = False
-                for umo in qq_umos:
+                for umo in target_qq_umos:
                     ok, send_reason = await send_qq_miniapp_ark(
                         self.bridge.context,
                         target_umo=umo,
@@ -1720,9 +1881,9 @@ class ProactiveBrowseOrchestrator:
                 attachment_ok = any_sent
                 final_tier_reason = "tier2_miniapp_card" if attachment_ok else "tier2_miniapp_late_fallback"
 
-            # Late post-delivery attachment failure -> silently send clean URL so user still gets the video!
-            if not attachment_ok and canonical_url and qq_umos:
-                for umo in qq_umos:
+            # Late post-delivery attachment failure -> silently send clean URL ONLY to confirmed targets!
+            if not attachment_ok and canonical_url and target_qq_umos:
+                for umo in target_qq_umos:
                     fb_ok = await send_qq_plain_link_fallback(
                         self.bridge.context,
                         target_umo=umo,
@@ -1744,7 +1905,7 @@ class ProactiveBrowseOrchestrator:
                 channel="qq",
                 reason=final_tier_reason,
                 delivered_count=delivered_total,
-                skipped_count=msg_out.skipped_count,
+                skipped_count=skipped_total,
                 failed_count=failed_total,
                 outcomes=outcomes,
             )
@@ -1870,7 +2031,9 @@ class ProactiveBrowseOrchestrator:
                     outcomes=outcomes,
                 )
 
-            confirmed, confirm_reason, wait_res = await self._confirm_companion_delivery(msg_out)
+            confirmed, confirm_reason, wait_res, confirmed_ids = (
+                await self._confirm_companion_deliveries(msg_out)
+            )
             if not confirmed:
                 was_skipped = wait_res is not None and wait_res.status == "skipped"
                 for prev in outcomes:
@@ -1894,18 +2057,41 @@ class ProactiveBrowseOrchestrator:
                     outcomes=outcomes,
                 )
 
-            media_out = await self.bridge.send_qq_video_media(
+            target_qq_umos = self._filter_confirmed_qq_umos(qq_umos, confirmed_ids)
+            confirmed_text_count = (
+                sum(1 for it in outcomes if it.accepted) if outcomes else msg_out.delivered_count
+            )
+            skipped_total = sum(1 for it in outcomes if it.skipped) if outcomes else msg_out.skipped_count
+            failed_total = (
+                sum(1 for it in outcomes if not it.accepted and not it.skipped)
+                if outcomes
+                else msg_out.failed_count
+            )
+
+            if not target_qq_umos and confirmed_ids is not None:
+                return ShareOutcome(
+                    accepted=True,
+                    channel="qq",
+                    reason="confirmed_no_matching_qq_umo",
+                    delivered_count=max(1, confirmed_text_count),
+                    skipped_count=skipped_total,
+                    failed_count=failed_total,
+                    outcomes=outcomes,
+                )
+
+            media_out = await self._invoke_send_qq_video_media(
                 digest,
                 media_file_path=staged_video_path,
                 note_image_paths=staged_note_paths,
                 max_mb=max_mb,
+                target_umos=target_qq_umos if confirmed_ids is not None else None,
             )
-            delivered_total = msg_out.delivered_count + media_out.delivered_count
-            failed_total = msg_out.failed_count + media_out.failed_count
+            delivered_total = max(1, confirmed_text_count) + media_out.delivered_count
+            failed_total += media_out.failed_count
             outcomes.extend(media_out.outcomes)
 
-            if not media_out.accepted and canonical_url and qq_umos:
-                for umo in qq_umos:
+            if not media_out.accepted and canonical_url and target_qq_umos:
+                for umo in target_qq_umos:
                     fb_ok = await send_qq_plain_link_fallback(
                         self.bridge.context,
                         target_umo=umo,
@@ -1927,7 +2113,7 @@ class ProactiveBrowseOrchestrator:
                 channel="qq",
                 reason="ok",
                 delivered_count=delivered_total,
-                skipped_count=msg_out.skipped_count,
+                skipped_count=skipped_total,
                 failed_count=failed_total,
                 outcomes=outcomes,
             )
@@ -2708,11 +2894,11 @@ class ProactiveBrowseOrchestrator:
         media = getattr(watch_res, "media", None)
         self._enrich_digest_metadata(digest, media=media, cand=selected_cand, source_tag="watchlist")
 
-        # Pure-ad guard even for watchlist: skip, refund watch count, never share/promote
+        # Pure-ad guard even for watchlist: skip, never share/promote
+        # (reactive.watch_media already skipped incrementing daily_usage.watches for is_pure_ad)
         if getattr(digest, "is_pure_ad", False):
             await self._safe_mark_watchlist_state(item_id, "skipped", reason="pure_ad")
-            await self._safe_refund_usage(watches=1)
-            notes.append(f"待看备忘录作品 {digest.media_key} 判定为纯商业广告，已跳过并退回观看次数")
+            notes.append(f"待看备忘录作品 {digest.media_key} 判定为纯商业广告，已跳过（未计入今日观看配额）")
             self._last_status = "skipped_pure_ad"
             return BrowseRunResult(
                 status="skipped_pure_ad",
@@ -3051,7 +3237,6 @@ class ProactiveBrowseOrchestrator:
                 self._enrich_digest_metadata(digest, media=media, cand=best, source_tag=src_tag)
 
                 if getattr(digest, "is_pure_ad", False):
-                    await self._safe_refund_usage(watches=1)
                     await self.store.mark_skipped(
                         best.media_key,
                         platform=best.platform,
@@ -3060,7 +3245,7 @@ class ProactiveBrowseOrchestrator:
                         source_channel=best.source_channel,
                     )
                     self._last_status = "skipped_pure_ad"
-                    notes.append(f"候选 {best.media_key} 判定为纯商业广告，已跳过并退回观看配额")
+                    notes.append(f"候选 {best.media_key} 判定为纯商业广告，已跳过（未计入今日观看配额）")
                     return BrowseRunResult(
                         status="skipped_pure_ad",
                         keyword=keyword,
@@ -3225,10 +3410,10 @@ class ProactiveBrowseOrchestrator:
                 if first_digest is None:
                     first_digest = digest
 
-                # Pure-ad guard: skip, refund watch count, never share/promote
+                # Pure-ad guard: skip, never share/promote
+                # (reactive.watch_media already skipped incrementing daily_usage.watches for is_pure_ad)
                 if getattr(digest, "is_pure_ad", False):
                     pure_ad_skipped += 1
-                    await self._safe_refund_usage(watches=1)
                     await self.store.mark_skipped(
                         cand.media_key,
                         platform=cand.platform,
@@ -3236,7 +3421,7 @@ class ProactiveBrowseOrchestrator:
                         media_type=cand.media_type,
                         source_channel=cand.source_channel,
                     )
-                    notes.append(f"候选 {cand.media_key} 为纯商业广告，已自动跳过并退回今日观看次数")
+                    notes.append(f"候选 {cand.media_key} 为纯商业广告，已自动跳过（未计入今日观看配额）")
                     session_items.append(
                         {
                             "media_key": cand.media_key,

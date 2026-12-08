@@ -311,9 +311,13 @@ class ShareTargetOutcome:
     opportunity_id: str = ""
     task_id: str = ""
     contact_id: str = ""
+    target_user_id: str = ""
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        # Never expose raw target_user_id in serialized diagnostics/API payloads
+        data = asdict(self)
+        data.pop("target_user_id", None)
+        return data
 
 
 @dataclass(slots=True)
@@ -513,6 +517,9 @@ class CompanionBridge:
             self.config = config
         else:
             self.config = CompanionBridgeConfig.from_plugin_config(config)
+        # In-process unified per-(ctx_key, local_day) companion write-back tracker
+        # (enforces W2+W3 daily cap even when role_life is unavailable).
+        self._daily_companion_writes: dict[tuple[str, str], set[str]] = {}
 
     def discover_api(self) -> tuple[Any | None, str, str]:
         """Locate the active UnifiedCompanionExtensionAPI without hard imports."""
@@ -1130,6 +1137,7 @@ class CompanionBridge:
                             accepted=False,
                             reason=f"source_publish_failed:{err}",
                             source_id=source_id,
+                            target_user_id=user_id,
                         )
                     )
                     continue
@@ -1225,6 +1233,7 @@ class CompanionBridge:
                                 source_id=source_id,
                                 opportunity_id=opp_id,
                                 task_id=task_id,
+                                target_user_id=user_id,
                             )
                         )
                     elif result_ref.startswith("pre-compose-skip:"):
@@ -1241,6 +1250,7 @@ class CompanionBridge:
                                 opportunity_id=opp_id,
                                 task_id=task_id,
                                 contact_id="",
+                                target_user_id=user_id,
                             )
                         )
                     elif result_ref.startswith("contact-skipped:"):
@@ -1257,6 +1267,7 @@ class CompanionBridge:
                                 opportunity_id=opp_id,
                                 task_id=task_id,
                                 contact_id=skipped_cid,
+                                target_user_id=user_id,
                             )
                         )
                     else:
@@ -1271,6 +1282,7 @@ class CompanionBridge:
                                 opportunity_id=opp_id,
                                 task_id=task_id,
                                 contact_id=result_ref.strip(),
+                                target_user_id=user_id,
                             )
                         )
                 else:
@@ -1987,6 +1999,21 @@ class CompanionBridge:
                 pass
         return "", None
 
+    @staticmethod
+    def _safe_nonneg_int(value: Any, default: int = 0) -> int:
+        if value is None or isinstance(value, bool):
+            return default
+        try:
+            return max(0, int(value))
+        except (TypeError, ValueError):
+            try:
+                fval = float(value)
+                if fval == fval:
+                    return max(0, int(fval))
+            except (TypeError, ValueError):
+                pass
+            return default
+
     def _adapt_official_role_context_snapshot(
         self,
         raw: Mapping[str, Any],
@@ -2037,11 +2064,11 @@ class CompanionBridge:
             "proactive_policy_reason": str(raw_proactive.get("proactive_policy_reason") or ""),
             "quiet_hours_active": bool(raw_proactive.get("quiet_hours_active", False)),
             "quiet_window": str(raw_proactive.get("quiet_window") or ""),
-            "companion_daily_used": max(0, int(raw_proactive.get("daily_used") or 0)),
-            "companion_daily_limit": max(0, int(raw_proactive.get("daily_limit") or 0)),
+            "companion_daily_used": self._safe_nonneg_int(raw_proactive.get("daily_used"), 0),
+            "companion_daily_limit": self._safe_nonneg_int(raw_proactive.get("daily_limit"), 0),
             "last_input_at": raw_proactive.get("last_input_at"),
             "minutes_since_last_user_msg": raw_proactive.get("minutes_since_last_user_msg"),
-            "unanswered_proactive_count": max(0, int(raw_proactive.get("unanswered_proactive_count") or 0)),
+            "unanswered_proactive_count": self._safe_nonneg_int(raw_proactive.get("unanswered_proactive_count"), 0),
             "unanswered_paused": bool(raw_proactive.get("unanswered_paused", False)),
             "share_channel_available": bool(raw_proactive.get("share_channel_available", True)),
             "recent_turns": [],
@@ -3098,6 +3125,124 @@ class CompanionBridge:
     ) -> tuple[bool, str]:
         return should_promote_to_companion_life(digest, shared=shared, min_score=min_score)
 
+    _COMPANION_ACTIVITY_PREFIXES: tuple[str, ...] = ("video-watch-", "video-comment-")
+
+    def _count_combined_role_life_today(
+        self,
+        *,
+        role_life: Any,
+        owner: Any,
+        state_enum: Any,
+        day_start_utc: datetime,
+    ) -> int:
+        """Count BOTH `video-watch-` and `video-comment-` completed activities since local midnight."""
+        recent_fn = getattr(role_life, "recent_activities_for_role", None)
+        list_fn = getattr(role_life, "activities_for_role", None)
+        if callable(recent_fn):
+            recent = recent_fn(
+                owner,
+                state=state_enum.COMPLETED,
+                since=day_start_utc,
+                limit=100,
+            )
+            return sum(
+                1
+                for item in (recent or ())
+                if str(getattr(item, "activity_id", "")).startswith(self._COMPANION_ACTIVITY_PREFIXES)
+            )
+        if callable(list_fn):
+            all_acts = list_fn(owner, state=state_enum.COMPLETED, limit=150)
+            return sum(
+                1
+                for item in (all_acts or ())
+                if str(getattr(item, "activity_id", "")).startswith(self._COMPANION_ACTIVITY_PREFIXES)
+                and isinstance(getattr(item, "updated_at", None), datetime)
+                and _ensure_utc(item.updated_at) >= day_start_utc
+            )
+        return 0
+
+    async def _check_unified_companion_write_cap(
+        self,
+        *,
+        api: Any,
+        application: Any,
+        target_ctx: Any,
+        activity_id: str,
+        cap: int,
+        at: datetime,
+    ) -> tuple[str, str, str]:
+        """Enforce one unified local-day cap across W2 (`MemoryPushPort`) AND W3 (`role_life`).
+
+        Returns `(status, ctx_key, local_day_iso)` where `status` is one of:
+        - `"allowed"`
+        - `"cap_disabled"`
+        - `"already_recorded"`
+        - `"daily_cap_reached"`
+        """
+        role_obj = getattr(getattr(target_ctx, "role_binding", None), "role", None)
+        role_id = str(getattr(role_obj, "subject_id", "") or "")
+        ctx_key = str(getattr(target_ctx, "key", "") or role_id or "default")
+        _tz_label, zone = self._safe_tzinfo("Asia/Shanghai")
+        local_day = at.astimezone(zone).date()
+        local_day_iso = local_day.isoformat()
+
+        if cap <= 0:
+            return "cap_disabled", ctx_key, local_day_iso
+
+        # Prune stale day keys in memory
+        stale_keys = [k for k in self._daily_companion_writes if k[1] != local_day_iso]
+        for k in stale_keys:
+            self._daily_companion_writes.pop(k, None)
+
+        in_proc_ids = self._daily_companion_writes.get((ctx_key, local_day_iso), set())
+        if activity_id in in_proc_ids:
+            return "already_recorded", ctx_key, local_day_iso
+
+        role_life = getattr(application, "role_life", None)
+        w3_count = 0
+        if role_life is not None:
+            rw_models = self._import_v2_module(api, "role_work.models")
+            refs_mod = self._import_v2_module(api, "foundation.refs")
+            state_enum = getattr(rw_models, "RoleActivityState", None) if rw_models is not None else None
+            owner_cls = getattr(refs_mod, "RoleOwnerRef", None) if refs_mod is not None else None
+            scope = getattr(target_ctx, "scope", None)
+            if state_enum is not None and owner_cls is not None and scope is not None and role_id:
+                day_start_utc = datetime(
+                    local_day.year, local_day.month, local_day.day, tzinfo=zone
+                ).astimezone(timezone.utc)
+
+                def _probe_role_life() -> tuple[bool, int]:
+                    owner = owner_cls(scope.installation_id, scope.bot_id, role_id)
+                    if callable(getattr(role_life, "activity", None)):
+                        try:
+                            if role_life.activity(activity_id, owner=owner) is not None:
+                                return True, 0
+                        except KeyError:
+                            pass
+                    cnt = self._count_combined_role_life_today(
+                        role_life=role_life,
+                        owner=owner,
+                        state_enum=state_enum,
+                        day_start_utc=day_start_utc,
+                    )
+                    return False, cnt
+
+                try:
+                    exists, w3_count = await asyncio.to_thread(_probe_role_life)
+                    if exists:
+                        return "already_recorded", ctx_key, local_day_iso
+                except Exception as exc:
+                    logger.debug("Unified W2/W3 role_life cap probe skipped: %s", exc)
+
+        combined_today = max(w3_count, len(in_proc_ids))
+        if combined_today >= cap:
+            return "daily_cap_reached", ctx_key, local_day_iso
+        return "allowed", ctx_key, local_day_iso
+
+    def _record_unified_companion_write(self, ctx_key: str, local_day_iso: str, activity_id: str) -> None:
+        bucket = self._daily_companion_writes.setdefault((ctx_key, local_day_iso), set())
+        bucket.add(activity_id)
+
     async def record_watch_to_companion(
         self,
         digest: Any,
@@ -3113,11 +3258,8 @@ class CompanionBridge:
 
         Fail-open always: errors never disrupt video browsing or sharing.
         - Enforces Promotion Gate (`should_promote_to_companion_life`) before writing W2/W3.
-        - W2 pushes an idempotent `PUSH_PERSONA_LIFE` (`visibility="bot_self"`) record to `application.memory_push`.
-        - W3 records a `RoleActivity(..., work=None)` -> `COMPLETED` receipt in `application.role_life`,
-          rate-capped per local day (`daily_activity_cap`, default 2) so it enriches V2 diaries and
-          memory ingestion without crowding `MAX_ACTIVITIES=6` slots and without triggering duplicate
-          proactive contacts (`ActivityContactEvents` skips `work=None`).
+        - Enforces a unified local-day `daily_activity_cap` across BOTH W2 and W3 (combining
+          video watches and Bilibili comment interactions).
         """
         is_shared = (not bool(silent)) if shared is None else bool(shared)
         result: dict[str, Any] = {
@@ -3142,6 +3284,11 @@ class CompanionBridge:
             result["w3_status"] = f"promotion_blocked:{promote_reason}"
             return result
 
+        cap = max(0, int(daily_activity_cap))
+        if cap <= 0:
+            result["w3_status"] = "cap_disabled"
+            return result
+
         api, _source, _version = self.discover_api()
         if api is None:
             result["w3_status"] = "companion_unavailable"
@@ -3159,6 +3306,27 @@ class CompanionBridge:
         platform_cn = _platform_cn_name(platform)
         media_id = _digest_media_id(digest)
         media_key = f"{platform}:{media_id}" if media_id else f"{platform}:unknown"
+
+        role_obj_pre = getattr(getattr(target_ctx, "role_binding", None), "role", None)
+        role_id_pre = str(getattr(role_obj_pre, "subject_id", "") or "")
+        ctx_key_pre = str(getattr(target_ctx, "key", "") or role_id_pre or "default")
+        activity_id = f"video-watch-{_sha256_hex(f'{ctx_key_pre}:{media_key}')[:24]}"
+        result["w3_activity_id"] = activity_id
+
+        # Unified W2 + W3 daily cap & idempotency check BEFORE pushing W2 or W3
+        cap_status, cap_ctx_key, local_day_iso = await self._check_unified_companion_write_cap(
+            api=api,
+            application=application,
+            target_ctx=target_ctx,
+            activity_id=activity_id,
+            cap=cap,
+            at=at,
+        )
+        if cap_status != "allowed":
+            result["w3_status"] = cap_status
+            result["ok"] = cap_status == "already_recorded"
+            return result
+
         author = " ".join(str(getattr(digest, "author_name", "") or "").split())[:60]
         title = " ".join(str(getattr(digest, "title_or_desc", "") or "").split())[:90]
         summary = " ".join(str(getattr(digest, "summary", "") or "").split())[:260]
@@ -3288,31 +3456,13 @@ class CompanionBridge:
                             except KeyError:
                                 pass
 
-                        # Persistent daily cap check
-                        today_count = 0
-                        recent_fn = getattr(role_life, "recent_activities_for_role", None)
-                        list_fn = getattr(role_life, "activities_for_role", None)
-                        if callable(recent_fn):
-                            recent = recent_fn(
-                                owner,
-                                state=state_enum.COMPLETED,
-                                since=day_start_utc,
-                                limit=50,
-                            )
-                            today_count = sum(
-                                1
-                                for item in (recent or ())
-                                if str(getattr(item, "activity_id", "")).startswith("video-watch-")
-                            )
-                        elif callable(list_fn):
-                            all_acts = list_fn(owner, state=state_enum.COMPLETED, limit=100)
-                            today_count = sum(
-                                1
-                                for item in (all_acts or ())
-                                if str(getattr(item, "activity_id", "")).startswith("video-watch-")
-                                and isinstance(getattr(item, "updated_at", None), datetime)
-                                and _ensure_utc(item.updated_at) >= day_start_utc
-                            )
+                        # Persistent combined daily cap check (watch + comment)
+                        today_count = self._count_combined_role_life_today(
+                            role_life=role_life,
+                            owner=owner,
+                            state_enum=state_enum,
+                            day_start_utc=day_start_utc,
+                        )
                         if today_count >= cap:
                             return "daily_cap_reached"
 
@@ -3353,6 +3503,8 @@ class CompanionBridge:
                         logger.debug("W3 RoleActivity write-back skipped: %s", exc)
                         result["w3_status"] = f"error:{type(exc).__name__}"
 
+        if result["w2_pushed"] or result["w3_recorded"]:
+            self._record_unified_companion_write(cap_ctx_key, local_day_iso, activity_id)
         result["ok"] = bool(result["w2_pushed"] or result["w3_recorded"] or result["w3_status"] == "already_recorded")
         return result
 
@@ -3396,6 +3548,11 @@ class CompanionBridge:
             "w3_status": "skipped",
             "w3_activity_id": "",
         }
+        cap = max(0, int(daily_activity_cap))
+        if cap <= 0:
+            result["w3_status"] = "cap_disabled"
+            return result
+
         api, _source, _version = self.discover_api()
         if api is None:
             result["w3_status"] = "companion_unavailable"
@@ -3409,6 +3566,26 @@ class CompanionBridge:
         at = self._resolve_timestamp(application, now)
 
         rpid = str(getattr(item, "rpid", "") or "")
+        role_obj_pre = getattr(getattr(target_ctx, "role_binding", None), "role", None)
+        role_id_pre = str(getattr(role_obj_pre, "subject_id", "") or "")
+        ctx_key_pre = str(getattr(target_ctx, "key", "") or role_id_pre or "default")
+        activity_id = f"video-comment-{_sha256_hex(f'{ctx_key_pre}:{rpid}')[:24]}"
+        result["w3_activity_id"] = activity_id
+
+        # Unified W2 + W3 daily cap & idempotency check BEFORE pushing W2 or W3
+        cap_status, cap_ctx_key, local_day_iso = await self._check_unified_companion_write_cap(
+            api=api,
+            application=application,
+            target_ctx=target_ctx,
+            activity_id=activity_id,
+            cap=cap,
+            at=at,
+        )
+        if cap_status != "allowed":
+            result["w3_status"] = cap_status
+            result["ok"] = cap_status == "already_recorded"
+            return result
+
         feed_kind = str(getattr(item, "feed_kind", "at") or "at")
         sender_name = " ".join(str(getattr(item, "sender_name", "") or "网友").split())[:40]
         title = " ".join(str(getattr(item, "title", "") or "").split())[:80]
@@ -3514,20 +3691,12 @@ class CompanionBridge:
                                     return "already_recorded"
                             except KeyError:
                                 pass
-                        today_count = 0
-                        recent_fn = getattr(role_life, "recent_activities_for_role", None)
-                        if callable(recent_fn):
-                            recent = recent_fn(
-                                owner,
-                                state=state_enum.COMPLETED,
-                                since=day_start_utc,
-                                limit=50,
-                            )
-                            today_count = sum(
-                                1
-                                for act_it in (recent or ())
-                                if str(getattr(act_it, "activity_id", "")).startswith("video-comment-")
-                            )
+                        today_count = self._count_combined_role_life_today(
+                            role_life=role_life,
+                            owner=owner,
+                            state_enum=state_enum,
+                            day_start_utc=day_start_utc,
+                        )
                         if today_count >= cap:
                             return "daily_cap_reached"
                         act = activity_cls(
@@ -3566,6 +3735,8 @@ class CompanionBridge:
                         logger.debug("W3 comment interaction write-back skipped: %s", exc)
                         result["w3_status"] = f"error:{type(exc).__name__}"
 
+        if result["w2_pushed"] or result["w3_recorded"]:
+            self._record_unified_companion_write(cap_ctx_key, local_day_iso, activity_id)
         result["ok"] = bool(
             result["w2_pushed"] or result["w3_recorded"] or result["w3_status"] == "already_recorded"
         )

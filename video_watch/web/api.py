@@ -16,6 +16,7 @@ import functools
 import inspect
 import json
 import logging
+import math
 import tempfile
 import time
 from collections.abc import Callable, Mapping
@@ -38,7 +39,7 @@ _SCHEMA_PATH = Path(__file__).resolve().parent.parent.parent / "_conf_schema.jso
 
 PRESET_DEFINITIONS: dict[str, dict[str, Any]] = {
     "qq_watch_only": {
-        "summary": "已切换为「QQ 轻体验」：聊天发抖音/B站链接自动看懂，不开启定时刷片，B站手动分享走 QQ 智能三级策略。",
+        "summary": "已切换为「QQ 轻体验」：聊天发抖音/B站链接自动看懂，不开启定时刷片与主动推送。",
         "patch": {
             "reactive": {
                 "enable": True,
@@ -47,8 +48,8 @@ PRESET_DEFINITIONS: dict[str, dict[str, Any]] = {
             },
             "proactive": {
                 "auto_browse_enabled": False,
-                "qq_share_mode": "message_only",
-                "bilibili_qq_share_mode": "smart_video_miniapp_link",
+                "qq_share_mode": "off",
+                "bilibili_qq_share_mode": "off",
                 "enable_qq_miniapp_card": True,
                 "qq_message_include_url": True,
                 "douyin_share_mode": "off",
@@ -95,6 +96,7 @@ PRESET_DEFINITIONS: dict[str, dict[str, Any]] = {
                 "inject_recent_browse_memory": True,
             },
             "proactive": {
+                "auto_browse_enabled": False,
                 "qq_share_mode": "message_only",
                 "bilibili_qq_share_mode": "smart_video_miniapp_link",
                 "enable_qq_miniapp_card": True,
@@ -161,14 +163,63 @@ _VISION_HINT_TOKENS: tuple[str, ...] = (
 )
 
 
-def _load_schema_defaults() -> tuple[dict[str, dict[str, Any]], dict[str, set[str]]]:
-    """Load default config values and whitelisted leaf keys per section from _conf_schema.json."""
+def _safe_int(
+    value: Any,
+    default: int = 0,
+    *,
+    lo: int | None = None,
+    hi: int | None = None,
+) -> int:
+    if value is None or isinstance(value, bool):
+        num = default
+    else:
+        try:
+            f = float(value)
+            num = int(f) if math.isfinite(f) else default
+        except (TypeError, ValueError):
+            num = default
+    if lo is not None:
+        num = max(lo, num)
+    if hi is not None:
+        num = min(hi, num)
+    return num
+
+
+def _safe_float(
+    value: Any,
+    default: float = 0.0,
+    *,
+    lo: float | None = None,
+    hi: float | None = None,
+) -> float:
+    if value is None or isinstance(value, bool):
+        num = default
+    else:
+        try:
+            f = float(value)
+            num = f if math.isfinite(f) else default
+        except (TypeError, ValueError):
+            num = default
+    if lo is not None:
+        num = max(lo, num)
+    if hi is not None:
+        num = min(hi, num)
+    return num
+
+
+def _load_schema_defaults() -> tuple[
+    dict[str, dict[str, Any]],
+    dict[str, set[str]],
+    dict[str, dict[str, dict[str, Any]]],
+]:
+    """Load default config values, whitelisted leaf keys, and type/option metadata from _conf_schema.json."""
     try:
         raw = json.loads(_SCHEMA_PATH.read_text(encoding="utf-8"))
     except Exception:
-        return {}, {}
+        return {}, {}, {}
     defaults: dict[str, dict[str, Any]] = {}
     allowed: dict[str, set[str]] = {}
+    meta_map: dict[str, dict[str, dict[str, Any]]] = {}
     if isinstance(raw, Mapping):
         for sec_name, sec_obj in raw.items():
             if not isinstance(sec_obj, Mapping):
@@ -178,14 +229,107 @@ def _load_schema_defaults() -> tuple[dict[str, dict[str, Any]], dict[str, set[st
                 continue
             sec_defaults: dict[str, Any] = {}
             sec_keys: set[str] = set()
+            sec_meta: dict[str, dict[str, Any]] = {}
             for key, meta in items.items():
                 if not isinstance(meta, Mapping):
                     continue
-                sec_keys.add(str(key))
-                sec_defaults[str(key)] = copy.deepcopy(meta.get("default"))
-            defaults[str(sec_name)] = sec_defaults
-            allowed[str(sec_name)] = sec_keys
-    return defaults, allowed
+                k_str = str(key)
+                sec_keys.add(k_str)
+                sec_defaults[k_str] = copy.deepcopy(meta.get("default"))
+                opts = meta.get("options")
+                sec_meta[k_str] = {
+                    "type": str(meta.get("type") or "").strip().lower(),
+                    "options": list(opts) if isinstance(opts, list) else None,
+                    "default": copy.deepcopy(meta.get("default")),
+                }
+            s_str = str(sec_name)
+            defaults[s_str] = sec_defaults
+            allowed[s_str] = sec_keys
+            meta_map[s_str] = sec_meta
+    return defaults, allowed, meta_map
+
+
+def _validate_config_value(
+    sec_name: str,
+    key: str,
+    value: Any,
+    meta: Mapping[str, Any],
+) -> Any:
+    """Strictly validate and coerce a single config leaf value against `_conf_schema.json` metadata."""
+    full_key = f"{sec_name}.{key}"
+    vtype = str(meta.get("type") or "").strip().lower()
+    options = meta.get("options")
+
+    if vtype == "bool":
+        if isinstance(value, bool):
+            return value
+        raise ValueError(f"配置项 {full_key} 必须为布尔值（true/false）")
+
+    if vtype == "int":
+        if isinstance(value, bool) or value is None:
+            raise ValueError(f"配置项 {full_key} 必须为整数")
+        if isinstance(value, int):
+            num = value
+        elif isinstance(value, float):
+            if not math.isfinite(value) or not value.is_integer():
+                raise ValueError(f"配置项 {full_key} 必须为整数")
+            num = int(value)
+        elif isinstance(value, str):
+            cleaned = value.strip()
+            if not cleaned:
+                raise ValueError(f"配置项 {full_key} 必须为整数")
+            try:
+                num = int(cleaned, 10)
+            except ValueError as exc:
+                raise ValueError(f"配置项 {full_key} 必须为有效整数") from exc
+        else:
+            raise ValueError(f"配置项 {full_key} 必须为整数")
+        if isinstance(options, list) and options and num not in options:
+            raise ValueError(f"配置项 {full_key} 仅支持以下取值：{options}")
+        return num
+
+    if vtype == "float":
+        if isinstance(value, bool) or value is None:
+            raise ValueError(f"配置项 {full_key} 必须为数字")
+        if isinstance(value, (int, float)):
+            fval = float(value)
+        elif isinstance(value, str):
+            cleaned = value.strip()
+            if not cleaned:
+                raise ValueError(f"配置项 {full_key} 必须为数字")
+            try:
+                fval = float(cleaned)
+            except ValueError as exc:
+                raise ValueError(f"配置项 {full_key} 必须为有效数字") from exc
+        else:
+            raise ValueError(f"配置项 {full_key} 必须为数字")
+        if not math.isfinite(fval):
+            raise ValueError(f"配置项 {full_key} 不能为 NaN 或无穷大")
+        return fval
+
+    if vtype == "list":
+        if not isinstance(value, (list, tuple)):
+            raise ValueError(f"配置项 {full_key} 必须为列表")
+        out: list[str] = []
+        for item in value:
+            if item is None:
+                continue
+            if isinstance(item, (dict, list, tuple)):
+                raise ValueError(f"配置项 {full_key} 列表项必须为文本")
+            s = str(item).strip()
+            if s:
+                out.append(s)
+        return out
+
+    if vtype == "string":
+        if isinstance(value, (bool, list, tuple, dict)):
+            raise ValueError(f"配置项 {full_key} 必须为文本")
+        sval = "" if value is None else str(value).strip()
+        if isinstance(options, list) and options and sval not in options:
+            raise ValueError(f"配置项 {full_key} 仅支持以下选项：{options}")
+        return sval
+
+    return copy.deepcopy(value)
 
 
 def _get_astrbot_web_request() -> Any:
@@ -314,7 +458,7 @@ class VideoWatchWebAPI:
         self._registered_routes: list[tuple[str, object]] = []
         self._bili_qr_sessions: dict[str, dict[str, Any]] = {}
         self._douyin_qr_sessions: dict[str, dict[str, Any]] = {}
-        self._schema_defaults, self._allowed_keys = _load_schema_defaults()
+        self._schema_defaults, self._allowed_keys, self._schema_meta = _load_schema_defaults()
 
     # ------------------------------------------------------------------
     # Route Registration & Hot-Reload Cleanup
@@ -465,27 +609,102 @@ class VideoWatchWebAPI:
             merged[sec_name] = sec_out
         return merged
 
+    def _sync_douyin_platform_config(self, douyin_dm_cfg: Mapping[str, Any]) -> None:
+        """Sync `douyin_dm` settings to AstrBot's `platform` `douyin` entry and live adapter config."""
+        watched = [
+            str(x).strip()
+            for x in (douyin_dm_cfg.get("watched_conversations") or [])
+            if str(x).strip()
+        ]
+        active_poll = _safe_int(douyin_dm_cfg.get("active_poll_seconds"), 4, lo=1, hi=300)
+        idle_poll = _safe_int(douyin_dm_cfg.get("idle_poll_seconds"), 18, lo=2, hi=600)
+
+        ctx = getattr(self.plugin, "context", None)
+        get_cfg = getattr(ctx, "get_config", None) if ctx is not None else None
+        if callable(get_cfg):
+            try:
+                core_cfg = get_cfg()
+                platforms = core_cfg.get("platform") if isinstance(core_cfg, Mapping) else None
+                if isinstance(platforms, list):
+                    changed = False
+                    for entry in platforms:
+                        if isinstance(entry, dict) and str(entry.get("type", "")).strip() == "douyin":
+                            entry["watched_conversations"] = list(watched)
+                            entry["active_poll_seconds"] = active_poll
+                            entry["idle_poll_seconds"] = idle_poll
+                            changed = True
+                    if changed:
+                        save_core = getattr(core_cfg, "save_config", None)
+                        if callable(save_core):
+                            save_core()
+            except Exception as exc:
+                logger.debug("Syncing douyin_dm to core platform config skipped: %s", exc)
+
+        # Also update any live running Douyin adapter's config dict immediately
+        adapters: list[Any] = []
+        pm = getattr(ctx, "platform_manager", None) if ctx is not None else None
+        get_insts = getattr(pm, "get_insts", None) if pm is not None else None
+        if callable(get_insts):
+            try:
+                for inst in get_insts() or ():
+                    meta = inst.meta() if callable(getattr(inst, "meta", None)) else None
+                    if getattr(meta, "name", "") == "douyin":
+                        adapters.append(inst)
+            except Exception:
+                pass
+        try:
+            from ..providers.douyin.dm_adapter import get_active_douyin_adapter
+
+            act = get_active_douyin_adapter()
+            if act is not None and act not in adapters:
+                adapters.append(act)
+        except Exception:
+            pass
+        for inst in adapters:
+            inst_cfg = getattr(inst, "config", None)
+            if isinstance(inst_cfg, dict):
+                inst_cfg["watched_conversations"] = list(watched)
+                inst_cfg["active_poll_seconds"] = active_poll
+                inst_cfg["idle_poll_seconds"] = idle_poll
+
     async def _apply_config_patch(self, patch: Mapping[str, Any]) -> dict[str, Any]:
+        # Phase 1: strictly validate and coerce ALL incoming values BEFORE mutating plugin.config
+        validated: dict[str, dict[str, Any]] = {}
+        for sec_name, sec_patch in patch.items():
+            if sec_name not in self._allowed_keys:
+                continue
+            if not isinstance(sec_patch, Mapping):
+                raise ValueError(f"配置分组 {sec_name} 必须为对象")
+            allowed = self._allowed_keys[sec_name]
+            sec_meta = self._schema_meta.get(sec_name, {})
+            sec_clean: dict[str, Any] = {}
+            for k, v in sec_patch.items():
+                if k in allowed:
+                    sec_clean[k] = _validate_config_value(sec_name, k, v, sec_meta.get(k, {}))
+            if sec_clean:
+                validated[sec_name] = sec_clean
+
+        # Phase 2: apply validated values atomically
         target_cfg = getattr(self.plugin, "config", None)
         if not isinstance(target_cfg, Mapping):
             target_cfg = {}
             self.plugin.config = target_cfg
 
-        for sec_name, sec_patch in patch.items():
-            if sec_name not in self._allowed_keys or not isinstance(sec_patch, Mapping):
-                continue
-            allowed = self._allowed_keys[sec_name]
+        for sec_name, sec_clean in validated.items():
             existing = target_cfg.get(sec_name)
             if not isinstance(existing, dict):
                 existing = copy.deepcopy(self._schema_defaults.get(sec_name, {}))
                 target_cfg[sec_name] = existing
-            for k, v in sec_patch.items():
-                if k in allowed:
-                    existing[k] = copy.deepcopy(v)
+            for k, v in sec_clean.items():
+                existing[k] = copy.deepcopy(v)
 
         saver = getattr(target_cfg, "save_config", None)
         if callable(saver):
             saver()
+
+        if "douyin_dm" in validated:
+            merged_now = self._build_full_config_view()
+            self._sync_douyin_platform_config(merged_now.get("douyin_dm", {}))
 
         reloader = getattr(self.plugin, "apply_config_update", None)
         if callable(reloader):
@@ -665,6 +884,35 @@ class VideoWatchWebAPI:
             "providers": stt_items,
         }
 
+    def _captcha_cooldown_seconds(self) -> int:
+        cfg = self._build_full_config_view()
+        mins = _safe_int(cfg.get("policy", {}).get("captcha_cooldown_minutes", 120), 120, lo=1)
+        return max(60, mins * 60)
+
+    def _reset_bili_runtime_breakers(self) -> None:
+        """Reset in-memory Bilibili risk gate and comment cooldowns alongside SQLite circuits."""
+        clear_bili = getattr(self.plugin, "clear_bilibili_adapter_breaker", None)
+        if callable(clear_bili):
+            try:
+                clear_bili()
+            except Exception:
+                pass
+        bili_http = getattr(self.plugin, "bili_http_client", None)
+        risk_gate = getattr(bili_http, "risk_gate", None) if bili_http is not None else None
+        reset_gate = getattr(risk_gate, "reset", None) if risk_gate is not None else None
+        if callable(reset_gate):
+            try:
+                reset_gate()
+            except Exception:
+                pass
+        bili_comment = getattr(self.plugin, "bili_comment_client", None)
+        clear_cd = getattr(bili_comment, "clear_cooldowns", None) if bili_comment is not None else None
+        if callable(clear_cd):
+            try:
+                clear_cd()
+            except Exception:
+                pass
+
     # ------------------------------------------------------------------
     # 1. GET /status
     # ------------------------------------------------------------------
@@ -716,7 +964,7 @@ class VideoWatchWebAPI:
         bili_uid = str(getattr(bili_info, "mid", "") or "") if bili_logged else ""
         bili_nick = str(getattr(bili_info, "uname", "") or "") if bili_logged else ""
         bili_avatar = str(getattr(bili_info, "face", "") or "") if bili_logged else ""
-        bili_level = int(getattr(bili_info, "level", 0) or 0) if bili_logged else 0
+        bili_level = _safe_int(getattr(bili_info, "level", 0), 0, lo=0) if bili_logged else 0
         bili_need_refresh = bool(getattr(bili_info, "need_refresh", False)) if bili_logged else False
         bili_status_text = (
             "登录即将过期，建议重新扫码（用于高清视频 / AI 字幕与防风控）"
@@ -753,7 +1001,11 @@ class VideoWatchWebAPI:
             }
         )
         rg_status.setdefault("record_watch_to_companion", bool(rg_cfg.get("record_watch_to_companion", True)))
-        rg_status.setdefault("daily_activity_cap", int(rg_cfg.get("daily_activity_cap", 2) or 2))
+        rg_status["daily_activity_cap"] = _safe_int(
+            rg_status.get("daily_activity_cap", rg_cfg.get("daily_activity_cap", 2)),
+            2,
+            lo=0,
+        )
         proactive = getattr(self.plugin, "proactive", None)
         if proactive is not None and callable(getattr(proactive, "status", None)):
             try:
@@ -772,13 +1024,16 @@ class VideoWatchWebAPI:
             {
                 "key": str(item.get("key", "")),
                 "reason": str(item.get("reason", "")),
-                "remaining_s": max(0, int(item.get("remaining_s", 0) or 0)),
+                "remaining_s": _safe_int(item.get("remaining_s", 0), 0, lo=0),
             }
             for item in raw_breakers
         ]
         watchlist_pending_count = 0
         if store is not None and callable(getattr(store, "list_watchlist", None)):
             try:
+                expire_fn = getattr(store, "expire_stale_watchlist", None)
+                if callable(expire_fn):
+                    await expire_fn()
                 pending_items = await store.list_watchlist(state="pending", limit=50)
                 watchlist_pending_count = len(pending_items)
             except Exception:
@@ -787,7 +1042,7 @@ class VideoWatchWebAPI:
         ci_today_replies = 0
         if store is not None and callable(getattr(store, "count_comment_replies_today", None)):
             try:
-                ci_today_replies = int(await store.count_comment_replies_today())
+                ci_today_replies = _safe_int(await store.count_comment_replies_today(), 0, lo=0)
             except Exception:
                 ci_today_replies = 0
         ci_obj = getattr(self.plugin, "comment_interactor", None)
@@ -800,10 +1055,12 @@ class VideoWatchWebAPI:
             "enabled": bool(ci_live.get("enabled", ci_cfg.get("enabled", False))),
             "running": bool(ci_live.get("running", False)),
             "reply_scope": str(ci_live.get("reply_scope", ci_cfg.get("reply_scope", "all")) or "all"),
-            "daily_reply_limit": int(
-                ci_live.get("daily_reply_limit", ci_cfg.get("daily_reply_limit", 10)) or 10
+            "daily_reply_limit": _safe_int(
+                ci_live.get("daily_reply_limit", ci_cfg.get("daily_reply_limit", 10)),
+                10,
+                lo=0,
             ),
-            "today_replies": int(ci_live.get("today_replies", ci_today_replies) or 0),
+            "today_replies": _safe_int(ci_live.get("today_replies", ci_today_replies), 0, lo=0),
             "handle_at": bool(ci_cfg.get("handle_at", True)),
             "handle_reply": bool(ci_cfg.get("handle_reply", True)),
         }
@@ -833,7 +1090,7 @@ class VideoWatchWebAPI:
 
         return _ok(
             {
-                "plugin_version": str(getattr(self.plugin, "PLUGIN_VERSION", "1.2.0")),
+                "plugin_version": str(getattr(self.plugin, "PLUGIN_VERSION", "1.2.1")),
                 "stt_available": stt_info["available"],
                 "stt_provider_id": stt_info["effective_id"],
                 "watchlist_pending_count": watchlist_pending_count,
@@ -862,7 +1119,7 @@ class VideoWatchWebAPI:
                 "companion": {
                     "detected": bool(bstat.get("private_companion_loaded", False)),
                     "version": str(bstat.get("private_companion_version", "") or ""),
-                    "paired_count": int(bstat.get("pairing_targets_count", 0) or 0),
+                    "paired_count": _safe_int(bstat.get("pairing_targets_count", 0), 0, lo=0),
                     "path_1a_ready": bool(bstat.get("path_1a_available", False)),
                 },
                 "role_gate": rg_status,
@@ -871,8 +1128,8 @@ class VideoWatchWebAPI:
                     "vision_provider_id": vision_provider_id,
                     "active_provider_id": active_provider_id,
                     "stream_native_video": bool(und.get("stream_native_video", True)),
-                    "stream_chunk_idle_timeout_s": int(und.get("stream_chunk_idle_timeout_s", 15) or 15),
-                    "understanding_timeout_s": int(und.get("understanding_timeout_s", 60) or 60),
+                    "stream_chunk_idle_timeout_s": _safe_int(und.get("stream_chunk_idle_timeout_s", 15), 15, lo=1),
+                    "understanding_timeout_s": _safe_int(und.get("understanding_timeout_s", 60), 60, lo=5),
                     "stt_available": stt_info["available"],
                     "stt_provider_id": stt_info["effective_id"],
                     "configured_stt_provider_id": configured_stt_id,
@@ -885,11 +1142,11 @@ class VideoWatchWebAPI:
                 },
                 "usage": {
                     "date": str(usage.get("date", "") or today_str),
-                    "watches": int(usage.get("watches", 0) or 0),
-                    "shares": int(usage.get("shares", 0) or 0),
-                    "daily_watch_limit": int(pro.get("daily_watch_limit", 20) or 20),
-                    "daily_share_limit": int(pro.get("daily_share_limit", 5) if pro.get("daily_share_limit") is not None else 5),
-                    "tokens_est": int(usage.get("tokens_est", 0) or 0),
+                    "watches": _safe_int(usage.get("watches", 0), 0, lo=0),
+                    "shares": _safe_int(usage.get("shares", 0), 0, lo=0),
+                    "daily_watch_limit": _safe_int(pro.get("daily_watch_limit", 20), 20, lo=0),
+                    "daily_share_limit": _safe_int(pro.get("daily_share_limit", 5), 5, lo=0),
+                    "tokens_est": _safe_int(usage.get("tokens_est", 0), 0, lo=0),
                 },
                 "breakers": breakers,
                 "checklist": {
@@ -908,8 +1165,8 @@ class VideoWatchWebAPI:
                     "bili_zone_names": list(pro.get("bili_zone_names") or []),
                     "enable_bili_rcmd": bool(pro.get("enable_bili_rcmd", True)),
                     "enable_frequent_up_follow": bool(pro.get("enable_frequent_up_follow", True)),
-                    "explore_rate": float(pro.get("explore_rate", 0.2) if pro.get("explore_rate") is not None else 0.2),
-                    "share_min_score": float(pro.get("share_min_score", 7.0) if pro.get("share_min_score") is not None else 7.0),
+                    "explore_rate": _safe_float(pro.get("explore_rate", 0.2), 0.2, lo=0.0, hi=1.0),
+                    "share_min_score": _safe_float(pro.get("share_min_score", 7.0), 7.0, lo=0.0, hi=10.0),
                     "enable_watch_heartbeat": bool(pro.get("enable_watch_heartbeat", False)),
                 },
             }
@@ -955,6 +1212,9 @@ class VideoWatchWebAPI:
 
     async def api_save_config(self) -> dict[str, Any]:
         self._require_operator()
+        ensure = getattr(self.plugin, "_ensure_initialized", None)
+        if callable(ensure):
+            await ensure()
         body = await self._read_json_body()
         if not body:
             raise ValueError("配置更新内容不能为空")
@@ -967,6 +1227,9 @@ class VideoWatchWebAPI:
 
     async def api_apply_preset(self) -> dict[str, Any]:
         self._require_operator()
+        ensure = getattr(self.plugin, "_ensure_initialized", None)
+        if callable(ensure):
+            await ensure()
         body = await self._read_json_body()
         raw_preset = str(body.get("preset") or "").strip()
         preset_key = _LEGACY_PRESET_ALIASES.get(raw_preset, raw_preset)
@@ -1032,12 +1295,7 @@ class VideoWatchWebAPI:
         payload: dict[str, Any] = {"status": status, "message": message}
         if status == "logged_in":
             self._bili_qr_sessions.pop(session_id, None)
-            clear_bili = getattr(self.plugin, "clear_bilibili_adapter_breaker", None)
-            if callable(clear_bili):
-                try:
-                    clear_bili()
-                except Exception:
-                    pass
+            self._reset_bili_runtime_breakers()
             store = getattr(self.plugin, "store", None)
             if store is not None and callable(getattr(store, "reset_circuit", None)):
                 for ck in ("bilibili_auth_expired", "bilibili_rate_limit"):
@@ -1051,7 +1309,7 @@ class VideoWatchWebAPI:
                     "uid": str(getattr(info, "mid", "") or ""),
                     "nickname": str(getattr(info, "uname", "") or ""),
                     "avatar": str(getattr(info, "face", "") or ""),
-                    "level": int(getattr(info, "level", 0) or 0),
+                    "level": _safe_int(getattr(info, "level", 0), 0, lo=0),
                 }
         elif status == "expired":
             self._bili_qr_sessions.pop(session_id, None)
@@ -1059,6 +1317,9 @@ class VideoWatchWebAPI:
 
     async def api_bili_logout(self) -> dict[str, Any]:
         self._require_operator()
+        ensure = getattr(self.plugin, "_ensure_initialized", None)
+        if callable(ensure):
+            await ensure()
         bili_auth = getattr(self.plugin, "bili_auth", None)
         if bili_auth is not None:
             res = bili_auth.logout()
@@ -1100,7 +1361,11 @@ class VideoWatchWebAPI:
             if "captcha" in err_name or "captcha" in str(exc).lower():
                 store = getattr(self.plugin, "store", None)
                 if store is not None:
-                    await store.open_circuit("browser_captcha", str(exc), cooldown_seconds=7200)
+                    await store.open_circuit(
+                        "browser_captcha",
+                        str(exc),
+                        cooldown_seconds=self._captcha_cooldown_seconds(),
+                    )
                 return _ok(
                     {
                         "session_id": "",
@@ -1185,7 +1450,11 @@ class VideoWatchWebAPI:
                 self._douyin_qr_sessions.pop(session_id, None)
                 store = getattr(self.plugin, "store", None)
                 if store is not None:
-                    await store.open_circuit("browser_captcha", str(exc), cooldown_seconds=7200)
+                    await store.open_circuit(
+                        "browser_captcha",
+                        str(exc),
+                        cooldown_seconds=self._captcha_cooldown_seconds(),
+                    )
                 return _ok(
                     {
                         "status": "captcha",
@@ -1237,6 +1506,9 @@ class VideoWatchWebAPI:
 
     async def api_douyin_logout(self) -> dict[str, Any]:
         self._require_operator()
+        ensure = getattr(self.plugin, "_ensure_initialized", None)
+        if callable(ensure):
+            await ensure()
         shared_browser = getattr(self.plugin, "shared_browser", None)
         if shared_browser is not None:
             logout_fn = getattr(shared_browser, "logout", None)
@@ -1416,6 +1688,16 @@ class VideoWatchWebAPI:
                 patch["proactive"] = {"douyin_target_friend_name": watched_friend}
         if patch:
             await self._apply_config_patch(patch)
+            cur_cfg = self._build_full_config_view()
+
+        dy_dm_cfg = cur_cfg.get("douyin_dm", {})
+        cfg_watched = [
+            str(x).strip()
+            for x in (dy_dm_cfg.get("watched_conversations") or [])
+            if str(x).strip()
+        ]
+        active_poll = _safe_int(dy_dm_cfg.get("active_poll_seconds"), 4, lo=1, hi=300)
+        idle_poll = _safe_int(dy_dm_cfg.get("idle_poll_seconds"), 18, lo=2, hi=600)
 
         # 2. Mutate AstrBot core platform config & live-reload via platform_manager
         ctx = getattr(self.plugin, "context", None)
@@ -1437,23 +1719,31 @@ class VideoWatchWebAPI:
                 break
 
         if plat_cfg is None:
+            watched_init = list(cfg_watched)
+            if watched_friend and watched_friend not in watched_init:
+                watched_init.insert(0, watched_friend)
             plat_cfg = {
                 "id": default_id,
                 "type": "douyin",
                 "enable": enable,
-                "watched_conversations": [watched_friend] if watched_friend else [],
-                "active_poll_seconds": 4,
-                "idle_poll_seconds": 18,
+                "watched_conversations": watched_init,
+                "active_poll_seconds": active_poll,
+                "idle_poll_seconds": idle_poll,
                 "burst_merge_seconds": 1.0,
             }
             platforms.append(plat_cfg)
         else:
             plat_cfg["enable"] = enable
+            merged_watched = list(cfg_watched)
+            for existing_name in plat_cfg.get("watched_conversations") or []:
+                cleaned = str(existing_name).strip()
+                if cleaned and cleaned not in merged_watched:
+                    merged_watched.append(cleaned)
             if watched_friend:
-                existing = list(plat_cfg.get("watched_conversations") or [])
-                if watched_friend not in existing:
-                    existing.insert(0, watched_friend)
-                plat_cfg["watched_conversations"] = existing
+                merged_watched = [watched_friend] + [x for x in merged_watched if x != watched_friend]
+            plat_cfg["watched_conversations"] = merged_watched
+            plat_cfg["active_poll_seconds"] = active_poll
+            plat_cfg["idle_poll_seconds"] = idle_poll
 
         save_core = getattr(core_cfg, "save_config", None)
         if callable(save_core):
@@ -1618,13 +1908,11 @@ class VideoWatchWebAPI:
             preview = await comment_preview_fn(**call_kwargs)
             result = dict(preview) if isinstance(preview, Mapping) else {}
             ci_cfg = cfg.get("comment_interact", {})
-            daily_reply_limit = int(
-                ci_cfg.get("daily_reply_limit", 10) if ci_cfg.get("daily_reply_limit") is not None else 10
-            )
+            daily_reply_limit = _safe_int(ci_cfg.get("daily_reply_limit", 10), 10, lo=0)
             daily_replies_used = 0
             if store is not None and callable(getattr(store, "count_comment_replies_today", None)):
                 try:
-                    daily_replies_used = int(await store.count_comment_replies_today())
+                    daily_replies_used = _safe_int(await store.count_comment_replies_today(), 0, lo=0)
                 except Exception:
                     daily_replies_used = 0
             result["mode"] = "comment_reply"
@@ -1634,11 +1922,9 @@ class VideoWatchWebAPI:
             return _ok(result)
 
         pro = cfg.get("proactive", {})
-        daily_share_limit = int(
-            pro.get("daily_share_limit", 5) if pro.get("daily_share_limit") is not None else 5
-        )
+        daily_share_limit = _safe_int(pro.get("daily_share_limit", 5), 5, lo=0)
         usage = await store.get_daily_usage() if store is not None else {"watches": 0, "shares": 0}
-        daily_shares_used = int(usage.get("shares", 0) or 0)
+        daily_shares_used = _safe_int(usage.get("shares", 0), 0, lo=0)
         if "share_quota_remaining" in body and body.get("share_quota_remaining") is not None:
             try:
                 share_quota_remaining = max(0, int(body["share_quota_remaining"]))
@@ -1673,6 +1959,9 @@ class VideoWatchWebAPI:
             getattr(store, "list_watchlist", None)
         ):
             try:
+                expire_fn = getattr(store, "expire_stale_watchlist", None)
+                if callable(expire_fn):
+                    await expire_fn()
                 pending_wl = await store.list_watchlist(state="pending", limit=50)
                 preview_kwargs["pending_watchlist_count"] = len(pending_wl)
             except Exception:
@@ -1716,9 +2005,14 @@ class VideoWatchWebAPI:
             if not key or "captcha" in key or "browser" in key:
                 shared_browser.clear_captcha()
 
-        clear_bili = getattr(self.plugin, "clear_bilibili_adapter_breaker", None)
-        if callable(clear_bili) and (not key or "bili" in key):
-            clear_bili()
+        if not key or "bili" in key:
+            self._reset_bili_runtime_breakers()
+
+        reset_all = getattr(self.plugin, "reset_all_runtime_breakers", None)
+        if callable(reset_all) and (not key or "bili" in key or "captcha" in key or "browser" in key):
+            res = reset_all()
+            if inspect.isawaitable(res):
+                await res
 
         return _ok({"cleared": True}, message="已解除冷却保护")
 
@@ -1766,6 +2060,13 @@ class VideoWatchWebAPI:
         store = getattr(self.plugin, "store", None)
         if store is None or not callable(getattr(store, "list_watchlist", None)):
             return _ok({"items": [], "pending_count": 0, "state": state_raw})
+
+        expire_fn = getattr(store, "expire_stale_watchlist", None)
+        if callable(expire_fn):
+            try:
+                await expire_fn()
+            except Exception:
+                pass
 
         include_expired = state_raw in ("all", "expired")
         raw_items = await store.list_watchlist(
@@ -1933,11 +2234,11 @@ class VideoWatchWebAPI:
             else {
                 "enabled": bool(ci_cfg.get("enabled", False)),
                 "running": False,
-                "poll_interval_minutes": int(ci_cfg.get("poll_interval_minutes", 15) or 15),
+                "poll_interval_minutes": _safe_int(ci_cfg.get("poll_interval_minutes", 15), 15, lo=1),
                 "handle_at": bool(ci_cfg.get("handle_at", True)),
                 "handle_reply": bool(ci_cfg.get("handle_reply", True)),
                 "reply_scope": str(ci_cfg.get("reply_scope", "all") or "all"),
-                "daily_reply_limit": int(ci_cfg.get("daily_reply_limit", 10) or 10),
+                "daily_reply_limit": _safe_int(ci_cfg.get("daily_reply_limit", 10), 10, lo=0),
                 "watch_video_before_reply": bool(ci_cfg.get("watch_video_before_reply", True)),
                 "record_to_companion": bool(ci_cfg.get("record_to_companion", True)),
             }
@@ -1946,7 +2247,7 @@ class VideoWatchWebAPI:
         today_replies = 0
         if store is not None and callable(getattr(store, "count_comment_replies_today", None)):
             try:
-                today_replies = int(await store.count_comment_replies_today())
+                today_replies = _safe_int(await store.count_comment_replies_today(), 0, lo=0)
             except Exception:
                 today_replies = 0
         ci_status.setdefault("today_replies", today_replies)
@@ -1959,14 +2260,16 @@ class VideoWatchWebAPI:
             except Exception:
                 interactions = []
 
-        daily_reply_limit = int(
-            ci_status.get("daily_reply_limit", ci_cfg.get("daily_reply_limit", 10)) or 10
+        daily_reply_limit = _safe_int(
+            ci_status.get("daily_reply_limit", ci_cfg.get("daily_reply_limit", 10)),
+            10,
+            lo=0,
         )
         return _ok(
             {
                 "status": ci_status,
                 "interactions": interactions,
-                "today_replies": int(ci_status.get("today_replies", today_replies) or 0),
+                "today_replies": _safe_int(ci_status.get("today_replies", today_replies), 0, lo=0),
                 "daily_reply_limit": daily_reply_limit,
             }
         )

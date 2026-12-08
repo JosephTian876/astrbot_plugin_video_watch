@@ -15,7 +15,9 @@ import json
 import re
 import types
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
@@ -570,3 +572,291 @@ def test_dashboard_v1_2_0_private_companion_style_and_features() -> None:
     overview_html = html.split('id="panel-overview"', 1)[1].split('id="panel-wizard"', 1)[0]
     overview_pills = re.findall(r'class="section-index">(\d+)<', overview_html)
     assert overview_pills == ["01", "02", "03", "04"], f"Unexpected overview pills: {overview_pills}"
+
+
+# ==============================================================================
+# v1.2.1 Bugfix Regression Tests (#204 / audit #200)
+# ==============================================================================
+
+
+@pytest.mark.asyncio
+async def test_v1_2_1_config_validation_atomic_and_status_safe_casts(tmp_path: Path) -> None:
+    store = WatchStore(tmp_path / "val.sqlite3")
+    await store.initialize()
+    ctx = _FakeContextV12(with_stt=True)
+    plugin = _make_plugin(store, ctx)
+    plugin.config["role_gate"] = {"gate_mode": "auto", "daily_activity_cap": 0}
+    plugin.config["proactive"] = {"daily_watch_limit": 20, "daily_share_limit": 0}
+    plugin.config["comment_interact"] = {"enabled": False, "daily_reply_limit": 0}
+
+    req_holder: dict[str, Any] = {"req": _FakeReq(username="admin")}
+    api = VideoWatchWebAPI(plugin, request_getter=lambda: req_holder["req"])
+
+    try:
+        # 1. Explicit 0 on daily_activity_cap / daily_share_limit / daily_reply_limit is preserved (never clobbered)
+        r_st = await api.api_status()
+        assert r_st["status"] == "ok"
+        assert r_st["data"]["role_gate"]["daily_activity_cap"] == 0
+        assert r_st["data"]["usage"]["daily_share_limit"] == 0
+        assert r_st["data"]["comment_interact"]["daily_reply_limit"] == 0
+
+        r_ci = await api.api_comment_interact_status()
+        assert r_ci["status"] == "ok"
+        assert r_ci["data"]["daily_reply_limit"] == 0
+
+        # 2. Invalid patches raise ValueError atomically WITHOUT mutating plugin.config
+        bad_patches = [
+            {"proactive": {"daily_watch_limit": "not_an_int"}},
+            {"proactive": {"daily_watch_limit": True}},
+            {"proactive": {"explore_rate": "nan"}},
+            {"proactive": {"explore_rate": float("inf")}},
+            {"proactive": {"auto_browse_enabled": "yes"}},
+            {"role_gate": {"gate_mode": "invalid_mode"}},
+            {"douyin_dm": {"watched_conversations": "not_a_list"}},
+            {"proactive": "not_a_mapping"},
+        ]
+        for bad in bad_patches:
+            req_holder["req"] = _FakeReq(username="admin", body=bad)
+            with pytest.raises(ValueError):
+                await api.api_save_config()
+
+        # Verify zero mutation occurred
+        assert plugin.config["proactive"]["daily_watch_limit"] == 20
+        assert plugin.config["role_gate"]["gate_mode"] == "auto"
+
+        # 3. Corrupted pre-existing config values never crash GET /status or GET /comment-interact/status
+        plugin.config["proactive"]["daily_watch_limit"] = "broken"
+        plugin.config["proactive"]["explore_rate"] = "NaN"
+        plugin.config["role_gate"]["daily_activity_cap"] = "oops"
+        plugin.config["comment_interact"]["daily_reply_limit"] = "bad"
+        r_safe = await api.api_status()
+        assert r_safe["status"] == "ok"
+        assert r_safe["data"]["usage"]["daily_watch_limit"] == 20
+        assert r_safe["data"]["config_summary"]["explore_rate"] == 0.2
+        assert r_safe["data"]["role_gate"]["daily_activity_cap"] == 2
+        assert r_safe["data"]["comment_interact"]["daily_reply_limit"] == 10
+    finally:
+        await store.close()
+
+
+@pytest.mark.asyncio
+async def test_v1_2_1_douyin_dm_sync_and_platform_toggle_preserves_settings(tmp_path: Path) -> None:
+    store = WatchStore(tmp_path / "dy_sync.sqlite3")
+    await store.initialize()
+    ctx = _FakeContextV12(with_stt=True)
+    ctx.core_cfg["platform"] = [
+        {
+            "id": "douyin_main",
+            "type": "douyin",
+            "enable": True,
+            "watched_conversations": ["旧好友"],
+            "active_poll_seconds": 4,
+            "idle_poll_seconds": 18,
+        }
+    ]
+    live_adapter = SimpleNamespace(
+        meta=lambda: SimpleNamespace(name="douyin", id="douyin_main"),
+        status="running",
+        config={"watched_conversations": ["旧好友"], "active_poll_seconds": 4, "idle_poll_seconds": 18},
+    )
+    ctx.platform_manager = SimpleNamespace(
+        get_all_stats=lambda: {"platforms": [{"id": "douyin_main", "type": "douyin", "status": "running"}]},
+        get_insts=lambda: [live_adapter],
+        reload=AsyncMock(),
+    )
+
+    plugin = _make_plugin(store, ctx)
+    req_holder: dict[str, Any] = {"req": _FakeReq(username="admin")}
+    api = VideoWatchWebAPI(plugin, request_getter=lambda: req_holder["req"])
+
+    try:
+        # 1. POST /config with douyin_dm immediately syncs core_cfg["platform"] and live adapter config
+        req_holder["req"] = _FakeReq(
+            username="admin",
+            body={
+                "douyin_dm": {
+                    "watched_conversations": ["好友A", "好友B"],
+                    "active_poll_seconds": 7,
+                    "idle_poll_seconds": 25,
+                }
+            },
+        )
+        r_cfg = await api.api_save_config()
+        assert r_cfg["status"] == "ok"
+        plat_entry = ctx.core_cfg["platform"][0]
+        assert plat_entry["watched_conversations"] == ["好友A", "好友B"]
+        assert plat_entry["active_poll_seconds"] == 7
+        assert plat_entry["idle_poll_seconds"] == 25
+        assert live_adapter.config["watched_conversations"] == ["好友A", "好友B"]
+        assert live_adapter.config["active_poll_seconds"] == 7
+        assert live_adapter.config["idle_poll_seconds"] == 25
+
+        # 2. POST /platform/toggle creating a brand-new entry preserves douyin_dm settings
+        ctx.core_cfg["platform"] = []
+        req_holder["req"] = _FakeReq(
+            username="admin",
+            body={"platform": "douyin", "enable": True, "watched_friend": "好友C"},
+        )
+        r_tog = await api.api_platform_toggle()
+        assert r_tog["status"] == "ok"
+        created = ctx.core_cfg["platform"][0]
+        assert created["watched_conversations"] == ["好友C", "好友A", "好友B"]
+        assert created["active_poll_seconds"] == 7
+        assert created["idle_poll_seconds"] == 25
+    finally:
+        await store.close()
+
+
+@pytest.mark.asyncio
+async def test_v1_2_1_presets_distinct_and_card_dm_disables_auto_browse(tmp_path: Path) -> None:
+    store = WatchStore(tmp_path / "presets.sqlite3")
+    await store.initialize()
+    ctx = _FakeContextV12(with_stt=True)
+    plugin = _make_plugin(store, ctx)
+    req_holder: dict[str, Any] = {"req": _FakeReq(username="admin")}
+    api = VideoWatchWebAPI(plugin, request_getter=lambda: req_holder["req"])
+
+    try:
+        # full_auto enables auto_browse_enabled
+        req_holder["req"] = _FakeReq(username="admin", body={"preset": "full_auto"})
+        r_full = await api.api_apply_preset()
+        assert r_full["data"]["config"]["proactive"]["auto_browse_enabled"] is True
+
+        # Switching to card_dm_chat_qq must turn auto_browse_enabled back to False
+        req_holder["req"] = _FakeReq(username="admin", body={"preset": "card_dm_chat_qq"})
+        r_card = await api.api_apply_preset()
+        assert r_card["data"]["config"]["proactive"]["auto_browse_enabled"] is False
+        assert r_card["data"]["config"]["proactive"]["douyin_share_mode"] == "card_only"
+
+        # qq_watch_only is genuinely distinct from qq_smart_bili
+        req_holder["req"] = _FakeReq(username="admin", body={"preset": "qq_watch_only"})
+        r_watch = await api.api_apply_preset()
+        pro_watch = r_watch["data"]["config"]["proactive"]
+        assert pro_watch["auto_browse_enabled"] is False
+        assert pro_watch["qq_share_mode"] == "off"
+        assert pro_watch["bilibili_qq_share_mode"] == "off"
+        assert pro_watch["douyin_share_mode"] == "off"
+
+        req_holder["req"] = _FakeReq(username="admin", body={"preset": "qq_smart_bili"})
+        r_smart = await api.api_apply_preset()
+        pro_smart = r_smart["data"]["config"]["proactive"]
+        assert pro_smart["qq_share_mode"] == "message_only"
+        assert pro_smart["bilibili_qq_share_mode"] == "smart_video_miniapp_link"
+    finally:
+        await store.close()
+
+
+@pytest.mark.asyncio
+async def test_v1_2_1_ensure_init_breaker_reset_cooldown_and_watchlist_expiry(tmp_path: Path) -> None:
+    now_holder = {"ts": 1_700_000_000.0}
+    store = WatchStore(tmp_path / "ops.sqlite3", clock=lambda: now_holder["ts"])
+    await store.initialize()
+    ctx = _FakeContextV12(with_stt=True)
+    plugin = _make_plugin(store, ctx)
+    plugin.config["policy"] = {"captcha_cooldown_minutes": 45}
+
+    init_count = 0
+
+    async def _ensure_init() -> None:
+        nonlocal init_count
+        init_count += 1
+
+    risk_reset = MagicMock()
+    comment_cd_clear = MagicMock()
+    runtime_reset = MagicMock()
+    captcha_clear = MagicMock()
+
+    plugin._ensure_initialized = _ensure_init
+    plugin.reset_all_runtime_breakers = runtime_reset
+    plugin.bili_http_client = SimpleNamespace(risk_gate=SimpleNamespace(reset=risk_reset))
+    plugin.bili_comment_client = SimpleNamespace(clear_cooldowns=comment_cd_clear)
+    plugin.bili_auth.logout = AsyncMock()
+    plugin.shared_browser.logout = AsyncMock()
+    plugin.shared_browser.clear_captcha = captcha_clear
+
+    class _CaptchaErr(RuntimeError):
+        pass
+
+    plugin.shared_browser.capture_login_qr_bytes = AsyncMock(side_effect=_CaptchaErr("captcha triggered"))
+
+    req_holder: dict[str, Any] = {"req": _FakeReq(username="admin")}
+    api = VideoWatchWebAPI(plugin, request_getter=lambda: req_holder["req"])
+
+    try:
+        # 1. _ensure_initialized called on save_config, apply_preset, bili_logout, douyin_logout
+        req_holder["req"] = _FakeReq(username="admin", body={"policy": {"captcha_cooldown_minutes": 45}})
+        await api.api_save_config()
+        req_holder["req"] = _FakeReq(username="admin", body={"preset": "qq_smart_bili"})
+        await api.api_apply_preset()
+        req_holder["req"] = _FakeReq(username="admin", body={})
+        await api.api_bili_logout()
+        await api.api_douyin_logout()
+        assert init_count == 4
+
+        # 2. Captcha circuit breaker uses policy.captcha_cooldown_minutes * 60 (2700s, not hardcoded 7200s)
+        req_holder["req"] = _FakeReq(username="admin", body={})
+        r_qr = await api.api_douyin_qr_start()
+        assert r_qr["status"] == "ok"
+        assert r_qr["data"]["status"] == "captcha"
+        circuits = await store.list_open_circuits()
+        assert len(circuits) == 1
+        assert circuits[0]["key"] == "browser_captcha"
+        assert 2690 <= int(circuits[0]["remaining_s"]) <= 2700
+
+        # 3. Breaker reset clears SQLite circuits + runtime risk gate + comment cooldowns + browser captcha
+        req_holder["req"] = _FakeReq(username="admin", body={})
+        r_rst = await api.api_breaker_reset()
+        assert r_rst["status"] == "ok"
+        assert await store.list_open_circuits() == []
+        risk_reset.assert_called_once()
+        comment_cd_clear.assert_called_once()
+        runtime_reset.assert_called_once()
+        captcha_clear.assert_called_once()
+
+        # 4. GET /watchlist?state=all expires stale pending rows before returning them
+        await store.add_watchlist_item(
+            "https://www.bilibili.com/video/BV1stale1234",
+            ttl_seconds=60,
+        )
+        now_holder["ts"] += 120.0
+        req_holder["req"] = _FakeReq(username="admin", query={"state": "all", "limit": "20"})
+        r_wl = await api.api_watchlist()
+        assert r_wl["status"] == "ok"
+        assert r_wl["data"]["pending_count"] == 0
+        assert len(r_wl["data"]["items"]) == 1
+        assert r_wl["data"]["items"][0]["state"] == "expired"
+    finally:
+        await store.close()
+
+
+def test_dashboard_v1_2_1_bugfix_contracts() -> None:
+    """Verify static CSS/JS fixes from audit #200."""
+    css = (DASHBOARD_DIR / "styles.css").read_text(encoding="utf-8")
+    js = (DASHBOARD_DIR / "app.js").read_text(encoding="utf-8")
+
+    # Connection pill states match JS dataset.state values
+    assert '.connection-pill[data-state="ok"]' in css
+    assert '.connection-pill[data-state="warn"]' in css
+    assert '.connection-pill[data-state="offline"]' in css
+
+    # Real comment-interact/run payload fields & status handling
+    for tok in (
+        "fetched_count",
+        "actionable_count",
+        "replied_count",
+        "skipped_count",
+        "failed_count",
+        "deferred_by_role_gate",
+        "not_logged_in",
+        "daily_cap_reached",
+        "feed_error",
+    ):
+        assert tok in js, f"Missing comment-interact dry-run token in app.js: {tok}"
+
+    # Comment history failed badge, 0 daily_activity_cap label, dropdown hydration guard, null chat recency
+    assert "发送失败" in js
+    assert "pill-danger" in js
+    assert "仅本地记录（不写陪伴日记）" in js
+    assert "dataset.hydrated" in js
+    assert "recentMsgMin !== null" in js
+

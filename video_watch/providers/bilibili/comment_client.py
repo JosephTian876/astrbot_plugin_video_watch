@@ -275,6 +275,10 @@ class BilibiliCommentClient:
     def _clear_backoff(self, endpoint: str) -> None:
         self._cooldowns.pop(endpoint, None)
 
+    def clear_cooldowns(self) -> None:
+        """Clear all in-memory comment endpoint cooldowns (used by Dashboard breaker reset)."""
+        self._cooldowns.clear()
+
     def status(self) -> dict[str, Any]:
         active: dict[str, dict[str, Any]] = {}
         now = self._clock()

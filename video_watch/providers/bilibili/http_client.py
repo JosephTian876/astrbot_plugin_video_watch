@@ -61,6 +61,8 @@ BILI_OPUS_DETAIL_URL = "https://api.bilibili.com/x/polymer/web-dynamic/v1/opus/d
 BILI_HOME_RCMD_WBI_URL = "https://api.bilibili.com/x/web-interface/wbi/index/top/feed/rcmd"
 BILI_HISTORY_CURSOR_URL = "https://api.bilibili.com/x/web-interface/history/cursor"
 BILI_SPACE_ARC_SEARCH_WBI_URL = "https://api.bilibili.com/x/space/wbi/arc/search"
+BILI_REGION_NEWLIST_URL = "https://api.bilibili.com/x/web-interface/newlist"
+BILI_RANKING_V2_URL = "https://api.bilibili.com/x/web-interface/ranking/v2"
 BILI_REGION_DYNAMIC_URL = "https://api.bilibili.com/x/web-interface/dynamic/region"
 BILI_REGION_RANKING_URL = "https://api.bilibili.com/x/web-interface/ranking/region"
 BILI_HEARTBEAT_URL = "https://api.bilibili.com/x/click-interface/web/heartbeat"
@@ -101,18 +103,100 @@ _ZONE_ALIASES: dict[str, str] = {
 
 ZONE_ID_TO_NAME: dict[int, str] = {rid: name for name, rid in CHINESE_ZONE_MAP.items()}
 
+# Standard Bilibili sub-partition `tid`/`typeid` -> primary Chinese zone name mapping
+# (2026 `/view` and `/space/arc/search` frequently return empty `tname` with numeric sub-`tid`).
+SUB_TID_TO_ZONE_NAME: dict[int, str] = {
+    **ZONE_ID_TO_NAME,
+    # 科技
+    95: "科技", 189: "科技", 190: "科技", 191: "科技", 230: "科技", 231: "科技", 232: "科技", 233: "科技",
+    # 生活
+    21: "生活", 138: "生活", 161: "生活", 162: "生活", 163: "生活", 174: "生活", 250: "生活", 251: "生活", 254: "生活",
+    # 音乐
+    28: "音乐", 29: "音乐", 30: "音乐", 31: "音乐", 59: "音乐", 130: "音乐", 193: "音乐", 194: "音乐",
+    243: "音乐", 244: "音乐", 265: "音乐", 266: "音乐", 267: "音乐",
+    # 运动
+    164: "运动", 235: "运动", 236: "运动", 237: "运动", 238: "运动", 239: "运动", 249: "运动",
+    # 动物圈
+    75: "动物圈", 218: "动物圈", 219: "动物圈", 220: "动物圈", 221: "动物圈", 222: "动物圈",
+    # 美食
+    76: "美食", 212: "美食", 213: "美食", 214: "美食", 215: "美食",
+    # 游戏
+    17: "游戏", 19: "游戏", 65: "游戏", 121: "游戏", 136: "游戏", 171: "游戏", 172: "游戏", 173: "游戏",
+    # 动画
+    24: "动画", 25: "动画", 27: "动画", 47: "动画", 86: "动画", 210: "动画", 253: "动画",
+    # 番剧
+    32: "番剧", 33: "番剧", 51: "番剧", 152: "番剧",
+    # 知识
+    122: "知识", 124: "知识", 201: "知识", 207: "知识", 208: "知识", 209: "知识", 228: "知识", 229: "知识",
+    # 鬼畜
+    22: "鬼畜", 26: "鬼畜", 126: "鬼畜", 127: "鬼畜", 216: "鬼畜",
+    # 影视
+    85: "影视", 182: "影视", 183: "影视", 184: "影视",
+    # 时尚
+    157: "时尚", 158: "时尚", 159: "时尚", 192: "时尚", 252: "时尚",
+    # 汽车
+    176: "汽车", 227: "汽车", 240: "汽车", 245: "汽车", 246: "汽车", 247: "汽车", 248: "汽车",
+    # 舞蹈
+    20: "舞蹈", 154: "舞蹈", 156: "舞蹈", 198: "舞蹈", 199: "舞蹈", 200: "舞蹈", 255: "舞蹈",
+    # 资讯
+    203: "资讯", 204: "资讯", 205: "资讯", 206: "资讯",
+    # 娱乐
+    5: "娱乐", 71: "娱乐", 137: "娱乐", 241: "娱乐", 242: "娱乐",
+}
+
 _AUTH_COOKIE_NAMES: frozenset[str] = frozenset(
     ("SESSDATA", "bili_jct", "DedeUserID", "DedeUserID__ckMd5", "sid")
 )
 _SUBTITLE_TS_RE = re.compile(r"^\s*\[(?:(\d{1,2}):)?(\d{1,2}):(\d{2})\]\s*(.*)$")
 _CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff]+")
+_KANA_RE = re.compile(r"[\u3040-\u30ff]")
+_LATIN_CHAR_RE = re.compile(r"[a-zA-Z]")
 _ASCII_WORD_RE = re.compile(r"[a-z0-9]{2,}")
+_ILLEGAL_XML_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
 
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
 _CDN_HEADERS: dict[str, str] = {
     "User-Agent": BILI_DESKTOP_UA,
     "Referer": "https://www.bilibili.com/",
 }
+
+
+def _safe_int(value: Any, default: int = 0) -> int:
+    """Parse Bilibili stat/timestamp integers safely (handles `'--'`, None, floats, booleans)."""
+    if value is None or isinstance(value, bool):
+        return default
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(value)
+    s = str(value).strip()
+    if not s or s == "--":
+        return default
+    try:
+        return int(s)
+    except ValueError:
+        try:
+            return int(float(s))
+        except ValueError:
+            return default
+
+
+def resolve_zone_name_from_tid(
+    tname: Any = "",
+    *,
+    tid: Any = 0,
+    typeid: Any = 0,
+    fallback: str = "",
+) -> str:
+    """Resolve a non-empty Chinese zone name from `tname`, falling back to `SUB_TID_TO_ZONE_NAME`."""
+    cleaned = str(tname or "").strip()
+    if cleaned:
+        return cleaned
+    for raw_id in (tid, typeid):
+        num = _safe_int(raw_id, 0)
+        if num > 0 and num in SUB_TID_TO_ZONE_NAME:
+            return SUB_TID_TO_ZONE_NAME[num]
+    return (fallback or "").strip()
 
 
 def resolve_zone_ids(zone_names: Sequence[str]) -> list[tuple[int, str]]:
@@ -142,7 +226,13 @@ def classify_endpoint_group(url: str) -> str:
         return "search"
     if "/x/space/" in low:
         return "space"
-    if "/popular" in low or "/dynamic/region" in low or "/ranking/region" in low:
+    if (
+        "/popular" in low
+        or "/newlist" in low
+        or "/ranking/v2" in low
+        or "/dynamic/region" in low
+        or "/ranking/region" in low
+    ):
         return "popular"
     if "/web-interface/view" in low or "/archive/tags" in low:
         return "view"
@@ -260,6 +350,36 @@ def _extract_topical_2grams(text: str) -> set[str]:
     return grams
 
 
+def _has_script_mismatch(ref_text: str, sub_text: str) -> bool:
+    """Return True when title/desc and subtitle are predominantly in different scripts (e.g. CJK vs EN/JP)."""
+    ref_cjk = sum(len(m) for m in _CJK_RUN_RE.findall(ref_text))
+    ref_latin = len(_LATIN_CHAR_RE.findall(ref_text))
+    ref_kana = len(_KANA_RE.findall(ref_text))
+    ref_total = ref_cjk + ref_latin + ref_kana
+
+    sub_cjk = sum(len(m) for m in _CJK_RUN_RE.findall(sub_text))
+    sub_latin = len(_LATIN_CHAR_RE.findall(sub_text))
+    sub_kana = len(_KANA_RE.findall(sub_text))
+    sub_total = sub_cjk + sub_latin + sub_kana
+
+    if ref_total < 4 or sub_total < 8:
+        return False
+    ref_cjk_ratio = ref_cjk / float(ref_total)
+    sub_cjk_ratio = sub_cjk / float(sub_total)
+    ref_kana_ratio = ref_kana / float(ref_total)
+    sub_kana_ratio = sub_kana / float(sub_total)
+
+    # CJK Chinese title vs English/Latin subtitle (or vice versa)
+    if ref_cjk_ratio >= 0.40 and sub_cjk_ratio < 0.15:
+        return True
+    if sub_cjk_ratio >= 0.40 and ref_cjk_ratio < 0.15:
+        return True
+    # Chinese title (no kana) vs Japanese subtitle (significant kana)
+    if ref_kana_ratio < 0.05 and sub_kana_ratio >= 0.12:
+        return True
+    return False
+
+
 def validate_subtitle_track(
     cues: Any,
     *,
@@ -267,11 +387,14 @@ def validate_subtitle_track(
     desc: str = "",
     duration_s: float = 0.0,
     min_overlap: float = 0.02,
+    is_ai_subtitle: bool = True,
 ) -> tuple[bool, str]:
-    """Validate Bilibili subtitle cues for timestamp sanity, encoding integrity, and 2-gram overlap.
+    """Validate Bilibili subtitle cues for timestamp sanity, encoding integrity, and AI 2-gram overlap.
 
     Accepts either raw Bilibili subtitle JSON `body` (`list[Mapping]` with `from`/`to`/`content`)
     or pre-formatted subtitle lines (`list[str]` such as `"[00:01] ..."`).
+    Skips the 2-gram title overlap check for official human CC tracks (`is_ai_subtitle=False`)
+    and when title vs subtitle scripts mismatch (e.g. Chinese title + English/Japanese CC).
     Returns `(is_valid, reason)`.
     """
     if not isinstance(cues, (list, tuple)) or not cues:
@@ -348,7 +471,7 @@ def validate_subtitle_track(
                 return False, f"timestamp_exceeds_duration:{max_ts:.1f}s>{duration_s:.1f}s"
 
     ref_text = f"{title or ''} {desc or ''}".strip()
-    if ref_text:
+    if is_ai_subtitle and ref_text and not _has_script_mismatch(ref_text, joined):
         ref_grams = _extract_topical_2grams(ref_text)
         sub_grams = _extract_topical_2grams(joined)
         if len(ref_grams) >= 6 and len(sub_grams) >= 12:
@@ -459,7 +582,10 @@ def parse_danmaku_xml(
         xml_bytes = decompressed
 
     try:
-        root = ET.fromstring(xml_bytes.decode("utf-8", errors="replace"))
+        xml_text = _ILLEGAL_XML_CHARS_RE.sub(
+            "", xml_bytes.decode("utf-8", errors="replace")
+        )
+        root = ET.fromstring(xml_text)
     except ET.ParseError:
         return []
 
@@ -727,6 +853,8 @@ class BilibiliHttpClient:
         self.wbi_signer = wbi_signer or WbiSigner()
         self._client = http_client
         self._owns_client = http_client is None
+        self._cdn_client: httpx.AsyncClient | None = None
+        self._owns_cdn_transport: bool = False
         self.risk_gate = risk_gate or EndpointRiskGate()
 
     def _get_client(self) -> httpx.AsyncClient:
@@ -739,7 +867,43 @@ class BilibiliHttpClient:
             self._owns_client = True
         return self._client
 
+    def _get_cdn_client(self) -> httpx.AsyncClient:
+        """Dedicated cookie-less httpx client for CDN fetches so auth cookies NEVER leak on 301/302 redirects."""
+        if self._cdn_client is None:
+            shared_transport = (
+                getattr(self._client, "_transport", None)
+                if (self._client is not None and not self._owns_client)
+                else None
+            )
+
+            async def _strip_cdn_cookies(request: httpx.Request) -> None:
+                for hdr in list(request.headers.keys()):
+                    if hdr.lower() == "cookie":
+                        del request.headers[hdr]
+
+            kwargs: dict[str, Any] = {
+                "headers": dict(_CDN_HEADERS),
+                "follow_redirects": True,
+                "timeout": self.config.download_timeout_s,
+                "event_hooks": {"request": [_strip_cdn_cookies]},
+            }
+            if shared_transport is not None:
+                kwargs["transport"] = shared_transport
+                self._owns_cdn_transport = False
+            else:
+                self._owns_cdn_transport = True
+            self._cdn_client = httpx.AsyncClient(**kwargs)
+        # Ensure CDN client jar stays permanently cookie-free across requests/redirects.
+        if self._cdn_client.cookies:
+            self._cdn_client.cookies.clear()
+        return self._cdn_client
+
     async def close(self) -> None:
+        if self._cdn_client is not None:
+            if self._owns_cdn_transport:
+                await self._cdn_client.aclose()
+            self._cdn_client = None
+            self._owns_cdn_transport = False
         if self._client is not None and self._owns_client:
             await self._client.aclose()
             self._client = None
@@ -1182,7 +1346,7 @@ class BilibiliHttpClient:
                 [s for s in sub_list if isinstance(s, Mapping) and s.get("subtitle_url")],
                 key=_sub_priority,
             )
-            client = self._get_client()
+            cdn_client = self._get_cdn_client()
             for entry in ordered:
                 raw_url = str(entry.get("subtitle_url") or "")
                 sub_url = normalize_bili_url(raw_url)
@@ -1194,11 +1358,11 @@ class BilibiliHttpClient:
                         sub_url,
                     )
                     continue
-                # Never send SESSDATA or client-jar auth cookies to subtitle CDN!
+                # Never send SESSDATA or client-jar auth cookies to subtitle CDN (even on redirects)!
                 cdn_req = self._build_cdn_request(
                     sub_url, timeout_s=self.config.http_timeout_s
                 )
-                resp = await client.send(cdn_req, follow_redirects=True)
+                resp = await cdn_client.send(cdn_req, follow_redirects=True)
                 if resp.status_code != 200:
                     continue
                 sub_json = resp.json()
@@ -1208,6 +1372,7 @@ class BilibiliHttpClient:
                     title=title,
                     desc=desc,
                     duration_s=duration_s,
+                    is_ai_subtitle=("/ai_subtitle/" in sub_url),
                 )
                 if not valid_track:
                     logger.debug(
@@ -1228,12 +1393,12 @@ class BilibiliHttpClient:
         if cid <= 0 or self.risk_gate.is_blocked("danmaku"):
             return []
         try:
-            client = self._get_client()
+            cdn_client = self._get_cdn_client()
             cdn_req = self._build_cdn_request(
                 BILI_DANMAKU_XML_TEMPLATE.format(cid=cid),
                 timeout_s=self.config.http_timeout_s,
             )
-            resp = await client.send(cdn_req, follow_redirects=True)
+            resp = await cdn_client.send(cdn_req, follow_redirects=True)
             if resp.status_code == 412:
                 self.risk_gate.record_risk_hit("danmaku")
                 return []
@@ -1388,7 +1553,10 @@ class BilibiliHttpClient:
             title = f"{title} [P{page_num}: {part_title}]"
         desc = str(data.get("desc") or "").strip()
         dynamic_text = str(data.get("dynamic") or "").strip()
-        tname = str(data.get("tname") or "").strip()
+        tname = resolve_zone_name_from_tid(
+            data.get("tname") or data.get("tname_v2"),
+            tid=data.get("tid"),
+        )
 
         share_url = f"https://www.bilibili.com/video/{bvid}"
         if page_num > 1:
@@ -1402,7 +1570,7 @@ class BilibiliHttpClient:
             desc=desc,
             caption=dynamic_text,
             share_url=share_url,
-            create_time=int(data.get("pubdate") or 0),
+            create_time=_safe_int(data.get("pubdate")),
             duration_ms=int(round(max(0.0, duration_s) * 1000)),
             author=VideoAuthor(
                 uid=str(owner.get("mid") or ""),
@@ -1410,13 +1578,13 @@ class BilibiliHttpClient:
                 avatar_url=normalize_bili_url(str(owner.get("face") or "")),
             ),
             stats=VideoStats(
-                digg_count=int(stat.get("like") or 0),
-                comment_count=int(stat.get("reply") or 0),
-                share_count=int(stat.get("share") or 0),
-                collect_count=int(stat.get("favorite") or 0),
-                play_count=int(stat.get("view") or 0),
-                danmaku_count=int(stat.get("danmaku") or 0),
-                coin_count=int(stat.get("coin") or 0),
+                digg_count=_safe_int(stat.get("like")),
+                comment_count=_safe_int(stat.get("reply")),
+                share_count=_safe_int(stat.get("share")),
+                collect_count=_safe_int(stat.get("favorite")),
+                play_count=_safe_int(stat.get("view")),
+                danmaku_count=_safe_int(stat.get("danmaku")),
+                coin_count=_safe_int(stat.get("coin")),
             ),
             cover_url=normalize_bili_url(str(data.get("pic") or "")),
             aid=aid,
@@ -1481,7 +1649,7 @@ class BilibiliHttpClient:
         *,
         max_bytes: int,
     ) -> tuple[Path, int]:
-        client = self._get_client()
+        cdn_client = self._get_cdn_client()
         dest_path.parent.mkdir(parents=True, exist_ok=True)
         last_error: Exception | None = None
 
@@ -1489,11 +1657,11 @@ class BilibiliHttpClient:
             total = 0
             resp: httpx.Response | None = None
             try:
-                # Build an isolated cookie-free request so SESSDATA/bili_jct NEVER leak to CDN.
+                # Dedicated cookie-less CDN client prevents SESSDATA/bili_jct leaks even on 301/302 redirects.
                 cdn_req = self._build_cdn_request(
                     url, timeout_s=self.config.download_timeout_s
                 )
-                resp = await client.send(
+                resp = await cdn_client.send(
                     cdn_req, stream=True, follow_redirects=True
                 )
                 try:
@@ -1656,7 +1824,7 @@ class BilibiliHttpClient:
         limit = max(1, int(max_images or self.config.max_note_images))
         target_dir = Path(out_dir)
         target_dir.mkdir(parents=True, exist_ok=True)
-        client = self._get_client()
+        cdn_client = self._get_cdn_client()
 
         paths: list[Path] = []
         for idx, raw_url in enumerate(media.image_urls[:limit], start=1):
@@ -1667,7 +1835,7 @@ class BilibiliHttpClient:
                 cdn_req = self._build_cdn_request(
                     url, timeout_s=self.config.http_timeout_s
                 )
-                resp = await client.send(cdn_req, follow_redirects=True)
+                resp = await cdn_client.send(cdn_req, follow_redirects=True)
                 if resp.status_code != 200 or len(resp.content) < 128:
                     continue
                 ctype = str(resp.headers.get("content-type") or "").lower()
@@ -1765,33 +1933,36 @@ class BilibiliHttpClient:
                 continue
             owner = item.get("owner") if isinstance(item.get("owner"), Mapping) else {}
             stat = item.get("stat") if isinstance(item.get("stat"), Mapping) else {}
-            tname = str(item.get("tname") or "").strip()
+            tname = resolve_zone_name_from_tid(
+                item.get("tname") or item.get("tname_v2"),
+                tid=item.get("tid"),
+            )
             up_mid = str(owner.get("mid") or "").strip()
             author_name = str(owner.get("name") or "").strip()
             title = str(item.get("title") or "").strip()
             desc = str(item.get("desc") or title).strip()
-            duration_s = float(item.get("duration") or 0.0)
+            duration_s = _parse_duration_str_to_s(item.get("duration"))
             cover_url = normalize_bili_url(str(item.get("pic") or ""))
             share_url = f"https://www.bilibili.com/video/{bvid}"
             stats = VideoStats(
-                digg_count=int(stat.get("like") or 0),
-                comment_count=int(stat.get("reply") or 0),
-                share_count=int(stat.get("share") or 0),
-                collect_count=int(stat.get("favorite") or 0),
-                play_count=int(stat.get("view") or 0),
-                danmaku_count=int(stat.get("danmaku") or 0),
-                coin_count=int(stat.get("coin") or 0),
+                digg_count=_safe_int(stat.get("like")),
+                comment_count=_safe_int(stat.get("reply")),
+                share_count=_safe_int(stat.get("share")),
+                collect_count=_safe_int(stat.get("favorite")),
+                play_count=_safe_int(stat.get("view")),
+                danmaku_count=_safe_int(stat.get("danmaku")),
+                coin_count=_safe_int(stat.get("coin")),
             )
             media_stub = VideoMedia(
                 platform="bilibili",
                 media_id=bvid,
                 bvid=bvid,
-                aid=int(item.get("aid") or 0),
-                cid=int(item.get("cid") or 0),
+                aid=_safe_int(item.get("aid")),
+                cid=_safe_int(item.get("cid")),
                 title=title,
                 desc=desc,
                 share_url=share_url,
-                create_time=int(item.get("pubdate") or 0),
+                create_time=_safe_int(item.get("pubdate")),
                 duration_ms=int(round(max(0.0, duration_s) * 1000)),
                 author=VideoAuthor(
                     uid=up_mid,
@@ -1872,33 +2043,35 @@ class BilibiliHttpClient:
 
             owner = item.get("owner") if isinstance(item.get("owner"), Mapping) else {}
             stat = item.get("stat") if isinstance(item.get("stat"), Mapping) else {}
-            tid = int(item.get("tid") or 0)
-            tname = str(item.get("tname") or ZONE_ID_TO_NAME.get(tid, "")).strip()
+            tname = resolve_zone_name_from_tid(
+                item.get("tname") or item.get("tname_v2"),
+                tid=item.get("tid"),
+            )
             up_mid = str(owner.get("mid") or "").strip()
             author_name = str(owner.get("name") or "").strip()
             title = str(item.get("title") or "").strip()
-            duration_s = float(item.get("duration") or 0.0)
+            duration_s = _parse_duration_str_to_s(item.get("duration"))
             cover_url = normalize_bili_url(str(item.get("pic") or ""))
             share_url = f"https://www.bilibili.com/video/{bvid}"
             stats = VideoStats(
-                digg_count=int(stat.get("like") or 0),
-                comment_count=int(stat.get("reply") or 0),
-                share_count=int(stat.get("share") or 0),
-                collect_count=int(stat.get("favorite") or 0),
-                play_count=int(stat.get("view") or 0),
-                danmaku_count=int(stat.get("danmaku") or 0),
-                coin_count=int(stat.get("coin") or 0),
+                digg_count=_safe_int(stat.get("like")),
+                comment_count=_safe_int(stat.get("reply")),
+                share_count=_safe_int(stat.get("share")),
+                collect_count=_safe_int(stat.get("favorite")),
+                play_count=_safe_int(stat.get("view")),
+                danmaku_count=_safe_int(stat.get("danmaku")),
+                coin_count=_safe_int(stat.get("coin")),
             )
             media_stub = VideoMedia(
                 platform="bilibili",
                 media_id=bvid,
                 bvid=bvid,
-                aid=int(item.get("id") or item.get("aid") or 0),
-                cid=int(item.get("cid") or 0),
+                aid=_safe_int(item.get("id") or item.get("aid")),
+                cid=_safe_int(item.get("cid")),
                 title=title,
                 desc=title,
                 share_url=share_url,
-                create_time=int(item.get("pubdate") or 0),
+                create_time=_safe_int(item.get("pubdate")),
                 duration_ms=int(round(max(0.0, duration_s) * 1000)),
                 author=VideoAuthor(
                     uid=up_mid,
@@ -2027,30 +2200,31 @@ class BilibiliHttpClient:
             bvid = str(item.get("bvid") or "").strip()
             if not is_valid_bvid(bvid):
                 continue
-            created = int(item.get("created") or 0)
+            created = _safe_int(item.get("created"))
             if cutoff > 0.0 and created > 0 and created < cutoff:
                 continue
             title = str(item.get("title") or "").strip()
             desc = str(item.get("description") or title).strip()
             author_name = str(item.get("author") or "").strip()
             item_mid = str(item.get("mid") or mid_int).strip()
-            typeid = int(item.get("typeid") or 0)
-            tname = str(item.get("tname") or ZONE_ID_TO_NAME.get(typeid, "")).strip()
+            tname = resolve_zone_name_from_tid(
+                item.get("tname"),
+                tid=item.get("tid"),
+                typeid=item.get("typeid"),
+            )
             duration_s = _parse_duration_str_to_s(item.get("length"))
             cover_url = normalize_bili_url(str(item.get("pic") or ""))
             share_url = f"https://www.bilibili.com/video/{bvid}"
-            play_raw = item.get("play")
-            play_cnt = int(play_raw) if isinstance(play_raw, int) or (isinstance(play_raw, str) and play_raw.isdigit()) else 0
             stats = VideoStats(
-                comment_count=int(item.get("comment") or 0),
-                play_count=play_cnt,
-                danmaku_count=int(item.get("video_review") or 0),
+                comment_count=_safe_int(item.get("comment")),
+                play_count=_safe_int(item.get("play")),
+                danmaku_count=_safe_int(item.get("video_review")),
             )
             media_stub = VideoMedia(
                 platform="bilibili",
                 media_id=bvid,
                 bvid=bvid,
-                aid=int(item.get("aid") or 0),
+                aid=_safe_int(item.get("aid")),
                 title=title,
                 desc=desc,
                 share_url=share_url,
@@ -2091,57 +2265,81 @@ class BilibiliHttpClient:
         *,
         limit: int = 10,
     ) -> list[BrowseCandidate]:
-        """Fetch popular/dynamic Bilibili videos for one or more Chinese zone names."""
+        """Fetch fresh Bilibili videos per Chinese zone via `/x/web-interface/newlist` (round-robin interleaved)."""
         zones = resolve_zone_ids(zone_names)
         if not zones:
             return []
         cap = max(1, min(40, int(limit)))
         per_zone = max(3, min(20, (cap + len(zones) - 1) // len(zones) + 2))
 
-        candidates: list[BrowseCandidate] = []
-        seen_bvids: set[str] = set()
+        all_site_ranking_cache: list[Mapping[str, Any]] | None = None
+        zone_buckets: list[list[BrowseCandidate]] = []
 
         for rid, zone_name in zones:
             raw_items: list[Mapping[str, Any]] = []
             try:
                 payload = await self._api_get(
-                    BILI_REGION_DYNAMIC_URL,
+                    BILI_REGION_NEWLIST_URL,
                     params={"rid": rid, "ps": per_zone, "pn": 1},
                     signed=False,
                     risk_group="popular",
                 )
-                if int(payload.get("code", -1)) == 0:
+                if _safe_int(payload.get("code"), -1) == 0:
                     data = payload.get("data")
                     if isinstance(data, Mapping) and isinstance(data.get("archives"), list):
                         raw_items = [x for x in data["archives"] if isinstance(x, Mapping)]
             except RateLimitError:
                 raise
             except Exception as exc:
-                logger.debug("Bilibili dynamic/region failed for %s(%s): %s", zone_name, rid, exc)
+                logger.debug("Bilibili newlist failed for %s(%s): %s", zone_name, rid, exc)
 
             if not raw_items:
-                try:
-                    payload = await self._api_get(
-                        BILI_REGION_RANKING_URL,
-                        params={"rid": rid, "day": 3},
-                        signed=False,
-                        risk_group="popular",
-                    )
-                    if int(payload.get("code", -1)) == 0 and isinstance(payload.get("data"), list):
-                        raw_items = [x for x in payload["data"] if isinstance(x, Mapping)]
-                except RateLimitError:
-                    raise
-                except Exception as exc:
-                    logger.debug("Bilibili ranking/region failed for %s(%s): %s", zone_name, rid, exc)
+                # Fallback: live all-site `/x/web-interface/ranking/v2?rid=0&type=all` filtered by zone.
+                if all_site_ranking_cache is None:
+                    all_site_ranking_cache = []
+                    try:
+                        payload = await self._api_get(
+                            BILI_RANKING_V2_URL,
+                            params={"rid": 0, "type": "all"},
+                            signed=True,
+                            risk_group="popular",
+                        )
+                        if _safe_int(payload.get("code"), -1) == 0:
+                            data = payload.get("data")
+                            if isinstance(data, Mapping) and isinstance(data.get("list"), list):
+                                all_site_ranking_cache = [
+                                    x for x in data["list"] if isinstance(x, Mapping)
+                                ]
+                    except RateLimitError:
+                        raise
+                    except Exception as exc:
+                        logger.debug("Bilibili all-site ranking/v2 fallback failed: %s", exc)
 
+                for cand_item in all_site_ranking_cache:
+                    mapped_zone = resolve_zone_name_from_tid(
+                        "",
+                        tid=cand_item.get("tid"),
+                        typeid=cand_item.get("typeid"),
+                    )
+                    item_tname = str(cand_item.get("tname") or "").strip()
+                    if mapped_zone == zone_name or item_tname == zone_name:
+                        raw_items.append(cand_item)
+
+            bucket: list[BrowseCandidate] = []
+            bucket_seen: set[str] = set()
             for item in raw_items:
                 bvid = str(item.get("bvid") or "").strip()
-                if not is_valid_bvid(bvid) or bvid in seen_bvids:
+                if not is_valid_bvid(bvid) or bvid in bucket_seen:
                     continue
-                seen_bvids.add(bvid)
+                bucket_seen.add(bvid)
                 owner = item.get("owner") if isinstance(item.get("owner"), Mapping) else {}
                 stat = item.get("stat") if isinstance(item.get("stat"), Mapping) else {}
-                tname = str(item.get("tname") or zone_name).strip()
+                tname = resolve_zone_name_from_tid(
+                    item.get("tname") or item.get("tname_v2"),
+                    tid=item.get("tid"),
+                    typeid=item.get("typeid"),
+                    fallback=zone_name,
+                )
                 up_mid = str(owner.get("mid") or item.get("mid") or "").strip()
                 author_name = str(owner.get("name") or item.get("author") or "").strip()
                 title = str(item.get("title") or "").strip()
@@ -2150,24 +2348,24 @@ class BilibiliHttpClient:
                 cover_url = normalize_bili_url(str(item.get("pic") or ""))
                 share_url = f"https://www.bilibili.com/video/{bvid}"
                 stats = VideoStats(
-                    digg_count=int(stat.get("like") or item.get("like") or 0),
-                    comment_count=int(stat.get("reply") or item.get("review") or 0),
-                    share_count=int(stat.get("share") or 0),
-                    collect_count=int(stat.get("favorite") or item.get("favorites") or 0),
-                    play_count=int(stat.get("view") or item.get("play") or 0),
-                    danmaku_count=int(stat.get("danmaku") or item.get("video_review") or 0),
-                    coin_count=int(stat.get("coin") or item.get("coins") or 0),
+                    digg_count=_safe_int(stat.get("like") if "like" in stat else item.get("like")),
+                    comment_count=_safe_int(stat.get("reply") if "reply" in stat else item.get("review")),
+                    share_count=_safe_int(stat.get("share")),
+                    collect_count=_safe_int(stat.get("favorite") if "favorite" in stat else item.get("favorites")),
+                    play_count=_safe_int(stat.get("view") if "view" in stat else item.get("play")),
+                    danmaku_count=_safe_int(stat.get("danmaku") if "danmaku" in stat else item.get("video_review")),
+                    coin_count=_safe_int(stat.get("coin") if "coin" in stat else item.get("coins")),
                 )
                 media_stub = VideoMedia(
                     platform="bilibili",
                     media_id=bvid,
                     bvid=bvid,
-                    aid=int(item.get("aid") or 0),
-                    cid=int(item.get("cid") or 0),
+                    aid=_safe_int(item.get("aid")),
+                    cid=_safe_int(item.get("cid")),
                     title=title,
                     desc=desc,
                     share_url=share_url,
-                    create_time=int(item.get("pubdate") or 0),
+                    create_time=_safe_int(item.get("pubdate")),
                     duration_ms=int(round(max(0.0, duration_s) * 1000)),
                     author=VideoAuthor(
                         uid=up_mid,
@@ -2179,7 +2377,7 @@ class BilibiliHttpClient:
                     tname=tname,
                     transport_source="bili_http",
                 )
-                candidates.append(
+                bucket.append(
                     BrowseCandidate(
                         platform="bilibili",
                         media_id=bvid,
@@ -2198,8 +2396,27 @@ class BilibiliHttpClient:
                         up_mid=up_mid,
                     )
                 )
-                if len(candidates) >= cap:
-                    return candidates
+                if len(bucket) >= per_zone:
+                    break
+            if bucket:
+                zone_buckets.append(bucket)
+
+        # Round-robin interleave across zones before slicing to `cap` so no zone starves.
+        candidates: list[BrowseCandidate] = []
+        seen_bvids: set[str] = set()
+        if zone_buckets:
+            max_depth = max(len(b) for b in zone_buckets)
+            for idx in range(max_depth):
+                for bucket in zone_buckets:
+                    if idx >= len(bucket):
+                        continue
+                    cand = bucket[idx]
+                    if cand.media_id in seen_bvids:
+                        continue
+                    seen_bvids.add(cand.media_id)
+                    candidates.append(cand)
+                    if len(candidates) >= cap:
+                        return candidates
         return candidates
 
     async def report_watch_heartbeat(
@@ -2305,21 +2522,21 @@ class BilibiliHttpClient:
             cover_url = normalize_bili_url(str(item.get("pic") or ""))
             share_url = f"https://www.bilibili.com/video/{bvid}"
             stats = VideoStats(
-                digg_count=int(item.get("like") or 0),
-                comment_count=int(item.get("review") or 0),
-                collect_count=int(item.get("favorites") or 0),
-                play_count=int(item.get("play") or 0),
-                danmaku_count=int(item.get("video_review") or 0),
+                digg_count=_safe_int(item.get("like")),
+                comment_count=_safe_int(item.get("review")),
+                collect_count=_safe_int(item.get("favorites")),
+                play_count=_safe_int(item.get("play")),
+                danmaku_count=_safe_int(item.get("video_review")),
             )
             media_stub = VideoMedia(
                 platform="bilibili",
                 media_id=bvid,
                 bvid=bvid,
-                aid=int(item.get("aid") or item.get("id") or 0),
+                aid=_safe_int(item.get("aid") or item.get("id")),
                 title=title,
                 desc=desc,
                 share_url=share_url,
-                create_time=int(item.get("pubdate") or 0),
+                create_time=_safe_int(item.get("pubdate")),
                 duration_ms=int(round(max(0.0, duration_s) * 1000)),
                 author=VideoAuthor(uid=up_mid, nickname=author_name),
                 stats=stats,

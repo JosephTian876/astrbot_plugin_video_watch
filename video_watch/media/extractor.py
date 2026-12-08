@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import math
+import os
 import re
 import shutil
 import tempfile
@@ -286,57 +287,77 @@ async def compress_for_native_video(
         (0.68, 480, "32"),
     ]
     last_stderr = ""
-    for safety_factor, max_dim, crf in passes:
-        target_total_bps = int((target_bytes * 8 * safety_factor) / eff_duration)
-        video_bps = max(140_000, min(1_800_000, target_total_bps - audio_bps))
-        max_edge = max_dim if video_bps >= 420_000 else min(max_dim, 540)
-        scale_filter = (
-            f"scale='if(gt(iw,ih),min(iw,{max_edge}),-2)':"
-            f"'if(gt(iw,ih),-2,min(ih,{max_edge}))'"
-        )
-        cmd: list[str] = [
-            binary,
-            "-y",
-            "-i",
-            str(src),
-        ]
-        if max_duration_s > 0:
-            cmd.extend(["-t", f"{max_duration_s:.2f}"])
-        cmd.extend(
-            [
-                "-vf",
-                scale_filter,
-                "-c:v",
-                "libx264",
-                "-preset",
-                "veryfast",
-                "-pix_fmt",
-                "yuv420p",
-                "-crf",
-                crf,
-                "-maxrate",
-                f"{video_bps}",
-                "-bufsize",
-                f"{video_bps * 2}",
-                "-movflags",
-                "+faststart",
+    best_valid: tuple[int, Path] | None = None
+    temp_paths: list[Path] = []
+    suffix = dst.suffix or ".mp4"
+    try:
+        for pass_idx, (safety_factor, max_dim, crf) in enumerate(passes, start=1):
+            pass_tmp = dst.with_name(f"{dst.stem}.pass{pass_idx}{suffix}")
+            temp_paths.append(pass_tmp)
+            target_total_bps = int((target_bytes * 8 * safety_factor) / eff_duration)
+            video_bps = max(140_000, min(1_800_000, target_total_bps - audio_bps))
+            max_edge = max_dim if video_bps >= 420_000 else min(max_dim, 540)
+            scale_filter = (
+                f"scale='if(gt(iw,ih),min(iw,{max_edge}),-2)':"
+                f"'if(gt(iw,ih),-2,min(ih,{max_edge}))'"
+            )
+            cmd: list[str] = [
+                binary,
+                "-y",
+                "-i",
+                str(src),
             ]
-        )
-        if probe.has_audio:
-            cmd.extend(["-c:a", "aac", "-ac", "1", "-ar", "24000", "-b:a", "48k"])
-        else:
-            cmd.append("-an")
-        cmd.append(str(dst))
+            if max_duration_s > 0:
+                cmd.extend(["-t", f"{max_duration_s:.2f}"])
+            cmd.extend(
+                [
+                    "-vf",
+                    scale_filter,
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "veryfast",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-crf",
+                    crf,
+                    "-maxrate",
+                    f"{video_bps}",
+                    "-bufsize",
+                    f"{video_bps * 2}",
+                    "-movflags",
+                    "+faststart",
+                ]
+            )
+            if probe.has_audio:
+                cmd.extend(["-c:a", "aac", "-ac", "1", "-ar", "24000", "-b:a", "48k"])
+            else:
+                cmd.append("-an")
+            cmd.append(str(pass_tmp))
 
-        rc, _stdout, stderr = await _run_subprocess(cmd, timeout_s=timeout_s)
-        last_stderr = stderr.decode("utf-8", errors="replace").strip()
-        if rc != 0 or not dst.is_file() or dst.stat().st_size == 0:
-            continue
-        if dst.stat().st_size <= target_bytes:
+            rc, _stdout, stderr = await _run_subprocess(cmd, timeout_s=timeout_s)
+            last_stderr = stderr.decode("utf-8", errors="replace").strip()
+            if rc != 0 or not pass_tmp.is_file() or pass_tmp.stat().st_size == 0:
+                pass_tmp.unlink(missing_ok=True)
+                continue
+            out_size = pass_tmp.stat().st_size
+            if best_valid is None or out_size < best_valid[0]:
+                best_valid = (out_size, pass_tmp)
+            if out_size <= target_bytes:
+                os.replace(pass_tmp, dst)
+                return dst
+
+        if best_valid is not None and best_valid[1].is_file():
+            os.replace(best_valid[1], dst)
             return dst
+    finally:
+        for tp in temp_paths:
+            if tp != dst:
+                try:
+                    tp.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
-    if dst.is_file() and dst.stat().st_size > 0:
-        return dst
     raise MediaExtractionError(
         f"Failed to compress video {src.name}: {last_stderr[:300]}"
     )
@@ -415,7 +436,7 @@ async def detect_scene_timestamps(
     ffmpeg_bin: str = "",
     timeout_s: float = 20.0,
 ) -> list[float]:
-    """Detect scene-change timestamps via FFmpeg select+showinfo (best-effort, non-fatal)."""
+    """Detect scene-change timestamps via FFmpeg pre-downsampled select+showinfo (FFmpeg 5.1–8.x compatible)."""
     binary = _require_ffmpeg(ffmpeg_bin)
     cmd = [
         binary,
@@ -423,8 +444,8 @@ async def detect_scene_timestamps(
         "-i",
         str(video_path),
         "-vf",
-        f"select='gt(scene,{threshold:.2f})',showinfo",
-        "-vsync",
+        f"fps=2,scale=320:-2,select='gt(scene,{threshold:.2f})',showinfo",
+        "-fps_mode",
         "vfr",
         "-f",
         "null",
@@ -438,16 +459,20 @@ async def detect_scene_timestamps(
     if rc != 0:
         return []
     text = stderr.decode("utf-8", errors="replace")
-    timestamps: list[float] = []
+    all_timestamps: list[float] = []
     for match in _PTS_TIME_RE.finditer(text):
         try:
             ts = float(match.group(1))
         except ValueError:
             continue
-        timestamps.append(ts)
-        if len(timestamps) >= max_scenes:
-            break
-    return timestamps
+        if math.isfinite(ts) and ts >= 0.0:
+            all_timestamps.append(ts)
+    cap = max(1, int(max_scenes))
+    if len(all_timestamps) <= cap:
+        return all_timestamps
+    # Evenly sample across the full video timeline instead of keeping only the earliest cuts.
+    step = (len(all_timestamps) - 1) / float(cap - 1) if cap > 1 else 0.0
+    return [all_timestamps[round(i * step)] for i in range(cap)]
 
 
 def build_contact_sheet(
@@ -968,55 +993,75 @@ async def extract_segment_for_inspection(
         (0.66, 480, "32"),
     ]
     last_stderr = ""
-    for safety_factor, max_dim, crf in passes:
-        target_total_bps = int((cap_bytes * 8 * safety_factor) / seg_duration)
-        video_bps = max(140_000, min(1_800_000, target_total_bps - audio_bps))
-        max_edge = max_dim if video_bps >= 420_000 else min(max_dim, 540)
-        scale_filter = (
-            f"scale='if(gt(iw,ih),min(iw,{max_edge}),-2)':"
-            f"'if(gt(iw,ih),-2,min(ih,{max_edge}))'"
-        )
-        cmd: list[str] = [
-            binary,
-            "-y",
-            "-ss",
-            f"{clamped_start:.3f}",
-            "-i",
-            str(src),
-            "-t",
-            f"{seg_duration:.3f}",
-            "-vf",
-            scale_filter,
-            "-c:v",
-            "libx264",
-            "-preset",
-            "veryfast",
-            "-pix_fmt",
-            "yuv420p",
-            "-crf",
-            crf,
-            "-maxrate",
-            f"{video_bps}",
-            "-bufsize",
-            f"{video_bps * 2}",
-            "-movflags",
-            "+faststart",
-        ]
-        if has_audio:
-            cmd.extend(["-c:a", "aac", "-ac", "1", "-ar", "24000", "-b:a", "48k"])
-        else:
-            cmd.append("-an")
-        cmd.append(str(dst))
+    best_valid: tuple[int, Path] | None = None
+    temp_paths: list[Path] = []
+    suffix = dst.suffix or ".mp4"
+    try:
+        for pass_idx, (safety_factor, max_dim, crf) in enumerate(passes, start=1):
+            pass_tmp = dst.with_name(f"{dst.stem}.pass{pass_idx}{suffix}")
+            temp_paths.append(pass_tmp)
+            target_total_bps = int((cap_bytes * 8 * safety_factor) / seg_duration)
+            video_bps = max(140_000, min(1_800_000, target_total_bps - audio_bps))
+            max_edge = max_dim if video_bps >= 420_000 else min(max_dim, 540)
+            scale_filter = (
+                f"scale='if(gt(iw,ih),min(iw,{max_edge}),-2)':"
+                f"'if(gt(iw,ih),-2,min(ih,{max_edge}))'"
+            )
+            cmd: list[str] = [
+                binary,
+                "-y",
+                "-ss",
+                f"{clamped_start:.3f}",
+                "-i",
+                str(src),
+                "-t",
+                f"{seg_duration:.3f}",
+                "-vf",
+                scale_filter,
+                "-c:v",
+                "libx264",
+                "-preset",
+                "veryfast",
+                "-pix_fmt",
+                "yuv420p",
+                "-crf",
+                crf,
+                "-maxrate",
+                f"{video_bps}",
+                "-bufsize",
+                f"{video_bps * 2}",
+                "-movflags",
+                "+faststart",
+            ]
+            if has_audio:
+                cmd.extend(["-c:a", "aac", "-ac", "1", "-ar", "24000", "-b:a", "48k"])
+            else:
+                cmd.append("-an")
+            cmd.append(str(pass_tmp))
 
-        rc, _stdout, stderr = await _run_subprocess(cmd, timeout_s=timeout_s)
-        last_stderr = stderr.decode("utf-8", errors="replace").strip()
-        if rc != 0 or not dst.is_file() or dst.stat().st_size == 0:
-            continue
-        if dst.stat().st_size <= cap_bytes:
+            rc, _stdout, stderr = await _run_subprocess(cmd, timeout_s=timeout_s)
+            last_stderr = stderr.decode("utf-8", errors="replace").strip()
+            if rc != 0 or not pass_tmp.is_file() or pass_tmp.stat().st_size == 0:
+                pass_tmp.unlink(missing_ok=True)
+                continue
+            out_size = pass_tmp.stat().st_size
+            if best_valid is None or out_size < best_valid[0]:
+                best_valid = (out_size, pass_tmp)
+            if out_size <= cap_bytes:
+                os.replace(pass_tmp, dst)
+                return dst
+
+        if best_valid is not None and best_valid[1].is_file():
+            os.replace(best_valid[1], dst)
             return dst
+    finally:
+        for tp in temp_paths:
+            if tp != dst:
+                try:
+                    tp.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
-    if dst.is_file() and dst.stat().st_size > 0:
-        return dst
     dst.unlink(missing_ok=True)
     raise MediaExtractionError(
         f"Failed to extract inspection segment [{clamped_start:.1f}s..{clamped_start + seg_duration:.1f}s] "

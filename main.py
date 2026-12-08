@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import math
 import re
 import tempfile
 import time
@@ -51,9 +52,11 @@ if __package__:
         find_ffmpeg_tools,
         provider_supports_image,
     )
+    from .video_watch.media import understand as _understand_module
     from .video_watch.models import (
         VALID_ANALYSIS_DEPTHS,
         AnalysisDepth,
+        MediaRef,
         WatchConfig,
         make_media_key,
     )
@@ -124,9 +127,11 @@ else:
         find_ffmpeg_tools,
         provider_supports_image,
     )
+    from video_watch.media import understand as _understand_module
     from video_watch.models import (
         VALID_ANALYSIS_DEPTHS,
         AnalysisDepth,
+        MediaRef,
         WatchConfig,
         make_media_key,
     )
@@ -173,7 +178,7 @@ _ = _douyin_adapter_module
 
 PLUGIN_NAME = "astrbot_plugin_video_watch"
 LEGACY_PLUGIN_NAME = "astrbot_plugin_douyin_watch"
-PLUGIN_VERSION = "1.2.0"
+PLUGIN_VERSION = "1.2.1"
 
 
 def build_watch_config(
@@ -336,6 +341,51 @@ def _is_event_admin(event: AstrMessageEvent) -> bool:
     return False
 
 
+_TS_COLON_RE = re.compile(r"^(\d{1,2})[:：](\d{1,2})(?:[:：](\d{1,2}))?$")
+_TS_CN_RE = re.compile(r"^(?:(\d+)\s*时)?\s*(?:(\d+)\s*分)?\s*(?:(\d+(?:\.\d+)?)\s*(?:秒|s)?)?$", re.IGNORECASE)
+
+
+def _parse_segment_timestamp(raw: Any) -> int | None:
+    """Safely parse a timestamp (`int`, `float`, numeric string, `MM:SS`, `HH:MM:SS`, or `1分23秒`)."""
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, (int, float)):
+        val = float(raw)
+        if not math.isfinite(val):
+            return None
+        return int(round(val))
+
+    text = str(raw).strip()
+    if not text:
+        return None
+    # Strip trailing unit "s"/"秒" for simple numbers like "45s" / "45秒"
+    plain_num = text[:-1].strip() if text[-1:].lower() in ("s", "秒") else text
+    try:
+        val = float(plain_num)
+        if math.isfinite(val):
+            return int(round(val))
+        return None
+    except ValueError:
+        pass
+
+    m_colon = _TS_COLON_RE.match(text)
+    if m_colon:
+        p1, p2, p3 = m_colon.group(1), m_colon.group(2), m_colon.group(3)
+        if p3 is not None:
+            return int(p1) * 3600 + int(p2) * 60 + int(p3)
+        return int(p1) * 60 + int(p2)
+
+    m_cn = _TS_CN_RE.match(text)
+    if m_cn and any(m_cn.groups()):
+        hrs = int(m_cn.group(1) or 0)
+        mins = int(m_cn.group(2) or 0)
+        secs = float(m_cn.group(3) or 0.0)
+        if math.isfinite(secs):
+            return int(round(hrs * 3600 + mins * 60 + secs))
+
+    return None
+
+
 class VideoWatchPlugin(Star):
     """抖音 + B站双平台视频观看、原生私信平台适配、内置可视化中心与陪伴联动插件。"""
 
@@ -421,9 +471,43 @@ class VideoWatchPlugin(Star):
                 except Exception as exc:
                     logger.warning("[%s] Failed to reattach live douyin adapter: %s", PLUGIN_NAME, exc)
 
+    def reset_all_runtime_breakers(self) -> dict[str, bool]:
+        """Clear in-memory transport cooldowns and captcha flags across all providers."""
+        cleared = {
+            "douyin_browser_captcha": False,
+            "bili_http_risk_gate": False,
+            "bili_comment_cooldowns": False,
+        }
+        if self.shared_browser is not None:
+            fn = getattr(self.shared_browser, "clear_captcha", None)
+            if callable(fn):
+                try:
+                    fn()
+                    cleared["douyin_browser_captcha"] = True
+                except Exception as exc:
+                    logger.debug("[%s] clear_captcha failed: %s", PLUGIN_NAME, exc)
+        if self.bili_http_client is not None:
+            risk_gate = getattr(self.bili_http_client, "risk_gate", None)
+            reset_fn = getattr(risk_gate, "reset", None) if risk_gate is not None else None
+            if callable(reset_fn):
+                try:
+                    reset_fn()
+                    cleared["bili_http_risk_gate"] = True
+                except Exception as exc:
+                    logger.debug("[%s] bili_http_client.risk_gate.reset failed: %s", PLUGIN_NAME, exc)
+        if self.bili_comment_client is not None:
+            clear_fn = getattr(self.bili_comment_client, "clear_cooldowns", None)
+            if callable(clear_fn):
+                try:
+                    clear_fn()
+                    cleared["bili_comment_cooldowns"] = True
+                except Exception as exc:
+                    logger.debug("[%s] bili_comment_client.clear_cooldowns failed: %s", PLUGIN_NAME, exc)
+        return cleared
+
     def clear_bilibili_adapter_breaker(self) -> None:
-        """Backward-compatible no-op (Bilibili DM platform adapter retired in v1.1.0)."""
-        return None
+        """Backward-compatible wrapper that clears in-memory runtime breakers."""
+        self.reset_all_runtime_breakers()
 
     async def initialize(self) -> None:
         """Initialize legacy migration, SQLite store, Douyin + Bilibili stacks, adapters, and Web API."""
@@ -566,6 +650,8 @@ class VideoWatchPlugin(Star):
             self.understand_engine.config = self.watch_config
         if self.http_transport is not None:
             self.http_transport.config = self.watch_config
+        if self.browser_transport is not None:
+            self.browser_transport.config = self.watch_config
         if self.bili_http_client is not None:
             self.bili_http_client.config = self.watch_config
         if self.bili_comment_client is not None:
@@ -609,6 +695,13 @@ class VideoWatchPlugin(Star):
                 logger.warning("[%s] Error unregistering web API routes: %s", PLUGIN_NAME, exc)
 
         unbind_shared_runtime()
+
+        detach_handler = getattr(_understand_module, "detach_astrbot_media_drop_handler", None)
+        if callable(detach_handler):
+            try:
+                detach_handler()
+            except Exception as exc:
+                logger.warning("[%s] Error detaching media drop handler: %s", PLUGIN_NAME, exc)
 
         if self.proactive is not None:
             try:
@@ -798,16 +891,16 @@ class VideoWatchPlugin(Star):
         self,
         event: AstrMessageEvent,
         target: str,
-        start_s: int,
-        end_s: int,
+        start_s: int | float | str,
+        end_s: int | float | str,
         question: str,
     ) -> str:
         """回看并精查抖音或 B 站视频的指定时间片段（单次最多 180 秒），用于核实对方追问的画面细节或台词。
 
         Args:
-            target(string): 抖音或 B 站视频链接、BV号、av号或作品ID
-            start_s(number): 片段开始秒数（例如 30 表示 00:30）
-            end_s(number): 片段结束秒数（单次跨度上限 180 秒）
+            target(string): 抖音或 B 站视频链接、BV号、av号、作品ID或带平台前缀的标识（如 douyin:<id> / bilibili:<bvid>）
+            start_s(number): 片段开始时间（支持秒数或 MM:SS，例如 30 或 00:30）
+            end_s(number): 片段结束时间（支持秒数或 MM:SS，单次跨度上限 180 秒）
             question(string): 需要在这段画面/声音中确认的具体问题
         """
         await self._ensure_initialized()
@@ -818,24 +911,73 @@ class VideoWatchPlugin(Star):
         if not cleaned:
             return "请提供需要回看的抖音或 B 站视频链接、BV号或作品ID。"
 
-        s_sec = max(0, int(start_s or 0))
-        e_sec = max(s_sec + 1, int(end_s or (s_sec + 30)))
+        parsed_start = _parse_segment_timestamp(start_s)
+        parsed_end = _parse_segment_timestamp(end_s)
+        if parsed_start is None or parsed_end is None:
+            return "时间片段参数格式无效（支持秒数或 MM:SS，例如 start_s=30、end_s=90 或 01:20），请重试。"
+
+        raw_start = max(0, parsed_start)
+        raw_end = max(0, parsed_end)
+        if raw_start > raw_end:
+            raw_start, raw_end = raw_end, raw_start
+        s_sec = raw_start
+        e_sec = max(s_sec + 1, raw_end)
         if e_sec - s_sec > 180:
             e_sec = s_sec + 180
         q_text = (question or "").strip() or "确认该片段的关键画面与声音细节"
 
-        refs = extract_media_refs_from_text(cleaned)
         platform = "bilibili"
         lookup_target: Any = cleaned
-        if refs:
-            platform = refs[0].platform
-            lookup_target = refs[0]
-        elif is_valid_bvid(cleaned) or is_valid_avid(cleaned):
+        low_cleaned = cleaned.lower()
+
+        if low_cleaned.startswith("douyin:"):
+            raw_id = cleaned.split(":", 1)[1].strip()
+            platform = "douyin"
+            lookup_target = MediaRef(
+                platform="douyin",
+                media_id=raw_id if is_valid_aweme_id(raw_id) else None,
+                raw_url=(
+                    f"https://www.douyin.com/video/{raw_id}"
+                    if is_valid_aweme_id(raw_id)
+                    else raw_id
+                ),
+            )
+        elif low_cleaned.startswith("bilibili:"):
+            raw_id = cleaned.split(":", 1)[1].strip()
             platform = "bilibili"
-        elif is_valid_aweme_id(cleaned):
-            platform = "douyin"
-        elif "douyin.com" in cleaned.lower():
-            platform = "douyin"
+            if is_valid_bvid(raw_id):
+                lookup_target = MediaRef(
+                    platform="bilibili",
+                    media_id=raw_id,
+                    raw_url=f"https://www.bilibili.com/video/{raw_id}",
+                )
+            elif is_valid_avid(raw_id):
+                aid_val = int(raw_id[2:])
+                lookup_target = MediaRef(
+                    platform="bilibili",
+                    media_id=f"av{aid_val}",
+                    aid=aid_val,
+                    raw_url=f"https://www.bilibili.com/video/av{aid_val}",
+                )
+            else:
+                lookup_target = raw_id
+        else:
+            refs = extract_media_refs_from_text(cleaned)
+            if refs:
+                platform = refs[0].platform
+                lookup_target = refs[0]
+            elif is_valid_bvid(cleaned) or is_valid_avid(cleaned):
+                platform = "bilibili"
+            elif is_valid_aweme_id(cleaned):
+                platform = "douyin"
+                lookup_target = MediaRef(
+                    platform="douyin",
+                    media_id=cleaned,
+                    raw_url=f"https://www.douyin.com/video/{cleaned}",
+                )
+            elif "douyin.com" in low_cleaned:
+                platform = "douyin"
+                lookup_target = MediaRef(platform="douyin", raw_url=cleaned)
 
         provider: Any = self.bili_http_client if platform == "bilibili" else self.http_transport
         if provider is None:
@@ -850,11 +992,34 @@ class VideoWatchPlugin(Star):
                     include_danmaku=False,
                 )
             else:
-                media = await provider.fetch_media(
-                    lookup_target,
-                    include_comments=False,
-                    comment_count=0,
-                )
+                resolved_ref: MediaRef
+                if isinstance(lookup_target, MediaRef):
+                    resolved_ref = lookup_target
+                else:
+                    resolved_ref = MediaRef(
+                        platform="douyin",
+                        media_id=cleaned if is_valid_aweme_id(cleaned) else "",
+                        raw_url=cleaned,
+                    )
+                if not resolved_ref.media_id and callable(getattr(provider, "resolve_ref", None)):
+                    try:
+                        resolved_ref = await provider.resolve_ref(resolved_ref)
+                    except Exception:
+                        pass
+                if self.reactive is not None and callable(
+                    getattr(self.reactive, "_fetch_media_with_fallback", None)
+                ):
+                    media = await self.reactive._fetch_media_with_fallback(
+                        resolved_ref,
+                        include_comments=False,
+                        comment_count=0,
+                    )
+                else:
+                    media = await provider.fetch_media(
+                        resolved_ref,
+                        include_comments=False,
+                        comment_count=0,
+                    )
         except Exception as exc:
             logger.warning("[%s] rewatch_video_segment fetch_media failed: %s", PLUGIN_NAME, exc)
             return f"拉取视频信息失败，暂时无法回看该片段：{exc}"
@@ -934,23 +1099,41 @@ class VideoWatchPlugin(Star):
         target_ref = cleaned
         title_hint = ""
 
-        refs = extract_media_refs_from_text(cleaned)
-        if refs:
-            ref = refs[0]
-            platform = ref.platform
-            target_ref = ref.canonical_url or ref.raw_url or cleaned
-            if ref.media_id:
-                media_key = make_media_key(ref.platform, ref.media_id)
-            title_hint = ref.title_hint or ""
-        elif is_valid_bvid(cleaned) or is_valid_avid(cleaned):
-            platform = "bilibili"
-            media_key = make_media_key("bilibili", cleaned)
-        elif is_valid_aweme_id(cleaned):
+        low_cleaned = cleaned.lower()
+        if low_cleaned.startswith("douyin:"):
+            raw_id = cleaned.split(":", 1)[1].strip()
             platform = "douyin"
-            media_key = make_media_key("douyin", cleaned)
-        else:
+            target_ref = f"https://www.douyin.com/video/{raw_id}" if is_valid_aweme_id(raw_id) else raw_id
+            if is_valid_aweme_id(raw_id):
+                media_key = make_media_key("douyin", raw_id)
+        elif low_cleaned.startswith("bilibili:"):
+            raw_id = cleaned.split(":", 1)[1].strip()
             platform = "bilibili"
-            title_hint = cleaned[:80]
+            target_ref = (
+                f"https://www.bilibili.com/video/{raw_id}"
+                if (is_valid_bvid(raw_id) or is_valid_avid(raw_id))
+                else raw_id
+            )
+            if is_valid_bvid(raw_id) or is_valid_avid(raw_id):
+                media_key = make_media_key("bilibili", raw_id)
+        else:
+            refs = extract_media_refs_from_text(cleaned)
+            if refs:
+                ref = refs[0]
+                platform = ref.platform
+                target_ref = ref.canonical_url or ref.raw_url or cleaned
+                if ref.media_id:
+                    media_key = make_media_key(ref.platform, ref.media_id)
+                title_hint = ref.title_hint or ""
+            elif is_valid_bvid(cleaned) or is_valid_avid(cleaned):
+                platform = "bilibili"
+                media_key = make_media_key("bilibili", cleaned)
+            elif is_valid_aweme_id(cleaned):
+                platform = "douyin"
+                media_key = make_media_key("douyin", cleaned)
+            else:
+                platform = "bilibili"
+                title_hint = cleaned[:80]
 
         recommender = "user"
         get_name = getattr(event, "get_sender_name", None)
@@ -1480,9 +1663,7 @@ class VideoWatchPlugin(Star):
         assert self.store is not None
         open_before = await self.store.list_open_circuits()
         await self.store.reset_all_circuits()
-        if self.shared_browser is not None:
-            self.shared_browser.clear_captcha()
-        self.clear_bilibili_adapter_breaker()
+        self.reset_all_runtime_breakers()
         return f"已解除所有冷却熔断（清除前活跃项：{len(open_before)} 个）。"
 
     # ------------------------------------------------------------------
