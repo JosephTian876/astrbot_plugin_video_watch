@@ -1,4 +1,4 @@
-"""v1.3.0 Web API (9 new routes = 34 total) & 「我会陪你看」 Dashboard tests.
+"""v1.3.0 Web API (9 new routes = 34 total) & 「我会陪你刷视频」 Dashboard tests.
 
 Covers:
 - All 9 new REST routes:
@@ -15,7 +15,7 @@ Covers:
 - Extended GET /history?sort=recent|ranked, GET /status memory summary, POST /watchlist/add with ttl_hours=0,
   POST /test/watch & GET /taste returning taste_reason
 - Atomic POST /config validation for all 14 new v1.3.0 schema keys
-- Brand rename 「我会陪你看」 + logo.png + 6 private_companion themes + always-visible topbar theme switcher
+- Brand rename 「我会陪你刷视频」 + logo.png + 6 private_companion themes + always-visible topbar theme switcher
 """
 
 from __future__ import annotations
@@ -507,15 +507,15 @@ async def test_v1_3_0_config_validation_14_new_keys_and_watchlist_ttl_zero(tmp_p
 
 
 def test_v1_3_0_dashboard_brand_themes_routes_and_static_parity() -> None:
-    """Verify 「我会陪你看」 brand, logo.png, 6 themes + visible topbar switcher, 34 routes, and all 14 new data-cfg keys."""
+    """Verify 「我会陪你刷视频」 brand, logo.png, 6 themes + visible topbar switcher, 34 routes, and all 14 new data-cfg keys."""
     html = (DASHBOARD_DIR / "index.html").read_text(encoding="utf-8")
     css = (DASHBOARD_DIR / "styles.css").read_text(encoding="utf-8")
     js = (DASHBOARD_DIR / "app.js").read_text(encoding="utf-8")
     schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
 
-    # 1. Brand rename 「我会陪你看」 + v1.3.0 + local logo.png
-    assert "<title>我会陪你看" in html
-    assert '<h1 class="brand-title">我会陪你看</h1>' in html
+    # 1. Brand rename 「我会陪你刷视频」 + v1.3.0 + local logo.png
+    assert "<title>我会陪你刷视频" in html
+    assert '<h1 class="brand-title">我会陪你刷视频</h1>' in html
     assert 'src="./logo.png"' in html
     assert ">v1.3.0<" in html
     logo_bytes = (DASHBOARD_DIR / "logo.png").read_bytes()

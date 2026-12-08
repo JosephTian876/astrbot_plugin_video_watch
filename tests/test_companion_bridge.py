@@ -708,16 +708,16 @@ def test_conf_schema_metadata_i18n_and_zero_dead_keys() -> None:
     # Verify i18n titles (metadata + views.* + pages.* for AstrBot sidebar + iframe context)
     zh_obj = json.loads(zh_i18n.read_text(encoding="utf-8"))
     en_obj = json.loads(en_i18n.read_text(encoding="utf-8"))
-    assert zh_obj["metadata"]["display_name"] == "我会陪你看"
-    assert zh_obj["views"]["dashboard"]["title"] == "我会陪你看"
-    assert zh_obj["pages"]["dashboard"]["title"] == "我会陪你看"
-    assert en_obj["metadata"]["display_name"] == "Watch With You (我会陪你看)"
+    assert zh_obj["metadata"]["display_name"] == "我会陪你刷视频"
+    assert zh_obj["views"]["dashboard"]["title"] == "我会陪你刷视频"
+    assert zh_obj["pages"]["dashboard"]["title"] == "我会陪你刷视频"
+    assert en_obj["metadata"]["display_name"] == "Watch With You (我会陪你刷视频)"
     assert en_obj["views"]["dashboard"]["title"] == "Watch With You"
     assert en_obj["pages"]["dashboard"]["title"] == "Watch With You"
 
     meta_text = meta_path.read_text(encoding="utf-8")
     assert "name: astrbot_plugin_video_watch" in meta_text
-    assert "display_name: 我会陪你看" in meta_text
+    assert "display_name: 我会陪你刷视频" in meta_text
     assert "version: 1.3.0" in meta_text
     assert "category: media" in meta_text
     assert 'astrbot_version: ">=4.27.2"' in meta_text

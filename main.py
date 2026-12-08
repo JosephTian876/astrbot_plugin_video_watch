@@ -421,7 +421,7 @@ def _parse_segment_timestamp(raw: Any) -> int | None:
 
 
 class VideoWatchPlugin(Star):
-    """我会陪你看（astrbot_plugin_video_watch）：抖音 + B站双平台视频理解、长期观看记忆、内置可视化中心与陪伴联动插件。"""
+    """我会陪你刷视频（astrbot_plugin_video_watch）：抖音 + B站双平台视频理解、长期观看记忆、内置可视化中心与陪伴联动插件。"""
 
     PLUGIN_VERSION = PLUGIN_VERSION
 
@@ -1811,7 +1811,7 @@ class VideoWatchPlugin(Star):
         assert self.store is not None
 
         if not self.watch_config.browser_enabled:
-            yield event.plain_result("当前已禁用抖音浏览器后端，请先在「我会陪你看」面板中开启。")
+            yield event.plain_result("当前已禁用抖音浏览器后端，请先在「我会陪你刷视频」面板中开启。")
             return
 
         qr_dir = (self.data_dir or Path(tempfile.gettempdir())) / "tmp"
@@ -1868,9 +1868,9 @@ class VideoWatchPlugin(Star):
                     await self.dm_client.ensure_chat_ready()
                 except Exception:
                     pass
-            yield event.plain_result("抖音扫码登录成功！建议前往「我会陪你看」面板点选私信好友。")
+            yield event.plain_result("抖音扫码登录成功！建议前往「我会陪你刷视频」面板点选私信好友。")
         else:
-            yield event.plain_result(f"抖音扫码登录未完成（{login_res.reason}），可稍后重试或在「我会陪你看」面板扫码。")
+            yield event.plain_result(f"抖音扫码登录未完成（{login_res.reason}），可稍后重试或在「我会陪你刷视频」面板扫码。")
 
     async def _exec_bili_login(self, event: AstrMessageEvent):
         if not _is_event_admin(event):
@@ -1915,7 +1915,7 @@ class VideoWatchPlugin(Star):
                 )
                 return
             if st == "expired":
-                yield event.plain_result("B 站登录二维码已过期，请重试 /video bili_login 或在「我会陪你看」面板扫码。")
+                yield event.plain_result("B 站登录二维码已过期，请重试 /video bili_login 或在「我会陪你刷视频」面板扫码。")
                 return
             if st == "error":
                 yield event.plain_result(f"B 站扫码登录异常：{poll.get('message')}")
@@ -2083,7 +2083,7 @@ class VideoWatchPlugin(Star):
         assert self.shared_browser is not None
         raw_cookie = _extract_command_tail(event, ("douyin",), ("dm_cookie",), fallback=cookie_str)
         if not raw_cookie:
-            yield event.plain_result("请在私聊中传入抖音登录凭证，或优先在「我会陪你看」面板直接扫码登录。")
+            yield event.plain_result("请在私聊中传入抖音登录凭证，或优先在「我会陪你刷视频」面板直接扫码登录。")
             return
         try:
             res = await self.shared_browser.import_cookies(raw_cookie)

@@ -478,7 +478,7 @@ def test_v1_3_0_marketplace_metadata_i18n_logo_and_readme_compliance() -> None:
 
     meta_text = meta_path.read_text(encoding="utf-8")
     assert re.search(r"^name:\s*astrbot_plugin_video_watch\s*$", meta_text, re.MULTILINE)
-    assert re.search(r"^display_name:\s*我会陪你看\s*$", meta_text, re.MULTILINE)
+    assert re.search(r"^display_name:\s*我会陪你刷视频\s*$", meta_text, re.MULTILINE)
     assert re.search(r"^author:\s*mofei-114\s*$", meta_text, re.MULTILINE)
     assert re.search(r"^version:\s*1\.3\.0\s*$", meta_text, re.MULTILINE)
     assert re.search(
@@ -500,7 +500,7 @@ def test_v1_3_0_marketplace_metadata_i18n_logo_and_readme_compliance() -> None:
 
         parsed_meta = yaml.safe_load(meta_text)
         assert parsed_meta["name"] == "astrbot_plugin_video_watch"
-        assert parsed_meta["display_name"] == "我会陪你看"
+        assert parsed_meta["display_name"] == "我会陪你刷视频"
         assert parsed_meta["version"] == "1.3.0"
         assert parsed_meta["category"] == "media"
         assert parsed_meta["social_link"] == "https://github.com/mofei-114"
@@ -514,10 +514,10 @@ def test_v1_3_0_marketplace_metadata_i18n_logo_and_readme_compliance() -> None:
     # i18n checks
     zh_obj = json.loads(zh_path.read_text(encoding="utf-8"))
     en_obj = json.loads(en_path.read_text(encoding="utf-8"))
-    assert zh_obj["metadata"]["display_name"] == "我会陪你看"
-    assert zh_obj["views"]["dashboard"]["title"] == "我会陪你看"
-    assert zh_obj["pages"]["dashboard"]["title"] == "我会陪你看"
-    assert en_obj["metadata"]["display_name"] == "Watch With You (我会陪你看)"
+    assert zh_obj["metadata"]["display_name"] == "我会陪你刷视频"
+    assert zh_obj["views"]["dashboard"]["title"] == "我会陪你刷视频"
+    assert zh_obj["pages"]["dashboard"]["title"] == "我会陪你刷视频"
+    assert en_obj["metadata"]["display_name"] == "Watch With You (我会陪你刷视频)"
     assert en_obj["views"]["dashboard"]["title"] == "Watch With You"
     assert en_obj["pages"]["dashboard"]["title"] == "Watch With You"
 
@@ -530,9 +530,9 @@ def test_v1_3_0_marketplace_metadata_i18n_logo_and_readme_compliance() -> None:
 
     # README.md compliance check (including #233/#235 private_companion hero logo & 6 aligned themes)
     readme_text = readme_path.read_text(encoding="utf-8")
-    assert "我会陪你看" in readme_text
+    assert "我会陪你刷视频" in readme_text
     assert '<div align="center">' in readme_text[:120]
-    assert '<img src="./logo.png" alt="我会陪你看" width="180">' in readme_text[:200]
+    assert '<img src="./logo.png" alt="我会陪你刷视频" width="180">' in readme_text[:200]
     assert "search_watched" in readme_text
     assert "https://github.com/menglimi/astrbot_plugin_private_companion" in readme_text
     assert "private_companion" in readme_text[:800]

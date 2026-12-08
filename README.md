@@ -1,7 +1,7 @@
-# 我会陪你看
+# 我会陪你刷视频
 
 <div align="center">
-  <img src="./logo.png" alt="我会陪你看" width="180">
+  <img src="./logo.png" alt="我会陪你刷视频" width="180">
 </div>
 
 <div align="center">
@@ -17,7 +17,7 @@
 
 让你的陪伴角色真的看得懂视频、记得住看过的内容、按自己的作息与心情刷片，并自然地把好视频分享给你。
 
-> **定位亮点**：`我会陪你看`（`astrbot_plugin_video_watch`）并非普通的链接解析工具，而是**深度为 [`astrbot_plugin_private_companion`](https://github.com/menglimi/astrbot_plugin_private_companion)（「我会永远陪着你」）私人陪伴插件量身打造的视频陪伴扩展**——从角色作息门禁、W1/W2/W3 记忆分层隔离到控制台 6 套同款主题全面对齐；同时**未安装 `private_companion` 时也能优雅独立运行**，开箱即用。
+> **定位亮点**：`我会陪你刷视频`（`astrbot_plugin_video_watch`）并非普通的链接解析工具，而是**深度为 [`astrbot_plugin_private_companion`](https://github.com/menglimi/astrbot_plugin_private_companion)（「我会永远陪着你」）私人陪伴插件量身打造的视频陪伴扩展**——从角色作息门禁、W1/W2/W3 记忆分层隔离到控制台 6 套同款主题全面对齐；同时**未安装 `private_companion` 时也能优雅独立运行**，开箱即用。
 
 ---
 
@@ -30,7 +30,7 @@
 2. **严格遵守 `private_companion` 的记忆分层与隔离（W1 / W2 / W3）**
    - 全程只通过官方桥接 API 与陪伴插件通信，绝不越权改写内部数据库；静默看片内容需达到晋升分（或开启软模式低权重记录）才会受控写回 W2/W3 陪伴记忆与日程，并严格执行每日写回上限（`daily_activity_cap`），杜绝低质刷片污染角色核心记忆。
 3. **控制台深度对齐 `private_companion` 的 6 套同款主题与大白话体验**
-   - 内置「我会陪你看」可视化面板直接对齐 `private_companion` 的 **6 套同款主题**：日间 **庭院 / 晨雾 / 暮色 / 高对比** 与夜间 **夜读 / 深林**（支持顶栏一键切换与跟随系统），保持一致的温暖排版与零技术术语的引导式大白话配置体验。
+   - 内置「我会陪你刷视频」可视化面板直接对齐 `private_companion` 的 **6 套同款主题**：日间 **庭院 / 晨雾 / 暮色 / 高对比** 与夜间 **夜读 / 深林**（支持顶栏一键切换与跟随系统），保持一致的温暖排版与零技术术语的引导式大白话配置体验。
 4. **未安装 `private_companion` 亦可优雅独立运行**
    - 如果你尚未安装 `private_companion`，插件的所有被动看片注入、7 个对话工具（含全文记忆检索与片段回看）、可视化控制台以及独立兜底主动分享模式均可完整流畅运行，零报错、零强制依赖。
 
@@ -38,8 +38,8 @@
 
 ## 核心特性
 
-1. **内置「我会陪你看」可视化引导面板（零术语、6 套同款主题、三步开箱）**
-   - 直接在 AstrBot 后台侧边栏打开 **我会陪你看** 页面，全程图形化点选完成配置，**无需手找或手填任何登录凭证、密钥或数字 ID**。
+1. **内置「我会陪你刷视频」可视化引导面板（零术语、6 套同款主题、三步开箱）**
+   - 直接在 AstrBot 后台侧边栏打开 **我会陪你刷视频** 页面，全程图形化点选完成配置，**无需手找或手填任何登录凭证、密钥或数字 ID**。
    - **三步引导向导**：
      1. 页内手机扫码登录 B 站 / 抖音专用小号（实时状态轮询、过期一键刷新）；
      2. 卡片点选视频理解模型、备用视觉模型、语音转写模型与可选抖音私信白名单好友；
@@ -80,7 +80,7 @@
 
 ## 环境要求与安装
 
-- **AstrBot**：`>= 4.27.2`（推荐 `4.29+` 以获得完整的内置「我会陪你看」可视化面板与模型卡片选择器）
+- **AstrBot**：`>= 4.27.2`（推荐 `4.29+` 以获得完整的内置「我会陪你刷视频」可视化面板与模型卡片选择器）
 - **Python**：`>= 3.10`
 - **推荐搭配**：[`astrbot_plugin_private_companion`](https://github.com/menglimi/astrbot_plugin_private_companion)（非强制，未安装也可独立完整使用）
 - **FFmpeg / ffprobe**：建议安装并加入 `PATH`，用于关键帧与音频抽取（缺失时自动降级到字幕/元信息路径）
@@ -90,7 +90,7 @@
 ### 安装方式
 
 1. **AstrBot 后台安装（推荐）**
-   - 在 AstrBot 插件市场搜索 **我会陪你看**，或在 **插件管理 → 安装插件 → 从 Git 安装** 填入：
+   - 在 AstrBot 插件市场搜索 **我会陪你刷视频**，或在 **插件管理 → 安装插件 → 从 Git 安装** 填入：
      ```text
      https://github.com/mofei-114/astrbot_plugin_video_watch
      ```
@@ -100,13 +100,13 @@
    git clone https://github.com/mofei-114/astrbot_plugin_video_watch.git
    pip install -r astrbot_plugin_video_watch/requirements.txt
    ```
-3. 重载 AstrBot 后，点击左侧菜单 **插件页面 → 我会陪你看**，按三步引导扫码与点选即可完成全部配置。
+3. 重载 AstrBot 后，点击左侧菜单 **插件页面 → 我会陪你刷视频**，按三步引导扫码与点选即可完成全部配置。
 
 ---
 
 ## 指令与对话工具
 
-绝大多数操作都可以在「我会陪你看」可视化页面完成；同时保留完整聊天指令（`/video` 主指令组，及 `/douyin`、`/bili` 快捷别名）：
+绝大多数操作都可以在「我会陪你刷视频」可视化页面完成；同时保留完整聊天指令（`/video` 主指令组，及 `/douyin`、`/bili` 快捷别名）：
 
 | 指令 | 权限 | 说明 |
 | --- | --- | --- |
@@ -137,7 +137,7 @@
 
 ## 致谢与生态
 
-- 特别致谢 [**`astrbot_plugin_private_companion`（「我会永远陪着你」）**](https://github.com/menglimi/astrbot_plugin_private_companion) 带来的温暖陪伴生态、记忆分层理念与 6 套疗愈主题设计；`我会陪你看` 正是围绕这套私人陪伴体验从底层到界面深度量身定制的视频扩展。
+- 特别致谢 [**`astrbot_plugin_private_companion`（「我会永远陪着你」）**](https://github.com/menglimi/astrbot_plugin_private_companion) 带来的温暖陪伴生态、记忆分层理念与 6 套疗愈主题设计；`我会陪你刷视频` 正是围绕这套私人陪伴体验从底层到界面深度量身定制的视频扩展。
 
 ---
 
