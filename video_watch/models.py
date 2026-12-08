@@ -944,6 +944,7 @@ class WatchConfig:
     temp_dir: str = ""
     ffmpeg_path: str = ""
     ffprobe_path: str = ""
+    max_ffmpeg_concurrency: int = 2
     # Douyin DM settings
     dm_watched_conversations: tuple[str, ...] = ()
     dm_active_poll_seconds: float = 4.0
@@ -1058,6 +1059,7 @@ class WatchConfig:
             ("bili_include_subtitles", "bili_include_subtitles"),
             ("fetch_bilibili_danmaku", "bili_include_danmaku"),
             ("bili_include_danmaku", "bili_include_danmaku"),
+            ("max_ffmpeg_concurrency", "max_ffmpeg_concurrency"),
         ):
             if src_k in extract and dst_k not in flat:
                 flat[dst_k] = extract[src_k]
@@ -1385,6 +1387,16 @@ class WatchConfig:
             ffprobe_path=str(
                 cfg.get("ffprobe_path", defaults.ffprobe_path) or ""
             ).strip(),
+            max_ffmpeg_concurrency=max(
+                1,
+                min(
+                    8,
+                    _safe_int(
+                        cfg.get("max_ffmpeg_concurrency"),
+                        defaults.max_ffmpeg_concurrency,
+                    ),
+                ),
+            ),
             dm_watched_conversations=watched_convs,
             dm_active_poll_seconds=max(
                 1.0,

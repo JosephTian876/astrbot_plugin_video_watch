@@ -10,12 +10,15 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import ctypes
+import inspect
 import io
 import json
 import ntpath
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -844,6 +847,321 @@ def _has_valid_sessionid(cookies: Any) -> bool:
     return False
 
 
+_WIN32_PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+_WIN32_PROCESS_QUERY_VM_READ = 0x0410
+_WIN32_TH32CS_SNAPPROCESS = 0x00000002
+_WIN32_STILL_ACTIVE = 259
+_WIN32_EPOCH_DIFF_S = 11644473600.0
+
+
+def _win32_is_process_alive(pid: int) -> bool:
+    if sys.platform != "win32" or pid <= 0:
+        return False
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+
+    handle = kernel32.OpenProcess(_WIN32_PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+    if not handle:
+        return False
+    try:
+        exit_code = wintypes.DWORD(0)
+        if not kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+            return False
+        return int(exit_code.value) == _WIN32_STILL_ACTIVE
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def _win32_get_process_create_time(pid: int) -> float | None:
+    if sys.platform != "win32" or pid <= 0:
+        return None
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.GetProcessTimes.argtypes = [
+        wintypes.HANDLE,
+        ctypes.POINTER(wintypes.FILETIME),
+        ctypes.POINTER(wintypes.FILETIME),
+        ctypes.POINTER(wintypes.FILETIME),
+        ctypes.POINTER(wintypes.FILETIME),
+    ]
+    kernel32.GetProcessTimes.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+
+    handle = kernel32.OpenProcess(_WIN32_PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+    if not handle:
+        return None
+    try:
+        ct = wintypes.FILETIME()
+        et = wintypes.FILETIME()
+        kt = wintypes.FILETIME()
+        ut = wintypes.FILETIME()
+        if not kernel32.GetProcessTimes(
+            handle,
+            ctypes.byref(ct),
+            ctypes.byref(et),
+            ctypes.byref(kt),
+            ctypes.byref(ut),
+        ):
+            return None
+        ticks = (int(ct.dwHighDateTime) << 32) | int(ct.dwLowDateTime)
+        if ticks <= 0:
+            return None
+        return (ticks / 10_000_000.0) - _WIN32_EPOCH_DIFF_S
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def _win32_collect_process_tree_pids(root_pid: int) -> list[int]:
+    if sys.platform != "win32" or root_pid <= 0:
+        return []
+    from ctypes import wintypes
+
+    class _PROCESSENTRY32W(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", wintypes.DWORD),
+            ("cntUsage", wintypes.DWORD),
+            ("th32ProcessID", wintypes.DWORD),
+            ("th32DefaultHeapID", ctypes.POINTER(ctypes.c_ulong)),
+            ("th32ModuleID", wintypes.DWORD),
+            ("cntThreads", wintypes.DWORD),
+            ("th32ParentProcessID", wintypes.DWORD),
+            ("pcPriClassBase", wintypes.LONG),
+            ("dwFlags", wintypes.DWORD),
+            ("szExeFile", wintypes.WCHAR * 260),
+        ]
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+    kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    kernel32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_PROCESSENTRY32W)]
+    kernel32.Process32FirstW.restype = wintypes.BOOL
+    kernel32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_PROCESSENTRY32W)]
+    kernel32.Process32NextW.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+
+    invalid_handle = ctypes.c_void_p(-1).value
+    snap = kernel32.CreateToolhelp32Snapshot(_WIN32_TH32CS_SNAPPROCESS, 0)
+    if not snap or snap == invalid_handle:
+        return [root_pid]
+
+    children_by_parent: dict[int, list[int]] = {}
+    live_pids: set[int] = set()
+    try:
+        entry = _PROCESSENTRY32W()
+        entry.dwSize = ctypes.sizeof(_PROCESSENTRY32W)
+        if kernel32.Process32FirstW(snap, ctypes.byref(entry)):
+            while True:
+                p = int(entry.th32ProcessID)
+                pp = int(entry.th32ParentProcessID)
+                live_pids.add(p)
+                if p != pp:
+                    children_by_parent.setdefault(pp, []).append(p)
+                if not kernel32.Process32NextW(snap, ctypes.byref(entry)):
+                    break
+    finally:
+        kernel32.CloseHandle(snap)
+
+    if root_pid not in live_pids:
+        return []
+
+    ordered: list[int] = []
+    seen: set[int] = set()
+    stack = [root_pid]
+    while stack:
+        cur = stack.pop()
+        if cur in seen:
+            continue
+        seen.add(cur)
+        ordered.append(cur)
+        for child in children_by_parent.get(cur, ()):
+            if child not in seen:
+                stack.append(child)
+    return ordered
+
+
+def _win32_get_process_tree_rss_bytes(root_pid: int) -> int:
+    """Pure stdlib Win32 ctypes fallback for process-tree RSS via GetProcessMemoryInfo."""
+    if sys.platform != "win32" or root_pid <= 0:
+        return 0
+    from ctypes import wintypes
+
+    class _PROCESS_MEMORY_COUNTERS(ctypes.Structure):
+        _fields_ = [
+            ("cb", wintypes.DWORD),
+            ("PageFaultCount", wintypes.DWORD),
+            ("PeakWorkingSetSize", ctypes.c_size_t),
+            ("WorkingSetSize", ctypes.c_size_t),
+            ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+            ("PagefileUsage", ctypes.c_size_t),
+            ("PeakPagefileUsage", ctypes.c_size_t),
+        ]
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    psapi = ctypes.WinDLL("psapi", use_last_error=True)
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+    psapi.GetProcessMemoryInfo.argtypes = [
+        wintypes.HANDLE,
+        ctypes.POINTER(_PROCESS_MEMORY_COUNTERS),
+        wintypes.DWORD,
+    ]
+    psapi.GetProcessMemoryInfo.restype = wintypes.BOOL
+
+    pids = _win32_collect_process_tree_pids(root_pid)
+    if not pids:
+        return 0
+
+    total_bytes = 0
+    pmc = _PROCESS_MEMORY_COUNTERS()
+    pmc.cb = ctypes.sizeof(_PROCESS_MEMORY_COUNTERS)
+    for pid in pids:
+        handle = kernel32.OpenProcess(_WIN32_PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        if not handle:
+            handle = kernel32.OpenProcess(_WIN32_PROCESS_QUERY_VM_READ, False, pid)
+        if not handle:
+            continue
+        try:
+            if psapi.GetProcessMemoryInfo(handle, ctypes.byref(pmc), pmc.cb):
+                total_bytes += int(pmc.WorkingSetSize)
+        finally:
+            kernel32.CloseHandle(handle)
+    return total_bytes
+
+
+def _posix_get_process_tree_rss_bytes(root_pid: int) -> int:
+    """Pure stdlib /proc fallback for Linux process-tree RSS measurement."""
+    if sys.platform == "win32" or root_pid <= 0:
+        return 0
+    proc_root = Path("/proc")
+    if not (proc_root / str(root_pid)).is_dir():
+        return 0
+    seen: set[int] = set()
+    stack = [root_pid]
+    total_bytes = 0
+    while stack:
+        pid = stack.pop()
+        if pid in seen:
+            continue
+        seen.add(pid)
+        pdir = proc_root / str(pid)
+        try:
+            status_text = (pdir / "status").read_text(encoding="utf-8", errors="ignore")
+            for line in status_text.splitlines():
+                if line.startswith("VmRSS:"):
+                    parts = line.split()
+                    if len(parts) >= 2 and parts[1].isdigit():
+                        total_bytes += int(parts[1]) * 1024
+                    break
+        except OSError:
+            continue
+        try:
+            task_dir = pdir / "task"
+            if task_dir.is_dir():
+                for tid_dir in task_dir.iterdir():
+                    cfile = tid_dir / "children"
+                    if not cfile.is_file():
+                        continue
+                    for tok in cfile.read_text(encoding="utf-8", errors="ignore").split():
+                        if tok.isdigit():
+                            cpid = int(tok)
+                            if cpid not in seen:
+                                stack.append(cpid)
+        except OSError:
+            pass
+    return total_bytes
+
+
+def _get_process_create_time(pid: int) -> float | None:
+    if pid <= 0:
+        return None
+    try:
+        import psutil  # type: ignore[import-not-found]
+
+        return float(psutil.Process(pid).create_time())
+    except Exception:
+        pass
+    if sys.platform == "win32":
+        try:
+            return _win32_get_process_create_time(pid)
+        except Exception:
+            return None
+    try:
+        stat_text = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="ignore")
+        rparen = stat_text.rfind(")")
+        if rparen != -1:
+            fields = stat_text[rparen + 2 :].split()
+            if len(fields) > 19:
+                return float(fields[19])
+    except Exception:
+        pass
+    return None
+
+
+def _is_same_process_alive(pid: int, expected_create_time: float | None = None) -> bool:
+    if pid <= 0:
+        return False
+    alive = False
+    used_psutil = False
+    try:
+        import psutil  # type: ignore[import-not-found]
+
+        used_psutil = True
+        proc = psutil.Process(pid)
+        if not proc.is_running() or proc.status() == psutil.STATUS_ZOMBIE:
+            return False
+        alive = True
+        if expected_create_time is not None:
+            if abs(float(proc.create_time()) - float(expected_create_time)) > 1.0:
+                return False
+        return True
+    except ImportError:
+        pass
+    except Exception:
+        if used_psutil:
+            return False
+
+    if sys.platform == "win32":
+        try:
+            alive = _win32_is_process_alive(pid)
+        except Exception:
+            alive = False
+    else:
+        try:
+            os.kill(pid, 0)
+            alive = True
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            alive = True
+        except OSError:
+            return False
+
+    if not alive:
+        return False
+    if expected_create_time is not None:
+        cur_ctime = _get_process_create_time(pid)
+        if cur_ctime is not None and abs(cur_ctime - float(expected_create_time)) > 1.0:
+            return False
+    return True
+
+
 class SharedBrowserManager:
     """Single-instance persistent Patchright + Edge manager shared by Douyin XHR and DM."""
 
@@ -882,6 +1200,7 @@ class SharedBrowserManager:
         self._dm_pinned: bool = False
         self._last_daily_recycle_date: str = ""
         self._browser_pid: int | None = None
+        self._browser_create_time: float | None = None
         self.active_browser_channel: str = ""
         self._effective_headless: bool | None = None
         self._qr_lock_timeout_s: float = 10.0
@@ -992,12 +1311,17 @@ class SharedBrowserManager:
                 return float(self._rss_provider())
             except Exception:
                 return 0.0
-        if self._browser_pid is None:
+        pid = self._browser_pid
+        if pid is None or pid <= 0:
+            return 0.0
+        if self._browser_create_time is not None and not _is_same_process_alive(
+            pid, self._browser_create_time
+        ):
             return 0.0
         try:
             import psutil  # type: ignore[import-not-found]
 
-            proc = psutil.Process(self._browser_pid)
+            proc = psutil.Process(pid)
             total = proc.memory_info().rss
             for child in proc.children(recursive=True):
                 try:
@@ -1005,25 +1329,56 @@ class SharedBrowserManager:
                 except Exception:
                     continue
             return total / (1024 * 1024)
+        except ImportError:
+            pass
+        except Exception:
+            pass
+        try:
+            if sys.platform == "win32":
+                total_bytes = _win32_get_process_tree_rss_bytes(pid)
+            else:
+                total_bytes = _posix_get_process_tree_rss_bytes(pid)
+            return total_bytes / (1024 * 1024) if total_bytes > 0 else 0.0
         except Exception:
             return 0.0
 
-    def _reap_browser_pid(self) -> None:
+    async def _reap_browser_pid(self) -> None:
         pid = self._browser_pid
+        expected_ctime = self._browser_create_time
         self._browser_pid = None
+        self._browser_create_time = None
         if pid is None or pid <= 0 or pid == os.getpid():
             return
         try:
+            still_alive = await asyncio.to_thread(
+                _is_same_process_alive, pid, expected_ctime
+            )
+            if not still_alive:
+                return
             if sys.platform == "win32":
-                subprocess.run(
-                    ["taskkill", "/PID", str(pid), "/T", "/F"],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    timeout=5,
-                    check=False,
+                proc = await asyncio.create_subprocess_exec(
+                    "taskkill",
+                    "/PID",
+                    str(pid),
+                    "/T",
+                    "/F",
+                    stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.DEVNULL,
+                    creationflags=int(getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)),
                 )
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=5.0)
+                except asyncio.TimeoutError:
+                    try:
+                        proc.kill()
+                    except ProcessLookupError:
+                        pass
+                    try:
+                        await asyncio.wait_for(proc.wait(), timeout=2.0)
+                    except Exception:
+                        pass
             else:
-                os.kill(pid, 9)
+                os.kill(pid, signal.SIGKILL)
         except Exception:
             pass
 
@@ -1058,9 +1413,11 @@ class SharedBrowserManager:
                 await pw_mgr.__aexit__(None, None, None)
             except Exception as exc:
                 logger.debug("Error exiting Patchright manager: %s", exc)
-        self._reap_browser_pid()
+        reap_result = self._reap_browser_pid()
+        if inspect.isawaitable(reap_result):
+            await reap_result
 
-    def _should_recycle_locked(self) -> str:
+    def _should_recycle_locked(self, *, rss_mb: float | None = None) -> str:
         if self._context is None:
             return ""
         browser = getattr(self._context, "browser", None)
@@ -1084,9 +1441,9 @@ class SharedBrowserManager:
             self._last_daily_recycle_date = today_str
             return f"daily_quiet_hour({self.config.dm_daily_recycle_hour:02d}:00)"
 
-        rss_mb = self._estimate_rss_mb()
-        if rss_mb > 0 and rss_mb >= self.config.dm_max_rss_mb:
-            return f"rss_limit({rss_mb:.0f}MB>={self.config.dm_max_rss_mb}MB)"
+        eff_rss_mb = self._estimate_rss_mb() if rss_mb is None else float(rss_mb)
+        if eff_rss_mb > 0 and eff_rss_mb >= self.config.dm_max_rss_mb:
+            return f"rss_limit({eff_rss_mb:.0f}MB>={self.config.dm_max_rss_mb}MB)"
 
         if (
             not self._dm_pinned
@@ -1102,7 +1459,10 @@ class SharedBrowserManager:
         if not self.config.browser_enabled:
             raise BrowserUnavailableError("Browser backend is disabled in config.")
 
-        recycle_reason = self._should_recycle_locked()
+        rss_mb: float | None = None
+        if self._context is not None and self._rss_provider is None:
+            rss_mb = await asyncio.to_thread(self._estimate_rss_mb)
+        recycle_reason = self._should_recycle_locked(rss_mb=rss_mb)
         if recycle_reason:
             logger.info("Recycling SharedBrowserManager (%s).", recycle_reason)
             await self._teardown_locked()
@@ -1155,6 +1515,11 @@ class SharedBrowserManager:
         proc = getattr(getattr(ctx, "browser", None), "_impl_obj", None)
         pid = getattr(getattr(proc, "_process", None), "pid", None)
         self._browser_pid = int(pid) if isinstance(pid, int) and pid > 0 else None
+        self._browser_create_time = (
+            await asyncio.to_thread(_get_process_create_time, self._browser_pid)
+            if self._browser_pid is not None
+            else None
+        )
         return ctx
 
     @asynccontextmanager

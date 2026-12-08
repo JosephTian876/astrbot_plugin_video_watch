@@ -2345,7 +2345,7 @@
                 </label>
               </div>
 
-              <div class="grid-2 settings-fields-row">
+              <div class="grid-3 settings-fields-row">
                 <label class="field">
                   <span class="field-label">单视频体积上限</span>
                   <div class="input-unit-wrap">
@@ -2360,6 +2360,14 @@
                     <span class="input-unit">秒</span>
                   </div>
                   <small class="field-hint">默认 120 秒 = 2 分钟；更长视频自动走字幕+关键帧。</small>
+                </label>
+                <label class="field">
+                  <span class="field-label">FFmpeg 最大并发处理数（1~8）</span>
+                  <div class="input-unit-wrap">
+                    <input type="number" class="input" min="1" max="8" data-cfg="extract.max_ffmpeg_concurrency" data-type="int">
+                    <span class="input-unit">路</span>
+                  </div>
+                  <small class="field-hint">默认 2，平衡抽帧速度与系统内存安全。</small>
                 </label>
               </div>
             </article>

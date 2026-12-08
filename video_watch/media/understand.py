@@ -1825,7 +1825,8 @@ class VideoUnderstandingEngine:
                 if ext == ".png"
                 else ("image/webp" if ext == ".webp" else "image/jpeg")
             )
-            parts.append(types.Part.from_bytes(data=p.read_bytes(), mime_type=mime))
+            raw_img = await asyncio.to_thread(p.read_bytes)
+            parts.append(types.Part.from_bytes(data=raw_img, mime_type=mime))
 
         if audio_path is not None and audio_path.is_file():
             aext = audio_path.suffix.lower()
@@ -1834,7 +1835,8 @@ class VideoUnderstandingEngine:
                 if aext == ".wav"
                 else ("audio/mp4" if aext in (".m4a", ".mp4") else "audio/mpeg")
             )
-            parts.append(types.Part.from_bytes(data=audio_path.read_bytes(), mime_type=amime))
+            raw_audio = await asyncio.to_thread(audio_path.read_bytes)
+            parts.append(types.Part.from_bytes(data=raw_audio, mime_type=amime))
 
         model = _get_provider_model(provider)
         eff_max_tokens = max(2048, int(max_output_tokens))
@@ -2491,7 +2493,7 @@ class VideoUnderstandingEngine:
                 }
 
             # Route 1: Native non-streaming video (Gemini / OpenAI-compat)
-            mp4_bytes = seg_path.read_bytes()
+            mp4_bytes = await asyncio.to_thread(seg_path.read_bytes)
             if mp4_bytes and len(mp4_bytes) <= self.config.max_download_bytes:
                 for pid, prov, mode_name in self.select_native_video_providers():
                     try:
@@ -2688,7 +2690,7 @@ class VideoUnderstandingEngine:
                 ffmpeg_bin=self.config.ffmpeg_path,
                 ffprobe_bin=self.config.ffprobe_path,
             )
-            mp4_bytes = compressed_path.read_bytes()
+            mp4_bytes = await asyncio.to_thread(compressed_path.read_bytes)
         except Exception as exc:
             logger.info(
                 "Tier 1 video compression skipped for %s (%s); cascading to Tier 2.",
