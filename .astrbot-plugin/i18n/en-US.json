@@ -1,12 +1,15 @@
 {
+  "metadata": {
+    "display_name": "Watch With You (我会陪你看)"
+  },
   "views": {
     "dashboard": {
-      "title": "Video Watch Center"
+      "title": "Watch With You"
     }
   },
   "pages": {
     "dashboard": {
-      "title": "Video Watch Center"
+      "title": "Watch With You"
     }
   }
 }

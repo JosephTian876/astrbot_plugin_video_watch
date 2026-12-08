@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import inspect
 import math
 import re
 import tempfile
@@ -46,6 +47,10 @@ if __package__:
         WatchResult,
     )
     from .video_watch.companion.role_gate import RoleBrowseGate, RoleGateConfig
+    from .video_watch.companion.topic_digest import (
+        TopicDigestConfig,
+        TopicDigestSynthesizer,
+    )
     from .video_watch.media import (
         VideoUnderstandingEngine,
         async_media_workdir,
@@ -53,6 +58,7 @@ if __package__:
         provider_supports_image,
     )
     from .video_watch.media import understand as _understand_module
+    from .video_watch.media.embedding import embed_text_fail_open
     from .video_watch.models import (
         VALID_ANALYSIS_DEPTHS,
         AnalysisDepth,
@@ -121,6 +127,10 @@ else:
         WatchResult,
     )
     from video_watch.companion.role_gate import RoleBrowseGate, RoleGateConfig
+    from video_watch.companion.topic_digest import (
+        TopicDigestConfig,
+        TopicDigestSynthesizer,
+    )
     from video_watch.media import (
         VideoUnderstandingEngine,
         async_media_workdir,
@@ -128,6 +138,7 @@ else:
         provider_supports_image,
     )
     from video_watch.media import understand as _understand_module
+    from video_watch.media.embedding import embed_text_fail_open
     from video_watch.models import (
         VALID_ANALYSIS_DEPTHS,
         AnalysisDepth,
@@ -178,7 +189,7 @@ _ = _douyin_adapter_module
 
 PLUGIN_NAME = "astrbot_plugin_video_watch"
 LEGACY_PLUGIN_NAME = "astrbot_plugin_douyin_watch"
-PLUGIN_VERSION = "1.2.1"
+PLUGIN_VERSION = "1.3.0"
 
 
 def build_watch_config(
@@ -194,6 +205,7 @@ def build_watch_config(
     brw = cfg.get("browser") if isinstance(cfg.get("browser"), Mapping) else {}
     pro = cfg.get("proactive") if isinstance(cfg.get("proactive"), Mapping) else {}
     rg = cfg.get("role_gate") if isinstance(cfg.get("role_gate"), Mapping) else {}
+    mem = cfg.get("memory") if isinstance(cfg.get("memory"), Mapping) else {}
     dy_dm = (
         cfg.get("douyin_dm")
         if isinstance(cfg.get("douyin_dm"), Mapping)
@@ -202,14 +214,20 @@ def build_watch_config(
     pol = cfg.get("policy") if isinstance(cfg.get("policy"), Mapping) else {}
 
     def _int(d: Mapping[str, Any], key: str, default: int, lo: int = 0) -> int:
+        val = d.get(key, default)
+        if isinstance(val, bool):
+            return default
         try:
-            return max(lo, int(d.get(key, default)))
+            return max(lo, int(val))
         except (TypeError, ValueError):
             return default
 
     def _float(d: Mapping[str, Any], key: str, default: float, lo: float = 0.0) -> float:
+        val = d.get(key, default)
+        if isinstance(val, bool):
+            return default
         try:
-            return max(lo, float(d.get(key, default)))
+            return max(lo, float(val))
         except (TypeError, ValueError):
             return default
 
@@ -295,6 +313,22 @@ def build_watch_config(
         "role_gate_mode": str(rg.get("gate_mode") or "auto").strip(),
         "record_watch_to_companion": _bool(rg, "record_watch_to_companion", True),
         "daily_activity_cap": _int(rg, "daily_activity_cap", 2, lo=0),
+        "promote_score_soft_mode": _bool(rg, "promote_score_soft_mode", False),
+        # Watchlist lifecycle (v1.3.0)
+        "watchlist_ttl_hours": _int(pro, "watchlist_ttl_hours", 72, lo=0),
+        "watchlist_nudge_lead_hours": _int(pro, "watchlist_nudge_lead_hours", 24, lo=0),
+        "watchlist_soft_demote_expired": _bool(pro, "watchlist_soft_demote_expired", False),
+        # Long-term memory & knowledge management (v1.3.0, all opt-in defaults False)
+        "keep_rejected_digests": _bool(mem, "keep_rejected_digests", False),
+        "enable_embedding_search": _bool(mem, "enable_embedding_search", False),
+        "enable_digest_refresh": _bool(mem, "enable_digest_refresh", False),
+        "digest_refresh_ttl_hours": _int(mem, "digest_refresh_ttl_hours", 168, lo=1),
+        "refresh_candidate_min_age_days": _int(mem, "refresh_candidate_min_age_days", 7, lo=0),
+        "enable_topic_digest": _bool(mem, "enable_topic_digest", False),
+        "topic_digest_every_n": _int(mem, "topic_digest_every_n", 20, lo=1),
+        "enable_video_archive": _bool(mem, "enable_video_archive", False),
+        "archive_after_days": _int(mem, "archive_after_days", 90, lo=1),
+        "archive_max_importance": min(1.0, _float(mem, "archive_max_importance", 0.35, lo=0.0)),
     }
     return WatchConfig.from_mapping(flat)
 
@@ -387,7 +421,7 @@ def _parse_segment_timestamp(raw: Any) -> int | None:
 
 
 class VideoWatchPlugin(Star):
-    """抖音 + B站双平台视频观看、原生私信平台适配、内置可视化中心与陪伴联动插件。"""
+    """我会陪你看（astrbot_plugin_video_watch）：抖音 + B站双平台视频理解、长期观看记忆、内置可视化中心与陪伴联动插件。"""
 
     PLUGIN_VERSION = PLUGIN_VERSION
 
@@ -409,6 +443,9 @@ class VideoWatchPlugin(Star):
         self.comment_interact_config: CommentInteractConfig = (
             CommentInteractConfig.from_plugin_config(self.config)
         )
+        self.topic_digest_config: TopicDigestConfig = TopicDigestConfig.from_plugin_config(
+            self.config
+        )
 
         self.store: WatchStore | None = None
         # Douyin stack
@@ -425,6 +462,7 @@ class VideoWatchPlugin(Star):
         self.understand_engine: VideoUnderstandingEngine | None = None
         self.bridge: CompanionBridge = CompanionBridge(self.context, self.bridge_config)
         self.role_gate: RoleBrowseGate | None = None
+        self.topic_synthesizer: TopicDigestSynthesizer | None = None
         self.reactive: VideoWatchService | None = None
         self.proactive: ProactiveBrowseOrchestrator | None = None
         self.comment_interactor: BilibiliCommentInteractor | None = None
@@ -562,14 +600,20 @@ class VideoWatchPlugin(Star):
         self.bili_dm_client = None
         self._reattach_live_platform_adapters()
 
-        # 3. Unified multimodal engine, companion bridge, role gate, reactive, proactive & comment interactor
+        # 3. Unified multimodal engine, companion bridge, role gate, topic synthesizer, reactive, proactive & comment interactor
         self.comment_interact_config = CommentInteractConfig.from_plugin_config(self.config)
+        self.topic_digest_config = TopicDigestConfig.from_plugin_config(self.config)
         self.understand_engine = VideoUnderstandingEngine(self.context, self.watch_config)
         self.bridge = CompanionBridge(self.context, self.bridge_config)
         self.role_gate = RoleBrowseGate(
             bridge=self.bridge,
             context=self.context,
             config=self.role_gate_config,
+        )
+        self.topic_synthesizer = TopicDigestSynthesizer(
+            self.store,
+            self.context,
+            self.topic_digest_config,
         )
         self.extension_api = VideoExtensionAPI(PLUGIN_VERSION, self.bridge)
 
@@ -584,6 +628,7 @@ class VideoWatchPlugin(Star):
             reactive_config=self.reactive_config,
             thumb_cache_dir=self.data_dir / "cache" / "thumbs",
         )
+        self.reactive.topic_synthesizer = self.topic_synthesizer  # type: ignore[attr-defined]
 
         self.proactive = ProactiveBrowseOrchestrator(
             http_transport=self.http_transport,
@@ -598,6 +643,7 @@ class VideoWatchPlugin(Star):
             bili_dm_client=None,
             role_gate=self.role_gate,
         )
+        self.proactive.topic_synthesizer = self.topic_synthesizer  # type: ignore[attr-defined]
 
         self.comment_interactor = BilibiliCommentInteractor(
             comment_client=self.bili_comment_client,
@@ -642,10 +688,17 @@ class VideoWatchPlugin(Star):
         self.bridge_config = CompanionBridgeConfig.from_plugin_config(self.config)
         self.role_gate_config = RoleGateConfig.from_plugin_config(self.config)
         self.comment_interact_config = CommentInteractConfig.from_plugin_config(self.config)
+        self.topic_digest_config = TopicDigestConfig.from_plugin_config(self.config)
 
         self.bridge.config = self.bridge_config
         if self.role_gate is not None:
             self.role_gate.update_config(self.role_gate_config)
+        if self.topic_synthesizer is not None:
+            self.topic_synthesizer.update_config(self.topic_digest_config)
+        elif self.store is not None:
+            self.topic_synthesizer = TopicDigestSynthesizer(
+                self.store, self.context, self.topic_digest_config
+            )
         if self.understand_engine is not None:
             self.understand_engine.config = self.watch_config
         if self.http_transport is not None:
@@ -671,10 +724,12 @@ class VideoWatchPlugin(Star):
         if self.reactive is not None:
             self.reactive.watch_config = self.watch_config
             self.reactive.reactive_config = self.reactive_config
+            self.reactive.topic_synthesizer = self.topic_synthesizer  # type: ignore[attr-defined]
         if self.proactive is not None:
             self.proactive.watch_config = self.watch_config
             self.proactive.proactive_config = self.proactive_config
             self.proactive.role_gate = self.role_gate
+            self.proactive.topic_synthesizer = self.topic_synthesizer  # type: ignore[attr-defined]
             if self.proactive_config.auto_browse_enabled and not self.proactive.is_running:
                 self.proactive.start()
             elif not self.proactive_config.auto_browse_enabled and self.proactive.is_running:
@@ -737,6 +792,53 @@ class VideoWatchPlugin(Star):
         if self.reactive is None or self.store is None:
             await self.initialize()
 
+    async def refresh_digest(
+        self,
+        media_key: str,
+        *,
+        reason: str = "manual",
+        force: bool = False,
+    ) -> dict[str, Any]:
+        """Re-watch and refresh a cached video digest, delegating cleanly to `reactive.refresh_digest`."""
+        await self._ensure_initialized()
+        cleaned = str(media_key or "").strip()
+        if not cleaned:
+            return {
+                "ok": False,
+                "updated": False,
+                "media_key": "",
+                "reason": "empty_media_key",
+            }
+        reactive_fn = getattr(self.reactive, "refresh_digest", None)
+        if not callable(reactive_fn):
+            return {
+                "ok": False,
+                "updated": False,
+                "media_key": cleaned,
+                "reason": "refresh_unavailable",
+            }
+        kwargs: dict[str, Any] = {}
+        try:
+            sig = inspect.signature(reactive_fn)
+            has_varkw = any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            )
+            if has_varkw or "reason" in sig.parameters:
+                kwargs["reason"] = reason
+            if has_varkw or "force" in sig.parameters:
+                kwargs["force"] = bool(force)
+        except (TypeError, ValueError):
+            kwargs = {"reason": reason, "force": bool(force)}
+        result = await reactive_fn(cleaned, **kwargs)
+        if isinstance(result, Mapping):
+            return dict(result)
+        return {
+            "ok": bool(result),
+            "updated": bool(result),
+            "media_key": cleaned,
+            "result": result,
+        }
+
     # ------------------------------------------------------------------
     # Reactive LLM Request Hook (priority=100000: after private_companion 250000)
     # ------------------------------------------------------------------
@@ -753,7 +855,7 @@ class VideoWatchPlugin(Star):
         await self.reactive.handle_llm_request(event, req)
 
     # ------------------------------------------------------------------
-    # 4 Unified LLM Tools
+    # Unified LLM Tools
     # ------------------------------------------------------------------
 
     def _build_watch_tool_result(
@@ -1081,7 +1183,7 @@ class VideoWatchPlugin(Star):
         target: str,
         note: str = "",
     ) -> str:
-        """将对方推荐的视频链接、BV号、UP主或主题存入 3 天待看备忘录，等有空刷视频时会优先观看。
+        """将对方推荐的视频链接、BV号、UP主或主题存入待看备忘录（有效期可配置，支持设为永不过期），等有空刷视频时会优先观看。
 
         Args:
             target(string): 抖音/B站链接、BV号、av号、UP主昵称或想看的主题关键词
@@ -1145,6 +1247,19 @@ class VideoWatchPlugin(Star):
             except Exception:
                 pass
 
+        ttl_hours = (
+            int(self.watch_config.watchlist_ttl_hours)
+            if self.watch_config is not None
+            else 72
+        )
+        ttl_seconds = 0 if ttl_hours <= 0 else ttl_hours * 3600
+        if ttl_hours <= 0:
+            ttl_label = "永不过期"
+        elif ttl_hours % 24 == 0:
+            ttl_label = f"{ttl_hours // 24} 天内有效"
+        else:
+            ttl_label = f"{ttl_hours} 小时内有效"
+
         item = await self.store.add_watchlist_item(
             target_ref,
             platform=platform,
@@ -1152,12 +1267,163 @@ class VideoWatchPlugin(Star):
             title_hint=title_hint,
             note=(note or "").strip()[:200],
             recommender=recommender,
+            ttl_seconds=ttl_seconds,
         )
         return (
-            f"已加入待看备忘录（#{item.id}，3 天内有效）：{item.target_ref}"
+            f"已加入待看备忘录（#{item.id}，{ttl_label}）：{item.target_ref}"
             + (f"（备注：{item.note}）" if item.note else "")
             + "。下次有空刷视频时会优先看这条。"
         )
+
+    @staticmethod
+    def _match_topic_digests(
+        topic_digests: list[dict[str, Any]],
+        query: str,
+        *,
+        limit: int = 3,
+    ) -> list[dict[str, Any]]:
+        """Score and return stored cross-video topic digests matching `query`."""
+        q_clean = " ".join(str(query or "").split()).strip().lower()
+        if not q_clean or not topic_digests:
+            return []
+        tokens: set[str] = set()
+        for tok in re.findall(r"[a-z0-9_]{2,}", q_clean):
+            tokens.add(tok)
+        for run in re.findall(r"[\u4e00-\u9fff]+", q_clean):
+            if len(run) >= 2:
+                tokens.add(run)
+                for idx in range(len(run) - 1):
+                    tokens.add(run[idx : idx + 2])
+            elif len(run) == 1 and len(q_clean) == 1:
+                tokens.add(run)
+
+        scored: list[tuple[float, dict[str, Any]]] = []
+        for td in topic_digests:
+            topic = str(td.get("topic") or "").strip()
+            summary = str(td.get("summary") or "").strip()
+            bullets = [str(b).strip() for b in (td.get("bullets") or []) if str(b).strip()]
+            topic_low = topic.lower()
+            haystack = " ".join([topic_low, summary.lower(), " ".join(b.lower() for b in bullets)])
+            score = 0.0
+            if q_clean in topic_low or (topic_low and topic_low in q_clean):
+                score += 3.0
+            elif q_clean in haystack:
+                score += 2.0
+            if tokens:
+                hits = sum(1 for tok in tokens if tok in haystack)
+                if hits > 0:
+                    score += hits / max(1, len(tokens))
+            if score > 0.0:
+                scored.append((score, td))
+        scored.sort(key=lambda pair: (pair[0], float(pair[1].get("updated_at") or 0.0)), reverse=True)
+        return [td for _, td in scored[: max(1, int(limit))]]
+
+    @filter.llm_tool(name="search_watched")
+    async def search_watched(
+        self,
+        event: AstrMessageEvent,
+        query: str,
+        platform: str = "all",
+        top_k: int = 5,
+    ) -> str:
+        """从本地长期观看记忆（SQLite FTS5 全文索引、可选语义向量与跨视频主题整理）中检索以前看过的抖音或 B 站视频。
+
+        Args:
+            query(string): 要检索的关键词、主题、UP主昵称或视频里的画面/内容印象
+            platform(string): 平台筛选，可选 all（双平台）、bilibili（仅B站）、douyin（仅抖音）
+            top_k(number): 最多返回的相关视频条数（1 到 15，默认 5）
+        """
+        await self._ensure_initialized()
+        assert self.store is not None
+
+        cleaned_q = " ".join(str(query or "").split()).strip()
+        if not cleaned_q:
+            return "请提供要检索的关键词、主题、UP主或视频内容印象。"
+
+        plat = str(platform or "all").strip().lower()
+        if plat not in ("all", "bilibili", "douyin"):
+            plat = "all"
+        try:
+            k = max(1, min(15, int(top_k or 5)))
+        except (TypeError, ValueError):
+            k = 5
+
+        use_embedding = bool(
+            self.watch_config is not None and self.watch_config.enable_embedding_search
+        )
+        embed_fn = (
+            (lambda text: embed_text_fail_open(self.context, text))
+            if use_embedding
+            else None
+        )
+
+        hits = await self.store.search_watched(
+            cleaned_q,
+            top_k=k,
+            platform=plat,
+            use_embedding=use_embedding,
+            embed_fn=embed_fn,
+        )
+
+        matched_topics: list[dict[str, Any]] = []
+        try:
+            all_topics = await self.store.list_topic_digests(limit=15)
+            matched_topics = self._match_topic_digests(all_topics, cleaned_q, limit=3)
+        except Exception as exc:
+            logger.debug("[%s] search_watched topic_digest lookup skipped: %s", PLUGIN_NAME, exc)
+
+        if not hits and not matched_topics:
+            return f"在已看视频记忆中暂未找到与「{cleaned_q}」相关的记录。"
+
+        sections: list[str] = []
+        if hits:
+            lines = [f"【已看视频记忆检索：{cleaned_q}（命中 {len(hits)} 条）】"]
+            for idx, item in enumerate(hits, start=1):
+                plat_cn = "B站" if item.get("platform") == "bilibili" else "抖音"
+                title = " ".join(str(item.get("title") or "").split()).strip() or item.get("media_id", "")
+                author = str(item.get("author_name") or "").strip()
+                meta_bits: list[str] = [plat_cn]
+                if author:
+                    meta_bits.append(f"@{author}")
+                self_score = item.get("self_score")
+                if self_score is not None:
+                    try:
+                        meta_bits.append(f"{float(self_score):.1f}分")
+                    except (TypeError, ValueError):
+                        pass
+                if item.get("pinned"):
+                    meta_bits.append("已置顶")
+                lines.append(f"{idx}. [{' | '.join(meta_bits)}] 《{title[:90]}》")
+                summary = " ".join(str(item.get("summary") or "").split()).strip()
+                impression = " ".join(str(item.get("impression") or "").split()).strip()
+                if summary:
+                    lines.append(f"   摘要：{summary[:180]}")
+                elif impression:
+                    lines.append(f"   印象：{impression[:180]}")
+                taste_reason = " ".join(str(item.get("taste_reason") or "").split()).strip()
+                if taste_reason:
+                    lines.append(f"   喜欢/印象理由：{taste_reason[:120]}")
+                ref_bits = [str(item.get("media_key") or "")]
+                share_url = str(item.get("share_url") or "").strip()
+                if share_url:
+                    ref_bits.append(share_url)
+                lines.append("   参考：" + " | ".join(b for b in ref_bits if b))
+            sections.append("\n".join(lines))
+
+        if matched_topics:
+            t_lines = ["【相关跨视频主题整理】"]
+            for td in matched_topics:
+                topic_name = str(td.get("topic") or "").strip()
+                src_cnt = int(td.get("source_count") or len(td.get("media_keys") or []))
+                t_sum = " ".join(str(td.get("summary") or "").split()).strip()
+                t_lines.append(f"- 主题「{topic_name}」（综合 {src_cnt} 条视频）：{t_sum[:240]}")
+                for bullet in (td.get("bullets") or [])[:3]:
+                    b_txt = " ".join(str(bullet).split()).strip()
+                    if b_txt:
+                        t_lines.append(f"  · {b_txt[:140]}")
+            sections.append("\n".join(t_lines))
+
+        return "\n\n".join(sections)
 
     # ------------------------------------------------------------------
     # Shared Diagnostics, Hot & Browse Formatting
@@ -1545,7 +1811,7 @@ class VideoWatchPlugin(Star):
         assert self.store is not None
 
         if not self.watch_config.browser_enabled:
-            yield event.plain_result("当前已禁用抖音浏览器后端，请先在「视频观看中心」开启。")
+            yield event.plain_result("当前已禁用抖音浏览器后端，请先在「我会陪你看」面板中开启。")
             return
 
         qr_dir = (self.data_dir or Path(tempfile.gettempdir())) / "tmp"
@@ -1602,9 +1868,9 @@ class VideoWatchPlugin(Star):
                     await self.dm_client.ensure_chat_ready()
                 except Exception:
                     pass
-            yield event.plain_result("抖音扫码登录成功！建议前往「视频观看中心」点选私信好友。")
+            yield event.plain_result("抖音扫码登录成功！建议前往「我会陪你看」面板点选私信好友。")
         else:
-            yield event.plain_result(f"抖音扫码登录未完成（{login_res.reason}），可稍后重试或在「视频观看中心」扫码。")
+            yield event.plain_result(f"抖音扫码登录未完成（{login_res.reason}），可稍后重试或在「我会陪你看」面板扫码。")
 
     async def _exec_bili_login(self, event: AstrMessageEvent):
         if not _is_event_admin(event):
@@ -1649,7 +1915,7 @@ class VideoWatchPlugin(Star):
                 )
                 return
             if st == "expired":
-                yield event.plain_result("B 站登录二维码已过期，请重试 /video bili_login 或在「视频观看中心」扫码。")
+                yield event.plain_result("B 站登录二维码已过期，请重试 /video bili_login 或在「我会陪你看」面板扫码。")
                 return
             if st == "error":
                 yield event.plain_result(f"B 站扫码登录异常：{poll.get('message')}")
@@ -1817,7 +2083,7 @@ class VideoWatchPlugin(Star):
         assert self.shared_browser is not None
         raw_cookie = _extract_command_tail(event, ("douyin",), ("dm_cookie",), fallback=cookie_str)
         if not raw_cookie:
-            yield event.plain_result("请在私聊中传入抖音登录凭证，或优先在「视频观看中心」直接扫码登录。")
+            yield event.plain_result("请在私聊中传入抖音登录凭证，或优先在「我会陪你看」面板直接扫码登录。")
             return
         try:
             res = await self.shared_browser.import_cookies(raw_cookie)

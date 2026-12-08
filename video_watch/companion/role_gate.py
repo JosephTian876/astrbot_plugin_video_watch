@@ -173,6 +173,7 @@ class RoleGateConfig:
     stale_state_minutes: int = DEFAULT_STALE_STATE_MINUTES
     max_share_count_hint: int = DEFAULT_MAX_SHARE_COUNT_HINT
     min_promote_score: float = DEFAULT_MIN_PROMOTE_SCORE
+    promote_score_soft_mode: bool = False
     worldview_device_gate: bool = False
     configured_interests: list[str] = field(default_factory=list)
     available_platforms: list[str] = field(default_factory=lambda: ["douyin", "bilibili"])
@@ -290,6 +291,10 @@ class RoleGateConfig:
                 DEFAULT_MIN_PROMOTE_SCORE,
                 lo=1.0,
                 hi=10.0,
+            ),
+            promote_score_soft_mode=_as_bool(
+                _pick("promote_score_soft_mode", default=False),
+                False,
             ),
             worldview_device_gate=_as_bool(
                 _pick("worldview_device_gate", default=False),

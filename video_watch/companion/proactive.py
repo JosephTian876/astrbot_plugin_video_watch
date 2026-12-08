@@ -5,6 +5,7 @@ smart QQ-first Bilibili 3-tier sharing (MP4 -> QQ Mini-App Ark -> Clean Link), a
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime, timezone
 import inspect
 import math
 import random
@@ -16,6 +17,10 @@ from typing import Any, Literal
 
 from ..log_utils import get_logger
 from ..media import async_media_workdir
+from ..media.embedding import (
+    build_digest_embedding_text,
+    embed_text_fail_open,
+)
 from ..models import (
     BrowseCandidate,
     HotTopic,
@@ -183,6 +188,18 @@ class ProactiveConfig:
     record_watch_to_companion: bool = True
     daily_activity_cap: int = 2
     min_promote_score: float = 6.5
+    promote_score_soft_mode: bool = False
+
+    # Watchlist & Memory Lifecycle (v1.3.0)
+    watchlist_ttl_hours: int = 72
+    watchlist_nudge_lead_hours: int = 24
+    watchlist_soft_demote_expired: bool = False
+    keep_rejected_digests: bool = False
+    enable_embedding_search: bool = False
+    enable_topic_digest: bool = False
+    enable_video_archive: bool = False
+    archive_after_days: int = 180
+    archive_max_importance: float = 0.6
 
     # Optional Douyin & Bilibili DM channels
     douyin_share_mode: DouyinShareMode = "off"
@@ -203,6 +220,7 @@ class ProactiveConfig:
         pro = cfg.get("proactive") if isinstance(cfg.get("proactive"), Mapping) else {}
         rg = cfg.get("role_gate") if isinstance(cfg.get("role_gate"), Mapping) else {}
         pol = cfg.get("policy") if isinstance(cfg.get("policy"), Mapping) else {}
+        mem = cfg.get("memory") if isinstance(cfg.get("memory"), Mapping) else {}
 
         def _b(d: Mapping[str, Any], key: str, default: bool) -> bool:
             val = d.get(key, default)
@@ -297,8 +315,14 @@ class ProactiveConfig:
                 lo=1.0,
             ),
         )
+        promote_soft = _b(
+            rg if "promote_score_soft_mode" in rg else pro,
+            "promote_score_soft_mode",
+            False,
+        )
         explore_rate = min(1.0, _f(pro, "explore_rate", 0.2, lo=0.0))
         share_min_score = min(10.0, _f(pro, "share_min_score", 7.0, lo=1.0))
+        archive_max_imp = min(5.0, _f(mem, "archive_max_importance", 0.6, lo=0.0))
 
         return cls(
             auto_browse_enabled=_b(pro, "auto_browse_enabled", False),
@@ -336,6 +360,16 @@ class ProactiveConfig:
             record_watch_to_companion=record_watch,
             daily_activity_cap=daily_act_cap,
             min_promote_score=min_promote,
+            promote_score_soft_mode=promote_soft,
+            watchlist_ttl_hours=_i(pro, "watchlist_ttl_hours", 72, lo=0),
+            watchlist_nudge_lead_hours=_i(pro, "watchlist_nudge_lead_hours", 24, lo=0),
+            watchlist_soft_demote_expired=_b(pro, "watchlist_soft_demote_expired", False),
+            keep_rejected_digests=_b(mem, "keep_rejected_digests", False),
+            enable_embedding_search=_b(mem, "enable_embedding_search", False),
+            enable_topic_digest=_b(mem, "enable_topic_digest", False),
+            enable_video_archive=_b(mem, "enable_video_archive", False),
+            archive_after_days=_i(mem, "archive_after_days", 180, lo=1),
+            archive_max_importance=archive_max_imp,
             douyin_share_mode=dy_mode,  # type: ignore[arg-type]
             douyin_card_fallback_to_link=_b(pro, "douyin_card_fallback_to_link", True),
             douyin_target_friend_name=str(pro.get("douyin_target_friend_name") or "").strip(),
@@ -568,6 +602,7 @@ class ProactiveBrowseOrchestrator:
         bili_http_client: BilibiliHttpClient | None = None,
         bili_dm_client: BilibiliDmClient | None = None,
         role_gate: RoleBrowseGate | None = None,
+        topic_synthesizer: Any | None = None,
         clock: Callable[[], float] | None = None,
         rng: random.Random | None = None,
     ) -> None:
@@ -582,6 +617,7 @@ class ProactiveBrowseOrchestrator:
         self.bili_http_client = bili_http_client
         self.bili_dm_client = bili_dm_client
         self.role_gate = role_gate
+        self.topic_synthesizer = topic_synthesizer
         self._clock = clock or time.monotonic
         self._rng = rng
 
@@ -595,6 +631,89 @@ class ProactiveBrowseOrchestrator:
         self._last_role_decision: RoleBrowseDecision | None = None
         self._last_sources: set[str] = set()
         self._rcmd_fresh_idx: int = 0
+        self._last_archive_day: str = ""
+        self._last_expiring_watchlist_nudges: list[dict[str, Any]] = []
+
+    def set_topic_synthesizer(self, synthesizer: Any | None) -> None:
+        """Attach or replace the optional cross-video topic digest synthesizer."""
+        self.topic_synthesizer = synthesizer
+
+    def _promote_score_soft_mode(self) -> bool:
+        return bool(
+            getattr(self.proactive_config, "promote_score_soft_mode", False)
+            or getattr(self.watch_config, "promote_score_soft_mode", False)
+        )
+
+    def _keep_rejected_enabled(self) -> bool:
+        return bool(
+            getattr(self.proactive_config, "keep_rejected_digests", False)
+            or getattr(self.watch_config, "keep_rejected_digests", False)
+        )
+
+    def _embedding_search_enabled(self) -> bool:
+        return bool(
+            getattr(self.proactive_config, "enable_embedding_search", False)
+            or getattr(self.watch_config, "enable_embedding_search", False)
+        )
+
+    def _video_archive_enabled(self) -> bool:
+        return bool(
+            getattr(self.proactive_config, "enable_video_archive", False)
+            or getattr(self.watch_config, "enable_video_archive", False)
+        )
+
+    def _archive_after_days(self) -> int:
+        pc_days = int(getattr(self.proactive_config, "archive_after_days", 180))
+        if pc_days != 180:
+            return max(1, pc_days)
+        return max(1, int(getattr(self.watch_config, "archive_after_days", 180)))
+
+    def _archive_max_importance(self) -> float:
+        pc_imp = float(getattr(self.proactive_config, "archive_max_importance", 0.6))
+        if abs(pc_imp - 0.6) > 1e-9:
+            return max(0.0, min(5.0, pc_imp))
+        return max(0.0, min(5.0, float(getattr(self.watch_config, "archive_max_importance", 0.6))))
+
+    def _watchlist_ttl_seconds(self) -> int:
+        pc_hours = int(getattr(self.proactive_config, "watchlist_ttl_hours", 72))
+        if pc_hours != 72:
+            return max(0, pc_hours) * 3600
+        return max(0, int(getattr(self.watch_config, "watchlist_ttl_hours", 72))) * 3600
+
+    def _watchlist_nudge_lead_seconds(self) -> int:
+        pc_hours = int(getattr(self.proactive_config, "watchlist_nudge_lead_hours", 24))
+        if pc_hours != 24:
+            return max(0, pc_hours) * 3600
+        return max(0, int(getattr(self.watch_config, "watchlist_nudge_lead_hours", 24))) * 3600
+
+    def _watchlist_soft_demote_expired(self) -> bool:
+        return bool(
+            getattr(self.proactive_config, "watchlist_soft_demote_expired", False)
+            or getattr(self.watch_config, "watchlist_soft_demote_expired", False)
+        )
+
+    @staticmethod
+    def _resolve_author_id(
+        *,
+        cand: Any = None,
+        media: Any = None,
+        digest: Any = None,
+    ) -> str:
+        for raw in (
+            getattr(cand, "author_id", "") if cand is not None else "",
+            getattr(cand, "up_mid", "") if cand is not None else "",
+            getattr(getattr(media, "author", None), "uid", "") if media is not None else "",
+            getattr(digest, "up_mid", "") if digest is not None else "",
+            (
+                getattr(getattr(getattr(cand, "media", None), "author", None), "uid", "")
+                if cand is not None
+                else ""
+            ),
+        ):
+            cleaned = str(raw or "").strip()
+            if cleaned:
+                return cleaned
+        return ""
 
     @property
     def is_running(self) -> bool:
@@ -2564,6 +2683,170 @@ class ProactiveBrowseOrchestrator:
         except Exception:
             return None
 
+    async def _safe_record_gate_audit(
+        self,
+        media_key: str,
+        *,
+        gate: str,
+        decision: str,
+        reason: str,
+        inputs: Mapping[str, Any] | None = None,
+    ) -> None:
+        fn = getattr(self.store, "record_gate_audit", None)
+        if not callable(fn):
+            return
+        try:
+            res = fn(
+                media_key,
+                gate=gate,
+                decision=decision,
+                reason=reason,
+                inputs=dict(inputs or {}),
+            )
+            if inspect.isawaitable(res):
+                await res
+        except Exception as exc:
+            logger.debug("record_gate_audit skipped (%s/%s): %s", gate, decision, exc)
+
+    async def _safe_mark_shared(
+        self,
+        media_key: str,
+        *,
+        platform: str | None = None,
+        digest: VideoDigest | None = None,
+        content_hash: str = "",
+        author_id: str = "",
+    ) -> None:
+        fn = self.store.mark_shared
+        try:
+            await fn(
+                media_key,
+                platform=platform,
+                digest=digest,
+                content_hash=content_hash,
+                author_id=author_id,
+            )
+        except TypeError:
+            await fn(
+                media_key,
+                platform=platform,
+                digest=digest,
+                content_hash=content_hash,
+            )
+
+    async def _safe_handle_pure_ad_rejection(
+        self,
+        *,
+        media_key: str,
+        platform: str,
+        digest: VideoDigest,
+        media_type: str = "video",
+        source_channel: str = "",
+        author_id: str = "",
+        content_hash: str = "",
+    ) -> None:
+        """Handle pure-ad rejection cleanly without clobbering `keep_rejected_digests` metadata."""
+        if self._keep_rejected_enabled():
+            mark_watched = getattr(self.store, "mark_watched", None)
+            if callable(mark_watched):
+                try:
+                    await mark_watched(
+                        media_key,
+                        digest,
+                        platform=platform,
+                        content_hash=content_hash,
+                        source_channel=source_channel,
+                        author_id=author_id,
+                        keep_rejected=True,
+                        reject_reason="pure_ad",
+                    )
+                    return
+                except TypeError:
+                    pass
+                except Exception as exc:
+                    logger.debug("keep_rejected pure_ad write skipped: %s", exc)
+        await self.store.mark_skipped(
+            media_key,
+            platform=platform,
+            reason="pure_ad_skipped",
+            media_type=media_type,
+            source_channel=source_channel,
+        )
+
+    async def _safe_store_digest_embedding(self, digest: VideoDigest) -> bool:
+        """Fail-open compute & persist a semantic embedding when `enable_embedding_search` is enabled."""
+        if not self._embedding_search_enabled():
+            return False
+        if not getattr(digest, "cacheable", True) or getattr(digest, "is_pure_ad", False):
+            return False
+        save_fn = getattr(self.store, "save_video_embedding", None)
+        if not callable(save_fn):
+            return False
+        mkey = digest.media_key or f"{digest.platform}:{digest.media_id}"
+        get_video = getattr(self.store, "get_video", None)
+        if callable(get_video):
+            try:
+                existing = await get_video(mkey)
+                if isinstance(existing, Mapping) and existing.get("digest_embedding"):
+                    return False
+            except Exception:
+                pass
+        ctx = getattr(self.bridge, "context", None) or getattr(self.watch_service, "context", None)
+        try:
+            text = build_digest_embedding_text(digest)
+            if not text:
+                return False
+            vec = await embed_text_fail_open(ctx, text)
+            if not vec:
+                return False
+            return bool(await save_fn(mkey, vec, platform=digest.platform))
+        except Exception as exc:
+            logger.debug("Proactive digest embedding skipped for %s: %s", mkey, exc)
+            return False
+
+    async def _safe_trigger_topic_digest(self) -> dict[str, Any] | None:
+        """Fail-open trigger cross-video topic synthesis if a synthesizer is attached."""
+        synth = self.topic_synthesizer or getattr(self.watch_service, "topic_synthesizer", None)
+        if synth is None:
+            return None
+        fn = getattr(synth, "maybe_trigger_on_new_watch", None)
+        if not callable(fn):
+            return None
+        try:
+            return await fn()
+        except Exception as exc:
+            logger.debug("Proactive topic digest trigger skipped: %s", exc)
+            return None
+
+    async def _maybe_run_opt_in_video_archive(self, notes: list[str]) -> dict[str, Any] | None:
+        """Opt-in aging pass moving cold unpinned low-importance rows to `videos_archive` (<=1/day, default OFF)."""
+        if not self._video_archive_enabled():
+            return None
+        archive_fn = getattr(self.store, "archive_old_videos", None)
+        if not callable(archive_fn):
+            return None
+
+        store_clock = getattr(self.store, "_clock", None)
+        now_ts = float(store_clock()) if callable(store_clock) else time.time()
+        _tz_name, zone = CompanionBridge._safe_tzinfo("Asia/Shanghai")
+        local_day = datetime.fromtimestamp(now_ts, tz=timezone.utc).astimezone(zone).date().isoformat()
+        if self._last_archive_day == local_day:
+            return None
+
+        try:
+            res = await archive_fn(
+                max_age_days=self._archive_after_days(),
+                max_importance=self._archive_max_importance(),
+                dry_run=False,
+            )
+            self._last_archive_day = local_day
+            if isinstance(res, Mapping) and int(res.get("archived_count") or 0) > 0:
+                notes.append(f"已自动归档 {int(res['archived_count'])} 条冷门旧观看记录")
+            return dict(res) if isinstance(res, Mapping) else None
+        except Exception as exc:
+            logger.debug("Opt-in video archive pass skipped (fail-open): %s", exc)
+            return None
+
     async def _safe_record_watch_to_companion(
         self,
         digest: VideoDigest,
@@ -2574,6 +2857,16 @@ class ProactiveBrowseOrchestrator:
         if not self.proactive_config.record_watch_to_companion:
             return None
         if getattr(digest, "is_pure_ad", False):
+            await self._safe_record_gate_audit(
+                digest.media_key or f"{digest.platform}:{digest.media_id}",
+                gate="companion_promote",
+                decision="rejected",
+                reason="pure_ad",
+                inputs={
+                    "is_pure_ad": True,
+                    "shared": (not silent) if shared is None else bool(shared),
+                },
+            )
             return None
         fn = getattr(self.bridge, "record_watch_to_companion", None)
         if not callable(fn):
@@ -2582,6 +2875,7 @@ class ProactiveBrowseOrchestrator:
             "silent": silent,
             "daily_activity_cap": self.proactive_config.daily_activity_cap,
         }
+        soft_gate = self._promote_score_soft_mode()
         try:
             sig = inspect.signature(fn)
             has_varkw = any(
@@ -2591,6 +2885,10 @@ class ProactiveBrowseOrchestrator:
                 kwargs["shared"] = (not silent) if shared is None else bool(shared)
             if has_varkw or "min_promote_score" in sig.parameters:
                 kwargs["min_promote_score"] = self.proactive_config.min_promote_score
+            if has_varkw or "soft_score_gate" in sig.parameters:
+                kwargs["soft_score_gate"] = soft_gate
+            if has_varkw or "store" in sig.parameters:
+                kwargs["store"] = self.store
         except (TypeError, ValueError):
             pass
         try:
@@ -2623,6 +2921,31 @@ class ProactiveBrowseOrchestrator:
             pass
         return await fn(**kwargs)
 
+    async def _safe_list_expiring_watchlist_candidates(
+        self,
+        *,
+        lead_seconds: int,
+        limit: int = 10,
+    ) -> list[Any]:
+        if lead_seconds <= 0:
+            return []
+        fn = getattr(self.store, "list_expiring_watchlist_candidates", None)
+        if not callable(fn):
+            return []
+        try:
+            return list(await fn(lead_seconds=lead_seconds, limit=limit) or ())
+        except Exception:
+            return []
+
+    async def _safe_mark_watchlist_nudged(self, item_id: int) -> bool:
+        fn = getattr(self.store, "mark_watchlist_nudged", None)
+        if not callable(fn):
+            return False
+        try:
+            return bool(await fn(item_id))
+        except Exception:
+            return False
+
     async def _safe_expire_stale_watchlist(self) -> int:
         fn = getattr(self.store, "expire_stale_watchlist", None)
         if not callable(fn):
@@ -2636,10 +2959,60 @@ class ProactiveBrowseOrchestrator:
         fn = getattr(self.store, "list_watchlist", None)
         if not callable(fn):
             return []
+        include_demoted = self._watchlist_soft_demote_expired()
         try:
+            if include_demoted:
+                try:
+                    return list(
+                        await fn(state="pending", include_demoted_expired=True) or ()
+                    )
+                except TypeError:
+                    return list(await fn(state="pending") or ())
             return list(await fn(state="pending") or ())
         except Exception:
             return []
+
+    async def _maintain_watchlist_before_run(
+        self,
+        notes: list[str],
+    ) -> tuple[list[Any], list[Any]]:
+        """Check pre-expiry watchlist nudge candidates BEFORE expiring stale rows (Issue #6).
+
+        Returns `(pending_watchlist, nudged_items)`.
+        """
+        nudged_items: list[Any] = []
+        lead_seconds = self._watchlist_nudge_lead_seconds()
+        if lead_seconds > 0:
+            expiring = await self._safe_list_expiring_watchlist_candidates(
+                lead_seconds=lead_seconds,
+                limit=5,
+            )
+            if expiring:
+                nudge_records: list[dict[str, Any]] = []
+                for item in expiring:
+                    item_id = int(getattr(item, "id", 0) or 0)
+                    if item_id > 0:
+                        await self._safe_mark_watchlist_nudged(item_id)
+                    nudged_items.append(item)
+                    label = (
+                        str(getattr(item, "title_hint", "") or "").strip()
+                        or str(getattr(item, "target_ref", "") or "").strip()
+                    )
+                    nudge_records.append(
+                        {
+                            "id": item_id,
+                            "target_ref": str(getattr(item, "target_ref", "") or ""),
+                            "title_hint": str(getattr(item, "title_hint", "") or ""),
+                            "expires_at": float(getattr(item, "expires_at", 0.0) or 0.0),
+                        }
+                    )
+                    if label:
+                        notes.append(f"待看清单临近过期提醒：「{label[:50]}」即将到期，优先安排补看")
+                self._last_expiring_watchlist_nudges = nudge_records
+
+        await self._safe_expire_stale_watchlist()
+        pending_watchlist = await self._safe_list_pending_watchlist()
+        return pending_watchlist, nudged_items
 
     async def _safe_pop_next_watchlist_item(self) -> Any | None:
         fn = getattr(self.store, "pop_next_watchlist_item", None)
@@ -2701,19 +3074,63 @@ class ProactiveBrowseOrchestrator:
         fn = getattr(self.store, "record_watch_taste", None)
         if not callable(fn):
             return
+        taste_reason = str(getattr(digest, "taste_reason", "") or "").strip()[:120]
         try:
-            await fn(
-                digest.media_key or f"{digest.platform}:{digest.media_id}",
-                platform=digest.platform,
-                tname=getattr(digest, "tname", "") or "",
-                up_mid=getattr(digest, "up_mid", "") or "",
-                up_name=digest.author_name or "",
-                title=digest.title_or_desc or "",
-                self_score=getattr(digest, "self_score", None),
-                source_tag=source_tag,
-            )
+            try:
+                await fn(
+                    digest.media_key or f"{digest.platform}:{digest.media_id}",
+                    platform=digest.platform,
+                    tname=getattr(digest, "tname", "") or "",
+                    up_mid=getattr(digest, "up_mid", "") or "",
+                    up_name=digest.author_name or "",
+                    title=digest.title_or_desc or "",
+                    self_score=getattr(digest, "self_score", None),
+                    source_tag=source_tag,
+                    taste_reason=taste_reason,
+                )
+            except TypeError:
+                await fn(
+                    digest.media_key or f"{digest.platform}:{digest.media_id}",
+                    platform=digest.platform,
+                    tname=getattr(digest, "tname", "") or "",
+                    up_mid=getattr(digest, "up_mid", "") or "",
+                    up_name=digest.author_name or "",
+                    title=digest.title_or_desc or "",
+                    self_score=getattr(digest, "self_score", None),
+                    source_tag=source_tag,
+                )
         except Exception as exc:
             logger.debug("record_watch_taste skipped: %s", exc)
+
+    @staticmethod
+    def _format_taste_summary_for_prompt(taste_summary_dict: Mapping[str, Any]) -> str:
+        """Build a concise role-gate taste prompt snippet including recent `taste_reason` hints (Issue #7)."""
+        base_text = str(taste_summary_dict.get("summary_text") or "").strip()
+        reasons: list[str] = []
+        seen: set[str] = set()
+        for raw in taste_summary_dict.get("recent_reasons") or ():
+            cleaned = " ".join(str(raw or "").split()).strip()[:60]
+            if cleaned and cleaned not in seen:
+                seen.add(cleaned)
+                reasons.append(cleaned)
+                if len(reasons) >= 3:
+                    break
+        if not reasons:
+            for item in taste_summary_dict.get("recent_items") or ():
+                if not isinstance(item, Mapping):
+                    continue
+                cleaned = " ".join(str(item.get("taste_reason") or "").split()).strip()[:60]
+                if cleaned and cleaned not in seen:
+                    seen.add(cleaned)
+                    reasons.append(cleaned)
+                    if len(reasons) >= 3:
+                        break
+        if not reasons:
+            return base_text[:260]
+        reason_part = "近期喜好原因：" + "；".join(reasons)
+        if base_text:
+            return f"{base_text}；{reason_part}"[:260]
+        return reason_part[:260]
 
     async def _safe_refund_usage(self, *, watches: int = 0, shares: int = 0) -> None:
         fn = getattr(self.store, "refund_usage", None)
@@ -2832,6 +3249,7 @@ class ProactiveBrowseOrchestrator:
         channel_override: ChannelOverride,
         role_decision: RoleBrowseDecision | None,
         notes: list[str],
+        is_expiring_nudge: bool = False,
     ) -> BrowseRunResult | None:
         """Watch and optionally share the highest-priority pending user-recommended WatchlistItem."""
         target = str(getattr(wl_item, "target_ref", "") or "").strip()
@@ -2917,6 +3335,8 @@ class ProactiveBrowseOrchestrator:
         await self._safe_mark_watchlist_state(item_id, "done")
         await self._safe_record_watch_taste(digest, source_tag="watchlist")
         await self._safe_report_watch_heartbeat(media)
+        await self._safe_store_digest_embedding(digest)
+        await self._safe_trigger_topic_digest()
 
         if eff_dry_run:
             self._last_status = "watched_dry_run"
@@ -2970,6 +3390,8 @@ class ProactiveBrowseOrchestrator:
             )
 
         watchlist_context = "这是对方之前推荐给你、你刚有空看完的视频"
+        if is_expiring_nudge:
+            watchlist_context += "（待看备忘录快到期了，趁现在抓紧先看掉了）"
         if wl_note:
             watchlist_context += f"（推荐备注：{wl_note[:100]}）"
 
@@ -2981,11 +3403,21 @@ class ProactiveBrowseOrchestrator:
             extra_share_note=watchlist_context,
         )
         if share_out.accepted:
-            await self.store.mark_shared(
+            eff_author_id = self._resolve_author_id(
+                cand=selected_cand,
+                media=media,
+                digest=digest,
+            )
+            await self._safe_mark_shared(
                 digest.media_key,
                 platform=digest.platform,
                 digest=digest,
-                content_hash=make_content_hash(digest.author_name, digest.title_or_desc),
+                content_hash=make_content_hash(
+                    digest.author_name,
+                    digest.title_or_desc,
+                    author_id=eff_author_id,
+                ),
+                author_id=eff_author_id,
             )
             await self.store.increment_usage(shares=1)
             await self._safe_record_watch_to_companion(digest, silent=False, shared=True)
@@ -3061,10 +3493,12 @@ class ProactiveBrowseOrchestrator:
                 0, int(self.proactive_config.daily_share_limit) - int(usage["shares"])
             )
 
-            await self._safe_expire_stale_watchlist()
-            pending_watchlist = await self._safe_list_pending_watchlist()
+            notes: list[str] = []
+            if not eff_dry_run:
+                await self._maybe_run_opt_in_video_archive(notes)
+            pending_watchlist, nudged_watchlist = await self._maintain_watchlist_before_run(notes)
             taste_summary_dict = await self._safe_get_recent_taste_summary(days=7)
-            taste_summary_text = str(taste_summary_dict.get("summary_text") or "")
+            taste_summary_text = self._format_taste_summary_for_prompt(taste_summary_dict)
 
             # ---- Pre-Browse Role-State Gate (zero downloads / VLM calls when blocked!) ----
             role_decision: RoleBrowseDecision | None = None
@@ -3079,14 +3513,15 @@ class ProactiveBrowseOrchestrator:
                     self._next_recheck_minutes = role_decision.suggested_recheck_minutes
                     if not role_decision.allow_browse:
                         self._last_status = "role_gate_blocked"
+                        notes.append(
+                            f"角色状态门禁暂缓刷片：{role_decision.reason}（建议 {role_decision.suggested_recheck_minutes} 分钟后复检）"
+                        )
                         return BrowseRunResult(
                             status="role_gate_blocked",
                             keyword=keyword,
                             dry_run=eff_dry_run,
                             role_decision=role_decision,
-                            notes=[
-                                f"角色状态门禁暂缓刷片：{role_decision.reason}（建议 {role_decision.suggested_recheck_minutes} 分钟后复检）"
-                            ],
+                            notes=notes,
                         )
 
             silent_by_gate = (
@@ -3097,12 +3532,13 @@ class ProactiveBrowseOrchestrator:
                 self.proactive_config.daily_share_limit <= 0 or remaining_share_cap <= 0
             )
 
-            notes: list[str] = []
-
             # ---- Watchlist Priority (user-recommended videos watched FIRST!) ----
             if not keyword.strip() and pending_watchlist:
                 wl_item = await self._safe_pop_next_watchlist_item()
+                if wl_item is None and self._watchlist_soft_demote_expired():
+                    wl_item = pending_watchlist[0]
                 if wl_item is not None:
+                    nudged_ids = {int(getattr(n, "id", 0) or 0) for n in nudged_watchlist}
                     wl_result = await self._run_watchlist_item(
                         wl_item,
                         eff_dry_run=eff_dry_run,
@@ -3111,6 +3547,7 @@ class ProactiveBrowseOrchestrator:
                         channel_override=channel_override,
                         role_decision=role_decision,
                         notes=notes,
+                        is_expiring_nudge=int(getattr(wl_item, "id", 0) or 0) in nudged_ids,
                     )
                     if wl_result is not None:
                         return wl_result
@@ -3152,7 +3589,12 @@ class ProactiveBrowseOrchestrator:
                 ):
                     continue
 
-                chash = make_content_hash(cand.author_name, cand.title or cand.desc)
+                cand_author_id = self._resolve_author_id(cand=cand)
+                chash = make_content_hash(
+                    cand.author_name,
+                    cand.title or cand.desc,
+                    author_id=cand_author_id,
+                )
                 is_dup, _dup_reason = await self.store.is_duplicate(
                     mkey,
                     content_hash=chash,
@@ -3237,12 +3679,19 @@ class ProactiveBrowseOrchestrator:
                 self._enrich_digest_metadata(digest, media=media, cand=best, source_tag=src_tag)
 
                 if getattr(digest, "is_pure_ad", False):
-                    await self.store.mark_skipped(
-                        best.media_key,
+                    eff_author_id = self._resolve_author_id(cand=best, media=media, digest=digest)
+                    await self._safe_handle_pure_ad_rejection(
+                        media_key=best.media_key,
                         platform=best.platform,
-                        reason="pure_ad_skipped",
+                        digest=digest,
                         media_type=best.media_type,
                         source_channel=best.source_channel,
+                        author_id=eff_author_id,
+                        content_hash=make_content_hash(
+                            digest.author_name or best.author_name,
+                            digest.title_or_desc or best.title or best.desc,
+                            author_id=eff_author_id,
+                        ),
                     )
                     self._last_status = "skipped_pure_ad"
                     notes.append(f"候选 {best.media_key} 判定为纯商业广告，已跳过（未计入今日观看配额）")
@@ -3263,6 +3712,8 @@ class ProactiveBrowseOrchestrator:
 
                 await self._safe_record_watch_taste(digest, source_tag=src_tag)
                 await self._safe_report_watch_heartbeat(media)
+                await self._safe_store_digest_embedding(digest)
+                await self._safe_trigger_topic_digest()
 
                 if eff_dry_run:
                     self._last_status = "watched_dry_run"
@@ -3414,12 +3865,19 @@ class ProactiveBrowseOrchestrator:
                 # (reactive.watch_media already skipped incrementing daily_usage.watches for is_pure_ad)
                 if getattr(digest, "is_pure_ad", False):
                     pure_ad_skipped += 1
-                    await self.store.mark_skipped(
-                        cand.media_key,
+                    eff_author_id = self._resolve_author_id(cand=cand, media=media, digest=digest)
+                    await self._safe_handle_pure_ad_rejection(
+                        media_key=cand.media_key,
                         platform=cand.platform,
-                        reason="pure_ad_skipped",
+                        digest=digest,
                         media_type=cand.media_type,
                         source_channel=cand.source_channel,
+                        author_id=eff_author_id,
+                        content_hash=make_content_hash(
+                            digest.author_name or cand.author_name,
+                            digest.title_or_desc or cand.title or cand.desc,
+                            author_id=eff_author_id,
+                        ),
                     )
                     notes.append(f"候选 {cand.media_key} 为纯商业广告，已自动跳过（未计入今日观看配额）")
                     session_items.append(
@@ -3434,6 +3892,8 @@ class ProactiveBrowseOrchestrator:
                 watched_count += 1
                 await self._safe_record_watch_taste(digest, source_tag=src_tag)
                 await self._safe_report_watch_heartbeat(media)
+                await self._safe_store_digest_embedding(digest)
+                await self._safe_trigger_topic_digest()
 
                 # Self-score quality gate: below share_min_score stays silent (never spams QQ!)
                 self_score = getattr(digest, "self_score", None)
@@ -3470,14 +3930,17 @@ class ProactiveBrowseOrchestrator:
                     first_share_out = share_out
 
                 if share_out.accepted:
-                    await self.store.mark_shared(
+                    eff_author_id = self._resolve_author_id(cand=cand, media=media, digest=digest)
+                    await self._safe_mark_shared(
                         cand.media_key,
                         platform=cand.platform,
                         digest=digest,
                         content_hash=make_content_hash(
                             digest.author_name,
                             digest.title_or_desc,
+                            author_id=eff_author_id,
                         ),
+                        author_id=eff_author_id,
                     )
                     await self.store.increment_usage(shares=1)
                     shared_count += 1
@@ -3547,17 +4010,37 @@ class ProactiveBrowseOrchestrator:
     ) -> Any | None:
         """Record candidate discovery, watch via `watch_service`, and mark failed cleanly on error."""
         eff_source = source_channel_override or f"proactive_{cand.platform}"
-        await self.store.record_discovered(
-            cand.media_key,
-            platform=cand.platform,
-            media_type=cand.media_type,
-            source_channel=cand.source_channel,
-            content_hash=make_content_hash(cand.author_name, cand.title or cand.desc),
-            author_name=cand.author_name,
-            title=cand.title,
-            desc=cand.desc,
-            share_url=cand.share_url,
+        cand_author_id = self._resolve_author_id(cand=cand)
+        disc_hash = make_content_hash(
+            cand.author_name,
+            cand.title or cand.desc,
+            author_id=cand_author_id,
         )
+        try:
+            await self.store.record_discovered(
+                cand.media_key,
+                platform=cand.platform,
+                media_type=cand.media_type,
+                source_channel=cand.source_channel,
+                content_hash=disc_hash,
+                author_id=cand_author_id,
+                author_name=cand.author_name,
+                title=cand.title,
+                desc=cand.desc,
+                share_url=cand.share_url,
+            )
+        except TypeError:
+            await self.store.record_discovered(
+                cand.media_key,
+                platform=cand.platform,
+                media_type=cand.media_type,
+                source_channel=cand.source_channel,
+                content_hash=disc_hash,
+                author_name=cand.author_name,
+                title=cand.title,
+                desc=cand.desc,
+                share_url=cand.share_url,
+            )
         try:
             if cand.media is not None:
                 return await self.watch_service.watch_media(
@@ -3625,10 +4108,20 @@ class ProactiveBrowseOrchestrator:
             administrator_test=administrator_test,
         )
         if share_out.accepted:
-            await self.store.mark_shared(
+            eff_author_id = self._resolve_author_id(
+                media=watch_res.media,
+                digest=watch_res.digest,
+            )
+            await self._safe_mark_shared(
                 watch_res.digest.media_key,
                 platform=watch_res.digest.platform,
                 digest=watch_res.digest,
+                content_hash=make_content_hash(
+                    watch_res.digest.author_name,
+                    watch_res.digest.title_or_desc,
+                    author_id=eff_author_id,
+                ),
+                author_id=eff_author_id,
             )
             await self.store.increment_usage(shares=1)
             await self._safe_record_watch_to_companion(watch_res.digest, silent=False, shared=True)
@@ -3661,6 +4154,12 @@ class ProactiveBrowseOrchestrator:
             "max_bili_gets_per_run": self.proactive_config.max_bili_gets_per_run,
             "enable_watch_heartbeat": self.proactive_config.enable_watch_heartbeat,
             "min_promote_score": self.proactive_config.min_promote_score,
+            "promote_score_soft_mode": self._promote_score_soft_mode(),
+            "watchlist_ttl_hours": self._watchlist_ttl_seconds() // 3600,
+            "watchlist_nudge_lead_hours": self._watchlist_nudge_lead_seconds() // 3600,
+            "watchlist_soft_demote_expired": self._watchlist_soft_demote_expired(),
+            "enable_video_archive": self._video_archive_enabled(),
+            "last_expiring_watchlist_nudges": list(self._last_expiring_watchlist_nudges),
             "last_sources": sorted(self._last_sources),
             "daily_watch_limit": self.proactive_config.daily_watch_limit,
             "daily_share_limit": self.proactive_config.daily_share_limit,

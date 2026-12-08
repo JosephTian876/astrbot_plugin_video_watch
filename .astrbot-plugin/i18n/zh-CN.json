@@ -1,12 +1,15 @@
 {
+  "metadata": {
+    "display_name": "我会陪你看"
+  },
   "views": {
     "dashboard": {
-      "title": "视频观看中心"
+      "title": "我会陪你看"
     }
   },
   "pages": {
     "dashboard": {
-      "title": "视频观看中心"
+      "title": "我会陪你看"
     }
   }
 }

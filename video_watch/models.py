@@ -413,6 +413,9 @@ class VideoDigest:
     source_tag: str = ""
     cacheable: bool = True
     is_pure_ad: bool = False
+    taste_reason: str = ""
+    digest_version: int = 1
+    digest_checked_at: float | None = None
 
     def __post_init__(self) -> None:
         if not self.media_key and self.media_id:
@@ -424,6 +427,10 @@ class VideoDigest:
         self.audio_status = _safe_audio_status(self.audio_status)
         if self.self_score is not None:
             self.self_score = _safe_optional_score(self.self_score)
+        self.taste_reason = _safe_taste_reason(self.taste_reason)
+        self.digest_version = max(1, _safe_int(self.digest_version, 1))
+        if self.digest_checked_at is not None:
+            self.digest_checked_at = _safe_optional_float(self.digest_checked_at)
 
     @property
     def aweme_id(self) -> str:
@@ -479,6 +486,9 @@ class VideoDigest:
             source_tag=str(data.get("source_tag", "")),
             cacheable=_safe_bool(data.get("cacheable"), True),
             is_pure_ad=_safe_bool(data.get("is_pure_ad"), False),
+            taste_reason=_safe_taste_reason(data.get("taste_reason")),
+            digest_version=max(1, _safe_int(data.get("digest_version"), 1)),
+            digest_checked_at=_safe_optional_float(data.get("digest_checked_at")),
         )
 
     @classmethod
@@ -564,6 +574,8 @@ class WatchlistItem:
     state: str = "pending"
     created_at: float = field(default_factory=time.time)
     expires_at: float = 0.0
+    nudge_sent: bool = False
+    nudge_sent_at: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -587,6 +599,8 @@ class WatchlistItem:
             state=state,
             created_at=_safe_float(data.get("created_at"), default=time.time()),
             expires_at=_safe_float(data.get("expires_at"), default=0.0),
+            nudge_sent=_safe_bool(data.get("nudge_sent"), False),
+            nudge_sent_at=_safe_optional_float(data.get("nudge_sent_at")),
         )
 
 
@@ -963,6 +977,21 @@ class WatchConfig:
     enable_ad_filter: bool = True
     enable_scene_keyframes: bool = True
     enable_watch_heartbeat: bool = False
+    # v1.3.0 memory / search / refresh / topic digest / archive / soft gate / watchlist
+    keep_rejected_digests: bool = False
+    enable_embedding_search: bool = False
+    enable_digest_refresh: bool = False
+    digest_refresh_ttl_hours: int = 168
+    refresh_candidate_min_age_days: int = 7
+    enable_topic_digest: bool = False
+    topic_digest_every_n: int = 20
+    enable_video_archive: bool = False
+    archive_after_days: int = 180
+    archive_max_importance: float = 0.6
+    promote_score_soft_mode: bool = False
+    watchlist_ttl_hours: int = 72
+    watchlist_nudge_lead_hours: int = 24
+    watchlist_soft_demote_expired: bool = False
 
     @classmethod
     def from_mapping(cls, cfg: Mapping[str, Any] | None) -> WatchConfig:
@@ -985,6 +1014,7 @@ class WatchConfig:
         role_gate = (
             cfg.get("role_gate") if isinstance(cfg.get("role_gate"), Mapping) else {}
         )
+        memory = cfg.get("memory") if isinstance(cfg.get("memory"), Mapping) else {}
         policy = cfg.get("policy") if isinstance(cfg.get("policy"), Mapping) else {}
         douyin_dm = (
             cfg.get("douyin_dm")
@@ -1080,6 +1110,9 @@ class WatchConfig:
             ("multi_share_gap_min_s", "multi_share_gap_min_s"),
             ("multi_share_gap_max_s", "multi_share_gap_max_s"),
             ("enable_watch_heartbeat", "enable_watch_heartbeat"),
+            ("watchlist_ttl_hours", "watchlist_ttl_hours"),
+            ("watchlist_nudge_lead_hours", "watchlist_nudge_lead_hours"),
+            ("watchlist_soft_demote_expired", "watchlist_soft_demote_expired"),
         ):
             if src_k in proactive and dst_k not in flat:
                 flat[dst_k] = proactive[src_k]
@@ -1089,9 +1122,26 @@ class WatchConfig:
             ("gate_mode", "role_gate_mode"),
             ("record_watch_to_companion", "record_watch_to_companion"),
             ("daily_activity_cap", "daily_activity_cap"),
+            ("promote_score_soft_mode", "promote_score_soft_mode"),
         ):
             if src_k in role_gate and dst_k not in flat:
                 flat[dst_k] = role_gate[src_k]
+
+        # Memory (v1.3.0)
+        for key in (
+            "keep_rejected_digests",
+            "enable_embedding_search",
+            "enable_digest_refresh",
+            "digest_refresh_ttl_hours",
+            "refresh_candidate_min_age_days",
+            "enable_topic_digest",
+            "topic_digest_every_n",
+            "enable_video_archive",
+            "archive_after_days",
+            "archive_max_importance",
+        ):
+            if key in memory and key not in flat:
+                flat[key] = memory[key]
 
         # Policy
         if (
@@ -1466,6 +1516,71 @@ class WatchConfig:
             enable_watch_heartbeat=_safe_bool(
                 cfg.get("enable_watch_heartbeat"), defaults.enable_watch_heartbeat
             ),
+            keep_rejected_digests=_safe_bool(
+                cfg.get("keep_rejected_digests"), defaults.keep_rejected_digests
+            ),
+            enable_embedding_search=_safe_bool(
+                cfg.get("enable_embedding_search"), defaults.enable_embedding_search
+            ),
+            enable_digest_refresh=_safe_bool(
+                cfg.get("enable_digest_refresh"), defaults.enable_digest_refresh
+            ),
+            digest_refresh_ttl_hours=max(
+                0,
+                _safe_int(
+                    cfg.get("digest_refresh_ttl_hours"), defaults.digest_refresh_ttl_hours
+                ),
+            ),
+            refresh_candidate_min_age_days=max(
+                0,
+                _safe_int(
+                    cfg.get("refresh_candidate_min_age_days"),
+                    defaults.refresh_candidate_min_age_days,
+                ),
+            ),
+            enable_topic_digest=_safe_bool(
+                cfg.get("enable_topic_digest"), defaults.enable_topic_digest
+            ),
+            topic_digest_every_n=max(
+                1,
+                _safe_int(
+                    cfg.get("topic_digest_every_n"), defaults.topic_digest_every_n
+                ),
+            ),
+            enable_video_archive=_safe_bool(
+                cfg.get("enable_video_archive"), defaults.enable_video_archive
+            ),
+            archive_after_days=max(
+                1,
+                _safe_int(cfg.get("archive_after_days"), defaults.archive_after_days),
+            ),
+            archive_max_importance=max(
+                0.0,
+                min(
+                    5.0,
+                    _safe_float(
+                        cfg.get("archive_max_importance"), defaults.archive_max_importance
+                    ),
+                ),
+            ),
+            promote_score_soft_mode=_safe_bool(
+                cfg.get("promote_score_soft_mode"), defaults.promote_score_soft_mode
+            ),
+            watchlist_ttl_hours=max(
+                0,
+                _safe_int(cfg.get("watchlist_ttl_hours"), defaults.watchlist_ttl_hours),
+            ),
+            watchlist_nudge_lead_hours=max(
+                0,
+                _safe_int(
+                    cfg.get("watchlist_nudge_lead_hours"),
+                    defaults.watchlist_nudge_lead_hours,
+                ),
+            ),
+            watchlist_soft_demote_expired=_safe_bool(
+                cfg.get("watchlist_soft_demote_expired"),
+                defaults.watchlist_soft_demote_expired,
+            ),
         )
 
 
@@ -1543,6 +1658,25 @@ def _safe_optional_score(value: Any) -> float | None:
     if num != num:  # NaN guard
         return None
     return round(max(1.0, min(10.0, num)), 2)
+
+
+def _safe_optional_float(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return None
+    if num != num or num in (float("inf"), float("-inf")):
+        return None
+    return num
+
+
+def _safe_taste_reason(value: Any) -> str:
+    if value is None:
+        return ""
+    cleaned = " ".join(str(value).split()).strip()
+    return cleaned[:120]
 
 
 def _safe_timeline(value: Any) -> tuple[dict[str, Any], ...]:

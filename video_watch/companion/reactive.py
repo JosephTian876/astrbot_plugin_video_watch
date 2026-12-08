@@ -23,6 +23,10 @@ from ..media import (
     extract_hybrid_keyframes,
     provider_supports_image,
 )
+from ..media.embedding import (
+    build_digest_embedding_text,
+    embed_text_fail_open,
+)
 from ..models import (
     VALID_ANALYSIS_DEPTHS,
     AnalysisDepth,
@@ -188,6 +192,9 @@ class ReactiveConfig:
     recent_browse_min_relevance: float = 0.28
     recent_browse_memory_limit: int = 3
     recent_browse_memory_max_chars: int = 300
+    keep_rejected_digests: bool = False
+    enable_embedding_search: bool = False
+    digest_refresh_ttl_hours: int | None = None
 
     @property
     def cache_ttl_seconds(self) -> int:
@@ -200,6 +207,7 @@ class ReactiveConfig:
         rg = cfg.get("role_gate") if isinstance(cfg.get("role_gate"), Mapping) else {}
         ext = cfg.get("extract") if isinstance(cfg.get("extract"), Mapping) else {}
         pol = cfg.get("policy") if isinstance(cfg.get("policy"), Mapping) else {}
+        mem = cfg.get("memory") if isinstance(cfg.get("memory"), Mapping) else {}
 
         def _b(d: Mapping[str, Any], key: str, default: bool) -> bool:
             val = d.get(key, default)
@@ -209,17 +217,26 @@ class ReactiveConfig:
 
         def _i(d: Mapping[str, Any], key: str, default: int, lo: int = 0) -> int:
             try:
+                if isinstance(d.get(key), bool):
+                    return default
                 return max(lo, int(d.get(key, default)))
             except (TypeError, ValueError):
                 return default
 
         def _f(d: Mapping[str, Any], key: str, default: float, lo: float = 1.0) -> float:
             try:
+                if isinstance(d.get(key), bool):
+                    return default
                 return max(lo, float(d.get(key, default)))
             except (TypeError, ValueError):
                 return default
 
         recent_mem_src = reac if "inject_recent_browse_memory" in reac else rg
+        refresh_ttl_hours = (
+            _i(mem, "digest_refresh_ttl_hours", 168, lo=0)
+            if "digest_refresh_ttl_hours" in mem
+            else None
+        )
 
         return cls(
             enable=_b(reac, "enable", True),
@@ -249,6 +266,9 @@ class ReactiveConfig:
             recent_browse_memory_max_chars=min(
                 400, _i(recent_mem_src, "recent_browse_memory_max_chars", 300, lo=100)
             ),
+            keep_rejected_digests=_b(mem, "keep_rejected_digests", False),
+            enable_embedding_search=_b(mem, "enable_embedding_search", False),
+            digest_refresh_ttl_hours=refresh_ttl_hours,
         )
 
 
@@ -685,6 +705,7 @@ class VideoWatchService:
         reactive_config: ReactiveConfig,
         thumb_cache_dir: str | Path,
         bili_http_client: BilibiliHttpClient | None = None,
+        topic_synthesizer: Any | None = None,
     ) -> None:
         self.context = context
         self.http_transport = http_transport
@@ -694,10 +715,74 @@ class VideoWatchService:
         self.store = store
         self.watch_config = watch_config
         self.reactive_config = reactive_config
+        self.topic_synthesizer = topic_synthesizer
         self.thumb_cache = ThumbnailLruCache(thumb_cache_dir)
         self.debounce = UrlDebounceCache(ttl_seconds=watch_config.url_debounce_ttl_s)
         self._inflight: dict[str, asyncio.Task[WatchResult]] = {}
         self._recent_session_shares: dict[str, list[dict[str, Any]]] = {}
+
+    def set_topic_synthesizer(self, synthesizer: Any | None) -> None:
+        """Attach or replace the optional cross-video topic digest synthesizer."""
+        self.topic_synthesizer = synthesizer
+
+    def _keep_rejected_enabled(self) -> bool:
+        return bool(
+            getattr(self.watch_config, "keep_rejected_digests", False)
+            or getattr(self.reactive_config, "keep_rejected_digests", False)
+        )
+
+    def _embedding_search_enabled(self) -> bool:
+        return bool(
+            getattr(self.watch_config, "enable_embedding_search", False)
+            or getattr(self.reactive_config, "enable_embedding_search", False)
+        )
+
+    def _digest_refresh_ttl_seconds(self) -> int:
+        rc_hours = getattr(self.reactive_config, "digest_refresh_ttl_hours", None)
+        if rc_hours is not None:
+            return max(0, int(rc_hours)) * 3600
+        return max(0, int(getattr(self.watch_config, "digest_refresh_ttl_hours", 168))) * 3600
+
+    async def _maybe_store_digest_embedding(
+        self,
+        media_key: str,
+        digest: VideoDigest,
+        *,
+        platform: str,
+    ) -> bool:
+        """Fail-open compute & persist a semantic embedding when `enable_embedding_search` is enabled."""
+        if not self._embedding_search_enabled():
+            return False
+        if not getattr(digest, "cacheable", True) or getattr(digest, "is_pure_ad", False):
+            return False
+        save_fn = getattr(self.store, "save_video_embedding", None)
+        if not callable(save_fn):
+            return False
+        try:
+            text = build_digest_embedding_text(digest)
+            if not text:
+                return False
+            vec = await embed_text_fail_open(self.context, text)
+            if not vec:
+                return False
+            return bool(await save_fn(media_key, vec, platform=platform))
+        except Exception as exc:
+            logger.debug("Fail-open digest embedding skipped for %s: %s", media_key, exc)
+            return False
+
+    async def _maybe_trigger_topic_digest(self) -> dict[str, Any] | None:
+        """Fail-open invoke `topic_synthesizer.maybe_trigger_on_new_watch()` if attached."""
+        synth = getattr(self, "topic_synthesizer", None)
+        if synth is None:
+            return None
+        fn = getattr(synth, "maybe_trigger_on_new_watch", None)
+        if not callable(fn):
+            return None
+        try:
+            return await fn()
+        except Exception as exc:
+            logger.debug("Fail-open topic digest trigger skipped: %s", exc)
+            return None
 
     def _now_ts(self) -> float:
         clock_fn = getattr(self.store, "_clock", None)
@@ -1004,39 +1089,15 @@ class VideoWatchService:
 
         return []
 
-    async def watch_media(
+    async def _understand_fetched_media(
         self,
         media: VideoMedia,
         *,
-        depth: AnalysisDepth | None = None,
-        force_refresh: bool = False,
-        source_channel: str = "proactive",
-        collect_thumbs: bool = True,
-    ) -> WatchResult:
-        """Understand an already-fetched Douyin or Bilibili VideoMedia with SQLite caching."""
-        eff_depth: AnalysisDepth = (
-            depth if depth in VALID_ANALYSIS_DEPTHS else self.watch_config.analysis_depth
-        )
-        ttl_s = self.reactive_config.cache_ttl_seconds
+        eff_depth: AnalysisDepth,
+        collect_thumbs: bool,
+    ) -> tuple[VideoDigest, list[Path]]:
+        """Download media/note assets into a temp workdir, run multimodal understanding, and cache thumbs."""
         mkey = media.media_key
-
-        if not force_refresh and ttl_s > 0:
-            cached = await self.store.get_cached_digest(mkey, ttl_seconds=ttl_s)
-            if cached is not None:
-                thumbs = (
-                    self.thumb_cache.get_for_key(
-                        mkey, limit=self.reactive_config.max_chat_keyframes
-                    )
-                    if collect_thumbs
-                    else []
-                )
-                return WatchResult(
-                    digest=cached,
-                    media=media,
-                    thumb_paths=thumbs,
-                    from_cache=True,
-                )
-
         provider = self._provider_for_platform(media.platform)
         thumbs: list[Path] = []
         async with async_media_workdir(self.watch_config.temp_dir or None) as workdir:
@@ -1099,6 +1160,46 @@ class VideoWatchService:
                     note_image_paths=local_note_paths,
                     workdir=workdir,
                 )
+        return digest, thumbs
+
+    async def watch_media(
+        self,
+        media: VideoMedia,
+        *,
+        depth: AnalysisDepth | None = None,
+        force_refresh: bool = False,
+        source_channel: str = "proactive",
+        collect_thumbs: bool = True,
+    ) -> WatchResult:
+        """Understand an already-fetched Douyin or Bilibili VideoMedia with SQLite caching."""
+        eff_depth: AnalysisDepth = (
+            depth if depth in VALID_ANALYSIS_DEPTHS else self.watch_config.analysis_depth
+        )
+        ttl_s = self.reactive_config.cache_ttl_seconds
+        mkey = media.media_key
+
+        if not force_refresh and ttl_s > 0:
+            cached = await self.store.get_cached_digest(mkey, ttl_seconds=ttl_s)
+            if cached is not None:
+                thumbs = (
+                    self.thumb_cache.get_for_key(
+                        mkey, limit=self.reactive_config.max_chat_keyframes
+                    )
+                    if collect_thumbs
+                    else []
+                )
+                return WatchResult(
+                    digest=cached,
+                    media=media,
+                    thumb_paths=thumbs,
+                    from_cache=True,
+                )
+
+        digest, thumbs = await self._understand_fetched_media(
+            media,
+            eff_depth=eff_depth,
+            collect_thumbs=collect_thumbs,
+        )
 
         if not digest.tname and media.tname:
             digest.tname = media.tname
@@ -1107,16 +1208,51 @@ class VideoWatchService:
         if not digest.source_tag and source_channel:
             digest.source_tag = source_channel
 
-        content_hash = make_content_hash(media.author.nickname, media.display_title)
-        if digest.cacheable and not digest.is_pure_ad:
-            await self.store.mark_watched(
+        content_hash = make_content_hash(
+            media.author.nickname,
+            media.display_title,
+            author_id=media.author.uid,
+        )
+        keep_rejected = self._keep_rejected_enabled()
+        reject_reason = (
+            "pure_ad"
+            if digest.is_pure_ad
+            else ("not_cacheable" if not digest.cacheable else "")
+        )
+        persisted = False
+        try:
+            persisted = bool(
+                await self.store.mark_watched(
+                    mkey,
+                    digest,
+                    platform=media.platform,
+                    content_hash=content_hash,
+                    source_channel=source_channel,
+                    author_id=media.author.uid,
+                    keep_rejected=keep_rejected,
+                    reject_reason=reject_reason,
+                )
+            )
+        except TypeError:
+            if digest.cacheable and not digest.is_pure_ad:
+                await self.store.mark_watched(
+                    mkey,
+                    digest,
+                    platform=media.platform,
+                    content_hash=content_hash,
+                    source_channel=source_channel,
+                    author_id=media.author.uid,
+                )
+                persisted = True
+
+        if persisted:
+            await self._maybe_store_digest_embedding(
                 mkey,
                 digest,
                 platform=media.platform,
-                content_hash=content_hash,
-                source_channel=source_channel,
-                author_id=media.author.uid,
             )
+            await self._maybe_trigger_topic_digest()
+
         if not digest.is_pure_ad:
             await self.store.increment_usage(watches=1, tokens_est=digest.tokens_est)
 
@@ -1126,6 +1262,201 @@ class VideoWatchService:
             thumb_paths=thumbs,
             from_cache=False,
         )
+
+    async def refresh_digest(
+        self,
+        media_key: str,
+        *,
+        reason: str = "manual",
+        force: bool = False,
+        min_ttl_seconds: int | None = None,
+        depth: AnalysisDepth | None = None,
+    ) -> dict[str, Any]:
+        """Re-fetch and re-understand an existing video row cleanly (v1.3.0, Issue #4).
+
+        Strictly fail-open:
+        - Enforces `digest_checked_at` TTL cooldown unless `force=True` (0 LLM spend when skipped).
+        - If fetching, understanding, or cacheability validation fails, NEVER overwrites or
+          corrupts the existing stored digest (`preserved_old=True`).
+        """
+        cleaned_key = str(media_key or "").strip()
+        if not cleaned_key:
+            return {
+                "ok": False,
+                "skipped": False,
+                "preserved_old": False,
+                "reason": "empty_media_key",
+                "media_key": "",
+            }
+
+        get_video = getattr(self.store, "get_video", None)
+        if not callable(get_video):
+            return {
+                "ok": False,
+                "skipped": False,
+                "preserved_old": False,
+                "reason": "store_unavailable",
+                "media_key": cleaned_key,
+            }
+
+        row = await get_video(cleaned_key)
+        if not isinstance(row, Mapping):
+            return {
+                "ok": False,
+                "skipped": False,
+                "preserved_old": False,
+                "reason": "video_not_found",
+                "media_key": cleaned_key,
+            }
+
+        mkey = str(row.get("media_key") or cleaned_key).strip()
+        platform = "bilibili" if str(row.get("platform") or "").strip().lower() == "bilibili" else "douyin"
+        media_id = str(row.get("media_id") or "").strip()
+        old_version = max(1, int(row.get("digest_version") or 1))
+        checked_at_raw = row.get("digest_checked_at")
+
+        eff_ttl_s = (
+            max(0, int(min_ttl_seconds))
+            if min_ttl_seconds is not None
+            else self._digest_refresh_ttl_seconds()
+        )
+        now_ts = self._now_ts()
+        if not force and eff_ttl_s > 0 and checked_at_raw is not None:
+            try:
+                checked_ts = float(checked_at_raw)
+            except (TypeError, ValueError):
+                checked_ts = 0.0
+            if checked_ts > 0.0 and (now_ts - checked_ts) < eff_ttl_s:
+                return {
+                    "ok": True,
+                    "skipped": True,
+                    "preserved_old": True,
+                    "reason": "within_ttl",
+                    "media_key": mkey,
+                    "digest_version": old_version,
+                    "digest_checked_at": checked_ts,
+                    "remaining_ttl_seconds": max(1, int(round(eff_ttl_s - (now_ts - checked_ts)))),
+                }
+
+        media_type = "note" if str(row.get("media_type") or "").strip().lower() == "note" else "video"
+        share_url = str(row.get("share_url") or "").strip()
+        if not share_url and media_id:
+            if platform == "bilibili":
+                share_url = (
+                    f"https://www.bilibili.com/opus/{media_id}"
+                    if media_type == "note"
+                    else f"https://www.bilibili.com/video/{media_id}"
+                )
+            else:
+                share_url = f"https://www.douyin.com/{'note' if media_type == 'note' else 'video'}/{media_id}"
+
+        ref = MediaRef(
+            platform=platform,  # type: ignore[arg-type]
+            raw_url=share_url or media_id,
+            media_id=media_id or None,
+            media_hint="note" if media_type == "note" else "video",
+            source=f"refresh:{reason}",
+        )
+        eff_depth: AnalysisDepth = (
+            depth if depth in VALID_ANALYSIS_DEPTHS else self.watch_config.analysis_depth
+        )
+
+        try:
+            want_comments = bool(self.reactive_config.fetch_comments)
+            media = await self._fetch_media_with_fallback(
+                ref,
+                include_comments=want_comments,
+                comment_count=self.reactive_config.comments_count if want_comments else 0,
+            )
+            new_digest, _thumbs = await self._understand_fetched_media(
+                media,
+                eff_depth=eff_depth,
+                collect_thumbs=False,
+            )
+        except Exception as exc:
+            logger.warning("refresh_digest failed for %s (old digest preserved): %s", mkey, exc)
+            return {
+                "ok": False,
+                "skipped": False,
+                "preserved_old": True,
+                "reason": f"refresh_failed:{_humanize_watch_failure_reason(exc)}",
+                "error": f"{type(exc).__name__}: {exc}",
+                "media_key": mkey,
+                "digest_version": old_version,
+            }
+
+        if not new_digest.tname and media.tname:
+            new_digest.tname = media.tname
+        if not new_digest.up_mid and media.author.uid:
+            new_digest.up_mid = media.author.uid
+        if not new_digest.source_tag:
+            new_digest.source_tag = str(row.get("source_channel") or "refresh")
+
+        content_hash = make_content_hash(
+            media.author.nickname,
+            media.display_title,
+            author_id=media.author.uid,
+        )
+        save_refreshed = getattr(self.store, "save_refreshed_digest", None)
+        if not callable(save_refreshed):
+            return {
+                "ok": False,
+                "skipped": False,
+                "preserved_old": True,
+                "reason": "store_refresh_unsupported",
+                "media_key": mkey,
+                "digest_version": old_version,
+            }
+
+        try:
+            saved = await save_refreshed(
+                mkey,
+                new_digest,
+                platform=media.platform,
+                content_hash=content_hash,
+                author_id=media.author.uid,
+            )
+        except Exception as exc:
+            logger.warning("save_refreshed_digest failed for %s (old digest preserved): %s", mkey, exc)
+            return {
+                "ok": False,
+                "skipped": False,
+                "preserved_old": True,
+                "reason": f"save_failed:{type(exc).__name__}",
+                "media_key": mkey,
+                "digest_version": old_version,
+            }
+
+        if not isinstance(saved, Mapping) or not saved.get("updated"):
+            return {
+                "ok": False,
+                "skipped": False,
+                "preserved_old": True,
+                "reason": str((saved or {}).get("reason") or "not_cacheable"),
+                "media_key": mkey,
+                "digest_version": int((saved or {}).get("digest_version") or old_version),
+            }
+
+        await self._maybe_store_digest_embedding(mkey, new_digest, platform=media.platform)
+        if new_digest.tokens_est > 0 and callable(getattr(self.store, "increment_usage", None)):
+            try:
+                await self.store.increment_usage(watches=0, tokens_est=new_digest.tokens_est)
+            except Exception:
+                pass
+
+        return {
+            "ok": True,
+            "skipped": False,
+            "preserved_old": False,
+            "reason": "refreshed",
+            "trigger_reason": str(reason or "manual"),
+            "media_key": mkey,
+            "old_version": old_version,
+            "digest_version": int(saved.get("digest_version") or (old_version + 1)),
+            "digest_checked_at": saved.get("digest_checked_at"),
+            "importance": saved.get("importance"),
+            "digest": new_digest.to_dict(),
+        }
 
     async def _parse_and_resolve_ref(
         self,
@@ -1436,11 +1767,17 @@ class VideoWatchService:
         selected_rows: list[Mapping[str, Any]] = []
         selected_keys: set[str] = set(excluded)
 
-        # 1. Fresh self-watches (<= 30m) surface directly
+        # 1. Fresh self-watches (<= 30m) surface directly — MUST order by recent so old pinned rows never shadow them!
         list_fn = getattr(self.store, "list_videos", None)
         if callable(list_fn):
             try:
-                rows = await list_fn(limit=15)
+                rows = await list_fn(limit=15, order_by="recent")
+            except TypeError:
+                try:
+                    rows = await list_fn(limit=15)
+                except Exception as exc:
+                    logger.debug("W1 recent browse lookup skipped: %s", exc)
+                    rows = []
             except Exception as exc:
                 logger.debug("W1 recent browse lookup skipped: %s", exc)
                 rows = []

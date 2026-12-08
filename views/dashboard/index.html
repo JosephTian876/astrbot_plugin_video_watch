@@ -4,7 +4,8 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="color-scheme" content="light dark">
-  <title>视频观看中心</title>
+  <meta name="theme-color" id="meta-theme-color" content="#eef3ec">
+  <title>我会陪你看 · 视频陪伴控制台</title>
   <link rel="stylesheet" href="./styles.css">
 </head>
 <body>
@@ -13,27 +14,86 @@
     <div id="standalone-banner" class="standalone-banner" hidden>
       <div class="standalone-banner-inner">
         <span class="standalone-badge">预览模式</span>
-        <span class="standalone-text">当前在浏览器直接打开，展示为演示数据；请在 AstrBot 控制台「插件页面」中打开以连接真实服务。</span>
-        <button id="btn-preview-theme" type="button" class="btn btn-secondary btn-xs">切换庭院 / 晨雾 / 夜读</button>
+        <span class="standalone-text">当前在浏览器直接打开，展示为「我会陪你看」演示数据；请在 AstrBot 控制台插件页面中打开以连接真实服务。</span>
+        <button id="btn-preview-theme" type="button" class="btn btn-secondary btn-xs">快捷轮换 6 套主题</button>
       </div>
     </div>
 
-    <!-- 顶部陪伴风格紧凑头栏 + 编号胶囊标签 -->
+    <!-- 顶部陪伴风格紧凑头栏 + 始终可见主题切换器 + 编号胶囊标签 -->
     <header class="topbar">
       <div class="topbar-inner">
         <div class="topbar-row">
           <div class="brand-bar">
-            <span class="eyebrow">
-              <span class="eyebrow-dot" aria-hidden="true"></span>
-              <span>视频陪伴</span>
-              <span id="plugin-version">v1.2.1</span>
-            </span>
-            <h1 class="brand-title">视频观看中心</h1>
-            <span class="brand-subtitle">抖音 · 哔哩哔哩看片、状态门禁、口味记忆与 QQ 智能分享</span>
+            <img src="./logo.png" alt="我会陪你看" class="brand-logo" width="38" height="38">
+            <div class="brand-copy">
+              <div class="brand-title-row">
+                <h1 class="brand-title">我会陪你看</h1>
+                <span class="eyebrow">
+                  <span class="eyebrow-dot" aria-hidden="true"></span>
+                  <span>视频陪伴</span>
+                  <span id="plugin-version">v1.3.0</span>
+                </span>
+              </div>
+              <span class="brand-subtitle">抖音 · 哔哩哔哩看片、状态门禁、口味记忆与 QQ 智能分享</span>
+            </div>
           </div>
 
           <div class="topbar-controls">
             <span id="connection-pill" class="connection-pill" data-state="loading">正在同步状态</span>
+
+            <!-- 始终可见的主题切换器（对齐陪伴小屋 6 套主题 + 跟随系统） -->
+            <div class="theme-switcher" id="theme-switcher">
+              <button id="btn-theme-menu" type="button" class="theme-trigger" aria-haspopup="true" aria-expanded="false" aria-controls="theme-popover" title="切换界面视觉主题">
+                <span class="theme-trigger-swatch" aria-hidden="true"></span>
+                <span class="theme-trigger-label">主题 · <strong id="theme-current-name">庭院</strong></span>
+                <svg class="theme-trigger-caret" viewBox="0 0 16 16" width="12" height="12" fill="none" aria-hidden="true">
+                  <path d="M4 6.2L8 10.2L12 6.2" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+                </svg>
+              </button>
+              <div id="theme-popover" class="theme-popover" role="menu" aria-label="选择界面视觉主题" hidden>
+                <div class="theme-popover-group">
+                  <span class="theme-group-label">日间主题</span>
+                  <div class="theme-option-grid">
+                    <button type="button" class="theme-option" role="menuitemradio" aria-checked="false" data-theme-choice="courtyard" data-theme="courtyard">
+                      <span class="theme-swatch" aria-hidden="true"></span>
+                      <span class="theme-opt-copy"><strong>庭院</strong><small>柔草绿 · 暖白纸面</small></span>
+                    </button>
+                    <button type="button" class="theme-option" role="menuitemradio" aria-checked="false" data-theme-choice="dawn" data-theme="dawn">
+                      <span class="theme-swatch" aria-hidden="true"></span>
+                      <span class="theme-opt-copy"><strong>晨雾</strong><small>暖羊皮纸 · 温润棕</small></span>
+                    </button>
+                    <button type="button" class="theme-option" role="menuitemradio" aria-checked="false" data-theme-choice="dusk" data-theme="dusk">
+                      <span class="theme-swatch" aria-hidden="true"></span>
+                      <span class="theme-opt-copy"><strong>暮色</strong><small>暖陶土 · 温柔橘褐</small></span>
+                    </button>
+                    <button type="button" class="theme-option" role="menuitemradio" aria-checked="false" data-theme-choice="contrast" data-theme="contrast">
+                      <span class="theme-swatch" aria-hidden="true"></span>
+                      <span class="theme-opt-copy"><strong>高对比</strong><small>纯白黑字 · 清晰锐利</small></span>
+                    </button>
+                  </div>
+                </div>
+                <div class="theme-popover-group">
+                  <span class="theme-group-label">夜间主题</span>
+                  <div class="theme-option-grid">
+                    <button type="button" class="theme-option" role="menuitemradio" aria-checked="false" data-theme-choice="night" data-theme="night">
+                      <span class="theme-swatch" aria-hidden="true"></span>
+                      <span class="theme-opt-copy"><strong>夜读</strong><small>深靛蓝 · 柔和星光</small></span>
+                    </button>
+                    <button type="button" class="theme-option" role="menuitemradio" aria-checked="false" data-theme-choice="walnut" data-theme="walnut">
+                      <span class="theme-swatch" aria-hidden="true"></span>
+                      <span class="theme-opt-copy"><strong>深林</strong><small>核桃木纹 · 暖金微光</small></span>
+                    </button>
+                  </div>
+                </div>
+                <div class="theme-popover-footer">
+                  <button type="button" class="theme-auto-btn" role="menuitemradio" aria-checked="false" data-theme-choice="auto">
+                    <span>跟随系统 / 宿主明暗</span>
+                    <small id="theme-auto-hint">日间庭院 · 夜间夜读</small>
+                  </button>
+                </div>
+              </div>
+            </div>
+
             <button id="btn-refresh-all" type="button" class="btn btn-ghost btn-sm" title="刷新全部状态">
               <svg class="ico ico-refresh" viewBox="0 0 20 20" width="15" height="15" fill="none" aria-hidden="true">
                 <path d="M16.2 10A6.2 6.2 0 1 1 14.4 5.6L16.5 7.5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
@@ -1080,7 +1140,7 @@
               <span class="section-index">02</span>
               <div>
                 <h2>观看与分享记录</h2>
-                <p class="panel-sub">最近看懂、静默自刷或主动分享过的作品都会缓存在此，聊起时直接记起细节</p>
+                <p class="panel-sub">支持中文全文 / 语义检索、按重要度置顶排序、查看喜欢理由，聊起时直接记起细节</p>
               </div>
             </div>
             <div class="history-toolbar">
@@ -1089,13 +1149,115 @@
                 <button type="button" class="filter-btn" data-history-platform="bilibili">哔哩哔哩</button>
                 <button type="button" class="filter-btn" data-history-platform="douyin">抖音</button>
               </div>
-              <input id="history-search" type="search" class="input input-sm history-search" placeholder="搜索标题 / 作者 / 内容…">
+              <div class="filter-pills" role="group" aria-label="排序方式">
+                <button type="button" class="filter-btn is-active" data-history-sort="recent">最近观看</button>
+                <button type="button" class="filter-btn" data-history-sort="ranked">重要度 / 置顶</button>
+              </div>
+              <div class="history-search-group">
+                <input id="history-search" type="search" class="input input-sm history-search" placeholder="输入关键词或主题，回车语义检索…">
+                <button id="btn-history-search" type="button" class="btn btn-primary btn-sm">检索记忆</button>
+                <button id="btn-history-search-clear" type="button" class="btn btn-ghost btn-sm" hidden>清空检索</button>
+              </div>
               <button id="btn-refresh-history" type="button" class="btn btn-secondary btn-sm">刷新</button>
             </div>
           </div>
 
+          <div id="history-search-meta" class="history-search-meta" hidden></div>
+
           <div id="history-list" class="history-grid">
             <div class="empty-state">正在读取历史记录…</div>
+          </div>
+        </article>
+
+        <!-- 03. 记忆治理与跨视频知识汇总（v1.3.0） -->
+        <article class="card">
+          <div class="panel-heading">
+            <div class="section-title-wrap">
+              <span class="section-index">03</span>
+              <div>
+                <h2>记忆治理与知识汇总</h2>
+                <p class="panel-sub">把多条同主题视频提炼成主题卡、刷新早期低质摘要、复核恢复被拦截记录，或按需归档冷记录</p>
+              </div>
+            </div>
+            <div class="mem-summary-pills">
+              <span id="mem-fts-pill" class="mini-badge">全文检索检测中</span>
+              <span id="mem-topic-count" class="chip tabular">主题卡 0</span>
+              <span id="mem-rejected-count" class="chip tabular">被拦截 0</span>
+              <span id="mem-archived-count" class="chip tabular">已归档 0</span>
+            </div>
+          </div>
+
+          <div class="mem-subnav" role="tablist" aria-label="记忆治理分区">
+            <button type="button" class="seg-btn is-active" data-mem-tab="topics">跨视频主题汇总</button>
+            <button type="button" class="seg-btn" data-mem-tab="refresh">待刷新低质记忆</button>
+            <button type="button" class="seg-btn" data-mem-tab="rejected">拦截复核与门禁审计</button>
+            <button type="button" class="seg-btn" data-mem-tab="archive">冷数据归档</button>
+          </div>
+
+          <!-- 子面板 1：跨视频主题汇总 -->
+          <div id="mem-pane-topics" class="mem-pane">
+            <div class="mem-toolbar">
+              <input id="topic-synth-input" type="text" class="input input-sm" placeholder="可选：输入指定分区或主题名（留空自动归纳最近高频主题）">
+              <button id="btn-synthesize-topics" type="button" class="btn btn-primary btn-sm">立即归纳主题</button>
+              <button id="btn-refresh-topics" type="button" class="btn btn-secondary btn-sm">刷新列表</button>
+            </div>
+            <div id="topics-list" class="topic-grid">
+              <div class="empty-state">点击「立即归纳主题」即可把同主题多条视频提炼成跨视频知识卡</div>
+            </div>
+          </div>
+
+          <!-- 子面板 2：待刷新低质记忆 -->
+          <div id="mem-pane-refresh" class="mem-pane" hidden>
+            <div class="mem-toolbar">
+              <span class="muted-text text-sm" style="flex:1">仅筛选早期仅靠简介或低可信度理解的旧记录；重算失败时会自动保留原记忆，绝不覆盖损坏。</span>
+              <button id="btn-refresh-candidates" type="button" class="btn btn-secondary btn-sm">扫描低质记忆</button>
+            </div>
+            <div id="refresh-candidates-list" class="mem-row-list">
+              <div class="empty-state">暂无待刷新的低质历史记忆</div>
+            </div>
+          </div>
+
+          <!-- 子面板 3：被拦截记忆复核与门禁审计 -->
+          <div id="mem-pane-rejected" class="mem-pane" hidden>
+            <div class="mem-toolbar">
+              <span class="muted-text text-sm" style="flex:1">查看质量门禁与陪伴写回门禁的判定记录；若在设置中开启「保留被拦截摘要」，可在此一键恢复入库。</span>
+              <span id="collision-diag-summary" class="chip">重复冲突检查：0 组</span>
+              <button id="btn-refresh-rejected" type="button" class="btn btn-secondary btn-sm">刷新拦截与审计</button>
+            </div>
+            <div class="audit-split">
+              <div>
+                <div class="panel-sub" style="font-weight: 650; color: var(--ink-strong); margin-bottom: 8px;">可恢复的被拦截视频</div>
+                <div id="rejected-videos-list" class="mem-row-list">
+                  <div class="empty-state">当前没有留存的被拦截视频记录</div>
+                </div>
+              </div>
+              <div>
+                <div class="panel-sub" style="font-weight: 650; color: var(--ink-strong); margin-bottom: 8px;">近期门禁审计流水</div>
+                <div id="gate-audit-list" class="mem-row-list">
+                  <div class="empty-state">暂无门禁审计记录</div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- 子面板 4：冷数据归档 -->
+          <div id="mem-pane-archive" class="mem-pane" hidden>
+            <p class="muted-text text-sm">将长期未被访问、未置顶且重要度偏低的旧观看记录安全移入归档表（已置顶、高评分或常分享的视频绝不会被归档）。</p>
+            <div class="archive-controls">
+              <label class="field">
+                <span class="field-label">超过多少天未访问（天）</span>
+                <input id="archive-days-input" type="number" class="input input-sm" min="1" max="3650" value="180">
+              </label>
+              <label class="field">
+                <span class="field-label">重要度上限（低于该值归档）</span>
+                <input id="archive-imp-input" type="number" class="input input-sm" step="0.05" min="0" max="2" value="0.6">
+              </label>
+              <div class="archive-btns">
+                <button id="btn-archive-preview" type="button" class="btn btn-secondary btn-sm">先预览条数</button>
+                <button id="btn-archive-execute" type="button" class="btn btn-danger btn-sm">执行归档</button>
+              </div>
+            </div>
+            <div id="archive-result-box" class="dashed-box" hidden></div>
           </div>
         </article>
       </section>
@@ -1335,6 +1497,10 @@
                 <span class="toggle-copy"><strong>写入陪伴日常活动与日记</strong><small>打开后：高分视频会记进陪伴插件的日常活动与日记（每天最多 2 条），水视频和广告会自动挡掉；关闭后：只留在本插件历史里，不进角色日记。</small></span>
                 <span class="switch"><input type="checkbox" data-cfg="role_gate.record_watch_to_companion"><span class="switch-track"><span class="switch-thumb"></span></span></span>
               </label>
+              <label class="toggle-row">
+                <span class="toggle-copy"><strong>启用陪伴记忆写回软门槛（接近分数降权保留）</strong><small>打开后：遇到略低于最低自评分、但并非水视频的好片时，以较低权重轻记一笔不直接丢弃；关闭后（默认）：严格低于最低自评分就不写回陪伴记忆。</small></span>
+                <span class="switch"><input type="checkbox" data-cfg="role_gate.promote_score_soft_mode"><span class="switch-track"><span class="switch-thumb"></span></span></span>
+              </label>
             </div>
 
             <div class="grid-3 settings-fields-row">
@@ -1385,6 +1551,10 @@
               <label class="toggle-row">
                 <span class="toggle-copy"><strong>回传 B 站观看进度心跳（驯化小号推荐）</strong><small>打开后：看完 B 站视频后会向小号轻报一次已看完（多 1 次请求），让 B 站首页慢慢学会她的口味；关闭后（推荐默认）：纯本地观看，不改小号浏览记录。</small></span>
                 <span class="switch"><input type="checkbox" data-cfg="proactive.enable_watch_heartbeat"><span class="switch-track"><span class="switch-thumb"></span></span></span>
+              </label>
+              <label class="toggle-row">
+                <span class="toggle-copy"><strong>待看条目到期后改为降权保留</strong><small>打开后：超过有效期的待看推荐不会直接隐藏，而是降权排在正常待看之后供空闲回看；关闭后（默认）：到期自动标记为过期不再主动点开。</small></span>
+                <span class="switch"><input type="checkbox" data-cfg="proactive.watchlist_soft_demote_expired"><span class="switch-track"><span class="switch-thumb"></span></span></span>
               </label>
             </div>
 
@@ -1453,6 +1623,19 @@
               </label>
             </div>
 
+            <div class="grid-2 settings-fields-row">
+              <label class="field">
+                <span class="field-label">待看备忘录有效时长（小时，0 = 永不过期）</span>
+                <input type="number" class="input" min="0" max="8760" data-cfg="proactive.watchlist_ttl_hours" data-type="int">
+                <small class="field-hint">默认 72 小时（3 天）；设为 0 时你安利的视频和主题将永久留在待看清单中，绝不自动过期。</small>
+              </label>
+              <label class="field">
+                <span class="field-label">待看到期前提醒窗口（小时，0 = 关闭提醒）</span>
+                <input type="number" class="input" min="0" max="720" data-cfg="proactive.watchlist_nudge_lead_hours" data-type="int">
+                <small class="field-hint">默认 24 小时：距离过期不足该时长时，自动优先触发一次温和提醒，防止好片悄悄过期。</small>
+              </label>
+            </div>
+
             <label class="field">
               <span class="field-label">平时喜欢看的主题关键词（逗号或换行分隔）</span>
               <textarea class="input textarea-sm" rows="2" placeholder="例如：猫咪日常, 美食探店, 独立游戏, 治愈风景" data-cfg="proactive.interests" data-type="list"></textarea>
@@ -1482,6 +1665,73 @@
                 <label class="field"><span class="field-label">连发停顿最短（秒）</span><input type="number" class="input" step="0.1" min="0.2" max="10" data-cfg="douyin_dm.inter_bubble_delay_min_s" data-type="float"></label>
                 <label class="field"><span class="field-label">连发停顿最长（秒）</span><input type="number" class="input" step="0.1" min="0.5" max="15" data-cfg="douyin_dm.inter_bubble_delay_max_s" data-type="float"></label>
               </div>
+            </div>
+          </article>
+
+          <!-- 06. 看片记忆检索、主题汇总与冷数据归档（按需开启） -->
+          <article class="card settings-section" id="settings-sec-memory">
+            <div class="panel-heading">
+              <div class="section-title-wrap">
+                <span class="section-index">06</span>
+                <div>
+                  <h3>看片记忆检索、主题汇总与归档（进阶按需开启）</h3>
+                  <p class="panel-sub">以下全部进阶治理开关默认关闭，打开后可解锁被拒恢复、语义融合检索、历史重算、跨视频主题卡与自动归档</p>
+                </div>
+              </div>
+            </div>
+
+            <div class="settings-grid">
+              <label class="toggle-row">
+                <span class="toggle-copy"><strong>保留被拦截的视频摘要以便恢复</strong><small>打开后：被质量或广告门禁拦下的记录会以跳过状态留档，可在「记忆治理」里人工复核并一键恢复；关闭后（默认）：被拦截的内容直接丢弃不留档。</small></span>
+                <span class="switch"><input type="checkbox" data-cfg="memory.keep_rejected_digests"><span class="switch-track"><span class="switch-thumb"></span></span></span>
+              </label>
+              <label class="toggle-row">
+                <span class="toggle-copy"><strong>启用向量语义融合检索（可选）</strong><small>打开后：当宿主配置了文本向量模型时，搜索看过视频会自动叠加语义相似度排序（不可用时无感回退本地中文全文检索）；关闭后（默认）：纯本地零开销全文检索。</small></span>
+                <span class="switch"><input type="checkbox" data-cfg="memory.enable_embedding_search"><span class="switch-track"><span class="switch-thumb"></span></span></span>
+              </label>
+              <label class="toggle-row">
+                <span class="toggle-copy"><strong>启用早期低质视频摘要刷新</strong><small>打开后：允许对早期仅靠简介或低可信度看过的视频重新分析并升级记忆版本（失败自动保留旧版）；关闭后（默认）：不重算历史记录。</small></span>
+                <span class="switch"><input type="checkbox" data-cfg="memory.enable_digest_refresh"><span class="switch-track"><span class="switch-thumb"></span></span></span>
+              </label>
+              <label class="toggle-row">
+                <span class="toggle-copy"><strong>启用跨视频主题知识汇总</strong><small>打开后：每累积一定数量的新看片记录，自动把同分区/同主题的多条视频提炼成一张知识汇总卡；关闭后（默认）：不触发额外主题归纳调用。</small></span>
+                <span class="switch"><input type="checkbox" data-cfg="memory.enable_topic_digest"><span class="switch-track"><span class="switch-thumb"></span></span></span>
+              </label>
+              <label class="toggle-row">
+                <span class="toggle-copy"><strong>启用长期冷记录自动归档</strong><small>打开后：将长期未访问、未置顶且重要度偏低的旧记录移入归档表保持主表轻快；关闭后（默认）：所有看片历史永久保留在主表。</small></span>
+                <span class="switch"><input type="checkbox" data-cfg="memory.enable_video_archive"><span class="switch-track"><span class="switch-thumb"></span></span></span>
+              </label>
+            </div>
+
+            <div class="grid-4 settings-fields-row">
+              <label class="field">
+                <span class="field-label">同视频刷新最短冷却（小时）</span>
+                <input type="number" class="input" min="1" max="8760" data-cfg="memory.digest_refresh_ttl_hours" data-type="int">
+                <small class="field-hint">默认 168 小时（7 天），防止重复刷新消耗额度。</small>
+              </label>
+              <label class="field">
+                <span class="field-label">待刷新候选最小天数（天）</span>
+                <input type="number" class="input" min="0" max="3650" data-cfg="memory.refresh_candidate_min_age_days" data-type="int">
+                <small class="field-hint">默认 7 天：入库满该天数的低质记录才会进入待刷新池。</small>
+              </label>
+              <label class="field">
+                <span class="field-label">主题汇总触发间隔（新看条数）</span>
+                <input type="number" class="input" min="1" max="500" data-cfg="memory.topic_digest_every_n" data-type="int">
+                <small class="field-hint">默认每新看 20 条视频自动触发一次轻量主题汇总。</small>
+              </label>
+              <label class="field">
+                <span class="field-label">冷数据归档年限（天）</span>
+                <input type="number" class="input" min="1" max="3650" data-cfg="memory.archive_after_days" data-type="int">
+                <small class="field-hint">默认 180 天未访问且未置顶的普通记录才归档。</small>
+              </label>
+            </div>
+
+            <div class="grid-2 settings-fields-row">
+              <label class="field">
+                <span class="field-label">归档重要度阈值上限（0 ~ 2）</span>
+                <input type="number" class="input" step="0.05" min="0" max="2" data-cfg="memory.archive_max_importance" data-type="float">
+                <small class="field-hint">默认 0.6：仅当记录重要度严格低于该值时才归档，高评分、置顶或常分享视频不受影响。</small>
+              </label>
             </div>
           </article>
 

@@ -1,60 +1,96 @@
-# astrbot_plugin_video_watch（视频陪伴 · 刷视频助手）
+# 我会陪你看
 
-> 面向 AstrBot 的 **抖音 + 哔哩哔哩（B站）双平台** 多模态视频理解、内置可视化「视频观看中心」引导面板、原生私信平台适配器与 QQ × 抖音 × B 站三端陪伴分享插件。
+<div align="center">
+  <img src="./logo.png" alt="我会陪你看" width="180">
+</div>
 
-[![AstrBot](https://img.shields.io/badge/AstrBot-%3E%3D4.27.2-blue)](https://github.com/AstrBotDevs/AstrBot)
-[![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB)](https://www.python.org/)
-[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](./LICENSE)
+<div align="center">
+  <p><strong><code>astrbot_plugin_video_watch</code> · 深度为 <a href="https://github.com/menglimi/astrbot_plugin_private_companion"><code>astrbot_plugin_private_companion</code></a> 私人陪伴插件量身定制的抖音 + 哔哩哔哩（B站）双平台多模态视频陪伴扩展</strong></p>
+  <p>
+    <a href="https://github.com/AstrBotDevs/AstrBot"><img src="https://img.shields.io/badge/AstrBot-%3E%3D4.27.2-blue" alt="AstrBot"></a>
+    <a href="https://www.python.org/"><img src="https://img.shields.io/badge/Python-3.10%2B-3776AB" alt="Python"></a>
+    <a href="./metadata.yaml"><img src="https://img.shields.io/badge/Version-1.3.0-f472b6" alt="Version"></a>
+    <a href="https://github.com/menglimi/astrbot_plugin_private_companion"><img src="https://img.shields.io/badge/Tailored%20for-private__companion-4a7c50" alt="Tailored for private_companion"></a>
+    <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-green.svg" alt="License: MIT"></a>
+  </p>
+</div>
+
+让你的陪伴角色真的看得懂视频、记得住看过的内容、按自己的作息与心情刷片，并自然地把好视频分享给你。
+
+> **定位亮点**：`我会陪你看`（`astrbot_plugin_video_watch`）并非普通的链接解析工具，而是**深度为 [`astrbot_plugin_private_companion`](https://github.com/menglimi/astrbot_plugin_private_companion)（「我会永远陪着你」）私人陪伴插件量身打造的视频陪伴扩展**——从角色作息门禁、W1/W2/W3 记忆分层隔离到控制台 6 套同款主题全面对齐；同时**未安装 `private_companion` 时也能优雅独立运行**，开箱即用。
+
+---
+
+## 为 `private_companion` 量身定制的深度联动
+
+如果你正在使用 [**`astrbot_plugin_private_companion`**](https://github.com/menglimi/astrbot_plugin_private_companion) 私人陪伴插件，本插件会在运行时零侵入自动发现并深度融合进同一套陪伴生命节奏中：
+
+1. **以角色当前状态、作息与陪伴节奏为主控（`RoleBrowseGate`）**
+   - 不做生硬的定时机械刷屏：每次自主刷片与 B 站评论区 `@`/回复互动前，都会先经过 `RoleBrowseGate` 读取 `private_companion` 中的角色实时状态、作息时间、当下心情与近期互动节奏，由角色自己判断「此刻合不合适刷视频」「要不要只静默看一会」「合不合适去 B 站评论区回 `@`」。
+2. **严格遵守 `private_companion` 的记忆分层与隔离（W1 / W2 / W3）**
+   - 全程只通过官方桥接 API 与陪伴插件通信，绝不越权改写内部数据库；静默看片内容需达到晋升分（或开启软模式低权重记录）才会受控写回 W2/W3 陪伴记忆与日程，并严格执行每日写回上限（`daily_activity_cap`），杜绝低质刷片污染角色核心记忆。
+3. **控制台深度对齐 `private_companion` 的 6 套同款主题与大白话体验**
+   - 内置「我会陪你看」可视化面板直接对齐 `private_companion` 的 **6 套同款主题**：日间 **庭院 / 晨雾 / 暮色 / 高对比** 与夜间 **夜读 / 深林**（支持顶栏一键切换与跟随系统），保持一致的温暖排版与零技术术语的引导式大白话配置体验。
+4. **未安装 `private_companion` 亦可优雅独立运行**
+   - 如果你尚未安装 `private_companion`，插件的所有被动看片注入、7 个对话工具（含全文记忆检索与片段回看）、可视化控制台以及独立兜底主动分享模式均可完整流畅运行，零报错、零强制依赖。
 
 ---
 
 ## 核心特性
 
-1. **内置「视频观看中心」可视化面板（零术语、三步开箱）**
-   - 直接在 AstrBot 后台侧边栏打开 **视频观看中心** 页面，全程图形化点选操作，**无需手找或手填任何 Cookie、密钥或数字 UID**。
+1. **内置「我会陪你看」可视化引导面板（零术语、6 套同款主题、三步开箱）**
+   - 直接在 AstrBot 后台侧边栏打开 **我会陪你看** 页面，全程图形化点选完成配置，**无需手找或手填任何登录凭证、密钥或数字 ID**。
    - **三步引导向导**：
-     1. 页内直接用手机扫码登录抖音 / B 站（实时状态轮询 + 过期一键刷新）；
-     2. 卡片点选视频理解模型与私信白名单好友，一键开关「抖音私信」「B站私信」平台实例；
-     3. 一键套用场景预设（QQ 轻体验 / 双平台私信陪伴 / 跨端默契发卡片 + QQ 聊感想）并当场粘贴一条链接试看验收。
+     1. 页内手机扫码登录 B 站 / 抖音专用小号（实时状态轮询、过期一键刷新）；
+     2. 卡片点选视频理解模型、备用视觉模型、语音转写模型与可选抖音私信白名单好友；
+     3. 一键套用陪伴场景预设，并当场粘贴一条视频链接试看验收。
+   - **长期记忆工作台**：在面板内直接搜索已看视频库、置顶收藏与冷归档、浏览/生成跨视频主题整理、查看双门禁审计并一键恢复误杀视频、管理待看备忘录以及试测角色状态门禁。
 
-2. **抖音 + B 站双平台极速看片与流式双层超时防护**
-   - 自动识别 QQ、抖音私信、B 站私信中的抖音短链/长链/分享口令/QQ 卡片/转发卡片，以及 B 站 `BV` / `av` / `b23.tv` / `bili2233.cn` / `/opus/` / QQ 小程序卡片 / B 站站内转发视频卡片。
-   - **纯 HTTP 极速提取**：抖音免 Cookie 拉取无水印流与热评；B 站自动初始化设备指纹并拉取低码率单 MP4、官方 **AI / CC 字幕**、精选 **弹幕氛围**与高赞热评，内置统一 SQLite WAL 缓存。
-   - **四级自适应多模态理解 + 流式双层防护**：
+2. **抖音 + B 站双平台多模态视频理解与精准片段回看**
+   - 自动识别聊天中的抖音短链/长链/分享口令/QQ 卡片/转发卡片，以及 B 站 `BV` / `av` / `b23.tv` / `bili2233.cn` / `/opus/` 图文动态与 QQ 小程序卡片。
+   - **B 站 100% 纯 HTTP 栈（无需浏览器）**：自动维护设备指纹并获取低码率 MP4、官方 **AI / CC 字幕**、高信噪比 **提纯弹幕**、精选热评、首页推荐、分区热门与搜索；内置字幕商业广告段过滤与广告识别。
+   - **四级自适应多模态理解 + 流式双层超时防护**：
      1. 流式原生 MP4 直传（默认开启 `stream_native_video`，配备 **15 秒块间空闲断流** + **45 秒总超时**双层防护）
-     2. 关键帧 + 音频联合理解 / STT 语音转写
-     3. 纯关键帧 JPEG + AI 字幕 / 弹幕 / 元信息 / 热评
-     4. 字幕 / 弹幕 / 元信息 + 热评兜底
+     2. 场景切换优先关键帧 + 音频联合理解 / STT 语音转写
+     3. 纯关键帧 JPEG + AI 字幕 / 提纯弹幕 / 元信息 / 热评（内置 AstrBot 静默删图守卫）
+     4. 字幕 / 弹幕 / 元信息 + 热评诚实兜底（绝不脑补）
+   - **精准片段回看（`rewatch_video_segment`）**：当对方追问视频某一段的具体画面或台词时，可按秒数或 `MM:SS`（单次上限 180 秒）定向精查并给出客观核实结论。
 
-3. **双原生私信平台适配器（`douyin` + `bilibili`）**
-   - **`@register_platform_adapter("bilibili")`（B 站私信 — 免浏览器纯 HTTP）**：零浏览器内存负担，基于 Web IM 接口自适应轮询收发文本、图片与 **原生可点击 B 站视频卡片（`msg_type=7`）**，收到好友转发的视频卡片自动交给看片管线。
-   - **`@register_platform_adapter("douyin")`（抖音私信 — 共享单进程隐身 Edge）**：全插件共享唯一 `Patchright` + 系统 Edge 进程，页内 `imapi` Protobuf 自适应轮询、解密加密图片、自动解析转发视频卡片与视频页悬停分享原生卡片。
+3. **长期观看记忆与知识管理（v1.3.0 新增）**
+   - **全文 + 可选语义检索（`search_watched`）**：基于 SQLite FTS5 中文分词索引（零额外依赖、缺失自动降级）检索过往看过的视频标题、摘要、标签与热评；可选开启宿主 Embedding 向量混合检索，并自动关联已生成的跨视频主题总结。
+   - **跨视频主题整理（`topic_digest`，默认关闭按需开启）**：按分区或共同标签聚合多条同类已看视频，周期性或手动综合提炼跨视频共识、分歧与各自亮点。
+   - **双门禁审计与误杀恢复**：对入库过滤、角色状态门禁、晋升分门禁记录结构化审计日志；可选保留被拦视频摘要（`keep_rejected_digests`），支持在面板中查看拦截原因并一键恢复。
+   - **摘要新鲜度刷新、重要度评分、置顶与冷归档**：支持对历史低置信度 / 纯元信息摘要发起手动或后台刷新（递增版本并保留原观看时间）；按自评分、分享次数与置顶状态计算重要度，支持重要视频一键置顶与超期低重要度视频安全冷归档（独立归档表，不丢历史）。
+   - **自然口味理由（`taste_reason`）**：记录为什么喜欢或不太合胃口的一句话原因，让后续对话聊起口味与偏好时更自然真实。
 
-4. **QQ × 抖音 × B 站三端自由分享矩阵**
-   - `qq_share_mode`、`douyin_share_mode`、`bilibili_share_mode` 三个通道完全独立配置，共用同一份 `VideoDigest` 缓存，零重复下载与模型调用。
-   - 开启 `cross_channel_context_hint` 后，跨端分享语境自然衔接（例如在抖音或 B 站发完视频卡片后，QQ 聊天能自然承接「刚在那边把这条视频转给你了」）。
+4. **多源有机刷片、可配置待看备忘录与可选评论互动**
+   - **多源发现与轮换探索**：融合 B 站首页推荐（WBI `rcmd`）、常看 UP 近 3 天新作、中文分区热门与抖音发现流，配合来源轮换、20% 跨圈探索、自刷低分 UP 自动跳过与单轮请求预算护栏。
+   - **待看备忘录（Watchlist / `save_to_watchlist`）**：对方安利的视频链接、BV 号、UP 主或主题会自动记入待看清单并在有空刷片时优先观看；v1.3.0 支持自定义有效期（设为 `0` 即**永不过期**）、临期主动提醒（避免过期遗忘）与可选过期软降权保留。
+   - **角色门禁保护的 B 站评论区 `@` / 回复互动（默认关闭按需开启）**：与 `RoleBrowseGate` 协同判断回复时机、范围与每日限额。
 
-5. **零侵入联动 `astrbot_plugin_private_companion`（「我会永远陪着你」）**
-   - 运行时自动发现陪伴插件 V2 管线，通过 `ProactiveContacts` 按平台精准分流（`aiocqhttp` / `douyin` / `bilibili`），自动遵守免打扰时段、每日预算、记忆与人格审查；未安装陪伴插件时自动支持独立兜底推送模式。
-   - 配合陪伴插件的 `douyin`（已合入）与 `bilibili` 平台支持，可在 QQ、抖音私信、B 站私信间通过 `PrivateAccountLinks` 共享记忆与关系档案。
-
-6. **从旧版 `astrbot_plugin_douyin_watch` 无缝自动迁移**
-   - 首次启动时自动检测历史 `astrbot_plugin_douyin_watch` 数据目录，安全迁移已登录的抖音浏览器配置目录、私信好友映射表与 SQLite 观看缓存记录，不丢失现有登录态。
+5. **B 站默认 QQ 智能三级分享 & 可选抖音私信陪伴**
+   - **B 站 → QQ 默认智能三级降级**：所有 B 站视频分享默认直接在 QQ 中完成，按以下顺序智能降级，零孤儿投递、零重复链接、零生硬体积提示：
+     1. 短小 H.264 MP4 直发 + 角色自然感想消息
+     2. NapCat 官方签名 B 站 QQ 小程序卡片 + 角色感想消息
+     3. 纯净 B 站链接 + 角色感想消息
+   - **可选抖音私信陪伴（`@register_platform_adapter("douyin")`）**：全插件共享唯一隐身 Edge / Patchright 进程，支持在抖音私信中与白名单好友收发文本、图片及转发视频卡片，并可通过 `cross_channel_context_hint` 与 QQ 聊天自然衔接语境。
+   - **从旧版 `astrbot_plugin_douyin_watch` 无缝自动迁移**：首次启动自动检测并安全迁移旧版浏览器配置、私信好友映射表与 SQLite 观看记录。
 
 ---
 
 ## 环境要求与安装
 
-- **AstrBot**：`>= 4.27.2`（推荐 `4.29+` 以使用内置「视频观看中心」页面与原生模型卡片选择器）
+- **AstrBot**：`>= 4.27.2`（推荐 `4.29+` 以获得完整的内置「我会陪你看」可视化面板与模型卡片选择器）
 - **Python**：`>= 3.10`
+- **推荐搭配**：[`astrbot_plugin_private_companion`](https://github.com/menglimi/astrbot_plugin_private_companion)（非强制，未安装也可独立完整使用）
 - **FFmpeg / ffprobe**：建议安装并加入 `PATH`，用于关键帧与音频抽取（缺失时自动降级到字幕/元信息路径）
-- **可选抖音浏览器后端**（仅抖音私信/推荐流/悬停卡片需要；**B 站全部功能纯 HTTP 无需浏览器**）：
-  - `patchright>=1.50.0` + 系统已安装的 Microsoft Edge（默认 `msedge`）或 Chrome，无需 `patchright install chromium`
+- **可选抖音浏览器后端**（仅抖音推荐流 / 抖音私信需要；**B 站全部功能纯 HTTP 无需浏览器**）：
+  - `patchright>=1.50.0` + 系统已安装的 Microsoft Edge（默认 `msedge`）或 Chrome，无需额外下载 Chromium
 
 ### 安装方式
 
-1. **AstrBot 后台从 Git 安装（推荐）**
-   - 打开 AstrBot WebUI → **插件管理** → **安装插件** → **从 Git 安装**：
+1. **AstrBot 后台安装（推荐）**
+   - 在 AstrBot 插件市场搜索 **我会陪你看**，或在 **插件管理 → 安装插件 → 从 Git 安装** 填入：
      ```text
      https://github.com/mofei-114/astrbot_plugin_video_watch
      ```
@@ -64,41 +100,52 @@
    git clone https://github.com/mofei-114/astrbot_plugin_video_watch.git
    pip install -r astrbot_plugin_video_watch/requirements.txt
    ```
-3. 重载 AstrBot 后，直接点击左侧菜单的 **插件页面 → 视频观看中心**，按三步引导扫码与点选即可完成全部配置！
+3. 重载 AstrBot 后，点击左侧菜单 **插件页面 → 我会陪你看**，按三步引导扫码与点选即可完成全部配置。
 
 ---
 
 ## 指令与对话工具
 
-虽然绝大多数操作都可以在「视频观看中心」可视化完成，插件同时保留完整聊天指令（`/video` 主指令组，并保留 `/douyin` 与 `/bili` 快捷别名）：
+绝大多数操作都可以在「我会陪你看」可视化页面完成；同时保留完整聊天指令（`/video` 主指令组，及 `/douyin`、`/bili` 快捷别名）：
 
 | 指令 | 权限 | 说明 |
 | --- | --- | --- |
 | `/video watch <链接、BV号或作品ID>` | 所有用户 | 手动观看并输出抖音/B站多模态解读摘要 |
 | `/video hot [all\|douyin\|bilibili] [条数]` | 所有用户 | 纯 HTTP 拉取抖音热搜与 B 站热门榜 |
 | `/video browse [关键词]` | 所有用户 | 手动执行一次跨平台自主刷片发现 |
-| `/video share <链接或关键词> [all\|qq\|douyin\|bilibili]` | 管理员 | 按三端分享矩阵测试推送（可限定通道） |
+| `/video share <链接或关键词> [all\|qq\|douyin]` | 管理员 | 按 QQ / 抖音通道测试推送 |
 | `/video douyin_login` / `/douyin dm_login` | 管理员 | 截取抖音登录二维码发到聊天扫码登录 |
 | `/video bili_login` / `/bili login` | 管理员 | 生成 B 站登录二维码发到聊天扫码登录 |
-| `/video dm_status` | 所有用户 | 查看抖音与 B 站私信登录态、白名单与三端矩阵状态 |
+| `/video dm_status` | 所有用户 | 查看抖音与 B 站账号登录态及 QQ 智能分享策略 |
 | `/video selftest` | 所有用户 | 运行双平台全链路非破坏性自检 |
-| `/video status` | 所有用户 | 查看今日观看/分享计数、熔断器与陪伴联动状态 |
-| `/video reset_breaker` | 管理员 | 人工核验后手动解除验证码/频控熔断冷却 |
+| `/video status` | 所有用户 | 查看今日观看/分享计数、角色门禁、熔断器与陪伴联动状态 |
+| `/video reset_breaker` | 管理员 | 人工核验后手动解除验证码/限流熔断冷却 |
 
 ### 对话工具（LLM Tools）
 
-- `video_watch(url, depth="standard")`：观看并解读抖音或 B 站链接、分享文案、BV 号或作品 ID
-- `video_hot(platform="all", limit=10)`：获取抖音实时热搜与/或 B 站热门视频榜
-- `video_browse(keyword="", platform="all", limit=5)`：浏览推荐流、热门榜或按关键词跨平台搜索视频候选
-- `video_selftest()`：运行双平台全链路非破坏性自检
+| 工具名 | 说明 |
+| --- | --- |
+| `video_watch(url, depth="standard")` | 观看并解读抖音或 B 站链接、分享文案、BV 号或作品 ID |
+| `video_hot(platform="all", limit=10)` | 获取抖音实时热搜与/或 B 站热门视频榜 |
+| `video_browse(keyword="", platform="all", limit=5)` | 浏览推荐流、热门榜或按关键词跨平台搜索视频候选 |
+| `video_selftest()` | 运行双平台全链路非破坏性自检 |
+| `rewatch_video_segment(target, start_s, end_s, question)` | 回看并精查视频指定时间片段（单次最多 180 秒） |
+| `save_to_watchlist(target, note="")` | 将对方安利的视频、BV 号、UP 主或主题存入待看备忘录（支持可配置 TTL / 永不过期） |
+| `search_watched(query, platform="all", top_k=5)` | 从本地长期观看记忆（FTS5 全文 + 可选向量 + 跨视频主题整理）中检索以前看过的视频 |
+
+---
+
+## 致谢与生态
+
+- 特别致谢 [**`astrbot_plugin_private_companion`（「我会永远陪着你」）**](https://github.com/menglimi/astrbot_plugin_private_companion) 带来的温暖陪伴生态、记忆分层理念与 6 套疗愈主题设计；`我会陪你看` 正是围绕这套私人陪伴体验从底层到界面深度量身定制的视频扩展。
 
 ---
 
 ## 安全边界与免责声明
 
-- **默认只读、安全优先**：不提供也不执行自动点赞、自动评论、自动投币、自动关注等互动脚本；后台自主刷片默认关闭（`auto_browse_enabled: false`）。
-- **绝不绕过验证码与反爬挑战**：一旦检测到验证码、滑块、登录失效或私信频控，立即中止并触发熔断冷却，绝不自动重试发信防止重复刷屏。
-- **专号隔离**：开启抖音或 B 站私信陪伴时，强烈建议使用**专用小号**与本人互关，并在白名单中仅勾选本人账号。
+- **默认保守、所有进阶特性均按需开启**：后台自主刷片（`auto_browse_enabled`）、B 站评论区 `@` 互动以及 v1.3.0 的全部长期记忆进阶功能（语义向量检索、跨视频主题整理、定时摘要刷新、冷归档、拦截保留等）默认均关闭，由用户按需启用。
+- **绝不绕过验证码与反爬挑战**：一旦检测到验证码、滑块、登录失效或风控限流，立即中止并进入熔断冷却，绝不自动绕过或重复刷屏。
+- **专号隔离**：登录抖音或 B 站账号时，强烈建议使用**专用小号**并在私信白名单中仅勾选本人账号。
 - **免责声明**：本项目仅供个人学习研究与个人陪伴辅助使用，请严格遵守各平台服务条款与相关法律法规。
 
 ---

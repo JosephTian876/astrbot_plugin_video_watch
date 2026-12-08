@@ -5,15 +5,17 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import math
 import re
 import shutil
 import sqlite3
+import struct
 import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
 import aiosqlite
@@ -188,6 +190,108 @@ CREATE INDEX IF NOT EXISTS idx_replied_comments_created_at
     ON replied_comments (created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_replied_comments_decision_created
     ON replied_comments (decision, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS videos_archive (
+    media_key TEXT PRIMARY KEY,
+    platform TEXT NOT NULL DEFAULT 'douyin',
+    media_id TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('discovered','watched','shared','skipped','failed')),
+    media_type TEXT NOT NULL DEFAULT 'video',
+    source_channel TEXT NOT NULL DEFAULT '',
+    content_hash TEXT NOT NULL DEFAULT '',
+    author_id TEXT NOT NULL DEFAULT '',
+    author_name TEXT NOT NULL DEFAULT '',
+    title TEXT NOT NULL DEFAULT '',
+    desc TEXT NOT NULL DEFAULT '',
+    share_url TEXT NOT NULL DEFAULT '',
+    mode_used TEXT NOT NULL DEFAULT '',
+    digest_json TEXT,
+    last_error TEXT NOT NULL DEFAULT '',
+    attempts INTEGER NOT NULL DEFAULT 0,
+    next_retry_at REAL,
+    shared_at REAL,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL,
+    digest_checked_at REAL,
+    digest_version INTEGER NOT NULL DEFAULT 1,
+    importance REAL NOT NULL DEFAULT 0.0,
+    pinned INTEGER NOT NULL DEFAULT 0,
+    share_count INTEGER NOT NULL DEFAULT 0,
+    last_accessed_at REAL,
+    digest_embedding BLOB,
+    archived_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_videos_archive_archived_at
+    ON videos_archive (archived_at DESC);
+
+CREATE TABLE IF NOT EXISTS topic_digest (
+    topic TEXT PRIMARY KEY,
+    media_keys_json TEXT NOT NULL DEFAULT '[]',
+    summary TEXT NOT NULL DEFAULT '',
+    bullets TEXT NOT NULL DEFAULT '[]',
+    source_count INTEGER NOT NULL DEFAULT 0,
+    updated_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_topic_digest_updated_at
+    ON topic_digest (updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS gate_audit (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    media_key TEXT NOT NULL,
+    gate TEXT NOT NULL,
+    decision TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    inputs_json TEXT NOT NULL DEFAULT '{}',
+    created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_gate_audit_created
+    ON gate_audit (created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_gate_audit_media_key
+    ON gate_audit (media_key, created_at DESC);
+"""
+
+_POST_MIGRATION_INDEX_SQL = """
+CREATE INDEX IF NOT EXISTS idx_videos_rank
+    ON videos (pinned DESC, importance DESC, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_videos_platform_hash
+    ON videos (platform, content_hash);
+CREATE INDEX IF NOT EXISTS idx_videos_digest_checked
+    ON videos (state, digest_checked_at);
+"""
+
+_VIDEOS_MIGRATION_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("digest_checked_at", "REAL"),
+    ("digest_version", "INTEGER NOT NULL DEFAULT 1"),
+    ("importance", "REAL NOT NULL DEFAULT 0.0"),
+    ("pinned", "INTEGER NOT NULL DEFAULT 0"),
+    ("share_count", "INTEGER NOT NULL DEFAULT 0"),
+    ("last_accessed_at", "REAL"),
+    ("digest_embedding", "BLOB"),
+)
+
+_WATCHLIST_MIGRATION_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("nudge_sent", "INTEGER NOT NULL DEFAULT 0"),
+    ("nudge_sent_at", "REAL"),
+)
+
+_WATCH_TASTE_MIGRATION_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("taste_reason", "TEXT NOT NULL DEFAULT ''"),
+)
+
+CONTENT_HASH_COLLISION_SQL = """
+SELECT
+    platform,
+    content_hash,
+    COUNT(*) AS cnt,
+    GROUP_CONCAT(media_key, '|') AS media_keys,
+    GROUP_CONCAT(author_name, '|') AS authors,
+    GROUP_CONCAT(desc, ' || ') AS descs
+FROM videos
+WHERE content_hash != ''
+GROUP BY platform, content_hash
+HAVING COUNT(*) > 1
+ORDER BY cnt DESC, platform ASC, content_hash ASC
+LIMIT ?
 """
 
 
@@ -202,14 +306,241 @@ class BudgetStatus:
     usage: dict[str, int] = field(default_factory=dict)
 
 
-def make_content_hash(author: str, desc: str) -> str:
-    """Compute a stable Layer-2 dedup hash from author and normalized description."""
-    norm_author = _NORM_SPACE_RE.sub(" ", (author or "").strip().lower())
+def make_content_hash(author: str, desc: str, *, author_id: str = "") -> str:
+    """Compute a stable Layer-2 dedup hash from author/author_id and non-empty normalized description.
+
+    Returns ``""`` whenever ``desc`` is empty so distinct videos with empty descriptions are
+    never falsely merged across different ``media_key`` values (Issue #1).
+    """
     norm_desc = _NORM_SPACE_RE.sub(" ", (desc or "").strip().lower())
-    if not norm_author and not norm_desc:
+    if not norm_desc:
         return ""
-    payload = f"{norm_author}\x1f{norm_desc}".encode("utf-8")
+    norm_aid = _NORM_SPACE_RE.sub(" ", (author_id or "").strip().lower())
+    if norm_aid:
+        payload = f"id:{norm_aid}\x1f{norm_desc}".encode("utf-8")
+    else:
+        norm_author = _NORM_SPACE_RE.sub(" ", (author or "").strip().lower())
+        payload = f"{norm_author}\x1f{norm_desc}".encode("utf-8")
     return hashlib.sha256(payload).hexdigest()[:24]
+
+
+def compute_video_importance(
+    *,
+    self_score: float | None = None,
+    share_count: int = 0,
+    pinned: bool = False,
+    state: str = "watched",
+    soft_demoted: bool = False,
+) -> float:
+    """Compute a deterministic video importance score used for ranked recall & archival aging (Issue #8)."""
+    base = 0.5
+    if self_score is not None and not isinstance(self_score, bool):
+        try:
+            num = float(self_score)
+            if math.isfinite(num):
+                base = max(1.0, min(10.0, num)) / 10.0
+        except (TypeError, ValueError):
+            base = 0.5
+    eff_shares = max(0, int(share_count or 0))
+    if state == "shared" and eff_shares == 0:
+        eff_shares = 1
+    share_boost = min(0.6, eff_shares * 0.15)
+    pin_boost = 0.25 if pinned else 0.0
+    score = base + share_boost + pin_boost
+    if soft_demoted:
+        score *= 0.6
+    return round(max(0.0, score), 4)
+
+
+def pack_embedding(vec: Sequence[float] | None) -> bytes:
+    """Pack a float vector into compact little-endian float32 bytes (zero external deps)."""
+    if not vec:
+        return b""
+    cleaned: list[float] = []
+    for item in vec:
+        if isinstance(item, bool):
+            return b""
+        try:
+            val = float(item)
+        except (TypeError, ValueError):
+            return b""
+        if not math.isfinite(val):
+            return b""
+        cleaned.append(val)
+    if not cleaned:
+        return b""
+    return struct.pack(f"<{len(cleaned)}f", *cleaned)
+
+
+def unpack_embedding(blob: bytes | bytearray | memoryview | None) -> list[float]:
+    """Unpack little-endian float32 embedding bytes back into a Python float list."""
+    if not blob:
+        return []
+    raw = bytes(blob)
+    if len(raw) < 4 or (len(raw) % 4) != 0:
+        return []
+    count = len(raw) // 4
+    try:
+        return list(struct.unpack(f"<{count}f", raw))
+    except struct.error:
+        return []
+
+
+def cosine_similarity(a: Sequence[float], b: Sequence[float]) -> float:
+    """Compute cosine similarity in ``[-1.0, 1.0]`` safely without numpy."""
+    if not a or not b or len(a) != len(b):
+        return 0.0
+    dot = 0.0
+    norm_a = 0.0
+    norm_b = 0.0
+    for x, y in zip(a, b):
+        fx = float(x)
+        fy = float(y)
+        if not (math.isfinite(fx) and math.isfinite(fy)):
+            return 0.0
+        dot += fx * fy
+        norm_a += fx * fx
+        norm_b += fy * fy
+    if norm_a <= 0.0 or norm_b <= 0.0:
+        return 0.0
+    return max(-1.0, min(1.0, dot / math.sqrt(norm_a * norm_b)))
+
+
+def _build_fts_search_tokens(text: str) -> str:
+    """Build space-separated ASCII + CJK 2-gram/3-gram (+1-char) tokens for SQLite FTS5 unicode61."""
+    raw = str(text or "").strip().lower()
+    if not raw:
+        return ""
+    tokens: list[str] = []
+    seen: set[str] = set()
+
+    def _add(tok: str) -> None:
+        if tok and tok not in seen:
+            seen.add(tok)
+            tokens.append(tok)
+
+    for word in _ASCII_WORD_RE.findall(raw):
+        _add(word)
+    for run in _CJK_SPLIT_RE.findall(raw):
+        n = len(run)
+        if n == 1:
+            _add(run)
+            continue
+        for i in range(n - 1):
+            _add(run[i : i + 2])
+        for i in range(n - 2):
+            _add(run[i : i + 3])
+        for ch in run:
+            if ch not in _CJK_STOP_CHARS:
+                _add(ch)
+    return " ".join(tokens)
+
+
+def _extract_fts_query_tokens(query: str) -> list[str]:
+    """Extract clean FTS5 query terms supporting ASCII words, 1-char CJK, and 2/3-gram CJK."""
+    raw = str(query or "").strip().lower()
+    if not raw:
+        return []
+    tokens: list[str] = []
+    seen: set[str] = set()
+
+    def _add(tok: str) -> None:
+        if tok and tok not in seen:
+            seen.add(tok)
+            tokens.append(tok)
+
+    for word in _ASCII_WORD_RE.findall(raw):
+        _add(word)
+
+    cjk_runs = _CJK_SPLIT_RE.findall(raw)
+    for run in cjk_runs:
+        buf: list[str] = []
+        segments: list[str] = []
+        for ch in run:
+            if ch in _CJK_STOP_CHARS:
+                if buf:
+                    segments.append("".join(buf))
+                    buf = []
+            else:
+                buf.append(ch)
+        if buf:
+            segments.append("".join(buf))
+        if not segments and run:
+            segments = [run]
+        for seg in segments:
+            if len(seg) == 1:
+                _add(seg)
+            else:
+                added_for_seg = False
+                for i in range(len(seg) - 1):
+                    bg = seg[i : i + 2]
+                    if bg not in _CJK_STOP_BIGRAMS:
+                        _add(bg)
+                        added_for_seg = True
+                for i in range(len(seg) - 2):
+                    _add(seg[i : i + 3])
+                    added_for_seg = True
+                if not added_for_seg:
+                    for i in range(len(seg) - 1):
+                        _add(seg[i : i + 2])
+
+    return tokens[:24]
+
+
+def _build_fts5_match_expr(tokens: Sequence[str]) -> str:
+    """Safely quote FTS5 terms into an OR-expression immune to FTS5 operator syntax errors."""
+    quoted: list[str] = []
+    for tok in tokens:
+        cleaned = str(tok or "").strip().replace('"', '""')
+        if cleaned:
+            quoted.append(f'"{cleaned}"')
+    return " OR ".join(quoted)
+
+
+def _extract_digest_fields_for_fts(
+    *,
+    title: str,
+    desc: str,
+    author_name: str,
+    digest_json: str | None,
+) -> tuple[str, str, str, str, str]:
+    """Return `(title_out, summary_out, tags_out, comments_out, search_tokens)` for `videos_fts`."""
+    eff_title = str(title or desc or "").strip()
+    summary = ""
+    impression = ""
+    tname = ""
+    taste_reason = ""
+    tags: list[str] = []
+    comments: list[str] = []
+    author = str(author_name or "").strip()
+
+    if digest_json:
+        try:
+            d_obj = json.loads(str(digest_json))
+            if isinstance(d_obj, Mapping):
+                eff_title = eff_title or str(d_obj.get("title_or_desc") or "").strip()
+                author = author or str(d_obj.get("author_name") or "").strip()
+                summary = str(d_obj.get("summary") or "").strip()
+                impression = str(d_obj.get("impression") or "").strip()
+                tname = str(d_obj.get("tname") or "").strip()
+                taste_reason = str(d_obj.get("taste_reason") or "").strip()
+                raw_tags = d_obj.get("tags") or ()
+                if isinstance(raw_tags, list):
+                    tags = [str(t).strip() for t in raw_tags if str(t).strip()]
+                raw_comments = d_obj.get("notable_comments") or ()
+                if isinstance(raw_comments, list):
+                    comments = [str(c).strip() for c in raw_comments if str(c).strip()]
+        except (json.JSONDecodeError, TypeError, ValueError):
+            pass
+
+    tags_text = " ".join(tags)
+    comments_text = " ".join(comments)
+    combined_summary = " ".join(b for b in (summary, impression, taste_reason) if b)
+    full_blob = " ".join(
+        b for b in (eff_title, author, tname, combined_summary, tags_text, comments_text) if b
+    )
+    search_tokens = _build_fts_search_tokens(full_blob)
+    return eff_title, combined_summary, tags_text, comments_text, search_tokens
 
 
 def _is_self_browsed_source(source_tag: str) -> bool:
@@ -529,6 +860,7 @@ class WatchStore:
         self._date_fn = date_fn or _default_date_str
         self._conn: aiosqlite.Connection | None = None
         self._lock = asyncio.Lock()
+        self._fts5_enabled: bool = False
 
     async def __aenter__(self) -> WatchStore:
         await self.initialize()
@@ -548,9 +880,183 @@ class WatchStore:
             await conn.execute("PRAGMA journal_mode=WAL;")
             await conn.execute("PRAGMA synchronous=NORMAL;")
             await conn.execute("PRAGMA busy_timeout=5000;")
+            # Phase 1: Base tables + new tables + v1.2.1 indexes ONLY
             await conn.executescript(_SCHEMA_SQL)
+            # Phase 2: Lazy idempotent ALTER TABLE migrations + one-time backfills
+            await self._migrate_schema(conn)
+            # Phase 3: Post-migration indexes referencing newly added columns
+            await conn.executescript(_POST_MIGRATION_INDEX_SQL)
+            # Phase 4: Fail-open FTS5 CJK index + delete trigger + backfill
+            await self._init_fts5(conn)
             await conn.commit()
             self._conn = conn
+
+    async def _migrate_schema(self, conn: aiosqlite.Connection) -> None:
+        """Idempotently add missing v1.3.0 columns on existing pre-v1.3.0 databases."""
+        table_specs: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
+            ("videos", _VIDEOS_MIGRATION_COLUMNS),
+            ("videos_archive", _VIDEOS_MIGRATION_COLUMNS),
+            ("watchlist", _WATCHLIST_MIGRATION_COLUMNS),
+            ("watch_taste", _WATCH_TASTE_MIGRATION_COLUMNS),
+        )
+        for table_name, col_defs in table_specs:
+            cur = await conn.execute(f"PRAGMA table_info({table_name})")
+            existing_cols = {str(r["name"]) for r in await cur.fetchall()}
+            for col_name, col_ddl in col_defs:
+                if col_name not in existing_cols:
+                    await conn.execute(
+                        f"ALTER TABLE {table_name} ADD COLUMN {col_name} {col_ddl}"
+                    )
+
+        # One-time backfill: shared rows from pre-v1.3.0 DBs start with share_count >= 1
+        await conn.execute(
+            "UPDATE videos SET share_count = 1 WHERE state = 'shared' AND share_count = 0"
+        )
+
+        # Backfill importance on legacy watched/shared rows whose importance is still 0.0
+        cur_imp = await conn.execute(
+            """
+            SELECT media_key, state, pinned, share_count, digest_json
+            FROM videos
+            WHERE state IN ('watched', 'shared') AND importance = 0.0
+            """
+        )
+        legacy_rows = await cur_imp.fetchall()
+        for r in legacy_rows:
+            self_score: float | None = None
+            raw_d = r["digest_json"]
+            if raw_d:
+                try:
+                    d_obj = json.loads(str(raw_d))
+                    if isinstance(d_obj, Mapping) and d_obj.get("self_score") is not None:
+                        self_score = float(d_obj["self_score"])
+                except (json.JSONDecodeError, TypeError, ValueError):
+                    self_score = None
+            imp = compute_video_importance(
+                self_score=self_score,
+                share_count=int(r["share_count"] or 0),
+                pinned=bool(r["pinned"]),
+                state=str(r["state"] or "watched"),
+            )
+            await conn.execute(
+                "UPDATE videos SET importance = ? WHERE media_key = ?",
+                (imp, str(r["media_key"])),
+            )
+
+    async def _init_fts5(self, conn: aiosqlite.Connection) -> None:
+        """Fail-open FTS5 virtual table, delete trigger, and backfill for existing watched/shared rows."""
+        try:
+            await conn.execute(
+                """
+                CREATE VIRTUAL TABLE IF NOT EXISTS videos_fts USING fts5(
+                    media_key UNINDEXED,
+                    title,
+                    summary,
+                    tags,
+                    notable_comments,
+                    search_tokens,
+                    tokenize='unicode61'
+                )
+                """
+            )
+            await conn.execute(
+                """
+                CREATE TRIGGER IF NOT EXISTS trg_videos_ad_fts
+                AFTER DELETE ON videos BEGIN
+                    DELETE FROM videos_fts WHERE media_key = OLD.media_key;
+                END
+                """
+            )
+            self._fts5_enabled = True
+        except sqlite3.OperationalError:
+            self._fts5_enabled = False
+            return
+
+        # Backfill any watched/shared videos missing from videos_fts
+        cur = await conn.execute(
+            """
+            SELECT v.media_key, v.title, v.desc, v.author_name, v.digest_json
+            FROM videos v
+            WHERE v.state IN ('watched', 'shared')
+              AND NOT EXISTS (
+                  SELECT 1 FROM videos_fts f WHERE f.media_key = v.media_key
+              )
+            """
+        )
+        missing = await cur.fetchall()
+        for r in missing:
+            await self._sync_video_fts_locked(
+                conn,
+                media_key=str(r["media_key"]),
+                title=str(r["title"] or ""),
+                desc=str(r["desc"] or ""),
+                author_name=str(r["author_name"] or ""),
+                digest_json=r["digest_json"],
+            )
+
+    async def _sync_video_fts_locked(
+        self,
+        conn: aiosqlite.Connection,
+        *,
+        media_key: str,
+        title: str,
+        desc: str,
+        author_name: str,
+        digest_json: str | None,
+    ) -> None:
+        if not self._fts5_enabled or not media_key:
+            return
+        try:
+            t_out, s_out, tags_out, comm_out, search_toks = _extract_digest_fields_for_fts(
+                title=title,
+                desc=desc,
+                author_name=author_name,
+                digest_json=digest_json,
+            )
+            await conn.execute("DELETE FROM videos_fts WHERE media_key = ?", (media_key,))
+            await conn.execute(
+                """
+                INSERT INTO videos_fts (
+                    media_key, title, summary, tags, notable_comments, search_tokens
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (media_key, t_out, s_out, tags_out, comm_out, search_toks),
+            )
+        except sqlite3.OperationalError:
+            self._fts5_enabled = False
+
+    async def _insert_gate_audit_locked(
+        self,
+        conn: aiosqlite.Connection,
+        *,
+        media_key: str,
+        gate: str,
+        decision: str,
+        reason: str,
+        inputs: Mapping[str, Any] | None = None,
+        created_at: float | None = None,
+    ) -> int:
+        ts = self._clock() if created_at is None else float(created_at)
+        try:
+            inputs_json = json.dumps(dict(inputs or {}), ensure_ascii=False)
+        except (TypeError, ValueError):
+            inputs_json = "{}"
+        cur = await conn.execute(
+            """
+            INSERT INTO gate_audit (
+                media_key, gate, decision, reason, inputs_json, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (
+                str(media_key or "").strip()[:160],
+                str(gate or "").strip()[:64],
+                str(decision or "").strip()[:32],
+                str(reason or "").strip()[:300],
+                inputs_json[:2000],
+                ts,
+            ),
+        )
+        return int(cur.lastrowid or 0)
 
     async def close(self) -> None:
         async with self._lock:
@@ -624,27 +1130,120 @@ class WatchStore:
         content_hash: str = "",
         source_channel: str = "",
         author_id: str = "",
+        keep_rejected: bool = False,
+        reject_reason: str = "",
     ) -> bool:
-        if not getattr(digest, "cacheable", True) or getattr(digest, "is_pure_ad", False):
-            return False
         mkey, plat, mid = _split_media_key(
             media_key_or_id, platform or digest.platform
         )
         now = self._clock()
-        digest_json = digest.to_json()
+        eff_author_id = str(author_id or getattr(digest, "up_mid", "") or "").strip()
         effective_hash = content_hash or make_content_hash(
-            digest.author_name, digest.title_or_desc
+            digest.author_name,
+            digest.title_or_desc,
+            author_id=eff_author_id,
         )
+
+        is_pure_ad = bool(getattr(digest, "is_pure_ad", False))
+        is_cacheable = bool(getattr(digest, "cacheable", True))
+        if not is_cacheable or is_pure_ad:
+            eff_reason = (
+                str(reject_reason or "").strip()
+                or ("pure_ad" if is_pure_ad else "not_cacheable")
+            )
+            audit_inputs = {
+                "cacheable": is_cacheable,
+                "is_pure_ad": is_pure_ad,
+                "mode_used": str(getattr(digest, "mode_used", "") or ""),
+                "confidence": str(getattr(digest, "confidence", "") or ""),
+                "self_score": getattr(digest, "self_score", None),
+                "keep_rejected": bool(keep_rejected),
+            }
+            async with self._lock:
+                conn = self._require_conn()
+                await self._insert_gate_audit_locked(
+                    conn,
+                    media_key=mkey,
+                    gate="store_write",
+                    decision="rejected",
+                    reason=eff_reason,
+                    inputs=audit_inputs,
+                    created_at=now,
+                )
+                if keep_rejected:
+                    digest_json = digest.to_json()
+                    await conn.execute(
+                        """
+                        INSERT INTO videos (
+                            media_key, platform, media_id, state, media_type, source_channel,
+                            content_hash, author_id, author_name, title, desc, share_url,
+                            mode_used, digest_json, last_error, attempts,
+                            next_retry_at, shared_at, created_at, updated_at,
+                            digest_checked_at, digest_version, importance, pinned, share_count,
+                            last_accessed_at
+                        ) VALUES (?, ?, ?, 'skipped', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, NULL, ?, ?, ?, ?, 0.0, 0, 0, NULL)
+                        ON CONFLICT(media_key) DO UPDATE SET
+                            state = CASE WHEN videos.state IN ('watched', 'shared') THEN videos.state ELSE 'skipped' END,
+                            digest_json = COALESCE(videos.digest_json, excluded.digest_json),
+                            last_error = CASE WHEN videos.state IN ('watched', 'shared') THEN videos.last_error ELSE excluded.last_error END,
+                            updated_at = excluded.updated_at
+                        """,
+                        (
+                            mkey,
+                            plat,
+                            mid,
+                            digest.media_type,
+                            source_channel or getattr(digest, "source_tag", ""),
+                            effective_hash,
+                            eff_author_id,
+                            digest.author_name[:120],
+                            digest.title_or_desc[:500],
+                            digest.title_or_desc[:500],
+                            digest.share_url,
+                            digest.mode_used,
+                            digest_json,
+                            f"gate_rejected:{eff_reason}"[:500],
+                            now,
+                            now,
+                            getattr(digest, "digest_checked_at", None),
+                            max(1, int(getattr(digest, "digest_version", 1) or 1)),
+                        ),
+                    )
+                await conn.commit()
+            return False
+
+        digest_json = digest.to_json()
+        digest_ver = max(1, int(getattr(digest, "digest_version", 1) or 1))
+        checked_at = getattr(digest, "digest_checked_at", None)
         async with self._lock:
             conn = self._require_conn()
+            cur_ex = await conn.execute(
+                "SELECT state, pinned, share_count, digest_version FROM videos WHERE media_key = ?",
+                (mkey,),
+            )
+            ex = await cur_ex.fetchone()
+            ex_state = str(ex["state"]) if ex is not None else "watched"
+            ex_pinned = bool(ex["pinned"]) if ex is not None else False
+            ex_shares = int(ex["share_count"] or 0) if ex is not None else 0
+            eff_state = "shared" if ex_state == "shared" else "watched"
+            eff_ver = max(digest_ver, int(ex["digest_version"] or 1)) if ex is not None else digest_ver
+            importance = compute_video_importance(
+                self_score=getattr(digest, "self_score", None),
+                share_count=ex_shares,
+                pinned=ex_pinned,
+                state=eff_state,
+            )
+
             await conn.execute(
                 """
                 INSERT INTO videos (
                     media_key, platform, media_id, state, media_type, source_channel,
                     content_hash, author_id, author_name, title, desc, share_url,
                     mode_used, digest_json, last_error, attempts,
-                    next_retry_at, shared_at, created_at, updated_at
-                ) VALUES (?, ?, ?, 'watched', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', 0, NULL, NULL, ?, ?)
+                    next_retry_at, shared_at, created_at, updated_at,
+                    digest_checked_at, digest_version, importance, pinned, share_count,
+                    last_accessed_at
+                ) VALUES (?, ?, ?, 'watched', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', 0, NULL, NULL, ?, ?, ?, ?, ?, 0, 0, ?)
                 ON CONFLICT(media_key) DO UPDATE SET
                     state = CASE WHEN videos.state = 'shared' THEN 'shared' ELSE 'watched' END,
                     media_type = excluded.media_type,
@@ -659,7 +1258,11 @@ class WatchStore:
                     digest_json = excluded.digest_json,
                     last_error = '',
                     next_retry_at = NULL,
-                    updated_at = excluded.updated_at
+                    updated_at = excluded.updated_at,
+                    digest_checked_at = COALESCE(excluded.digest_checked_at, videos.digest_checked_at),
+                    digest_version = MAX(videos.digest_version, excluded.digest_version),
+                    importance = excluded.importance,
+                    last_accessed_at = excluded.last_accessed_at
                 """,
                 (
                     mkey,
@@ -668,7 +1271,7 @@ class WatchStore:
                     digest.media_type,
                     source_channel,
                     effective_hash,
-                    author_id or getattr(digest, "up_mid", ""),
+                    eff_author_id,
                     digest.author_name[:120],
                     digest.title_or_desc[:500],
                     digest.title_or_desc[:500],
@@ -677,7 +1280,19 @@ class WatchStore:
                     digest_json,
                     now,
                     now,
+                    checked_at,
+                    eff_ver,
+                    importance,
+                    now,
                 ),
+            )
+            await self._sync_video_fts_locked(
+                conn,
+                media_key=mkey,
+                title=digest.title_or_desc[:500],
+                desc=digest.title_or_desc[:500],
+                author_name=digest.author_name[:120],
+                digest_json=digest_json,
             )
             await conn.commit()
         return True
@@ -691,8 +1306,10 @@ class WatchStore:
         content_hash: str = "",
         source_channel: str = "",
         author_id: str = "",
+        keep_rejected: bool = False,
+        reject_reason: str = "",
     ) -> bool:
-        """Persist a VideoDigest into cache; refuses non-cacheable or pure-ad digests."""
+        """Persist a VideoDigest into cache; logs gate_audit and optionally retains rejected rows."""
         if isinstance(digest_or_key, VideoDigest):
             target_digest = digest_or_key
             key = target_digest.media_key or target_digest.media_id
@@ -701,10 +1318,6 @@ class WatchStore:
                 raise ValueError("save_digest requires a VideoDigest instance")
             target_digest = digest
             key = digest_or_key
-        if not getattr(target_digest, "cacheable", True) or getattr(
-            target_digest, "is_pure_ad", False
-        ):
-            return False
         return await self.mark_watched(
             key,
             target_digest,
@@ -712,6 +1325,8 @@ class WatchStore:
             content_hash=content_hash,
             source_channel=source_channel or getattr(target_digest, "source_tag", ""),
             author_id=author_id or getattr(target_digest, "up_mid", ""),
+            keep_rejected=keep_rejected,
+            reject_reason=reject_reason,
         )
 
     async def mark_shared(
@@ -721,6 +1336,7 @@ class WatchStore:
         platform: str | None = None,
         digest: VideoDigest | None = None,
         content_hash: str = "",
+        author_id: str = "",
     ) -> None:
         mkey, plat, mid = _split_media_key(
             media_key_or_id, platform or (digest.platform if digest else None)
@@ -738,34 +1354,71 @@ class WatchStore:
         media_type = digest.media_type if digest is not None else "video"
         title = digest.title_or_desc[:500] if digest is not None else ""
         author_name = digest.author_name[:120] if digest is not None else ""
+        eff_author_id = str(
+            author_id or (getattr(digest, "up_mid", "") if digest is not None else "") or ""
+        ).strip()
         share_url = digest.share_url if digest is not None else ""
         mode_used = digest.mode_used if digest is not None else ""
         effective_hash = content_hash or (
-            make_content_hash(digest.author_name, digest.title_or_desc)
+            make_content_hash(
+                digest.author_name, digest.title_or_desc, author_id=eff_author_id
+            )
             if digest is not None
             else ""
         )
         async with self._lock:
             conn = self._require_conn()
+            cur_ex = await conn.execute(
+                "SELECT pinned, share_count, digest_json, title, desc, author_name FROM videos WHERE media_key = ?",
+                (mkey,),
+            )
+            ex = await cur_ex.fetchone()
+            ex_pinned = bool(ex["pinned"]) if ex is not None else False
+            new_share_count = (int(ex["share_count"] or 0) + 1) if ex is not None else 1
+
+            self_score: float | None = (
+                getattr(digest, "self_score", None) if digest is not None else None
+            )
+            if self_score is None and ex is not None and ex["digest_json"]:
+                try:
+                    d_ex = json.loads(str(ex["digest_json"]))
+                    if isinstance(d_ex, Mapping) and d_ex.get("self_score") is not None:
+                        self_score = float(d_ex["self_score"])
+                except (json.JSONDecodeError, TypeError, ValueError):
+                    self_score = None
+
+            importance = compute_video_importance(
+                self_score=self_score,
+                share_count=new_share_count,
+                pinned=ex_pinned,
+                state="shared",
+            )
+
             await conn.execute(
                 """
                 INSERT INTO videos (
                     media_key, platform, media_id, state, media_type, source_channel,
                     content_hash, author_id, author_name, title, desc, share_url,
                     mode_used, digest_json, last_error, attempts,
-                    next_retry_at, shared_at, created_at, updated_at
-                ) VALUES (?, ?, ?, 'shared', ?, '', ?, '', ?, ?, ?, ?, ?, ?, '', 0, NULL, ?, ?, ?)
+                    next_retry_at, shared_at, created_at, updated_at,
+                    importance, pinned, share_count, last_accessed_at
+                ) VALUES (?, ?, ?, 'shared', ?, '', ?, ?, ?, ?, ?, ?, ?, ?, '', 0, NULL, ?, ?, ?, ?, 0, 1, ?)
                 ON CONFLICT(media_key) DO UPDATE SET
                     state = 'shared',
                     digest_json = COALESCE(excluded.digest_json, videos.digest_json),
                     content_hash = CASE WHEN excluded.content_hash != '' THEN excluded.content_hash ELSE videos.content_hash END,
+                    author_id = CASE WHEN excluded.author_id != '' THEN excluded.author_id ELSE videos.author_id END,
                     author_name = CASE WHEN excluded.author_name != '' THEN excluded.author_name ELSE videos.author_name END,
                     title = CASE WHEN excluded.title != '' THEN excluded.title ELSE videos.title END,
+                    desc = CASE WHEN excluded.desc != '' THEN excluded.desc ELSE videos.desc END,
                     share_url = CASE WHEN excluded.share_url != '' THEN excluded.share_url ELSE videos.share_url END,
                     mode_used = CASE WHEN excluded.mode_used != '' THEN excluded.mode_used ELSE videos.mode_used END,
                     shared_at = excluded.shared_at,
                     next_retry_at = NULL,
-                    updated_at = excluded.updated_at
+                    updated_at = excluded.updated_at,
+                    share_count = videos.share_count + 1,
+                    importance = excluded.importance,
+                    last_accessed_at = excluded.last_accessed_at
                 """,
                 (
                     mkey,
@@ -773,6 +1426,7 @@ class WatchStore:
                     mid,
                     media_type,
                     effective_hash,
+                    eff_author_id,
                     author_name,
                     title,
                     title,
@@ -782,8 +1436,23 @@ class WatchStore:
                     now,
                     now,
                     now,
+                    importance,
+                    now,
                 ),
             )
+            eff_digest_json = digest_json or (ex["digest_json"] if ex is not None else None)
+            eff_title = title or (str(ex["title"] or "") if ex is not None else "")
+            eff_desc = title or (str(ex["desc"] or "") if ex is not None else "")
+            eff_author = author_name or (str(ex["author_name"] or "") if ex is not None else "")
+            if eff_digest_json or eff_title:
+                await self._sync_video_fts_locked(
+                    conn,
+                    media_key=mkey,
+                    title=eff_title,
+                    desc=eff_desc,
+                    author_name=eff_author,
+                    digest_json=eff_digest_json,
+                )
             await conn.commit()
 
     async def mark_skipped(
@@ -908,6 +1577,7 @@ class WatchStore:
         state: str | None = None,
         platform: str | None = None,
         limit: int = 50,
+        order_by: Literal["ranked", "recent"] = "ranked",
     ) -> list[dict[str, Any]]:
         conn = self._require_conn()
         clauses: list[str] = []
@@ -923,9 +1593,14 @@ class WatchStore:
             clauses.append("platform = ?")
             params.append(platform)
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        order_sql = (
+            "ORDER BY updated_at DESC"
+            if str(order_by or "ranked").strip().lower() == "recent"
+            else "ORDER BY pinned DESC, importance DESC, updated_at DESC"
+        )
         params.append(max(1, int(limit)))
         cur = await conn.execute(
-            f"SELECT * FROM videos {where} ORDER BY updated_at DESC LIMIT ?",
+            f"SELECT * FROM videos {where} {order_sql} LIMIT ?",
             tuple(params),
         )
         rows = await cur.fetchall()
@@ -936,12 +1611,19 @@ class WatchStore:
         *,
         platform: str | None = None,
         limit: int = 30,
+        order_by: Literal["recent", "ranked"] = "recent",
     ) -> list[dict[str, Any]]:
-        """Return clean Visual Dashboard history cards (watched/shared/failed/skipped)."""
-        rows = await self.list_videos(platform=platform, limit=limit)
+        """Return enriched Visual Dashboard history cards (watched/shared/failed/skipped)."""
+        eff_order: Literal["ranked", "recent"] = (
+            "ranked" if str(order_by or "recent").strip().lower() == "ranked" else "recent"
+        )
+        rows = await self.list_videos(platform=platform, limit=limit, order_by=eff_order)
         items: list[dict[str, Any]] = []
         for row in rows:
             summary = ""
+            impression = ""
+            taste_reason = ""
+            self_score: float | None = None
             author = str(row.get("author_name") or "")
             title = str(row.get("title") or row.get("desc") or "")
             share_url = str(row.get("share_url") or "")
@@ -952,6 +1634,13 @@ class WatchStore:
                     d_obj = json.loads(str(digest_raw))
                     if isinstance(d_obj, dict):
                         summary = str(d_obj.get("summary") or "")
+                        impression = str(d_obj.get("impression") or "")
+                        taste_reason = str(d_obj.get("taste_reason") or "")
+                        if d_obj.get("self_score") is not None:
+                            try:
+                                self_score = float(d_obj["self_score"])
+                            except (TypeError, ValueError):
+                                self_score = None
                         author = author or str(d_obj.get("author_name") or "")
                         title = title or str(d_obj.get("title_or_desc") or "")
                         share_url = share_url or str(d_obj.get("share_url") or "")
@@ -966,9 +1655,23 @@ class WatchStore:
                     "title": title,
                     "author": author,
                     "summary": summary,
+                    "impression": impression,
+                    "self_score": self_score,
+                    "taste_reason": taste_reason,
                     "state": str(row["state"]),
                     "mode_used": mode_used,
                     "share_url": share_url,
+                    "importance": float(row.get("importance") or 0.0),
+                    "pinned": bool(row.get("pinned") or 0),
+                    "share_count": int(row.get("share_count") or 0),
+                    "digest_version": int(row.get("digest_version") or 1),
+                    "digest_checked_at": (
+                        float(row["digest_checked_at"])
+                        if row.get("digest_checked_at") is not None
+                        else None
+                    ),
+                    "last_error": str(row.get("last_error") or ""),
+                    "created_at": float(row["created_at"]),
                     "updated_at": float(row["updated_at"]),
                 }
             )
@@ -1012,7 +1715,7 @@ class WatchStore:
         max_attempts: int = MAX_RETRY_ATTEMPTS,
         share_cooldown_seconds: float | None = None,
     ) -> tuple[bool, str]:
-        mkey, _, _ = _split_media_key(media_key_or_id, platform)
+        mkey, plat, _ = _split_media_key(media_key_or_id, platform)
         now = self._clock()
         conn = self._require_conn()
 
@@ -1041,17 +1744,38 @@ class WatchStore:
                 """
                 SELECT media_key, state, shared_at FROM videos
                 WHERE content_hash = ?
+                  AND platform = ?
                   AND media_key != ?
+                  AND desc != ''
                   AND state IN ('watched', 'shared')
                 LIMIT 1
                 """,
-                (content_hash, mkey),
+                (content_hash, plat, mkey),
             )
             dup_row = await cur2.fetchone()
             if dup_row is not None:
                 return True, f"layer2_content_hash:{dup_row['media_key']}"
 
         return False, ""
+
+    async def find_content_hash_collisions(self, *, limit: int = 50) -> list[dict[str, Any]]:
+        """Diagnostic query returning any same-platform `content_hash` collision groups (Issue #1)."""
+        conn = self._require_conn()
+        cur = await conn.execute(CONTENT_HASH_COLLISION_SQL, (max(1, int(limit)),))
+        rows = await cur.fetchall()
+        results: list[dict[str, Any]] = []
+        for r in rows:
+            results.append(
+                {
+                    "platform": str(r["platform"] or ""),
+                    "content_hash": str(r["content_hash"] or ""),
+                    "count": int(r["cnt"] or 0),
+                    "media_keys": [k for k in str(r["media_keys"] or "").split("|") if k],
+                    "authors": [a for a in str(r["authors"] or "").split("|") if a],
+                    "descs": [d for d in str(r["descs"] or "").split(" || ") if d],
+                }
+            )
+        return results
 
     async def get_cached_digest(
         self,
@@ -1064,11 +1788,13 @@ class WatchStore:
         now = self._clock()
         conn = self._require_conn()
         cur = await conn.execute(
-            "SELECT digest_json, updated_at FROM videos WHERE media_key = ?",
+            "SELECT state, digest_json, updated_at, digest_version, digest_checked_at FROM videos WHERE media_key = ?",
             (mkey,),
         )
         row = await cur.fetchone()
         if row is None or not row["digest_json"]:
+            return None
+        if str(row["state"] or "") not in ("watched", "shared"):
             return None
         updated_at = float(row["updated_at"])
         if ttl_seconds > 0 and (now - updated_at) > ttl_seconds:
@@ -1079,6 +1805,17 @@ class WatchStore:
             return None
         if not getattr(parsed, "cacheable", True) or getattr(parsed, "is_pure_ad", False):
             return None
+        if row["digest_version"] is not None:
+            parsed.digest_version = max(1, int(row["digest_version"]))
+        if row["digest_checked_at"] is not None:
+            parsed.digest_checked_at = float(row["digest_checked_at"])
+        # Record access timestamp for Issue #8 archive aging
+        async with self._lock:
+            await conn.execute(
+                "UPDATE videos SET last_accessed_at = ? WHERE media_key = ?",
+                (now, mkey),
+            )
+            await conn.commit()
         return parsed
 
     # ------------------------------------------------------------------
@@ -1307,6 +2044,13 @@ class WatchStore:
 
     @staticmethod
     def _row_to_watchlist_item(row: Any) -> WatchlistItem:
+        keys = set(row.keys()) if hasattr(row, "keys") else set()
+        nudge_sent = bool(row["nudge_sent"]) if "nudge_sent" in keys and row["nudge_sent"] else False
+        nudge_sent_at = (
+            float(row["nudge_sent_at"])
+            if "nudge_sent_at" in keys and row["nudge_sent_at"] is not None
+            else None
+        )
         return WatchlistItem(
             id=int(row["id"]),
             platform=str(row["platform"] or "bilibili"),
@@ -1318,6 +2062,8 @@ class WatchStore:
             state=str(row["state"] or "pending"),
             created_at=float(row["created_at"]),
             expires_at=float(row["expires_at"]),
+            nudge_sent=nudge_sent,
+            nudge_sent_at=nudge_sent_at,
         )
 
     async def expire_stale_watchlist(self) -> int:
@@ -1356,7 +2102,8 @@ class WatchStore:
             cleaned_target, platform=platform, media_key=media_key
         )
         now = self._clock()
-        expires_at = now + max(60, int(ttl_seconds))
+        ttl_int = int(ttl_seconds)
+        expires_at = 0.0 if ttl_int <= 0 else (now + max(60, ttl_int))
         cap = max(1, int(max_pending))
 
         async with self._lock:
@@ -1399,7 +2146,8 @@ class WatchStore:
                     """
                     UPDATE watchlist
                     SET platform = ?, media_key = ?, title_hint = ?, note = ?,
-                        recommender = ?, expires_at = ?, updated_at = ?
+                        recommender = ?, expires_at = ?, nudge_sent = 0,
+                        nudge_sent_at = NULL, updated_at = ?
                     WHERE id = ?
                     """,
                     (
@@ -1464,6 +2212,7 @@ class WatchStore:
         state: str | None = "pending",
         *,
         include_expired: bool = False,
+        include_demoted_expired: bool = False,
         limit: int = 50,
     ) -> list[WatchlistItem]:
         """List watchlist items (always expiring stale pending rows first for consistency)."""
@@ -1471,19 +2220,27 @@ class WatchStore:
         conn = self._require_conn()
         clauses: list[str] = []
         params: list[Any] = []
-        if state is not None and state != "all":
-            if state not in VALID_WATCHLIST_STATES:
-                raise ValueError(f"Invalid watchlist state: {state!r}")
-            clauses.append("state = ?")
-            params.append(state)
-        elif not include_expired:
-            clauses.append("state != 'expired'")
+        if include_demoted_expired and state in ("pending", "all", None):
+            if state == "pending":
+                clauses.append("state IN ('pending', 'expired')")
+            order = (
+                "ORDER BY CASE state WHEN 'pending' THEN 0 WHEN 'expired' THEN 1 ELSE 2 END, "
+                "created_at ASC, id ASC"
+            )
+        else:
+            if state is not None and state != "all":
+                if state not in VALID_WATCHLIST_STATES:
+                    raise ValueError(f"Invalid watchlist state: {state!r}")
+                clauses.append("state = ?")
+                params.append(state)
+            elif not include_expired:
+                clauses.append("state != 'expired'")
+            order = (
+                "ORDER BY created_at ASC, id ASC"
+                if state == "pending"
+                else "ORDER BY updated_at DESC, id DESC"
+            )
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        order = (
-            "ORDER BY created_at ASC, id ASC"
-            if state == "pending"
-            else "ORDER BY updated_at DESC, id DESC"
-        )
         params.append(max(1, int(limit)))
         cur = await conn.execute(
             f"SELECT * FROM watchlist {where} {order} LIMIT ?",
@@ -1491,6 +2248,47 @@ class WatchStore:
         )
         rows = await cur.fetchall()
         return [self._row_to_watchlist_item(r) for r in rows]
+
+    async def list_expiring_watchlist_candidates(
+        self,
+        *,
+        lead_seconds: int = 86_400,
+        limit: int = 10,
+    ) -> list[WatchlistItem]:
+        """Return active pending watchlist items approaching expiry that have not yet been nudged."""
+        now = self._clock()
+        lead = max(1, int(lead_seconds))
+        conn = self._require_conn()
+        cur = await conn.execute(
+            """
+            SELECT * FROM watchlist
+            WHERE state = 'pending'
+              AND expires_at > ?
+              AND expires_at <= ?
+              AND nudge_sent = 0
+            ORDER BY expires_at ASC, id ASC
+            LIMIT ?
+            """,
+            (now, now + lead, max(1, int(limit))),
+        )
+        rows = await cur.fetchall()
+        return [self._row_to_watchlist_item(r) for r in rows]
+
+    async def mark_watchlist_nudged(self, item_id: int) -> bool:
+        """Mark a watchlist item as pre-expiry nudged so it is reminded at most once."""
+        now = self._clock()
+        async with self._lock:
+            conn = self._require_conn()
+            cur = await conn.execute(
+                """
+                UPDATE watchlist
+                SET nudge_sent = 1, nudge_sent_at = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (now, now, int(item_id)),
+            )
+            await conn.commit()
+            return int(cur.rowcount or 0) > 0
 
     async def pop_next_watchlist_item(self) -> WatchlistItem | None:
         """Return the oldest active pending watchlist item (caller marks done/skipped after watching)."""
@@ -1554,9 +2352,10 @@ class WatchStore:
         title: str = "",
         self_score: float | None = None,
         source_tag: str = "",
+        taste_reason: str = "",
         watched_at: float | None = None,
     ) -> int:
-        """Record a watched item's zone, creator, self_score, and source_tag for taste learning."""
+        """Record a watched item's zone, creator, self_score, taste_reason, and source_tag."""
         mkey, plat, _ = _split_media_key(media_key, platform)
         ts = self._clock() if watched_at is None else float(watched_at)
         clamped_score: float | None = None
@@ -1567,6 +2366,7 @@ class WatchStore:
                     clamped_score = round(max(1.0, min(10.0, num)), 2)
             except (TypeError, ValueError):
                 clamped_score = None
+        cleaned_reason = " ".join(str(taste_reason or "").split()).strip()[:120]
 
         async with self._lock:
             conn = self._require_conn()
@@ -1574,8 +2374,8 @@ class WatchStore:
                 """
                 INSERT INTO watch_taste (
                     media_key, platform, tname, up_mid, up_name, title,
-                    self_score, source_tag, watched_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    self_score, source_tag, taste_reason, watched_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     mkey,
@@ -1586,6 +2386,7 @@ class WatchStore:
                     str(title or "").strip()[:200],
                     clamped_score,
                     str(source_tag or "").strip()[:80],
+                    cleaned_reason,
                     ts,
                 ),
             )
@@ -1593,14 +2394,14 @@ class WatchStore:
             return int(cur.lastrowid or 0)
 
     async def get_recent_taste_summary(self, days: int = 7) -> dict[str, Any]:
-        """Summarize recent watch zones, average scores, liked/disliked zones, and recent items."""
+        """Summarize recent watch zones, average scores, liked/disliked zones, taste reasons, and items."""
         now = self._clock()
         cutoff = now - max(1, int(days)) * 86_400.0
         conn = self._require_conn()
         cur = await conn.execute(
             """
             SELECT media_key, platform, tname, up_mid, up_name, title,
-                   self_score, source_tag, watched_at
+                   self_score, source_tag, taste_reason, watched_at
             FROM watch_taste
             WHERE watched_at >= ?
             ORDER BY watched_at DESC
@@ -1612,6 +2413,8 @@ class WatchStore:
         zone_buckets: dict[str, dict[str, Any]] = {}
         all_scores: list[float] = []
         recent_items: list[dict[str, Any]] = []
+        recent_reasons: list[str] = []
+        seen_reasons: set[str] = set()
 
         for r in rows:
             score = float(r["self_score"]) if r["self_score"] is not None else None
@@ -1624,6 +2427,10 @@ class WatchStore:
             bucket["count"] += 1
             if score is not None:
                 bucket["scores"].append(score)
+            t_reason = str(r["taste_reason"] or "").strip()[:120]
+            if t_reason and t_reason not in seen_reasons and len(recent_reasons) < 10:
+                seen_reasons.add(t_reason)
+                recent_reasons.append(t_reason)
 
             if len(recent_items) < 15:
                 recent_items.append(
@@ -1636,6 +2443,7 @@ class WatchStore:
                         "title": str(r["title"] or ""),
                         "self_score": score,
                         "source_tag": str(r["source_tag"] or ""),
+                        "taste_reason": t_reason,
                         "watched_at": float(r["watched_at"]),
                     }
                 )
@@ -1705,6 +2513,7 @@ class WatchStore:
             "liked": liked,
             "disliked": disliked,
             "recent_items": recent_items,
+            "recent_reasons": recent_reasons,
             "summary_text": summary_text,
         }
 
@@ -2039,3 +2848,989 @@ class WatchStore:
             }
             for r in rows
         ]
+
+    # ------------------------------------------------------------------
+    # Dual-Gate Audit Log & Rejected Video Retention / Restore (Issue #2)
+    # ------------------------------------------------------------------
+
+    async def record_gate_audit(
+        self,
+        media_key: str,
+        *,
+        gate: str,
+        decision: str,
+        reason: str,
+        inputs: Mapping[str, Any] | None = None,
+        created_at: float | None = None,
+    ) -> int:
+        """Append an auditable gate decision record into `gate_audit`."""
+        async with self._lock:
+            conn = self._require_conn()
+            row_id = await self._insert_gate_audit_locked(
+                conn,
+                media_key=media_key,
+                gate=gate,
+                decision=decision,
+                reason=reason,
+                inputs=inputs,
+                created_at=created_at,
+            )
+            await conn.commit()
+            return row_id
+
+    async def list_gate_audit(
+        self,
+        *,
+        media_key: str = "",
+        gate: str = "",
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        """List recent dual-gate audit records (newest first)."""
+        conn = self._require_conn()
+        clauses: list[str] = []
+        params: list[Any] = []
+        if media_key.strip():
+            clauses.append("media_key = ?")
+            params.append(media_key.strip())
+        if gate.strip():
+            clauses.append("gate = ?")
+            params.append(gate.strip())
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(max(1, int(limit)))
+        cur = await conn.execute(
+            f"""
+            SELECT id, media_key, gate, decision, reason, inputs_json, created_at
+            FROM gate_audit
+            {where}
+            ORDER BY created_at DESC, id DESC
+            LIMIT ?
+            """,
+            tuple(params),
+        )
+        rows = await cur.fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            parsed_inputs: dict[str, Any] = {}
+            raw_in = str(r["inputs_json"] or "{}")
+            try:
+                decoded = json.loads(raw_in)
+                if isinstance(decoded, Mapping):
+                    parsed_inputs = dict(decoded)
+            except (json.JSONDecodeError, TypeError, ValueError):
+                parsed_inputs = {}
+            out.append(
+                {
+                    "id": int(r["id"]),
+                    "media_key": str(r["media_key"]),
+                    "gate": str(r["gate"]),
+                    "decision": str(r["decision"]),
+                    "reason": str(r["reason"]),
+                    "inputs": parsed_inputs,
+                    "inputs_json": raw_in,
+                    "created_at": float(r["created_at"]),
+                }
+            )
+        return out
+
+    async def list_rejected_videos(self, *, limit: int = 50) -> list[dict[str, Any]]:
+        """Return retained gate-rejected videos (`state='skipped' AND last_error LIKE 'gate_rejected:%'`)."""
+        conn = self._require_conn()
+        cur = await conn.execute(
+            """
+            SELECT * FROM videos
+            WHERE state = 'skipped' AND last_error LIKE 'gate_rejected:%'
+            ORDER BY updated_at DESC
+            LIMIT ?
+            """,
+            (max(1, int(limit)),),
+        )
+        rows = await cur.fetchall()
+        items: list[dict[str, Any]] = []
+        for r in rows:
+            summary = ""
+            self_score: float | None = None
+            taste_reason = ""
+            if r["digest_json"]:
+                try:
+                    d_obj = json.loads(str(r["digest_json"]))
+                    if isinstance(d_obj, Mapping):
+                        summary = str(d_obj.get("summary") or "")
+                        taste_reason = str(d_obj.get("taste_reason") or "")
+                        if d_obj.get("self_score") is not None:
+                            self_score = float(d_obj["self_score"])
+                except (json.JSONDecodeError, TypeError, ValueError):
+                    pass
+            last_err = str(r["last_error"] or "")
+            items.append(
+                {
+                    "media_key": str(r["media_key"]),
+                    "platform": str(r["platform"]),
+                    "media_id": str(r["media_id"]),
+                    "title": str(r["title"] or r["desc"] or ""),
+                    "author": str(r["author_name"] or ""),
+                    "summary": summary,
+                    "self_score": self_score,
+                    "taste_reason": taste_reason,
+                    "mode_used": str(r["mode_used"] or ""),
+                    "share_url": str(r["share_url"] or ""),
+                    "reject_reason": last_err[len("gate_rejected:") :]
+                    if last_err.startswith("gate_rejected:")
+                    else last_err,
+                    "last_error": last_err,
+                    "updated_at": float(r["updated_at"]),
+                }
+            )
+        return items
+
+    async def restore_rejected_video(
+        self,
+        media_key_or_id: str,
+        *,
+        platform: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Restore a retained gate-rejected video to `state='watched'`, re-index FTS5, and log audit."""
+        mkey, _, _ = _split_media_key(media_key_or_id, platform)
+        now = self._clock()
+        async with self._lock:
+            conn = self._require_conn()
+            cur = await conn.execute("SELECT * FROM videos WHERE media_key = ?", (mkey,))
+            row = await cur.fetchone()
+            if row is None:
+                return None
+
+            raw_digest = row["digest_json"]
+            updated_digest_json = raw_digest
+            self_score: float | None = None
+            if raw_digest:
+                try:
+                    d_obj = json.loads(str(raw_digest))
+                    if isinstance(d_obj, dict):
+                        d_obj["cacheable"] = True
+                        d_obj["is_pure_ad"] = False
+                        if d_obj.get("self_score") is not None:
+                            try:
+                                self_score = float(d_obj["self_score"])
+                            except (TypeError, ValueError):
+                                self_score = None
+                        updated_digest_json = json.dumps(d_obj, ensure_ascii=False)
+                except (json.JSONDecodeError, TypeError, ValueError):
+                    pass
+
+            importance = compute_video_importance(
+                self_score=self_score,
+                share_count=int(row["share_count"] or 0),
+                pinned=bool(row["pinned"]),
+                state="watched",
+            )
+            await conn.execute(
+                """
+                UPDATE videos
+                SET state = 'watched',
+                    last_error = '',
+                    digest_json = ?,
+                    importance = ?,
+                    updated_at = ?,
+                    last_accessed_at = ?
+                WHERE media_key = ?
+                """,
+                (updated_digest_json, importance, now, now, mkey),
+            )
+            await self._sync_video_fts_locked(
+                conn,
+                media_key=mkey,
+                title=str(row["title"] or ""),
+                desc=str(row["desc"] or ""),
+                author_name=str(row["author_name"] or ""),
+                digest_json=updated_digest_json,
+            )
+            await self._insert_gate_audit_locked(
+                conn,
+                media_key=mkey,
+                gate="store_write",
+                decision="restored",
+                reason="manual_restore",
+                inputs={"previous_state": str(row["state"]), "previous_error": str(row["last_error"] or "")},
+                created_at=now,
+            )
+            await conn.commit()
+            cur2 = await conn.execute("SELECT * FROM videos WHERE media_key = ?", (mkey,))
+            restored = await cur2.fetchone()
+            return dict(restored) if restored is not None else None
+
+    # ------------------------------------------------------------------
+    # Full-Text CJK Search (FTS5 + Fallback) & Optional Embeddings (Issue #3)
+    # ------------------------------------------------------------------
+
+    async def save_video_embedding(
+        self,
+        media_key_or_id: str,
+        vector: Sequence[float],
+        *,
+        platform: str | None = None,
+    ) -> bool:
+        """Persist a compact float32 embedding blob on an existing video row."""
+        blob = pack_embedding(vector)
+        if not blob:
+            return False
+        mkey, _, _ = _split_media_key(media_key_or_id, platform)
+        async with self._lock:
+            conn = self._require_conn()
+            cur = await conn.execute(
+                "UPDATE videos SET digest_embedding = ? WHERE media_key = ?",
+                (blob, mkey),
+            )
+            await conn.commit()
+            return int(cur.rowcount or 0) > 0
+
+    @staticmethod
+    def _row_to_search_item(
+        row: Any,
+        *,
+        score: float,
+        match_backend: str,
+    ) -> dict[str, Any]:
+        title = str(row["title"] or row["desc"] or "")
+        author = str(row["author_name"] or "")
+        share_url = str(row["share_url"] or "")
+        summary = ""
+        impression = ""
+        taste_reason = ""
+        self_score: float | None = None
+        tags: list[str] = []
+        notable_comments: list[str] = []
+
+        raw_d = row["digest_json"]
+        if raw_d:
+            try:
+                d_obj = json.loads(str(raw_d))
+                if isinstance(d_obj, Mapping):
+                    title = title or str(d_obj.get("title_or_desc") or "")
+                    author = author or str(d_obj.get("author_name") or "")
+                    share_url = share_url or str(d_obj.get("share_url") or "")
+                    summary = str(d_obj.get("summary") or "")
+                    impression = str(d_obj.get("impression") or "")
+                    taste_reason = str(d_obj.get("taste_reason") or "")
+                    if d_obj.get("self_score") is not None:
+                        try:
+                            self_score = float(d_obj["self_score"])
+                        except (TypeError, ValueError):
+                            self_score = None
+                    if isinstance(d_obj.get("tags"), list):
+                        tags = [str(t) for t in d_obj["tags"] if t]
+                    if isinstance(d_obj.get("notable_comments"), list):
+                        notable_comments = [str(c) for c in d_obj["notable_comments"] if c]
+            except (json.JSONDecodeError, TypeError, ValueError):
+                pass
+
+        return {
+            "media_key": str(row["media_key"]),
+            "platform": str(row["platform"]),
+            "media_id": str(row["media_id"]),
+            "state": str(row["state"]),
+            "title": title,
+            "author_name": author,
+            "share_url": share_url,
+            "summary": summary,
+            "impression": impression,
+            "tags": tags,
+            "notable_comments": notable_comments,
+            "self_score": self_score,
+            "taste_reason": taste_reason,
+            "importance": float(row["importance"] or 0.0),
+            "pinned": bool(row["pinned"] or 0),
+            "digest_version": int(row["digest_version"] or 1),
+            "digest_checked_at": (
+                float(row["digest_checked_at"])
+                if row["digest_checked_at"] is not None
+                else None
+            ),
+            "created_at": float(row["created_at"]),
+            "updated_at": float(row["updated_at"]),
+            "score": round(float(score), 4),
+            "match_backend": match_backend,
+        }
+
+    async def search_watched(
+        self,
+        query: str,
+        *,
+        top_k: int = 5,
+        platform: str | None = None,
+        states: tuple[str, ...] = ("watched", "shared"),
+        use_embedding: bool = False,
+        embed_fn: Callable[[str], Awaitable[Sequence[float] | None]] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Search watched videos via SQLite FTS5 CJK tokens + fail-open fallback + optional embedding blend."""
+        q = str(query or "").strip()
+        k = max(1, int(top_k or 5))
+        if not q:
+            return []
+
+        valid_states = tuple(s for s in states if s in VALID_VIDEO_STATES) or ("watched", "shared")
+        plat_filter: str | None = None
+        if platform and platform != "all":
+            if platform not in VALID_PLATFORMS:
+                raise ValueError(f"Invalid platform: {platform!r}")
+            plat_filter = platform
+
+        conn = self._require_conn()
+        q_low = q.lower()
+        q_tokens = _extract_fts_query_tokens(q)
+        match_expr = _build_fts5_match_expr(q_tokens)
+
+        state_placeholders = ",".join("?" for _ in valid_states)
+        candidates: dict[str, tuple[Any, float, str]] = {}
+
+        # Step 1: FTS5 primary path
+        if self._fts5_enabled and match_expr:
+            sql_params: list[Any] = [match_expr, *valid_states]
+            plat_clause = ""
+            if plat_filter is not None:
+                plat_clause = "AND v.platform = ?"
+                sql_params.append(plat_filter)
+            sql_params.append(max(40, k * 8))
+            try:
+                cur = await conn.execute(
+                    f"""
+                    SELECT v.*, bm25(videos_fts) AS fts_rank
+                    FROM videos_fts
+                    JOIN videos v ON v.media_key = videos_fts.media_key
+                    WHERE videos_fts MATCH ?
+                      AND v.state IN ({state_placeholders})
+                      {plat_clause}
+                    ORDER BY fts_rank ASC
+                    LIMIT ?
+                    """,
+                    tuple(sql_params),
+                )
+                fts_rows = await cur.fetchall()
+                for r in fts_rows:
+                    mkey = str(r["media_key"])
+                    bm25_raw = float(r["fts_rank"] or 0.0)
+                    # SQLite bm25() returns negative numbers (more negative = stronger match)
+                    bm25_norm = min(1.0, abs(bm25_raw) / (abs(bm25_raw) + 2.0)) if bm25_raw != 0.0 else 0.25
+                    t_out, s_out, tags_out, comm_out, _ = _extract_digest_fields_for_fts(
+                        title=str(r["title"] or ""),
+                        desc=str(r["desc"] or ""),
+                        author_name=str(r["author_name"] or ""),
+                        digest_json=r["digest_json"],
+                    )
+                    doc_text = " ".join(b for b in (t_out, s_out, tags_out, comm_out) if b)
+                    tok_rel = compute_text_relevance(q, doc_text)
+                    exact_bonus = 0.35 if q_low in doc_text.lower() else 0.0
+                    imp_bonus = min(0.15, float(r["importance"] or 0.0) * 0.08) + (
+                        0.05 if bool(r["pinned"]) else 0.0
+                    )
+                    score = 0.55 * bm25_norm + 0.45 * tok_rel + exact_bonus + imp_bonus
+                    candidates[mkey] = (r, score, "fts5")
+            except sqlite3.OperationalError:
+                candidates.clear()
+
+        # Step 2: Fail-open fallback (when FTS5 disabled/unavailable or yielded no hits)
+        if not candidates:
+            fb_params: list[Any] = [*valid_states]
+            plat_clause = ""
+            if plat_filter is not None:
+                plat_clause = "AND platform = ?"
+                fb_params.append(plat_filter)
+            cur_fb = await conn.execute(
+                f"""
+                SELECT * FROM videos
+                WHERE state IN ({state_placeholders})
+                  {plat_clause}
+                ORDER BY pinned DESC, importance DESC, updated_at DESC
+                LIMIT 500
+                """,
+                tuple(fb_params),
+            )
+            fb_rows = await cur_fb.fetchall()
+            for r in fb_rows:
+                t_out, s_out, tags_out, comm_out, _ = _extract_digest_fields_for_fts(
+                    title=str(r["title"] or ""),
+                    desc=str(r["desc"] or ""),
+                    author_name=str(r["author_name"] or ""),
+                    digest_json=r["digest_json"],
+                )
+                doc_text = " ".join(
+                    b for b in (t_out, str(r["author_name"] or ""), s_out, tags_out, comm_out) if b
+                )
+                tok_rel = compute_text_relevance(q, doc_text)
+                exact_hit = q_low in doc_text.lower()
+                if tok_rel <= 0.0 and not exact_hit:
+                    continue
+                score = tok_rel + (0.45 if exact_hit else 0.0) + min(
+                    0.15, float(r["importance"] or 0.0) * 0.08
+                )
+                candidates[str(r["media_key"])] = (r, score, "fallback_like")
+
+        # Step 3: Optional fail-open embedding similarity blend
+        if use_embedding and embed_fn is not None:
+            q_vec: list[float] | None = None
+            try:
+                raw_vec = await embed_fn(q)
+                if raw_vec:
+                    q_vec = [float(x) for x in raw_vec]
+            except Exception:
+                q_vec = None
+
+            if q_vec:
+                emb_params: list[Any] = [*valid_states]
+                plat_clause = ""
+                if plat_filter is not None:
+                    plat_clause = "AND platform = ?"
+                    emb_params.append(plat_filter)
+                cur_emb = await conn.execute(
+                    f"""
+                    SELECT * FROM videos
+                    WHERE state IN ({state_placeholders})
+                      {plat_clause}
+                      AND digest_embedding IS NOT NULL
+                    ORDER BY pinned DESC, importance DESC, updated_at DESC
+                    LIMIT 300
+                    """,
+                    tuple(emb_params),
+                )
+                for r in await cur_emb.fetchall():
+                    mkey = str(r["media_key"])
+                    vec = unpack_embedding(r["digest_embedding"])
+                    if not vec:
+                        continue
+                    cos = max(0.0, cosine_similarity(q_vec, vec))
+                    if mkey in candidates:
+                        prev_row, prev_score, prev_backend = candidates[mkey]
+                        blended = 0.65 * prev_score + 0.35 * cos
+                        candidates[mkey] = (prev_row, blended, f"{prev_backend}+embedding")
+                    elif cos >= 0.35:
+                        imp_bonus = min(0.12, float(r["importance"] or 0.0) * 0.06)
+                        candidates[mkey] = (r, 0.55 * cos + imp_bonus, "embedding")
+
+        ranked = sorted(
+            candidates.values(),
+            key=lambda item: (
+                item[1],
+                1 if bool(item[0]["pinned"]) else 0,
+                float(item[0]["importance"] or 0.0),
+                float(item[0]["updated_at"] or 0.0),
+            ),
+            reverse=True,
+        )
+        return [
+            self._row_to_search_item(r, score=sc, match_backend=backend)
+            for r, sc, backend in ranked[:k]
+        ]
+
+    # ------------------------------------------------------------------
+    # Digest Refresh Tracking & Low-Quality Candidate Pool (Issue #4)
+    # ------------------------------------------------------------------
+
+    async def list_refresh_candidates(
+        self,
+        *,
+        min_age_days: int = 7,
+        ttl_seconds: int = 0,
+        platform: str | None = None,
+        limit: int = 20,
+    ) -> list[dict[str, Any]]:
+        """List aged low-quality (`metadata_only` or `confidence='low'`) watched/shared videos."""
+        now = self._clock()
+        age_cutoff = now - max(0, int(min_age_days)) * 86_400.0
+        clauses = [
+            "state IN ('watched', 'shared')",
+            "created_at <= ?",
+        ]
+        params: list[Any] = [age_cutoff]
+        if ttl_seconds > 0:
+            clauses.append("(digest_checked_at IS NULL OR digest_checked_at <= ?)")
+            params.append(now - float(ttl_seconds))
+        if platform and platform != "all":
+            if platform not in VALID_PLATFORMS:
+                raise ValueError(f"Invalid platform: {platform!r}")
+            clauses.append("platform = ?")
+            params.append(platform)
+        cap = max(1, int(limit))
+        params.append(max(cap * 5, 100))
+
+        conn = self._require_conn()
+        cur = await conn.execute(
+            f"""
+            SELECT * FROM videos
+            WHERE {' AND '.join(clauses)}
+            ORDER BY COALESCE(digest_checked_at, 0) ASC, created_at ASC
+            LIMIT ?
+            """,
+            tuple(params),
+        )
+        rows = await cur.fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            mode_used = str(r["mode_used"] or "")
+            confidence = ""
+            if r["digest_json"]:
+                try:
+                    d_obj = json.loads(str(r["digest_json"]))
+                    if isinstance(d_obj, Mapping):
+                        confidence = str(d_obj.get("confidence") or "")
+                        mode_used = mode_used or str(d_obj.get("mode_used") or "")
+                except (json.JSONDecodeError, TypeError, ValueError):
+                    pass
+            if mode_used != "metadata_only" and confidence not in ("low", "metadata_only"):
+                continue
+            out.append(
+                {
+                    "media_key": str(r["media_key"]),
+                    "platform": str(r["platform"]),
+                    "media_id": str(r["media_id"]),
+                    "state": str(r["state"]),
+                    "title": str(r["title"] or r["desc"] or ""),
+                    "author_name": str(r["author_name"] or ""),
+                    "share_url": str(r["share_url"] or ""),
+                    "mode_used": mode_used,
+                    "confidence": confidence or "metadata_only",
+                    "digest_version": int(r["digest_version"] or 1),
+                    "digest_checked_at": (
+                        float(r["digest_checked_at"])
+                        if r["digest_checked_at"] is not None
+                        else None
+                    ),
+                    "created_at": float(r["created_at"]),
+                    "updated_at": float(r["updated_at"]),
+                }
+            )
+            if len(out) >= cap:
+                break
+        return out
+
+    async def save_refreshed_digest(
+        self,
+        media_key_or_id: str,
+        digest: VideoDigest,
+        *,
+        platform: str | None = None,
+        content_hash: str = "",
+        author_id: str = "",
+    ) -> dict[str, Any]:
+        """Atomically persist a refreshed digest: preserves `created_at`, bumps `digest_version`, sets `digest_checked_at`.
+
+        Strictly fail-open: if the new digest is non-cacheable or pure-ad, leaves any existing row untouched.
+        """
+        mkey, plat, mid = _split_media_key(
+            media_key_or_id, platform or digest.platform
+        )
+        now = self._clock()
+        is_pure_ad = bool(getattr(digest, "is_pure_ad", False))
+        is_cacheable = bool(getattr(digest, "cacheable", True))
+
+        async with self._lock:
+            conn = self._require_conn()
+            cur = await conn.execute("SELECT * FROM videos WHERE media_key = ?", (mkey,))
+            ex = await cur.fetchone()
+            old_version = int(ex["digest_version"] or 1) if ex is not None else 0
+
+            if not is_cacheable or is_pure_ad:
+                reason = "pure_ad" if is_pure_ad else "not_cacheable"
+                await self._insert_gate_audit_locked(
+                    conn,
+                    media_key=mkey,
+                    gate="digest_refresh",
+                    decision="rejected",
+                    reason=reason,
+                    inputs={"old_version": old_version, "mode_used": digest.mode_used},
+                    created_at=now,
+                )
+                await conn.commit()
+                return {
+                    "updated": False,
+                    "media_key": mkey,
+                    "reason": reason,
+                    "digest_version": old_version,
+                }
+
+            new_version = (old_version + 1) if ex is not None else max(1, int(digest.digest_version))
+            digest.digest_version = new_version
+            digest.digest_checked_at = now
+            digest_json = digest.to_json()
+
+            eff_author_id = str(author_id or getattr(digest, "up_mid", "") or "").strip()
+            effective_hash = content_hash or make_content_hash(
+                digest.author_name, digest.title_or_desc, author_id=eff_author_id
+            )
+            ex_pinned = bool(ex["pinned"]) if ex is not None else False
+            ex_shares = int(ex["share_count"] or 0) if ex is not None else 0
+            eff_state = "shared" if (ex is not None and str(ex["state"]) == "shared") else "watched"
+            importance = compute_video_importance(
+                self_score=getattr(digest, "self_score", None),
+                share_count=ex_shares,
+                pinned=ex_pinned,
+                state=eff_state,
+            )
+
+            if ex is not None:
+                await conn.execute(
+                    """
+                    UPDATE videos
+                    SET state = ?,
+                        media_type = ?,
+                        content_hash = CASE WHEN ? != '' THEN ? ELSE content_hash END,
+                        author_id = CASE WHEN ? != '' THEN ? ELSE author_id END,
+                        author_name = CASE WHEN ? != '' THEN ? ELSE author_name END,
+                        title = CASE WHEN ? != '' THEN ? ELSE title END,
+                        desc = CASE WHEN ? != '' THEN ? ELSE desc END,
+                        share_url = CASE WHEN ? != '' THEN ? ELSE share_url END,
+                        mode_used = ?,
+                        digest_json = ?,
+                        last_error = '',
+                        digest_version = ?,
+                        digest_checked_at = ?,
+                        importance = ?,
+                        updated_at = ?
+                    WHERE media_key = ?
+                    """,
+                    (
+                        eff_state,
+                        digest.media_type,
+                        effective_hash,
+                        effective_hash,
+                        eff_author_id,
+                        eff_author_id,
+                        digest.author_name[:120],
+                        digest.author_name[:120],
+                        digest.title_or_desc[:500],
+                        digest.title_or_desc[:500],
+                        digest.title_or_desc[:500],
+                        digest.title_or_desc[:500],
+                        digest.share_url,
+                        digest.share_url,
+                        digest.mode_used,
+                        digest_json,
+                        new_version,
+                        now,
+                        importance,
+                        now,
+                        mkey,
+                    ),
+                )
+            else:
+                await conn.execute(
+                    """
+                    INSERT INTO videos (
+                        media_key, platform, media_id, state, media_type, source_channel,
+                        content_hash, author_id, author_name, title, desc, share_url,
+                        mode_used, digest_json, last_error, attempts,
+                        next_retry_at, shared_at, created_at, updated_at,
+                        digest_checked_at, digest_version, importance, pinned, share_count,
+                        last_accessed_at
+                    ) VALUES (?, ?, ?, 'watched', ?, 'refresh', ?, ?, ?, ?, ?, ?, ?, ?, '', 0, NULL, NULL, ?, ?, ?, ?, ?, 0, 0, ?)
+                    """,
+                    (
+                        mkey,
+                        plat,
+                        mid,
+                        digest.media_type,
+                        effective_hash,
+                        eff_author_id,
+                        digest.author_name[:120],
+                        digest.title_or_desc[:500],
+                        digest.title_or_desc[:500],
+                        digest.share_url,
+                        digest.mode_used,
+                        digest_json,
+                        now,
+                        now,
+                        now,
+                        new_version,
+                        importance,
+                        now,
+                    ),
+                )
+            await self._sync_video_fts_locked(
+                conn,
+                media_key=mkey,
+                title=digest.title_or_desc[:500],
+                desc=digest.title_or_desc[:500],
+                author_name=digest.author_name[:120],
+                digest_json=digest_json,
+            )
+            await conn.commit()
+            return {
+                "updated": True,
+                "media_key": mkey,
+                "digest_version": new_version,
+                "digest_checked_at": now,
+                "importance": importance,
+            }
+
+    # ------------------------------------------------------------------
+    # Cross-Video Topic Knowledge Digests (Issue #5)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _row_to_topic_digest(row: Any) -> dict[str, Any]:
+        media_keys: list[str] = []
+        bullets: list[str] = []
+        try:
+            mk = json.loads(str(row["media_keys_json"] or "[]"))
+            if isinstance(mk, list):
+                media_keys = [str(x) for x in mk if str(x).strip()]
+        except (json.JSONDecodeError, TypeError, ValueError):
+            pass
+        try:
+            bl = json.loads(str(row["bullets"] or "[]"))
+            if isinstance(bl, list):
+                bullets = [str(x) for x in bl if str(x).strip()]
+        except (json.JSONDecodeError, TypeError, ValueError):
+            pass
+        return {
+            "topic": str(row["topic"]),
+            "media_keys": media_keys,
+            "summary": str(row["summary"] or ""),
+            "bullets": bullets,
+            "source_count": int(row["source_count"] or len(media_keys)),
+            "updated_at": float(row["updated_at"]),
+        }
+
+    async def upsert_topic_digest(
+        self,
+        topic: str,
+        *,
+        media_keys: Sequence[str],
+        summary: str,
+        bullets: Sequence[str],
+        updated_at: float | None = None,
+    ) -> dict[str, Any]:
+        cleaned_topic = " ".join(str(topic or "").split()).strip()[:80]
+        if not cleaned_topic:
+            raise ValueError("topic must not be empty")
+        uniq_keys = list(dict.fromkeys(str(k).strip() for k in media_keys if str(k).strip()))
+        clean_bullets = [
+            " ".join(str(b).split()).strip()[:240] for b in bullets if str(b).strip()
+        ][:12]
+        clean_summary = " ".join(str(summary or "").split()).strip()[:1000]
+        ts = self._clock() if updated_at is None else float(updated_at)
+
+        async with self._lock:
+            conn = self._require_conn()
+            await conn.execute(
+                """
+                INSERT INTO topic_digest (
+                    topic, media_keys_json, summary, bullets, source_count, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(topic) DO UPDATE SET
+                    media_keys_json = excluded.media_keys_json,
+                    summary = excluded.summary,
+                    bullets = excluded.bullets,
+                    source_count = excluded.source_count,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    cleaned_topic,
+                    json.dumps(uniq_keys, ensure_ascii=False),
+                    clean_summary,
+                    json.dumps(clean_bullets, ensure_ascii=False),
+                    len(uniq_keys),
+                    ts,
+                ),
+            )
+            await conn.commit()
+            cur = await conn.execute(
+                "SELECT * FROM topic_digest WHERE topic = ?", (cleaned_topic,)
+            )
+            row = await cur.fetchone()
+            return self._row_to_topic_digest(row)
+
+    async def get_topic_digest(self, topic: str) -> dict[str, Any] | None:
+        cleaned = " ".join(str(topic or "").split()).strip()
+        if not cleaned:
+            return None
+        conn = self._require_conn()
+        cur = await conn.execute(
+            "SELECT * FROM topic_digest WHERE topic = ?", (cleaned,)
+        )
+        row = await cur.fetchone()
+        return self._row_to_topic_digest(row) if row is not None else None
+
+    async def list_topic_digests(self, *, limit: int = 20) -> list[dict[str, Any]]:
+        conn = self._require_conn()
+        cur = await conn.execute(
+            "SELECT * FROM topic_digest ORDER BY updated_at DESC LIMIT ?",
+            (max(1, int(limit)),),
+        )
+        rows = await cur.fetchall()
+        return [self._row_to_topic_digest(r) for r in rows]
+
+    async def delete_topic_digest(self, topic: str) -> bool:
+        cleaned = " ".join(str(topic or "").split()).strip()
+        if not cleaned:
+            return False
+        async with self._lock:
+            conn = self._require_conn()
+            cur = await conn.execute(
+                "DELETE FROM topic_digest WHERE topic = ?", (cleaned,)
+            )
+            await conn.commit()
+            return int(cur.rowcount or 0) > 0
+
+    async def count_videos_since(self, since_ts: float) -> int:
+        """Count watched/shared videos updated strictly after `since_ts` (or all if `since_ts <= 0`)."""
+        conn = self._require_conn()
+        if float(since_ts or 0.0) <= 0.0:
+            cur = await conn.execute(
+                "SELECT COUNT(*) AS cnt FROM videos WHERE state IN ('watched', 'shared')"
+            )
+        else:
+            cur = await conn.execute(
+                "SELECT COUNT(*) AS cnt FROM videos WHERE state IN ('watched', 'shared') AND updated_at > ?",
+                (float(since_ts),),
+            )
+        row = await cur.fetchone()
+        return int(row["cnt"]) if row is not None else 0
+
+    # ------------------------------------------------------------------
+    # Pinning & Opt-In Cold Video Archiving (Issue #8)
+    # ------------------------------------------------------------------
+
+    async def set_video_pinned(
+        self,
+        media_key_or_id: str,
+        pinned: bool,
+        *,
+        platform: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Pin or unpin a video and recompute its importance score."""
+        mkey, _, _ = _split_media_key(media_key_or_id, platform)
+        now = self._clock()
+        pin_int = 1 if pinned else 0
+        async with self._lock:
+            conn = self._require_conn()
+            cur = await conn.execute("SELECT * FROM videos WHERE media_key = ?", (mkey,))
+            row = await cur.fetchone()
+            if row is None:
+                return None
+            self_score: float | None = None
+            if row["digest_json"]:
+                try:
+                    d_obj = json.loads(str(row["digest_json"]))
+                    if isinstance(d_obj, Mapping) and d_obj.get("self_score") is not None:
+                        self_score = float(d_obj["self_score"])
+                except (json.JSONDecodeError, TypeError, ValueError):
+                    self_score = None
+            importance = compute_video_importance(
+                self_score=self_score,
+                share_count=int(row["share_count"] or 0),
+                pinned=bool(pinned),
+                state=str(row["state"] or "watched"),
+            )
+            await conn.execute(
+                """
+                UPDATE videos
+                SET pinned = ?, importance = ?, updated_at = ?
+                WHERE media_key = ?
+                """,
+                (pin_int, importance, now, mkey),
+            )
+            await conn.commit()
+            cur2 = await conn.execute("SELECT * FROM videos WHERE media_key = ?", (mkey,))
+            updated = await cur2.fetchone()
+            return dict(updated) if updated is not None else None
+
+    async def archive_old_videos(
+        self,
+        *,
+        max_age_days: int = 180,
+        max_importance: float = 0.6,
+        dry_run: bool = False,
+        limit: int = 500,
+    ) -> dict[str, Any]:
+        """Move aged, unpinned, low-importance rows from `videos` into `videos_archive` (opt-in)."""
+        now = self._clock()
+        cutoff = now - max(1, int(max_age_days)) * 86_400.0
+        imp_cap = float(max_importance)
+        lim = max(1, int(limit))
+
+        async with self._lock:
+            conn = self._require_conn()
+            cur = await conn.execute(
+                """
+                SELECT * FROM videos
+                WHERE pinned = 0
+                  AND importance < ?
+                  AND COALESCE(last_accessed_at, updated_at) <= ?
+                ORDER BY COALESCE(last_accessed_at, updated_at) ASC
+                LIMIT ?
+                """,
+                (imp_cap, cutoff, lim),
+            )
+            rows = await cur.fetchall()
+            media_keys = [str(r["media_key"]) for r in rows]
+            if dry_run or not rows:
+                return {
+                    "dry_run": bool(dry_run),
+                    "candidate_count": len(rows),
+                    "archived_count": 0,
+                    "media_keys": media_keys,
+                }
+
+            for r in rows:
+                await conn.execute(
+                    """
+                    INSERT OR REPLACE INTO videos_archive (
+                        media_key, platform, media_id, state, media_type, source_channel,
+                        content_hash, author_id, author_name, title, desc, share_url,
+                        mode_used, digest_json, last_error, attempts, next_retry_at,
+                        shared_at, created_at, updated_at, digest_checked_at,
+                        digest_version, importance, pinned, share_count,
+                        last_accessed_at, digest_embedding, archived_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        r["media_key"],
+                        r["platform"],
+                        r["media_id"],
+                        r["state"],
+                        r["media_type"],
+                        r["source_channel"],
+                        r["content_hash"],
+                        r["author_id"],
+                        r["author_name"],
+                        r["title"],
+                        r["desc"],
+                        r["share_url"],
+                        r["mode_used"],
+                        r["digest_json"],
+                        r["last_error"],
+                        r["attempts"],
+                        r["next_retry_at"],
+                        r["shared_at"],
+                        r["created_at"],
+                        r["updated_at"],
+                        r["digest_checked_at"],
+                        r["digest_version"],
+                        r["importance"],
+                        r["pinned"],
+                        r["share_count"],
+                        r["last_accessed_at"],
+                        r["digest_embedding"],
+                        now,
+                    ),
+                )
+            placeholders = ",".join("?" for _ in media_keys)
+            await conn.execute(
+                f"DELETE FROM videos WHERE media_key IN ({placeholders})",
+                tuple(media_keys),
+            )
+            await conn.commit()
+            return {
+                "dry_run": False,
+                "candidate_count": len(rows),
+                "archived_count": len(rows),
+                "media_keys": media_keys,
+            }
+
+    async def list_archived_videos(self, *, limit: int = 50) -> list[dict[str, Any]]:
+        """List archived cold video rows (most recently archived first)."""
+        conn = self._require_conn()
+        cur = await conn.execute(
+            "SELECT * FROM videos_archive ORDER BY archived_at DESC LIMIT ?",
+            (max(1, int(limit)),),
+        )
+        rows = await cur.fetchall()
+        return [dict(r) for r in rows]

@@ -1,6 +1,6 @@
 """AstrBot built-in Dashboard Web API backend for astrbot_plugin_video_watch.
 
-Implements all 25 REST routes under `/astrbot_plugin_video_watch/<subpath>` matching the
+Implements all 34 REST routes under `/astrbot_plugin_video_watch/<subpath>` matching the
 AstrBot 4.29.4 PluginView iframe bridge (`window.AstrBotPluginView.apiGet/apiPost`) contract:
 - Every route verifies an authenticated AstrBot Dashboard operator (`request.username`).
 - Every route returns the standard JSON envelope `{"status": "ok"|"error", "message": ..., "data": ...}`.
@@ -249,6 +249,19 @@ def _load_schema_defaults() -> tuple[
     return defaults, allowed, meta_map
 
 
+_CONFIG_NUMERIC_BOUNDS: dict[tuple[str, str], tuple[int | float | None, int | float | None]] = {
+    ("memory", "digest_refresh_ttl_hours"): (1, 8760),
+    ("memory", "refresh_candidate_min_age_days"): (0, 3650),
+    ("memory", "topic_digest_every_n"): (1, 500),
+    ("memory", "archive_after_days"): (1, 3650),
+    ("memory", "archive_max_importance"): (0.0, 2.0),
+    ("proactive", "watchlist_ttl_hours"): (0, 8760),
+    ("proactive", "watchlist_nudge_lead_hours"): (0, 720),
+    ("role_gate", "min_promote_score"): (0.0, 10.0),
+    ("role_gate", "daily_activity_cap"): (0, 50),
+}
+
+
 def _validate_config_value(
     sec_name: str,
     key: str,
@@ -286,6 +299,13 @@ def _validate_config_value(
             raise ValueError(f"配置项 {full_key} 必须为整数")
         if isinstance(options, list) and options and num not in options:
             raise ValueError(f"配置项 {full_key} 仅支持以下取值：{options}")
+        bounds = _CONFIG_NUMERIC_BOUNDS.get((sec_name, key))
+        if bounds is not None:
+            lo, hi = bounds
+            if lo is not None and num < lo:
+                raise ValueError(f"配置项 {full_key} 不能小于 {lo}")
+            if hi is not None and num > hi:
+                raise ValueError(f"配置项 {full_key} 不能大于 {hi}")
         return num
 
     if vtype == "float":
@@ -305,6 +325,13 @@ def _validate_config_value(
             raise ValueError(f"配置项 {full_key} 必须为数字")
         if not math.isfinite(fval):
             raise ValueError(f"配置项 {full_key} 不能为 NaN 或无穷大")
+        bounds = _CONFIG_NUMERIC_BOUNDS.get((sec_name, key))
+        if bounds is not None:
+            lo, hi = bounds
+            if lo is not None and fval < lo:
+                raise ValueError(f"配置项 {full_key} 不能小于 {lo}")
+            if hi is not None and fval > hi:
+                raise ValueError(f"配置项 {full_key} 不能大于 {hi}")
         return fval
 
     if vtype == "list":
@@ -445,7 +472,7 @@ def _extract_provider_info(prov: Any, *, active_id: str = "") -> dict[str, Any]:
 
 
 class VideoWatchWebAPI:
-    """Owns and registers all 25 Dashboard Web API routes for `astrbot_plugin_video_watch`."""
+    """Owns and registers all 34 Dashboard Web API routes for `astrbot_plugin_video_watch`."""
 
     def __init__(
         self,
@@ -485,6 +512,15 @@ class VideoWatchWebAPI:
             (f"{API_PREFIX}/test/role-gate", self.api_test_role_gate, ["POST"], "Preview LLM role-state browse gate judgment"),
             (f"{API_PREFIX}/breaker/reset", self.api_breaker_reset, ["POST"], "Reset circuit breaker"),
             (f"{API_PREFIX}/history", self.api_history, ["GET"], "List watched/shared video history"),
+            (f"{API_PREFIX}/history/search", self.api_history_search, ["GET"], "Search watched video memory via FTS5 & optional embeddings"),
+            (f"{API_PREFIX}/history/pin", self.api_history_pin, ["POST"], "Pin or unpin a watched video memory"),
+            (f"{API_PREFIX}/history/refresh-candidates", self.api_history_refresh_candidates, ["GET"], "List aged low-quality video memories eligible for refresh"),
+            (f"{API_PREFIX}/history/refresh", self.api_history_refresh, ["POST"], "Re-fetch and refresh a single video memory digest"),
+            (f"{API_PREFIX}/history/rejected", self.api_history_rejected, ["GET"], "List gate-rejected video memories and dual-gate audit trail"),
+            (f"{API_PREFIX}/history/restore", self.api_history_restore, ["POST"], "Restore a retained gate-rejected video memory"),
+            (f"{API_PREFIX}/history/archive", self.api_history_archive, ["POST"], "Preview or archive cold low-importance video memories"),
+            (f"{API_PREFIX}/topics", self.api_topics, ["GET"], "List synthesized cross-video topic digests"),
+            (f"{API_PREFIX}/topics/synthesize", self.api_topics_synthesize, ["POST"], "Synthesize cross-video topic digests on demand"),
             (f"{API_PREFIX}/watchlist", self.api_watchlist, ["GET"], "List user-recommended watchlist items"),
             (f"{API_PREFIX}/watchlist/add", self.api_watchlist_add, ["POST"], "Add URL, BV ID, or topic to watchlist"),
             (f"{API_PREFIX}/watchlist/delete", self.api_watchlist_delete, ["POST"], "Delete a watchlist item by ID"),
@@ -494,7 +530,7 @@ class VideoWatchWebAPI:
         ]
 
     def register(self) -> int:
-        """Register all 25 routes on `plugin.context.register_web_api()`."""
+        """Register all 34 routes on `plugin.context.register_web_api()`."""
         ctx = getattr(self.plugin, "context", None)
         register_fn = getattr(ctx, "register_web_api", None) if ctx is not None else None
         if not callable(register_fn):
@@ -929,6 +965,7 @@ class VideoWatchWebAPI:
         dy_dm = cfg.get("douyin_dm", {})
         rg_cfg = cfg.get("role_gate", {})
         ci_cfg = cfg.get("comment_interact", {})
+        mem_cfg = cfg.get("memory", {})
 
         # Douyin account snapshot
         shared_browser = getattr(self.plugin, "shared_browser", None)
@@ -1001,6 +1038,8 @@ class VideoWatchWebAPI:
             }
         )
         rg_status.setdefault("record_watch_to_companion", bool(rg_cfg.get("record_watch_to_companion", True)))
+        rg_status.setdefault("promote_score_soft_mode", bool(rg_cfg.get("promote_score_soft_mode", False)))
+        rg_status.setdefault("min_promote_score", _safe_float(rg_cfg.get("min_promote_score", 6.5), 6.5, lo=0.0, hi=10.0))
         rg_status["daily_activity_cap"] = _safe_int(
             rg_status.get("daily_activity_cap", rg_cfg.get("daily_activity_cap", 2)),
             2,
@@ -1088,12 +1127,71 @@ class VideoWatchWebAPI:
             for k in ("qq_share_mode", "bilibili_qq_share_mode", "douyin_share_mode")
         )
 
+        # Memory & knowledge governance summary (v1.3.0, fail-open)
+        topic_count = 0
+        archived_count = 0
+        rejected_count = 0
+        pinned_count = 0
+        refresh_candidate_count = 0
+        if store is not None:
+            if callable(getattr(store, "list_topic_digests", None)):
+                try:
+                    topic_count = len(await store.list_topic_digests(limit=100))
+                except Exception:
+                    topic_count = 0
+            if callable(getattr(store, "list_archived_videos", None)):
+                try:
+                    archived_count = len(await store.list_archived_videos(limit=500))
+                except Exception:
+                    archived_count = 0
+            if callable(getattr(store, "list_rejected_videos", None)):
+                try:
+                    rejected_count = len(await store.list_rejected_videos(limit=100))
+                except Exception:
+                    rejected_count = 0
+            if callable(getattr(store, "list_videos", None)):
+                try:
+                    try:
+                        ranked_vids = await store.list_videos(limit=200, order_by="ranked")
+                    except TypeError:
+                        ranked_vids = await store.list_videos(limit=200)
+                    pinned_count = sum(1 for row in (ranked_vids or ()) if bool(row.get("pinned")))
+                except Exception:
+                    pinned_count = 0
+            if callable(getattr(store, "list_refresh_candidates", None)):
+                try:
+                    min_age_d = _safe_int(mem_cfg.get("refresh_candidate_min_age_days", 7), 7, lo=0, hi=3650)
+                    ttl_h = _safe_int(mem_cfg.get("digest_refresh_ttl_hours", 168), 168, lo=0, hi=8760)
+                    cands = await store.list_refresh_candidates(
+                        min_age_days=min_age_d,
+                        ttl_seconds=ttl_h * 3600,
+                        limit=100,
+                    )
+                    refresh_candidate_count = len(cands)
+                except Exception:
+                    refresh_candidate_count = 0
+
+        memory_summary = {
+            "fts5_enabled": bool(getattr(store, "_fts5_enabled", False)) if store is not None else False,
+            "topic_count": topic_count,
+            "archived_count": archived_count,
+            "rejected_count": rejected_count,
+            "pinned_count": pinned_count,
+            "refresh_candidate_count": refresh_candidate_count,
+            "keep_rejected_digests": bool(mem_cfg.get("keep_rejected_digests", False)),
+            "enable_embedding_search": bool(mem_cfg.get("enable_embedding_search", False)),
+            "enable_digest_refresh": bool(mem_cfg.get("enable_digest_refresh", False)),
+            "enable_topic_digest": bool(mem_cfg.get("enable_topic_digest", False)),
+            "enable_video_archive": bool(mem_cfg.get("enable_video_archive", False)),
+        }
+
         return _ok(
             {
-                "plugin_version": str(getattr(self.plugin, "PLUGIN_VERSION", "1.2.1")),
+                "plugin_version": str(getattr(self.plugin, "PLUGIN_VERSION", "1.3.0")),
                 "stt_available": stt_info["available"],
                 "stt_provider_id": stt_info["effective_id"],
                 "watchlist_pending_count": watchlist_pending_count,
+                "memory": memory_summary,
                 "accounts": {
                     "douyin": {
                         "logged_in": dy_logged,
@@ -1834,6 +1932,8 @@ class VideoWatchWebAPI:
                 "audio_status": str(getattr(digest, "audio_status", "") or ""),
                 "impression": str(getattr(digest, "impression", "") or ""),
                 "self_score": getattr(digest, "self_score", None),
+                "taste_reason": str(getattr(digest, "taste_reason", "") or ""),
+                "digest_version": _safe_int(getattr(digest, "digest_version", 1), 1, lo=1),
                 "tname": str(getattr(digest, "tname", "") or ""),
                 "is_pure_ad": bool(getattr(digest, "is_pure_ad", False)),
                 "mode_used": str(getattr(digest, "mode_used", "") or ""),
@@ -2017,7 +2117,7 @@ class VideoWatchWebAPI:
         return _ok({"cleared": True}, message="已解除冷却保护")
 
     # ------------------------------------------------------------------
-    # 19. GET /history
+    # 19. GET /history (+ v1.3.0 sort=recent|ranked)
     # ------------------------------------------------------------------
 
     async def api_history(self) -> dict[str, Any]:
@@ -2027,6 +2127,8 @@ class VideoWatchWebAPI:
             await ensure()
         platform = self._query_param("platform", "all").strip().lower()
         plat_filter = platform if platform in ("douyin", "bilibili") else None
+        sort_raw = self._query_param("sort", "recent").strip().lower() or "recent"
+        sort_mode = "ranked" if sort_raw == "ranked" else "recent"
         try:
             limit = max(1, min(100, int(self._query_param("limit", "30") or "30")))
         except ValueError:
@@ -2034,10 +2136,360 @@ class VideoWatchWebAPI:
 
         store = getattr(self.plugin, "store", None)
         if store is None or not callable(getattr(store, "list_history", None)):
-            return _ok({"items": []})
+            return _ok({"items": [], "sort": sort_mode})
 
-        items = await store.list_history(platform=plat_filter, limit=limit)
-        return _ok({"items": items})
+        try:
+            items = await store.list_history(platform=plat_filter, limit=limit, order_by=sort_mode)
+        except TypeError:
+            items = await store.list_history(platform=plat_filter, limit=limit)
+        return _ok({"items": items, "sort": sort_mode})
+
+    # ------------------------------------------------------------------
+    # 19a–19i. v1.3.0 Memory Search, Pin, Refresh, Rejected/Audit, Archive & Topics
+    # ------------------------------------------------------------------
+
+    async def api_history_search(self) -> dict[str, Any]:
+        self._require_operator()
+        ensure = getattr(self.plugin, "_ensure_initialized", None)
+        if callable(ensure):
+            await ensure()
+
+        q = self._query_param("q", "").strip()
+        platform = self._query_param("platform", "all").strip().lower() or "all"
+        plat_filter = platform if platform in ("douyin", "bilibili") else None
+        top_k = _safe_int(self._query_param("top_k", "10"), 10, lo=1, hi=50)
+
+        store = getattr(self.plugin, "store", None)
+        fts5_enabled = bool(getattr(store, "_fts5_enabled", False)) if store is not None else False
+        cfg = self._build_full_config_view()
+        mem_cfg = cfg.get("memory", {})
+        use_embedding = bool(mem_cfg.get("enable_embedding_search", False))
+
+        if not q or store is None or not callable(getattr(store, "search_watched", None)):
+            return _ok(
+                {
+                    "query": q,
+                    "items": [],
+                    "total": 0,
+                    "fts5_enabled": fts5_enabled,
+                    "embedding_enabled": use_embedding,
+                }
+            )
+
+        embed_fn: Any = None
+        if use_embedding:
+            ctx = getattr(self.plugin, "context", None)
+
+            async def _embed_query(text: str) -> list[float] | None:
+                try:
+                    from ..media.embedding import embed_text_fail_open
+
+                    return await embed_text_fail_open(ctx, text)
+                except Exception:
+                    return None
+
+            embed_fn = _embed_query
+
+        items = await store.search_watched(
+            q,
+            top_k=top_k,
+            platform=plat_filter,
+            use_embedding=use_embedding,
+            embed_fn=embed_fn,
+        )
+        return _ok(
+            {
+                "query": q,
+                "items": items,
+                "total": len(items),
+                "fts5_enabled": fts5_enabled,
+                "embedding_enabled": use_embedding,
+            }
+        )
+
+    async def api_history_pin(self) -> dict[str, Any]:
+        self._require_operator()
+        ensure = getattr(self.plugin, "_ensure_initialized", None)
+        if callable(ensure):
+            await ensure()
+
+        body = await self._read_json_body()
+        media_key = str(body.get("media_key") or "").strip()
+        if not media_key:
+            raise ValueError("缺少有效的视频记录标识")
+        pinned = bool(body.get("pinned", True))
+
+        store = getattr(self.plugin, "store", None)
+        if store is None or not callable(getattr(store, "set_video_pinned", None)):
+            return _err("观看记忆存储尚未初始化", code="store_unavailable")
+
+        updated = await store.set_video_pinned(media_key, pinned)
+        if updated is None:
+            return _err("未找到对应的视频记忆记录", code="video_not_found")
+
+        msg = "已置顶该条视频记忆" if pinned else "已取消该条视频记忆置顶"
+        return _ok(
+            {
+                "media_key": str(updated.get("media_key") or media_key),
+                "pinned": bool(updated.get("pinned")),
+                "importance": _safe_float(updated.get("importance", 0.0), 0.0, lo=0.0),
+                "item": dict(updated),
+            },
+            message=msg,
+        )
+
+    async def api_history_refresh_candidates(self) -> dict[str, Any]:
+        self._require_operator()
+        ensure = getattr(self.plugin, "_ensure_initialized", None)
+        if callable(ensure):
+            await ensure()
+
+        cfg = self._build_full_config_view()
+        mem_cfg = cfg.get("memory", {})
+        default_age = _safe_int(mem_cfg.get("refresh_candidate_min_age_days", 7), 7, lo=0, hi=3650)
+        raw_age = self._query_param("min_age_days", "").strip()
+        min_age_days = _safe_int(raw_age, default_age, lo=0, hi=3650) if raw_age else default_age
+        limit = _safe_int(self._query_param("limit", "20"), 20, lo=1, hi=100)
+        platform = self._query_param("platform", "all").strip().lower() or "all"
+        plat_filter = platform if platform in ("douyin", "bilibili") else None
+        respect_ttl = self._query_param("respect_ttl", "true").strip().lower() not in ("0", "false", "no")
+        ttl_hours = _safe_int(mem_cfg.get("digest_refresh_ttl_hours", 168), 168, lo=0, hi=8760)
+        ttl_seconds = (ttl_hours * 3600) if respect_ttl else 0
+
+        store = getattr(self.plugin, "store", None)
+        if store is None or not callable(getattr(store, "list_refresh_candidates", None)):
+            return _ok({"items": [], "count": 0, "min_age_days": min_age_days, "platform": platform})
+
+        items = await store.list_refresh_candidates(
+            min_age_days=min_age_days,
+            ttl_seconds=ttl_seconds,
+            platform=plat_filter,
+            limit=limit,
+        )
+        return _ok(
+            {
+                "items": items,
+                "count": len(items),
+                "min_age_days": min_age_days,
+                "platform": platform,
+            }
+        )
+
+    async def api_history_refresh(self) -> dict[str, Any]:
+        self._require_operator()
+        ensure = getattr(self.plugin, "_ensure_initialized", None)
+        if callable(ensure):
+            await ensure()
+
+        body = await self._read_json_body()
+        media_key = str(body.get("media_key") or "").strip()
+        if not media_key:
+            raise ValueError("缺少要刷新重算的视频标识")
+        reason = str(body.get("reason") or "manual").strip() or "manual"
+        force = bool(body.get("force", False))
+
+        reactive = getattr(self.plugin, "reactive", None)
+        refresh_fn = (
+            getattr(reactive, "refresh_digest", None)
+            if reactive is not None and callable(getattr(reactive, "refresh_digest", None))
+            else getattr(self.plugin, "refresh_digest", None)
+        )
+        if not callable(refresh_fn):
+            return _err("当前运行环境暂未启用历史记忆刷新服务", code="refresh_unavailable")
+
+        res = await refresh_fn(media_key, reason=reason, force=force)
+        payload = dict(res) if isinstance(res, Mapping) else {"ok": bool(res), "media_key": media_key}
+        if payload.get("ok") is False:
+            err_msg = str(
+                payload.get("message")
+                or payload.get("error")
+                or payload.get("reason")
+                or "重新观看失败，已完整保留原有记忆摘要"
+            )
+            return _err(err_msg, code="refresh_failed", data=payload)
+
+        msg = (
+            "该条记录尚在刷新冷却期内，本次已跳过"
+            if payload.get("skipped")
+            else "已重新分析并升级该条视频记忆"
+        )
+        return _ok(payload, message=msg)
+
+    async def api_history_rejected(self) -> dict[str, Any]:
+        self._require_operator()
+        ensure = getattr(self.plugin, "_ensure_initialized", None)
+        if callable(ensure):
+            await ensure()
+
+        limit = _safe_int(self._query_param("limit", "30"), 30, lo=1, hi=100)
+        store = getattr(self.plugin, "store", None)
+        rejected_videos: list[dict[str, Any]] = []
+        gate_audit: list[dict[str, Any]] = []
+        collisions: list[dict[str, Any]] = []
+        collision_sql = ""
+
+        try:
+            from ..store import CONTENT_HASH_COLLISION_SQL
+
+            collision_sql = str(CONTENT_HASH_COLLISION_SQL).strip()
+        except Exception:
+            collision_sql = ""
+
+        if store is not None:
+            if callable(getattr(store, "list_rejected_videos", None)):
+                rejected_videos = list(await store.list_rejected_videos(limit=limit))
+            if callable(getattr(store, "list_gate_audit", None)):
+                gate_audit = list(await store.list_gate_audit(limit=limit))
+            if callable(getattr(store, "find_content_hash_collisions", None)):
+                try:
+                    collisions = list(await store.find_content_hash_collisions(limit=limit))
+                except Exception:
+                    collisions = []
+
+        return _ok(
+            {
+                "rejected_videos": rejected_videos,
+                "gate_audit": gate_audit,
+                "content_hash_collisions": collisions,
+                "collision_sql": collision_sql,
+            }
+        )
+
+    async def api_history_restore(self) -> dict[str, Any]:
+        self._require_operator()
+        ensure = getattr(self.plugin, "_ensure_initialized", None)
+        if callable(ensure):
+            await ensure()
+
+        body = await self._read_json_body()
+        media_key = str(body.get("media_key") or "").strip()
+        if not media_key:
+            raise ValueError("缺少需要恢复的视频标识")
+
+        store = getattr(self.plugin, "store", None)
+        if store is None or not callable(getattr(store, "restore_rejected_video", None)):
+            return _err("观看记忆存储尚未初始化", code="store_unavailable")
+
+        restored = await store.restore_rejected_video(media_key)
+        if restored is None:
+            return _err("未找到对应的被拦截视频记录", code="rejected_not_found")
+
+        return _ok(
+            {
+                "restored": True,
+                "media_key": str(restored.get("media_key") or media_key),
+                "state": str(restored.get("state") or "watched"),
+                "item": dict(restored),
+            },
+            message="已恢复该条视频记忆并重新加入检索索引",
+        )
+
+    async def api_history_archive(self) -> dict[str, Any]:
+        self._require_operator()
+        ensure = getattr(self.plugin, "_ensure_initialized", None)
+        if callable(ensure):
+            await ensure()
+
+        body = await self._read_json_body()
+        cfg = self._build_full_config_view()
+        mem_cfg = cfg.get("memory", {})
+        dry_run = bool(body.get("dry_run", True))
+        max_age_days = _safe_int(
+            body.get("max_age_days") if body.get("max_age_days") is not None else mem_cfg.get("archive_after_days", 180),
+            180,
+            lo=1,
+            hi=3650,
+        )
+        max_importance = _safe_float(
+            body.get("max_importance") if body.get("max_importance") is not None else mem_cfg.get("archive_max_importance", 0.6),
+            0.6,
+            lo=0.0,
+            hi=2.0,
+        )
+        limit = _safe_int(body.get("limit", 500), 500, lo=1, hi=2000)
+
+        store = getattr(self.plugin, "store", None)
+        if store is None or not callable(getattr(store, "archive_old_videos", None)):
+            return _err("观看记忆存储尚未初始化", code="store_unavailable")
+
+        res = await store.archive_old_videos(
+            max_age_days=max_age_days,
+            max_importance=max_importance,
+            dry_run=dry_run,
+            limit=limit,
+        )
+        payload = dict(res) if isinstance(res, Mapping) else {}
+        payload.setdefault("dry_run", dry_run)
+        payload["max_age_days"] = max_age_days
+        payload["max_importance"] = max_importance
+        cand_cnt = _safe_int(payload.get("candidate_count", 0), 0, lo=0)
+        arch_cnt = _safe_int(payload.get("archived_count", 0), 0, lo=0)
+        msg = (
+            f"归档预览完成：当前共有 {cand_cnt} 条冷记录符合条件（未移动数据）"
+            if dry_run
+            else f"冷数据归档完成：已归档 {arch_cnt} 条陈旧记录"
+        )
+        return _ok(payload, message=msg)
+
+    async def api_topics(self) -> dict[str, Any]:
+        self._require_operator()
+        ensure = getattr(self.plugin, "_ensure_initialized", None)
+        if callable(ensure):
+            await ensure()
+
+        limit = _safe_int(self._query_param("limit", "20"), 20, lo=1, hi=100)
+        store = getattr(self.plugin, "store", None)
+        if store is None or not callable(getattr(store, "list_topic_digests", None)):
+            return _ok({"items": [], "count": 0})
+
+        items = await store.list_topic_digests(limit=limit)
+        return _ok({"items": items, "count": len(items)})
+
+    async def api_topics_synthesize(self) -> dict[str, Any]:
+        self._require_operator()
+        ensure = getattr(self.plugin, "_ensure_initialized", None)
+        if callable(ensure):
+            await ensure()
+
+        body = await self._read_json_body()
+        topic = str(body.get("topic") or "").strip()
+        force = bool(body.get("force", False))
+
+        store = getattr(self.plugin, "store", None)
+        if store is None:
+            return _err("观看记忆存储尚未初始化", code="store_unavailable")
+
+        synth = getattr(self.plugin, "topic_synthesizer", None)
+        if synth is None or not callable(getattr(synth, "run_once", None)):
+            try:
+                from ..companion.topic_digest import TopicDigestConfig, TopicDigestSynthesizer
+
+                cfg = self._build_full_config_view()
+                synth = TopicDigestSynthesizer(
+                    store,
+                    getattr(self.plugin, "context", None),
+                    TopicDigestConfig.from_plugin_config(cfg),
+                )
+            except Exception as exc:
+                return _err(f"主题归纳模块尚未就绪：{exc}", code="topic_synthesizer_unavailable")
+
+        res = await synth.run_once(topic=topic, force=force)
+        payload = dict(res) if isinstance(res, Mapping) else {"ok": bool(res)}
+        st_code = str(payload.get("status") or "")
+        syn_cnt = len(payload.get("synthesized") or ())
+        if st_code == "disabled":
+            msg = "主题知识汇总开关当前未开启（可先开启开关或点击强制立即归纳）"
+        elif st_code == "insufficient_videos":
+            msg = "该主题下可归纳的视频不足 2 条，先多看几条再来归纳吧"
+        elif st_code == "no_eligible_topics" or st_code == "no_digests":
+            msg = "当前还没有达到归纳条件的同主题多视频记录"
+        elif syn_cnt > 0:
+            msg = f"已完成 {syn_cnt} 个主题的跨视频知识汇总"
+        elif st_code == "unchanged":
+            msg = "现有主题汇总已是最新，暂无新增视频需要重算"
+        else:
+            msg = "主题知识汇总已执行完毕"
+        return _ok(payload, message=msg)
 
     # ------------------------------------------------------------------
     # 20, 21, 22. GET /watchlist, POST /watchlist/add, POST /watchlist/delete
@@ -2069,16 +2521,26 @@ class VideoWatchWebAPI:
                 pass
 
         include_expired = state_raw in ("all", "expired")
-        raw_items = await store.list_watchlist(
-            state=state_raw,
-            include_expired=include_expired,
-            limit=limit,
-        )
+        pro_cfg = self._build_full_config_view().get("proactive", {})
+        soft_demote = bool(pro_cfg.get("watchlist_soft_demote_expired", False))
+        try:
+            raw_items = await store.list_watchlist(
+                state=state_raw,
+                include_expired=include_expired,
+                include_demoted_expired=bool(soft_demote and state_raw == "pending"),
+                limit=limit,
+            )
+        except TypeError:
+            raw_items = await store.list_watchlist(
+                state=state_raw,
+                include_expired=include_expired,
+                limit=limit,
+            )
         items = [
             item.to_dict() if callable(getattr(item, "to_dict", None)) else dict(item)
             for item in raw_items
         ]
-        if state_raw == "pending":
+        if state_raw == "pending" and not soft_demote:
             pending_count = len(items)
         else:
             pending_items = await store.list_watchlist(state="pending", limit=50)
@@ -2101,17 +2563,36 @@ class VideoWatchWebAPI:
         platform = str(body.get("platform") or "").strip().lower()
         recommender = str(body.get("recommender") or "面板添加").strip()
 
+        pro_cfg = self._build_full_config_view().get("proactive", {})
+        raw_ttl_hours = (
+            body.get("ttl_hours")
+            if body.get("ttl_hours") is not None
+            else pro_cfg.get("watchlist_ttl_hours", 72)
+        )
+        ttl_hours = _safe_int(raw_ttl_hours, 72, lo=0, hi=8760)
+        ttl_seconds = 0 if ttl_hours <= 0 else ttl_hours * 3600
+
         store = getattr(self.plugin, "store", None)
         if store is None or not callable(getattr(store, "add_watchlist_item", None)):
             return _err("待看备忘录存储尚未初始化", code="store_unavailable")
 
-        item = await store.add_watchlist_item(
-            target,
-            platform=platform,
-            title_hint=title_hint,
-            note=note,
-            recommender=recommender,
-        )
+        try:
+            item = await store.add_watchlist_item(
+                target,
+                platform=platform,
+                title_hint=title_hint,
+                note=note,
+                recommender=recommender,
+                ttl_seconds=ttl_seconds,
+            )
+        except TypeError:
+            item = await store.add_watchlist_item(
+                target,
+                platform=platform,
+                title_hint=title_hint,
+                note=note,
+                recommender=recommender,
+            )
         item_dict = item.to_dict() if callable(getattr(item, "to_dict", None)) else dict(item)
         return _ok({"added": True, "item": item_dict}, message="已加入待看备忘录")
 
@@ -2168,6 +2649,7 @@ class VideoWatchWebAPI:
                     "disliked": [],
                     "recent_items": [],
                     "recent_watches": [],
+                    "recent_reasons": [],
                     "summary_text": "",
                     "skipped_ups": [],
                 }

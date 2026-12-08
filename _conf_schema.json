@@ -507,6 +507,24 @@
           "type": "string"
         },
         "default": []
+      },
+      "watchlist_ttl_hours": {
+        "description": "待看备忘录有效时长（小时）",
+        "hint": "用户安利的视频或主题在待看清单中的有效小时数（默认 72 小时 / 3 天；设为 0 表示永不过期）。",
+        "type": "int",
+        "default": 72
+      },
+      "watchlist_nudge_lead_hours": {
+        "description": "待看清单到期前提醒窗口（小时）",
+        "hint": "待看条目距离过期不足该小时数时触发一次临期优先提示，避免朋友安利的视频悄悄失效（默认 24 小时；设为 0 关闭）。",
+        "type": "int",
+        "default": 24
+      },
+      "watchlist_soft_demote_expired": {
+        "description": "待看条目到期后改为软降权而非直接隐藏",
+        "hint": "默认关闭（到期自动标记为过期不再主动观看）；开启后在待看清单中保留过期条目并降权排在正常待看之后。",
+        "type": "bool",
+        "default": false
       }
     }
   },
@@ -656,6 +674,79 @@
         "hint": "静默刷片后仅当视频自评质量分不低于该值（默认 6.5）且非纯广告/非低置信度时才晋升写入 private_companion，避免低质内容污染角色记忆。",
         "type": "float",
         "default": 6.5
+      },
+      "promote_score_soft_mode": {
+        "description": "启用陪伴记忆写回软门槛（低分段降权保留）",
+        "hint": "默认关闭（低于最低自评分严格不写回）；开启后对接近门槛的中间分段改为降低记忆权重软写回，避免偶发偏低打分导致完全遗忘。",
+        "type": "bool",
+        "default": false
+      }
+    }
+  },
+  "memory": {
+    "description": "看片记忆检索、复核、主题汇总与冷数据归档",
+    "hint": "所有进阶记忆与自动化能力默认关闭，开启后支持被拒摘要留档恢复、语义检索增强、低质摘要重看刷新、跨视频主题汇总与长期冷记录归档。",
+    "type": "object",
+    "items": {
+      "keep_rejected_digests": {
+        "description": "保留被质量门禁拦截的视频摘要以备恢复",
+        "hint": "默认关闭（被门禁拒绝的低质或广告摘要直接不入库）；开启后以跳过状态留存并在后台提供人工复核与一键恢复。",
+        "type": "bool",
+        "default": false
+      },
+      "enable_embedding_search": {
+        "description": "看片记录检索启用向量语义融合（可选）",
+        "hint": "默认关闭（使用本地中文全文检索）；开启后在已配置文本向量模型时自动叠加语义相似度排序，模型不可用时无感回退全文检索。",
+        "type": "bool",
+        "default": false
+      },
+      "enable_digest_refresh": {
+        "description": "启用历史低质视频摘要刷新能力",
+        "hint": "默认关闭；开启后允许按需或定期对早期仅获取元信息或低可信度的历史视频重新拉取并升级摘要版本。",
+        "type": "bool",
+        "default": false
+      },
+      "digest_refresh_ttl_hours": {
+        "description": "同一视频摘要刷新最短冷却（小时）",
+        "hint": "同一条视频两次刷新复核之间的最小间隔小时数（默认 168 小时 / 7 天），防止重复消耗模型额度。",
+        "type": "int",
+        "default": 168
+      },
+      "refresh_candidate_min_age_days": {
+        "description": "进入待刷新候选池的最小记录天数",
+        "hint": "仅筛选入库已满该天数的低质历史记录作为刷新候选（默认 7 天）。",
+        "type": "int",
+        "default": 7
+      },
+      "enable_topic_digest": {
+        "description": "启用跨视频主题知识汇总",
+        "hint": "默认关闭；开启后每累积一定数量的新看片记录，按分区/标签将同主题多条视频自动提炼为跨视频主题卡。",
+        "type": "bool",
+        "default": false
+      },
+      "topic_digest_every_n": {
+        "description": "主题知识汇总触发间隔（新看视频条数）",
+        "hint": "启用主题知识汇总后，每新看多少条视频触发一次轻量主题提炼（默认 20 条）。",
+        "type": "int",
+        "default": 20
+      },
+      "enable_video_archive": {
+        "description": "启用长期低重要性历史记录自动归档",
+        "hint": "默认关闭（历史记录永久留在主表）；开启后将超期、未置顶且低重要性的陈旧观看记录移入归档表，保持检索轻快。",
+        "type": "bool",
+        "default": false
+      },
+      "archive_after_days": {
+        "description": "历史记录归档年限阈值（天）",
+        "hint": "超过该天数未被访问或更新的普通记录才会被归档（默认 180 天）。",
+        "type": "int",
+        "default": 180
+      },
+      "archive_max_importance": {
+        "description": "允许归档的最高重要性分数",
+        "hint": "仅当记录未置顶且重要性分严格低于该阈值（默认 0.6）时才会移入归档表，高分或常分享视频不受影响。",
+        "type": "float",
+        "default": 0.6
       }
     }
   },

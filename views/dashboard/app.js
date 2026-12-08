@@ -429,6 +429,9 @@
         douyin_target_friend_name: "",
         douyin_target_user_id: "",
         cross_channel_context_hint: true,
+        watchlist_ttl_hours: 72,
+        watchlist_nudge_lead_hours: 24,
+        watchlist_soft_demote_expired: false,
       },
       role_gate: {
         gate_mode: "auto",
@@ -445,6 +448,19 @@
         record_watch_to_companion: true,
         daily_activity_cap: 2,
         min_promote_score: 6.5,
+        promote_score_soft_mode: false,
+      },
+      memory: {
+        keep_rejected_digests: false,
+        enable_embedding_search: false,
+        enable_digest_refresh: false,
+        digest_refresh_ttl_hours: 168,
+        refresh_candidate_min_age_days: 7,
+        enable_topic_digest: false,
+        topic_digest_every_n: 20,
+        enable_video_archive: false,
+        archive_after_days: 180,
+        archive_max_importance: 0.6,
       },
       companion: {
         prefer_private_companion: true,
@@ -527,14 +543,18 @@
         disliked: ["娱乐"],
         summary_text: "近7天看过11条（均分7.4）；偏爱：动物圈(8.6分/4条)、美食(7.9分/3条)；兴致偏低：娱乐(4.1分/2条)",
         recent_items: [
-          { media_key: "bilibili:BV1demo001", platform: "bilibili", tname: "动物圈", up_mid: "10086", up_name: "演示猫咖日记", title: "雨夜猫咖的橘猫偷喝拿铁全过程", self_score: 8.8, source_tag: "rcmd", watched_at: Math.floor(Date.now() / 1000) - 1800 },
-          { media_key: "douyin:739000000001", platform: "douyin", tname: "美食", up_mid: "20086", up_name: "演示美食家", title: "三分钟学会超嫩滑蛋牛肉饭", self_score: 8.1, source_tag: "feed", watched_at: Math.floor(Date.now() / 1000) - 7200 },
-          { media_key: "bilibili:BV1demo009", platform: "bilibili", tname: "科技", up_mid: "30086", up_name: "演示极客室", title: "十年前的老掌机还能跑什么", self_score: 6.6, source_tag: "zone", watched_at: Math.floor(Date.now() / 1000) - 21600 },
+          { media_key: "bilibili:BV1demo001", platform: "bilibili", tname: "动物圈", up_mid: "10086", up_name: "演示猫咖日记", title: "雨夜猫咖的橘猫偷喝拿铁全过程", self_score: 8.8, taste_reason: "橘猫擦嘴的反差动作太治愈，节奏轻快", source_tag: "rcmd", watched_at: Math.floor(Date.now() / 1000) - 1800 },
+          { media_key: "douyin:739000000001", platform: "douyin", tname: "美食", up_mid: "20086", up_name: "演示美食家", title: "三分钟学会超嫩滑蛋牛肉饭", self_score: 8.1, taste_reason: "步骤很清楚不废话，看饿了", source_tag: "feed", watched_at: Math.floor(Date.now() / 1000) - 7200 },
+          { media_key: "bilibili:BV1demo009", platform: "bilibili", tname: "科技", up_mid: "30086", up_name: "演示极客室", title: "十年前的老掌机还能跑什么", self_score: 6.6, taste_reason: "怀旧科普不错但中段偏长", source_tag: "zone", watched_at: Math.floor(Date.now() / 1000) - 21600 },
         ],
         recent_watches: [
-          { media_key: "bilibili:BV1demo001", platform: "bilibili", tname: "动物圈", up_mid: "10086", up_name: "演示猫咖日记", title: "雨夜猫咖的橘猫偷喝拿铁全过程", self_score: 8.8, source_tag: "rcmd", watched_at: Math.floor(Date.now() / 1000) - 1800 },
-          { media_key: "douyin:739000000001", platform: "douyin", tname: "美食", up_mid: "20086", up_name: "演示美食家", title: "三分钟学会超嫩滑蛋牛肉饭", self_score: 8.1, source_tag: "feed", watched_at: Math.floor(Date.now() / 1000) - 7200 },
-          { media_key: "bilibili:BV1demo009", platform: "bilibili", tname: "科技", up_mid: "30086", up_name: "演示极客室", title: "十年前的老掌机还能跑什么", self_score: 6.6, source_tag: "zone", watched_at: Math.floor(Date.now() / 1000) - 21600 },
+          { media_key: "bilibili:BV1demo001", platform: "bilibili", tname: "动物圈", up_mid: "10086", up_name: "演示猫咖日记", title: "雨夜猫咖的橘猫偷喝拿铁全过程", self_score: 8.8, taste_reason: "橘猫擦嘴的反差动作太治愈，节奏轻快", source_tag: "rcmd", watched_at: Math.floor(Date.now() / 1000) - 1800 },
+          { media_key: "douyin:739000000001", platform: "douyin", tname: "美食", up_mid: "20086", up_name: "演示美食家", title: "三分钟学会超嫩滑蛋牛肉饭", self_score: 8.1, taste_reason: "步骤很清楚不废话，看饿了", source_tag: "feed", watched_at: Math.floor(Date.now() / 1000) - 7200 },
+          { media_key: "bilibili:BV1demo009", platform: "bilibili", tname: "科技", up_mid: "30086", up_name: "演示极客室", title: "十年前的老掌机还能跑什么", self_score: 6.6, taste_reason: "怀旧科普不错但中段偏长", source_tag: "zone", watched_at: Math.floor(Date.now() / 1000) - 21600 },
+        ],
+        recent_reasons: [
+          "橘猫擦嘴的反差动作太治愈，节奏轻快",
+          "步骤很清楚不废话，看饿了",
         ],
         skipped_ups: [
           { up_mid: "990011", up_name: "演示营销号A", count: 3, avg_score: 3.4, last_watched_at: Math.floor(Date.now() / 1000) - 432000, skip_until: Math.floor(Date.now() / 1000) + 2160000, remaining_days: 25.0 },
@@ -576,6 +596,12 @@
           title: "【示例】雨夜猫咖的橘猫偷喝拿铁全过程",
           author: "演示UP主",
           summary: "视频记录了雨夜咖啡馆里一只胖橘趁店员转身，悄悄把爪子伸进奶泡杯里舔了一口并被抓包的可爱瞬间，弹幕都在刷“它甚至还擦了擦嘴”。",
+          self_score: 8.8,
+          taste_reason: "橘猫擦嘴的反差动作太治愈，节奏轻快",
+          importance: 1.13,
+          pinned: true,
+          share_count: 1,
+          digest_version: 2,
           state: "watched_silent",
           mode_used: "native_video_stream",
           share_url: "https://www.bilibili.com/video/BV1demo001",
@@ -588,12 +614,57 @@
           title: "【示例】三分钟学会超嫩滑蛋牛肉饭",
           author: "演示美食家",
           summary: "主打用低温滑炒和淀粉水勾薄芡保持牛肉嫩度，最后淋上蛋液余温焖 20 秒，热评第一吐槽“我做完只收获了一盘蛋炒黑炭”。",
+          self_score: 8.1,
+          taste_reason: "步骤清晰不废话，看饿了",
+          importance: 0.96,
+          pinned: false,
+          share_count: 1,
+          digest_version: 1,
           state: "shared",
           mode_used: "keyframes_audio",
           share_url: "https://www.douyin.com/video/739000000001",
           updated_at: Date.now() - 95 * 60 * 1000,
         },
       ],
+      topics: [
+        {
+          topic: "治愈日常与美食",
+          media_keys: ["bilibili:BV1demo001", "douyin:739000000001"],
+          source_count: 2,
+          summary: "近期看过的治愈猫咖与快手料理视频都偏向温暖慢节奏、强画面质感与轻松吐槽弹幕，适合作为晚间轻松聊天话题。",
+          bullets: [
+            "[视频1] 雨夜猫咖胖橘偷喝拿铁后淡定擦嘴，治愈度高、弹幕反差感强",
+            "[视频2] 低温滑炒 + 余温焖蛋是嫩牛肉饭关键，热评自嘲梗很适合互动",
+          ],
+          updated_at: Math.floor(Date.now() / 1000) - 3600,
+        },
+      ],
+      refreshCandidates: [
+        {
+          media_key: "bilibili:BV1demo009",
+          platform: "bilibili",
+          media_id: "BV1demo009",
+          title: "【示例】十年前的老掌机还能跑什么",
+          author_name: "演示极客室",
+          mode_used: "metadata_only",
+          confidence: "low",
+          digest_version: 1,
+          created_at: Math.floor(Date.now() / 1000) - 10 * 86400,
+          updated_at: Math.floor(Date.now() / 1000) - 10 * 86400,
+        },
+      ],
+      rejectedVideos: [],
+      gateAudit: [
+        {
+          id: 1,
+          media_key: "bilibili:BV1ad00001",
+          gate: "store_write",
+          decision: "rejected",
+          reason: "is_pure_ad",
+          created_at: Math.floor(Date.now() / 1000) - 7200,
+        },
+      ],
+      archivedCount: 0,
     };
 
     function mergeDeep(target, patch) {
@@ -613,10 +684,23 @@
       const pendingCount = mockState.watchlist.filter((item) => item.state === "pending").length;
       const effectiveSttId = mockConfig.understanding.stt_provider_id || "whisper_default";
       return {
-        plugin_version: "1.2.1",
+        plugin_version: "1.3.0",
         stt_available: true,
         stt_provider_id: effectiveSttId,
         watchlist_pending_count: pendingCount,
+        memory: {
+          fts5_enabled: true,
+          topic_count: mockState.topics.length,
+          archived_count: mockState.archivedCount,
+          rejected_count: mockState.rejectedVideos.length,
+          pinned_count: mockState.history.filter((x) => x.pinned).length,
+          refresh_candidate_count: mockState.refreshCandidates.length,
+          keep_rejected_digests: Boolean(mockConfig.memory.keep_rejected_digests),
+          enable_embedding_search: Boolean(mockConfig.memory.enable_embedding_search),
+          enable_digest_refresh: Boolean(mockConfig.memory.enable_digest_refresh),
+          enable_topic_digest: Boolean(mockConfig.memory.enable_topic_digest),
+          enable_video_archive: Boolean(mockConfig.memory.enable_video_archive),
+        },
         accounts: {
           douyin: {
             logged_in: mockState.douyinLoggedIn,
@@ -778,8 +862,32 @@
         }
         if (clean === "history") {
           const p = params?.platform || "all";
-          const items = p === "all" ? mockState.history : mockState.history.filter((i) => i.platform === p);
-          return { items };
+          const sort = params?.sort === "ranked" ? "ranked" : "recent";
+          let items = deepClone(p === "all" ? mockState.history : mockState.history.filter((i) => i.platform === p));
+          if (sort === "ranked") {
+            items.sort((a, b) => (Number(Boolean(b.pinned)) - Number(Boolean(a.pinned))) || ((b.importance || 0) - (a.importance || 0)) || ((b.updated_at || 0) - (a.updated_at || 0)));
+          } else {
+            items.sort((a, b) => (b.updated_at || 0) - (a.updated_at || 0));
+          }
+          return { items, sort };
+        }
+        if (clean === "history/search") {
+          const q = String(params?.q || "").trim().toLowerCase();
+          const p = params?.platform || "all";
+          const items = deepClone(mockState.history)
+            .filter((i) => (p === "all" || i.platform === p))
+            .filter((i) => !q || `${i.title} ${i.author} ${i.summary} ${i.taste_reason || ""}`.toLowerCase().includes(q))
+            .map((i) => Object.assign(i, { score: 0.91, match_backend: mockConfig.memory.enable_embedding_search ? "fts5+embedding" : "fts5" }));
+          return { query: q, items, total: items.length, fts5_enabled: true, embedding_enabled: Boolean(mockConfig.memory.enable_embedding_search) };
+        }
+        if (clean === "history/refresh-candidates") {
+          return { items: deepClone(mockState.refreshCandidates), count: mockState.refreshCandidates.length, min_age_days: 7, platform: params?.platform || "all" };
+        }
+        if (clean === "history/rejected") {
+          return { rejected_videos: deepClone(mockState.rejectedVideos), gate_audit: deepClone(mockState.gateAudit), content_hash_collisions: [], collision_sql: "" };
+        }
+        if (clean === "topics") {
+          return { items: deepClone(mockState.topics), count: mockState.topics.length };
         }
         if (clean === "auth/bilibili/qr/poll" || clean === "auth/douyin/qr/poll") {
           mockState.pollCount += 1;
@@ -870,6 +978,8 @@
             audio_status: "speech",
             impression: "画面很舒服，节奏不拖沓，听完真的有点想明天早上自己冲一杯。",
             self_score: 8.4,
+            taste_reason: "步骤实用、氛围放松，适合分享聊日常",
+            digest_version: 1,
             tname: detected === "bilibili" ? "美食" : "生活",
             is_pure_ad: false,
             mode_used: "native_video_stream",
@@ -999,6 +1109,32 @@
             ],
           };
         }
+        if (clean === "history/pin") {
+          const mk = String(body.media_key || "");
+          const pinned = Boolean(body.pinned);
+          const found = mockState.history.find((h) => h.media_key === mk);
+          if (!found) throw new Error("未找到对应的视频记忆记录");
+          found.pinned = pinned;
+          found.importance = pinned ? Math.max(1.0, Number(found.importance || 0.8) + 0.25) : Math.max(0.5, Number(found.importance || 0.9) - 0.25);
+          return { media_key: mk, pinned, importance: found.importance, item: deepClone(found) };
+        }
+        if (clean === "history/refresh") {
+          const mk = String(body.media_key || "");
+          mockState.refreshCandidates = mockState.refreshCandidates.filter((c) => c.media_key !== mk);
+          return { ok: true, media_key: mk, digest_version: 2, skipped: false };
+        }
+        if (clean === "history/restore") {
+          const mk = String(body.media_key || "");
+          mockState.rejectedVideos = mockState.rejectedVideos.filter((r) => r.media_key !== mk);
+          return { restored: true, media_key: mk, state: "watched" };
+        }
+        if (clean === "history/archive") {
+          const dry = Boolean(body.dry_run !== false);
+          return { dry_run: dry, candidate_count: 0, archived_count: 0, media_keys: [], max_age_days: Number(body.max_age_days || 180), max_importance: Number(body.max_importance ?? 0.6) };
+        }
+        if (clean === "topics/synthesize") {
+          return { ok: true, status: "ok", synthesized: deepClone(mockState.topics), skipped: [], errors: [] };
+        }
         if (clean === "breaker/reset") {
           mockState.breakers = [];
           return { cleared: true };
@@ -1026,7 +1162,18 @@
     friendsLoaded: false,
     history: [],
     historyPlatform: "all",
+    historySort: "recent",
     historyQuery: "",
+    historySearchActive: false,
+    historySearchMeta: null,
+    activeMemTab: "topics",
+    topics: [],
+    refreshCandidates: [],
+    rejectedVideos: [],
+    gateAudit: [],
+    contentHashCollisions: [],
+    themeChoice: "auto",
+    themeMenuOpen: false,
     sandboxDepth: "standard",
     selectedPreset: "",
     selectedDyFriend: "",
@@ -1058,50 +1205,169 @@
   };
 
   /* ========================================================================
-     4. Bridge Wrapper & Theme Synchronization
+     4. Bridge Wrapper & 6-Theme Switcher (Aligned with private_companion)
      ======================================================================== */
 
-  function applyThemeFromHost() {
-    const html = document.documentElement;
-    const attr = html.getAttribute("data-theme");
-    if (attr === "dark" || attr === "night") {
-      html.style.colorScheme = "dark";
-      return;
+  const THEME_STORAGE_KEY = "video-watch-theme";
+  const COMPANION_THEME_STORAGE_KEY = "companion-v2-theme";
+  const THEME_ORDER = ["courtyard", "dawn", "dusk", "night", "walnut", "contrast"];
+  const THEME_META = {
+    courtyard: { label: "庭院", dark: false, themeColor: "#eef3ec" },
+    dawn: { label: "晨雾", dark: false, themeColor: "#f4f1ea" },
+    dusk: { label: "暮色", dark: false, themeColor: "#faf1e8" },
+    night: { label: "夜读", dark: true, themeColor: "#15171f" },
+    walnut: { label: "深林", dark: true, themeColor: "#1d1a16" },
+    contrast: { label: "高对比", dark: false, themeColor: "#ffffff" },
+  };
+
+  function normalizeThemeChoice(raw) {
+    const val = String(raw || "").trim().toLowerCase();
+    if (!val || val === "auto" || val === "system") return "auto";
+    if (val === "light") return "courtyard";
+    if (val === "dark") return "night";
+    if (Object.prototype.hasOwnProperty.call(THEME_META, val)) return val;
+    return "auto";
+  }
+
+  function readSavedThemeChoice() {
+    try {
+      const own = window.localStorage.getItem(THEME_STORAGE_KEY);
+      if (own) return normalizeThemeChoice(own);
+      const companionSaved = window.localStorage.getItem(COMPANION_THEME_STORAGE_KEY);
+      if (companionSaved) return normalizeThemeChoice(companionSaved);
+    } catch (_err) {
+      // AstrBot sandboxed/opaque-origin iframe may block localStorage
     }
-    if (attr === "light" || attr === "courtyard" || attr === "dawn") {
-      html.style.colorScheme = "light";
-      return;
+    return "auto";
+  }
+
+  function writeSavedThemeChoice(choice) {
+    try {
+      window.localStorage.setItem(THEME_STORAGE_KEY, choice);
+    } catch (_err) {
+      // Ignore storage failures in opaque origins
     }
+  }
+
+  function detectHostDarkPreference() {
     const ctx = state.bridge && typeof state.bridge.getContext === "function"
       ? state.bridge.getContext()
       : null;
     if (ctx && typeof ctx.isDark === "boolean") {
-      const next = ctx.isDark ? "dark" : "light";
-      html.setAttribute("data-theme", next);
-      html.style.colorScheme = next;
+      return ctx.isDark;
+    }
+    const html = document.documentElement;
+    if (html.classList.contains("dark") || html.classList.contains("v-theme--dark")) {
+      return true;
+    }
+    return Boolean(window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches);
+  }
+
+  function resolveEffectiveTheme(choice) {
+    const norm = normalizeThemeChoice(choice);
+    if (norm === "auto") {
+      return detectHostDarkPreference() ? "night" : "courtyard";
+    }
+    return norm;
+  }
+
+  function triggerThemeCrossfade() {
+    if (window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
       return;
     }
-    const prefersDark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
-    const fallbackTheme = prefersDark ? "dark" : "light";
-    html.setAttribute("data-theme", fallbackTheme);
-    html.style.colorScheme = fallbackTheme;
+    const veil = document.createElement("div");
+    veil.className = "theme-crossfade";
+    document.body.appendChild(veil);
+    window.setTimeout(() => veil.remove(), 320);
+  }
+
+  function updateThemeSwitcherUi(choice, resolved) {
+    const meta = THEME_META[resolved] || THEME_META.courtyard;
+    const nameEl = $("theme-current-name");
+    if (nameEl) {
+      nameEl.textContent = choice === "auto" ? `自动(${meta.label})` : meta.label;
+    }
+    const autoHint = $("theme-auto-hint");
+    if (autoHint) {
+      autoHint.textContent = meta.dark ? "当前跟随夜间 · 夜读" : "当前跟随日间 · 庭院";
+    }
+    document.querySelectorAll("[data-theme-choice]").forEach((btn) => {
+      const isSelected = btn.dataset.themeChoice === choice;
+      btn.classList.toggle("is-active", isSelected);
+      btn.setAttribute("aria-checked", isSelected ? "true" : "false");
+    });
+  }
+
+  function applyThemeChoice(choice, opts = {}) {
+    const { persist = true, animate = false, forcedResolved = "" } = opts;
+    const normChoice = normalizeThemeChoice(choice);
+    const resolved = forcedResolved || resolveEffectiveTheme(normChoice);
+    const meta = THEME_META[resolved] || THEME_META.courtyard;
+    const html = document.documentElement;
+    const prevResolved = html.getAttribute("data-theme") || "";
+
+    state.themeChoice = normChoice;
+    if (persist) {
+      writeSavedThemeChoice(normChoice);
+    }
+    if (animate && prevResolved && prevResolved !== resolved) {
+      triggerThemeCrossfade();
+    }
+
+    if (prevResolved !== resolved) {
+      html.setAttribute("data-theme", resolved);
+    }
+    const wantScheme = meta.dark ? "dark" : "light";
+    if (html.style.colorScheme !== wantScheme) {
+      html.style.colorScheme = wantScheme;
+    }
+    const metaColorScheme = document.querySelector('meta[name="color-scheme"]');
+    if (metaColorScheme) metaColorScheme.setAttribute("content", meta.dark ? "dark light" : "light dark");
+    const metaThemeColor = $("meta-theme-color");
+    if (metaThemeColor) metaThemeColor.setAttribute("content", meta.themeColor);
+
+    updateThemeSwitcherUi(normChoice, resolved);
+    const idx = THEME_ORDER.indexOf(resolved);
+    if (idx >= 0) state.previewSkinIndex = idx;
+  }
+
+  function setThemePopoverOpen(open) {
+    const pop = $("theme-popover");
+    const btn = $("btn-theme-menu");
+    state.themeMenuOpen = Boolean(open);
+    if (pop) pop.hidden = !state.themeMenuOpen;
+    if (btn) btn.setAttribute("aria-expanded", state.themeMenuOpen ? "true" : "false");
+  }
+
+  function applyThemeFromHost() {
+    applyThemeChoice(state.themeChoice, { persist: false, animate: false });
   }
 
   function startThemeObserver() {
-    applyThemeFromHost();
+    const saved = readSavedThemeChoice();
+    state.themeChoice = saved;
+    applyThemeChoice(saved, { persist: false, animate: false });
+
     const observer = new MutationObserver((mutations) => {
       for (const m of mutations) {
         if (m.attributeName === "data-theme" || m.attributeName === "class") {
           const html = document.documentElement;
-          const attr = html.getAttribute("data-theme");
-          if (attr === "dark" || attr === "night") {
-            html.style.colorScheme = "dark";
-          } else if (attr === "light" || attr === "courtyard" || attr === "dawn") {
-            html.style.colorScheme = "light";
-          } else if (html.classList.contains("dark") || html.classList.contains("v-theme--dark")) {
-            html.setAttribute("data-theme", "dark");
-            html.style.colorScheme = "dark";
+          const attr = String(html.getAttribute("data-theme") || "").toLowerCase();
+          // Respect explicit manual user pick; only follow host changes in auto mode
+          if (state.themeChoice !== "auto") {
+            const expected = resolveEffectiveTheme(state.themeChoice);
+            if (attr !== expected) {
+              applyThemeChoice(state.themeChoice, { persist: false, animate: false });
+            }
+            return;
           }
+          // Auto mode: map host AstrBot "dark"/"light" onto our "night"/"courtyard" once without re-triggering
+          if (attr === "dark" || (attr !== "night" && (html.classList.contains("dark") || html.classList.contains("v-theme--dark")))) {
+            applyThemeChoice("auto", { persist: false, animate: false, forcedResolved: "night" });
+          } else if (attr === "light") {
+            applyThemeChoice("auto", { persist: false, animate: false, forcedResolved: "courtyard" });
+          }
+          return;
         }
       }
     });
@@ -1109,9 +1375,9 @@
 
     if (window.matchMedia) {
       const mq = window.matchMedia("(prefers-color-scheme: dark)");
-      const onMqChange = (ev) => {
-        if (state.isStandalone) {
-          document.documentElement.setAttribute("data-theme", ev.matches ? "dark" : "light");
+      const onMqChange = () => {
+        if (state.themeChoice === "auto") {
+          applyThemeChoice("auto", { persist: false, animate: false });
         }
       };
       if (typeof mq.addEventListener === "function") mq.addEventListener("change", onMqChange);
@@ -1243,7 +1509,13 @@
       loadTaste();
       loadCommentInteract();
     } else if (tabName === "sandbox") {
-      loadHistory();
+      if (state.historySearchActive && state.historyQuery.trim()) {
+        runHistorySearch(true);
+      } else {
+        loadHistory();
+      }
+      renderMemorySummary();
+      loadActiveMemoryTab(true);
     } else if (tabName === "settings" && state.config && !state.settingsDirty) {
       populateSettingsForm(state.config);
     }
@@ -1318,12 +1590,18 @@
 
       renderOverview();
       renderWizard();
+      renderMemorySummary();
       if (state.activeTab === "taste") {
         loadWatchlist(true);
         loadTaste(true);
         loadCommentInteract(true);
       } else if (state.activeTab === "sandbox") {
-        loadHistory(true);
+        if (state.historySearchActive && state.historyQuery.trim()) {
+          runHistorySearch(true);
+        } else {
+          loadHistory(true);
+        }
+        loadActiveMemoryTab(true);
       }
       if (!silent) showToast("状态已刷新", "success", 2000);
     } catch (err) {
@@ -1660,6 +1938,7 @@
                 ${hasScore ? `<span class="score-pill ${scoreClass(scoreNum)}">${scoreNum.toFixed(1)} / 10</span>` : ""}
               </div>
               <div class="watchlist-item-title">${escapeHtml(item.title || item.media_key || "视频作品")}</div>
+              ${item.taste_reason ? `<div class="history-taste-reason">偏好理由：${escapeHtml(item.taste_reason)}</div>` : ""}
               <div class="muted-text text-xs">${item.up_name ? `创作者：${escapeHtml(item.up_name)} · ` : ""}${escapeHtml(formatRelativeTime(item.watched_at))}</div>
             </div>
           `;
@@ -1997,13 +2276,415 @@
       container.innerHTML = `<div class="empty-state">正在读取历史记录…</div>`;
     }
     try {
-      const data = await apiGet("history", { platform: state.historyPlatform, limit: 30 });
+      const data = await apiGet("history", {
+        platform: state.historyPlatform,
+        sort: state.historySort,
+        limit: 30,
+      });
       state.history = Array.isArray(data?.items) ? data.items : [];
+      state.historySearchActive = false;
+      state.historySearchMeta = null;
+      const metaBar = $("history-search-meta");
+      if (metaBar) metaBar.hidden = true;
+      const clearBtn = $("btn-history-search-clear");
+      if (clearBtn) clearBtn.hidden = !state.historyQuery.trim();
       renderHistory();
     } catch (err) {
       if (container) {
         container.innerHTML = `<div class="empty-state">${escapeHtml(err.message || "暂时无法读取记录")}</div>`;
       }
+    }
+  }
+
+  async function runHistorySearch(silent = false) {
+    const q = String($("history-search")?.value || state.historyQuery || "").trim();
+    state.historyQuery = q;
+    if (!q) {
+      clearHistorySearch();
+      return;
+    }
+    const container = $("history-list");
+    const metaBar = $("history-search-meta");
+    const clearBtn = $("btn-history-search-clear");
+    if (clearBtn) clearBtn.hidden = false;
+    if (!silent && container) {
+      container.innerHTML = `<div class="empty-state">正在检索历史看片记忆…</div>`;
+    }
+    try {
+      const data = await apiGet("history/search", {
+        q,
+        platform: state.historyPlatform,
+        top_k: 20,
+      });
+      state.history = Array.isArray(data?.items) ? data.items : [];
+      state.historySearchActive = true;
+      state.historySearchMeta = {
+        query: q,
+        total: Number(data?.total ?? state.history.length),
+        fts5_enabled: Boolean(data?.fts5_enabled),
+        embedding_enabled: Boolean(data?.embedding_enabled),
+      };
+      if (metaBar) {
+        const modeTxt = state.historySearchMeta.embedding_enabled
+          ? "中文全文 + 语义融合检索"
+          : (state.historySearchMeta.fts5_enabled ? "本地中文全文检索" : "本地关键词匹配");
+        metaBar.hidden = false;
+        metaBar.innerHTML = `<span><strong>${escapeHtml(modeTxt)}</strong> · 关键词「${escapeHtml(q)}」命中 <strong>${state.historySearchMeta.total}</strong> 条视频记忆</span>`;
+      }
+      renderHistory();
+    } catch (err) {
+      showToast(err.message || "检索观看记忆失败", "error");
+      if (container) {
+        container.innerHTML = `<div class="empty-state">${escapeHtml(err.message || "检索失败")}</div>`;
+      }
+    }
+  }
+
+  function clearHistorySearch() {
+    state.historyQuery = "";
+    state.historySearchActive = false;
+    state.historySearchMeta = null;
+    const input = $("history-search");
+    if (input) input.value = "";
+    const metaBar = $("history-search-meta");
+    if (metaBar) metaBar.hidden = true;
+    const clearBtn = $("btn-history-search-clear");
+    if (clearBtn) clearBtn.hidden = true;
+    loadHistory();
+  }
+
+  async function handleTogglePin(mediaKey, nextPinned, btnEl) {
+    if (!mediaKey) return;
+    if (btnEl) btnEl.disabled = true;
+    try {
+      await apiPost("history/pin", { media_key: mediaKey, pinned: Boolean(nextPinned) });
+      showToast(nextPinned ? "已置顶该条视频记忆" : "已取消置顶", "success", 2000);
+      if (state.historySearchActive && state.historyQuery.trim()) {
+        await runHistorySearch(true);
+      } else {
+        await loadHistory(true);
+      }
+      await refreshAll(true);
+    } catch (err) {
+      showToast(err.message || "切换置顶状态失败", "error");
+    } finally {
+      if (btnEl) btnEl.disabled = false;
+    }
+  }
+
+  function renderMemorySummary() {
+    const mem = state.status?.memory || {};
+    const ftsPill = $("mem-fts-pill");
+    if (ftsPill) {
+      if (mem.enable_embedding_search) {
+        ftsPill.textContent = "全文 + 语义检索已启用";
+        ftsPill.className = "mini-badge is-running";
+      } else if (mem.fts5_enabled) {
+        ftsPill.textContent = "中文全文检索就绪";
+        ftsPill.className = "mini-badge is-running";
+      } else {
+        ftsPill.textContent = "标准检索模式";
+        ftsPill.className = "mini-badge";
+      }
+    }
+    const topicCnt = $("mem-topic-count");
+    if (topicCnt) topicCnt.textContent = `主题卡 ${Number(mem.topic_count ?? state.topics.length ?? 0)}`;
+    const rejCnt = $("mem-rejected-count");
+    if (rejCnt) rejCnt.textContent = `被拦截 ${Number(mem.rejected_count ?? state.rejectedVideos.length ?? 0)}`;
+    const archCnt = $("mem-archived-count");
+    if (archCnt) archCnt.textContent = `已归档 ${Number(mem.archived_count ?? 0)}`;
+
+    const daysInput = $("archive-days-input");
+    if (daysInput && !daysInput.dataset.userEdited) {
+      daysInput.value = String(getNested(state.config, "memory.archive_after_days", 180));
+    }
+    const impInput = $("archive-imp-input");
+    if (impInput && !impInput.dataset.userEdited) {
+      impInput.value = String(getNested(state.config, "memory.archive_max_importance", 0.6));
+    }
+  }
+
+  function switchMemTab(tabName) {
+    if (!["topics", "refresh", "rejected", "archive"].includes(tabName)) return;
+    state.activeMemTab = tabName;
+    document.querySelectorAll("[data-mem-tab]").forEach((btn) => {
+      btn.classList.toggle("is-active", btn.dataset.memTab === tabName);
+    });
+    ["topics", "refresh", "rejected", "archive"].forEach((t) => {
+      const pane = $(`mem-pane-${t}`);
+      if (pane) pane.hidden = t !== tabName;
+    });
+    loadActiveMemoryTab(false);
+  }
+
+  function loadActiveMemoryTab(silent = false) {
+    if (state.activeMemTab === "topics") loadTopics(silent);
+    else if (state.activeMemTab === "refresh") loadRefreshCandidates(silent);
+    else if (state.activeMemTab === "rejected") loadRejectedAndAudit(silent);
+  }
+
+  async function loadTopics(silent = false) {
+    const listEl = $("topics-list");
+    if (!silent && listEl) listEl.innerHTML = `<div class="empty-state">正在读取跨视频主题卡…</div>`;
+    try {
+      const data = await apiGet("topics", { limit: 20 });
+      state.topics = Array.isArray(data?.items) ? data.items : [];
+      const cntEl = $("mem-topic-count");
+      if (cntEl) cntEl.textContent = `主题卡 ${state.topics.length}`;
+      renderTopics();
+    } catch (err) {
+      if (listEl) listEl.innerHTML = `<div class="empty-state">${escapeHtml(err.message || "暂时无法读取主题汇总")}</div>`;
+    }
+  }
+
+  function renderTopics() {
+    const listEl = $("topics-list");
+    if (!listEl) return;
+    const items = Array.isArray(state.topics) ? state.topics : [];
+    if (items.length === 0) {
+      listEl.innerHTML = `<div class="empty-state">还没有跨视频主题卡——多看几条同主题视频后，点上方「立即归纳主题」即可生成</div>`;
+      return;
+    }
+    listEl.innerHTML = items.map((t) => {
+      const bullets = Array.isArray(t.bullets) ? t.bullets.filter(Boolean) : [];
+      return `
+        <article class="topic-card">
+          <div class="topic-card-head">
+            <span class="topic-card-title">${escapeHtml(t.topic || "主题汇总")}</span>
+            <span class="chip tabular">归纳自 ${Number(t.source_count || (t.media_keys?.length || 0))} 条视频</span>
+          </div>
+          <p class="text-sm">${escapeHtml(t.summary || "暂无主题总结")}</p>
+          ${bullets.length > 0 ? `<ul class="topic-bullets">${bullets.map((b) => `<li>${escapeHtml(b)}</li>`).join("")}</ul>` : ""}
+          <div class="muted-text text-xs">更新于 ${escapeHtml(formatRelativeTime(t.updated_at))}</div>
+        </article>
+      `;
+    }).join("");
+  }
+
+  async function handleSynthesizeTopics() {
+    const btn = $("btn-synthesize-topics");
+    const topic = String($("topic-synth-input")?.value || "").trim();
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = "正在归纳…";
+    }
+    try {
+      const res = await apiPost("topics/synthesize", { topic, force: true }, 60000);
+      const count = Array.isArray(res?.synthesized) ? res.synthesized.length : 0;
+      if (count > 0) {
+        showToast(`已完成 ${count} 个跨视频主题归纳`, "success");
+      } else if (res?.status === "insufficient_videos") {
+        showToast("该主题下可归纳的视频不足 2 条", "warning");
+      } else {
+        showToast("已完成主题扫描（暂无新增需归纳主题）", "info");
+      }
+      await loadTopics(true);
+      await refreshAll(true);
+    } catch (err) {
+      showToast(err.message || "主题归纳未完成", "error");
+    } finally {
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = "立即归纳主题";
+      }
+    }
+  }
+
+  async function loadRefreshCandidates(silent = false) {
+    const listEl = $("refresh-candidates-list");
+    if (!silent && listEl) listEl.innerHTML = `<div class="empty-state">正在扫描待刷新低质记录…</div>`;
+    try {
+      const data = await apiGet("history/refresh-candidates", { platform: "all", limit: 20 });
+      state.refreshCandidates = Array.isArray(data?.items) ? data.items : [];
+      renderRefreshCandidates();
+    } catch (err) {
+      if (listEl) listEl.innerHTML = `<div class="empty-state">${escapeHtml(err.message || "暂时无法读取待刷新列表")}</div>`;
+    }
+  }
+
+  function renderRefreshCandidates() {
+    const listEl = $("refresh-candidates-list");
+    if (!listEl) return;
+    const items = Array.isArray(state.refreshCandidates) ? state.refreshCandidates : [];
+    if (items.length === 0) {
+      listEl.innerHTML = `<div class="empty-state">很棒！当前没有需要刷新重算的低质历史记忆</div>`;
+      return;
+    }
+    listEl.innerHTML = items.map((c) => {
+      const plat = c.platform === "douyin" ? "douyin" : "bilibili";
+      const tagCls = plat === "douyin" ? "tag-douyin" : "tag-bilibili";
+      return `
+        <div class="mem-row">
+          <div class="mem-row-main">
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+              <span class="platform-tag ${tagCls}">${escapeHtml(labelPlatform(plat))}</span>
+              <span class="status-pill pill-warning">${escapeHtml(labelConfidence(c.confidence) || "低可信度")}</span>
+              <span class="version-badge">v${Number(c.digest_version || 1)}</span>
+            </div>
+            <div class="mem-row-title">${escapeHtml(c.title || c.media_key || "未命名视频")}</div>
+            <div class="muted-text text-xs">${c.author_name ? `作者：${escapeHtml(c.author_name)} · ` : ""}收录于 ${escapeHtml(formatRelativeTime(c.created_at))}</div>
+          </div>
+          <div class="mem-row-actions">
+            <button type="button" class="btn btn-primary btn-xs" data-refresh-key="${escapeHtml(c.media_key)}">重算记忆</button>
+          </div>
+        </div>
+      `;
+    }).join("");
+  }
+
+  async function handleRefreshDigest(mediaKey, btnEl) {
+    if (!mediaKey) return;
+    if (btnEl) {
+      btnEl.disabled = true;
+      btnEl.textContent = "重算中…";
+    }
+    try {
+      const res = await apiPost("history/refresh", { media_key: mediaKey, reason: "manual", force: true }, 90000);
+      showToast(res?.skipped ? "该记录仍在刷新冷却期内" : "已重算并升级该条视频记忆", "success");
+      await loadRefreshCandidates(true);
+      await loadHistory(true);
+      await refreshAll(true);
+    } catch (err) {
+      showToast(err.message || "刷新重算失败（已完整保留旧记忆）", "warning");
+    } finally {
+      if (btnEl) {
+        btnEl.disabled = false;
+        btnEl.textContent = "重算记忆";
+      }
+    }
+  }
+
+  async function loadRejectedAndAudit(silent = false) {
+    const rejEl = $("rejected-videos-list");
+    const audEl = $("gate-audit-list");
+    if (!silent && rejEl) rejEl.innerHTML = `<div class="empty-state">正在读取被拦截记录…</div>`;
+    if (!silent && audEl) audEl.innerHTML = `<div class="empty-state">正在读取门禁审计流水…</div>`;
+    try {
+      const data = await apiGet("history/rejected", { limit: 30 });
+      state.rejectedVideos = Array.isArray(data?.rejected_videos) ? data.rejected_videos : [];
+      state.gateAudit = Array.isArray(data?.gate_audit) ? data.gate_audit : [];
+      state.contentHashCollisions = Array.isArray(data?.content_hash_collisions) ? data.content_hash_collisions : [];
+      renderRejectedAndAudit();
+    } catch (err) {
+      if (rejEl) rejEl.innerHTML = `<div class="empty-state">${escapeHtml(err.message || "暂时无法读取拦截记录")}</div>`;
+      if (audEl) audEl.innerHTML = `<div class="empty-state">${escapeHtml(err.message || "暂时无法读取审计流水")}</div>`;
+    }
+  }
+
+  function renderRejectedAndAudit() {
+    const rejEl = $("rejected-videos-list");
+    const audEl = $("gate-audit-list");
+    const diagEl = $("collision-diag-summary");
+    if (diagEl) {
+      diagEl.textContent = `重复冲突检查：${state.contentHashCollisions.length} 组`;
+    }
+    const cntEl = $("mem-rejected-count");
+    if (cntEl) cntEl.textContent = `被拦截 ${state.rejectedVideos.length}`;
+
+    if (rejEl) {
+      if (state.rejectedVideos.length === 0) {
+        rejEl.innerHTML = `<div class="empty-state">当前没有留存的被拦截视频（可在「详细设置 → 06 记忆治理」开启保留以便人工恢复）</div>`;
+      } else {
+        rejEl.innerHTML = state.rejectedVideos.map((v) => {
+          const plat = v.platform === "douyin" ? "douyin" : "bilibili";
+          const tagCls = plat === "douyin" ? "tag-douyin" : "tag-bilibili";
+          return `
+            <div class="mem-row">
+              <div class="mem-row-main">
+                <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+                  <span class="platform-tag ${tagCls}">${escapeHtml(labelPlatform(plat))}</span>
+                  <span class="status-pill pill-warning">${escapeHtml(v.reject_reason || "门禁拦截")}</span>
+                </div>
+                <div class="mem-row-title">${escapeHtml(v.title || v.media_key || "被拦截视频")}</div>
+                ${v.summary ? `<div class="muted-text text-xs">${escapeHtml(v.summary)}</div>` : ""}
+              </div>
+              <div class="mem-row-actions">
+                <button type="button" class="btn btn-secondary btn-xs" data-restore-key="${escapeHtml(v.media_key)}">恢复入库</button>
+              </div>
+            </div>
+          `;
+        }).join("");
+      }
+    }
+
+    if (audEl) {
+      if (state.gateAudit.length === 0) {
+        audEl.innerHTML = `<div class="empty-state">暂无近期门禁审计流水</div>`;
+      } else {
+        audEl.innerHTML = state.gateAudit.slice(0, 15).map((a) => {
+          const gateLabel = a.gate === "companion_promote" ? "陪伴写回门禁" : "入库质量门禁";
+          const decCls = a.decision === "restored"
+            ? "pill-success"
+            : (a.decision === "soft_promoted" ? "pill-info" : "pill-warning");
+          const decTxt = a.decision === "restored"
+            ? "已恢复"
+            : (a.decision === "soft_promoted" ? "降权软写入" : "已拦截");
+          return `
+            <div class="mem-row">
+              <div class="mem-row-main">
+                <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+                  <span class="chip">${escapeHtml(gateLabel)}</span>
+                  <span class="status-pill ${decCls}">${escapeHtml(decTxt)}</span>
+                  <span class="muted-text text-xs">${escapeHtml(formatRelativeTime(a.created_at))}</span>
+                </div>
+                <div class="muted-text text-xs">原因：${escapeHtml(a.reason || "规则触发")}</div>
+              </div>
+            </div>
+          `;
+        }).join("");
+      }
+    }
+  }
+
+  async function handleRestoreRejected(mediaKey, btnEl) {
+    if (!mediaKey) return;
+    if (btnEl) btnEl.disabled = true;
+    try {
+      await apiPost("history/restore", { media_key: mediaKey });
+      showToast("已恢复该条视频记忆并加入检索索引", "success");
+      await loadRejectedAndAudit(true);
+      await loadHistory(true);
+      await refreshAll(true);
+    } catch (err) {
+      showToast(err.message || "恢复被拦截视频失败", "error");
+    } finally {
+      if (btnEl) btnEl.disabled = false;
+    }
+  }
+
+  async function handleArchiveVideos(dryRun) {
+    const maxAgeDays = Math.max(1, parseInt($("archive-days-input")?.value || "180", 10) || 180);
+    const maxImportance = Math.max(0, parseFloat($("archive-imp-input")?.value || "0.6") || 0.6);
+    if (!dryRun) {
+      const ok = await askConfirm(
+        "确认归档冷视频记忆",
+        `将超过 ${maxAgeDays} 天未访问、未置顶且重要度低于 ${maxImportance} 的旧看片记录移入归档表（已置顶和高评分视频不受影响）。确定执行吗？`,
+        "确认归档"
+      );
+      if (!ok) return;
+    }
+    const box = $("archive-result-box");
+    try {
+      const res = await apiPost("history/archive", {
+        dry_run: Boolean(dryRun),
+        max_age_days: maxAgeDays,
+        max_importance: maxImportance,
+      });
+      const candCnt = Number(res?.candidate_count || 0);
+      const archCnt = Number(res?.archived_count || 0);
+      if (box) {
+        box.hidden = false;
+        box.textContent = dryRun
+          ? `归档预览（未移动数据）：按「>${maxAgeDays} 天且重要度 < ${maxImportance}」筛选，当前共有 ${candCnt} 条冷记录符合归档条件。`
+          : `归档完成：已将 ${archCnt} 条陈旧低重要度记录移入归档表，主表更轻快了。`;
+      }
+      showToast(dryRun ? `预览完成：${candCnt} 条可归档` : `已归档 ${archCnt} 条冷记录`, "success");
+      if (!dryRun) {
+        await loadHistory(true);
+        await refreshAll(true);
+      }
+    } catch (err) {
+      showToast(err.message || "执行冷数据归档失败", "error");
     }
   }
 
@@ -2024,7 +2705,7 @@
     const st = state.status;
     if (!st) return;
 
-    $("plugin-version").textContent = `v${st.plugin_version || "1.2.1"}`;
+    $("plugin-version").textContent = `v${st.plugin_version || "1.3.0"}`;
 
     // 1. Readiness Banner, Connection Pill & 4-KPI Strip
     const cl = st.checklist || {};
@@ -2850,6 +3531,8 @@
       ? data.mood_and_bgm.trim()
       : (Array.isArray(data.mood_and_bgm) ? data.mood_and_bgm.filter(Boolean).join(" · ") : "");
     const impression = typeof data.impression === "string" ? data.impression.trim() : "";
+    const tasteReason = typeof data.taste_reason === "string" ? data.taste_reason.trim() : "";
+    const digestVer = Number(data.digest_version || 1);
     const hasScore = data.self_score !== null && data.self_score !== undefined && Number.isFinite(Number(data.self_score));
     const scoreNum = hasScore ? Number(data.self_score) : 0;
     const audioLabel = labelAudioStatus(data.audio_status);
@@ -2864,6 +3547,7 @@
               <span class="platform-tag ${tagCls}">${escapeHtml(labelPlatform(plat))}</span>
               ${tname ? `<span class="chip">${escapeHtml(tname)}</span>` : ""}
               ${hasScore ? `<span class="score-pill ${scoreClass(scoreNum)}">自评 ${scoreNum.toFixed(1)} / 10</span>` : ""}
+              ${digestVer > 1 ? `<span class="version-badge">v${digestVer}</span>` : ""}
               ${audioLabel ? `<span class="mini-badge">${escapeHtml(audioLabel)}</span>` : ""}
               ${isPureAd ? `<span class="status-pill pill-warning">疑似纯推广/广告</span>` : ""}
             </div>
@@ -2882,6 +3566,7 @@
         <div class="result-summary-box">
           <strong>看懂总结：</strong>${escapeHtml(data.summary || "已完成画面与内容解析。")}
           ${impression && impression !== String(data.summary || "").trim() ? `<div class="muted-text text-sm" style="margin-top:6px"><strong>主观观感：</strong>${escapeHtml(impression)}</div>` : ""}
+          ${tasteReason ? `<div class="muted-text text-sm" style="margin-top:4px"><strong>打分理由：</strong>${escapeHtml(tasteReason)}</div>` : ""}
         </div>
 
         <div class="result-sections">
@@ -2937,14 +3622,16 @@
     if (!container) return;
 
     const q = state.historyQuery.trim().toLowerCase();
-    const filtered = state.history.filter((item) => {
-      if (!q) return true;
-      const hay = `${item.title || ""} ${item.author || ""} ${item.summary || ""}`.toLowerCase();
-      return hay.includes(q);
-    });
+    const filtered = state.historySearchActive
+      ? state.history
+      : state.history.filter((item) => {
+        if (!q) return true;
+        const hay = `${item.title || ""} ${item.author || item.author_name || ""} ${item.summary || ""} ${item.taste_reason || ""}`.toLowerCase();
+        return hay.includes(q);
+      });
 
     if (filtered.length === 0) {
-      container.innerHTML = `<div class="empty-state">${q ? "没有找到匹配的视频记录，换个关键词试试吧" : "暂时还没有观看记录，在上方粘贴一条抖音或 B 站链接试试看吧"}</div>`;
+      container.innerHTML = `<div class="empty-state">${q ? "没有找到匹配的视频记录，换个关键词或点「检索记忆」试试吧" : "暂时还没有观看记录，在上方粘贴一条抖音或 B 站链接试试看吧"}</div>`;
       return;
     }
 
@@ -2954,21 +3641,35 @@
       const stBadge = labelHistoryState(item.state);
       const href = safeHttpUrl(item.share_url);
       const timeText = formatRelativeTime(item.updated_at);
+      const isPinned = Boolean(item.pinned);
+      const digestVer = Number(item.digest_version || 1);
+      const hasScore = item.self_score !== null && item.self_score !== undefined && Number.isFinite(Number(item.self_score));
+      const scoreNum = hasScore ? Number(item.self_score) : 0;
+      const authorName = item.author || item.author_name || "";
+      const tasteReason = String(item.taste_reason || "").trim();
+      const mediaKey = String(item.media_key || "").trim();
 
       return `
-        <article class="history-item">
+        <article class="history-item ${isPinned ? "is-pinned" : ""}">
           <div class="history-item-top">
-            <span class="platform-tag ${tagCls}">${escapeHtml(labelPlatform(plat))}</span>
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+              <span class="platform-tag ${tagCls}">${escapeHtml(labelPlatform(plat))}</span>
+              ${isPinned ? `<span class="pin-badge">置顶</span>` : ""}
+              ${hasScore ? `<span class="score-pill ${scoreClass(scoreNum)}">${scoreNum.toFixed(1)} 分</span>` : ""}
+              ${digestVer > 1 ? `<span class="version-badge">v${digestVer}</span>` : ""}
+            </div>
             <span class="status-pill ${stBadge.cls}">${escapeHtml(stBadge.text)}</span>
           </div>
           <div class="history-item-title">${escapeHtml(item.title || "未命名作品")}</div>
           <div class="muted-text text-xs">
-            ${item.author ? `作者：${escapeHtml(item.author)} · ` : ""}${escapeHtml(labelWatchMode(item.mode_used))}
+            ${authorName ? `作者：${escapeHtml(authorName)} · ` : ""}${escapeHtml(labelWatchMode(item.mode_used))}
           </div>
           <p class="history-item-summary">${escapeHtml(item.summary || "暂无摘要")}</p>
+          ${tasteReason ? `<div class="history-taste-reason">喜欢理由：${escapeHtml(tasteReason)}</div>` : ""}
           <div class="history-item-foot">
             <span>${escapeHtml(timeText)}</span>
             <span class="history-item-actions">
+              ${mediaKey ? `<button type="button" class="btn btn-ghost btn-xs btn-pin ${isPinned ? "is-pinned" : ""}" data-pin-key="${escapeHtml(mediaKey)}" data-pin-next="${isPinned ? "false" : "true"}">${isPinned ? "取消置顶" : "置顶"}</button>` : ""}
               ${href ? `<button type="button" class="btn btn-ghost btn-xs" data-rewatch-url="${escapeHtml(href)}">再次试看</button>` : ""}
               ${href ? `<a href="${escapeHtml(href)}" target="_blank" rel="noopener noreferrer">原链接 ↗</a>` : ""}
             </span>
@@ -3684,20 +4385,28 @@
      ======================================================================== */
 
   function bindEvents() {
-    // Preview theme cycler: Courtyard (light) -> Dawn -> Night (dark)
-    $("btn-preview-theme").addEventListener("click", () => {
-      state.previewSkinIndex = (state.previewSkinIndex + 1) % 3;
-      const html = document.documentElement;
-      if (state.previewSkinIndex === 0) {
-        html.setAttribute("data-theme", "light");
-        html.style.colorScheme = "light";
-      } else if (state.previewSkinIndex === 1) {
-        html.setAttribute("data-theme", "dawn");
-        html.style.colorScheme = "light";
-      } else {
-        html.setAttribute("data-theme", "dark");
-        html.style.colorScheme = "dark";
+    // Always-visible topbar Theme Switcher popover + 6 private_companion themes
+    $("btn-theme-menu").addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      setThemePopoverOpen(!state.themeMenuOpen);
+    });
+    $("theme-popover").addEventListener("click", (ev) => {
+      const opt = ev.target.closest("[data-theme-choice]");
+      if (!opt) return;
+      const choice = opt.dataset.themeChoice || "courtyard";
+      applyThemeChoice(choice, { persist: true, animate: true });
+      setThemePopoverOpen(false);
+    });
+    document.addEventListener("click", (ev) => {
+      if (state.themeMenuOpen && !ev.target.closest("#theme-switcher")) {
+        setThemePopoverOpen(false);
       }
+    });
+
+    // Standalone preview quick cycler across all 6 themes
+    $("btn-preview-theme").addEventListener("click", () => {
+      state.previewSkinIndex = (state.previewSkinIndex + 1) % THEME_ORDER.length;
+      applyThemeChoice(THEME_ORDER[state.previewSkinIndex], { persist: true, animate: true });
     });
 
     // Top tabs
@@ -3991,22 +4700,58 @@
       });
     });
 
-    // History filters & search
+    // History filters, sort, semantic search & pin toggle
     document.querySelectorAll("[data-history-platform]").forEach((btn) => {
       btn.addEventListener("click", () => {
         state.historyPlatform = btn.dataset.historyPlatform || "all";
         document.querySelectorAll("[data-history-platform]").forEach((b) => {
           b.classList.toggle("is-active", b === btn);
         });
+        if (state.historySearchActive && state.historyQuery.trim()) {
+          runHistorySearch();
+        } else {
+          loadHistory();
+        }
+      });
+    });
+    document.querySelectorAll("[data-history-sort]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.historySort = btn.dataset.historySort === "ranked" ? "ranked" : "recent";
+        document.querySelectorAll("[data-history-sort]").forEach((b) => {
+          b.classList.toggle("is-active", b === btn);
+        });
+        state.historySearchActive = false;
         loadHistory();
       });
     });
     $("history-search").addEventListener("input", (ev) => {
       state.historyQuery = ev.target.value || "";
-      renderHistory();
+      const clearBtn = $("btn-history-search-clear");
+      if (clearBtn) clearBtn.hidden = !state.historyQuery.trim();
+      if (!state.historyQuery.trim() && state.historySearchActive) {
+        clearHistorySearch();
+      } else if (!state.historySearchActive) {
+        renderHistory();
+      }
     });
-    $("btn-refresh-history").addEventListener("click", () => loadHistory());
+    $("history-search").addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter") {
+        ev.preventDefault();
+        runHistorySearch();
+      }
+    });
+    $("btn-history-search").addEventListener("click", () => runHistorySearch());
+    $("btn-history-search-clear").addEventListener("click", clearHistorySearch);
+    $("btn-refresh-history").addEventListener("click", () => {
+      if (state.historySearchActive && state.historyQuery.trim()) runHistorySearch();
+      else loadHistory();
+    });
     $("history-list").addEventListener("click", (ev) => {
+      const pinBtn = ev.target.closest("[data-pin-key]");
+      if (pinBtn) {
+        handleTogglePin(pinBtn.dataset.pinKey, pinBtn.dataset.pinNext === "true", pinBtn);
+        return;
+      }
       const btn = ev.target.closest("[data-rewatch-url]");
       if (!btn) return;
       const url = btn.dataset.rewatchUrl;
@@ -4021,6 +4766,31 @@
         triggerBtn: $("btn-sandbox-watch"),
       });
     });
+
+    // Memory Governance sub-tabs & actions (Tab 04 Card 03)
+    document.querySelectorAll("[data-mem-tab]").forEach((btn) => {
+      btn.addEventListener("click", () => switchMemTab(btn.dataset.memTab));
+    });
+    $("btn-synthesize-topics").addEventListener("click", handleSynthesizeTopics);
+    $("btn-refresh-topics").addEventListener("click", () => loadTopics());
+    $("btn-refresh-candidates").addEventListener("click", () => loadRefreshCandidates());
+    $("refresh-candidates-list").addEventListener("click", (ev) => {
+      const btn = ev.target.closest("[data-refresh-key]");
+      if (btn) handleRefreshDigest(btn.dataset.refreshKey, btn);
+    });
+    $("btn-refresh-rejected").addEventListener("click", () => loadRejectedAndAudit());
+    $("rejected-videos-list").addEventListener("click", (ev) => {
+      const btn = ev.target.closest("[data-restore-key]");
+      if (btn) handleRestoreRejected(btn.dataset.restoreKey, btn);
+    });
+    $("archive-days-input").addEventListener("input", (ev) => {
+      ev.currentTarget.dataset.userEdited = "1";
+    });
+    $("archive-imp-input").addEventListener("input", (ev) => {
+      ev.currentTarget.dataset.userEdited = "1";
+    });
+    $("btn-archive-preview").addEventListener("click", () => handleArchiveVideos(true));
+    $("btn-archive-execute").addEventListener("click", () => handleArchiveVideos(false));
 
     // Settings form
     const settingsForm = $("settings-form");
@@ -4059,10 +4829,11 @@
       if (ev.target === $("confirm-modal")) closeConfirm(false);
     });
 
-    // Escape closes active modal
+    // Escape closes active modal or theme popover
     document.addEventListener("keydown", (ev) => {
       if (ev.key === "Escape") {
-        if (!$("confirm-modal").hidden) closeConfirm(false);
+        if (state.themeMenuOpen) setThemePopoverOpen(false);
+        else if (!$("confirm-modal").hidden) closeConfirm(false);
         else if (state.qr.open) closeQrModal();
       }
     });

@@ -151,11 +151,15 @@ def should_promote_to_companion_life(
     *,
     shared: bool = False,
     min_score: float = DEFAULT_MIN_PROMOTE_SCORE,
+    soft_score_gate: bool = False,
+    hysteresis_ratio: float = 0.2,
 ) -> tuple[bool, str]:
     """Promotion Gate deciding whether a watched video qualifies for W2/W3 companion write-back.
 
-    Rejects pure ads, non-cacheable digests, low-confidence results, and unshared videos whose
-    `self_score` falls below `min_score`.
+    Deterministic failures (`is_pure_ad`, `not cacheable`, `confidence=='low'`) are ALWAYS hard-rejected.
+    - When `soft_score_gate=False` (default): unshared videos with `self_score < min_score` are rejected.
+    - When `soft_score_gate=True`: scores `< max(1.0, min_score * hysteresis_ratio)` are hard-rejected,
+      while intermediate scores below `min_score` are soft-promoted with reduced W2 importance.
     """
     if digest is None:
         return False, "missing_digest"
@@ -170,8 +174,15 @@ def should_promote_to_companion_life(
     if not shared and raw_score is not None and not isinstance(raw_score, bool):
         try:
             score_val = float(raw_score)
-            if score_val == score_val and score_val < float(min_score):
-                return False, f"score_below_threshold({score_val:.1f}<{float(min_score):.1f})"
+            threshold = float(min_score)
+            if score_val == score_val and score_val < threshold:
+                if not soft_score_gate:
+                    return False, f"score_below_threshold({score_val:.1f}<{threshold:.1f})"
+                ratio = max(0.0, min(1.0, float(hysteresis_ratio)))
+                hard_floor = max(1.0, threshold * ratio)
+                if score_val < hard_floor:
+                    return False, f"score_below_hard_floor({score_val:.1f}<{hard_floor:.1f})"
+                return True, f"soft_promoted_below_threshold({score_val:.1f}<{threshold:.1f})"
         except (TypeError, ValueError):
             pass
     return True, "ok"
@@ -243,6 +254,8 @@ class CompanionBridgeConfig:
     target_user_ids: list[str] = field(default_factory=list)
     standalone_fallback_umos: list[str] = field(default_factory=list)
     vision_provider_id: str = ""
+    min_promote_score: float = DEFAULT_MIN_PROMOTE_SCORE
+    promote_score_soft_mode: bool = False
 
     @classmethod
     def from_plugin_config(cls, config: Mapping[str, Any] | None) -> CompanionBridgeConfig:
@@ -250,6 +263,7 @@ class CompanionBridgeConfig:
         comp = cfg.get("companion") if isinstance(cfg.get("companion"), Mapping) else {}
         pro = cfg.get("proactive") if isinstance(cfg.get("proactive"), Mapping) else {}
         und = cfg.get("understanding") if isinstance(cfg.get("understanding"), Mapping) else {}
+        rg = cfg.get("role_gate") if isinstance(cfg.get("role_gate"), Mapping) else {}
 
         owner = str(comp.get("source_owner") or "video.watch").strip()
         if not owner or owner in RESERVED_COMPANION_OWNERS:
@@ -288,6 +302,23 @@ class CompanionBridgeConfig:
             else str(prefer_raw).lower() in ("1", "true", "yes", "on")
         )
 
+        raw_min_score = rg.get("min_promote_score", DEFAULT_MIN_PROMOTE_SCORE)
+        min_promote = DEFAULT_MIN_PROMOTE_SCORE
+        if raw_min_score is not None and not isinstance(raw_min_score, bool):
+            try:
+                parsed_score = float(raw_min_score)
+                if parsed_score == parsed_score:
+                    min_promote = max(1.0, min(10.0, parsed_score))
+            except (TypeError, ValueError):
+                min_promote = DEFAULT_MIN_PROMOTE_SCORE
+
+        soft_raw = rg.get("promote_score_soft_mode", False)
+        soft_mode = (
+            soft_raw
+            if isinstance(soft_raw, bool)
+            else str(soft_raw).strip().lower() in ("1", "true", "yes", "on")
+        )
+
         return cls(
             prefer_private_companion=prefer,
             source_owner=owner,
@@ -295,6 +326,8 @@ class CompanionBridgeConfig:
             target_user_ids=target_ids,
             standalone_fallback_umos=fallback_umos,
             vision_provider_id=str(und.get("vision_provider_id") or "").strip(),
+            min_promote_score=min_promote,
+            promote_score_soft_mode=soft_mode,
         )
 
 
@@ -3122,8 +3155,44 @@ class CompanionBridge:
         *,
         shared: bool = False,
         min_score: float = DEFAULT_MIN_PROMOTE_SCORE,
+        soft_score_gate: bool = False,
+        hysteresis_ratio: float = 0.2,
     ) -> tuple[bool, str]:
-        return should_promote_to_companion_life(digest, shared=shared, min_score=min_score)
+        return should_promote_to_companion_life(
+            digest,
+            shared=shared,
+            min_score=min_score,
+            soft_score_gate=soft_score_gate,
+            hysteresis_ratio=hysteresis_ratio,
+        )
+
+    @staticmethod
+    async def _safe_record_gate_audit(
+        store: Any,
+        media_key: str,
+        *,
+        gate: str,
+        decision: str,
+        reason: str,
+        inputs: Mapping[str, Any] | None = None,
+    ) -> None:
+        if store is None:
+            return
+        fn = getattr(store, "record_gate_audit", None)
+        if not callable(fn):
+            return
+        try:
+            res = fn(
+                media_key,
+                gate=gate,
+                decision=decision,
+                reason=reason,
+                inputs=dict(inputs or {}),
+            )
+            if inspect.isawaitable(res):
+                await res
+        except Exception as exc:
+            logger.debug("record_gate_audit skipped (%s/%s): %s", gate, decision, exc)
 
     _COMPANION_ACTIVITY_PREFIXES: tuple[str, ...] = ("video-watch-", "video-comment-")
 
@@ -3249,26 +3318,51 @@ class CompanionBridge:
         *,
         silent: bool = True,
         shared: bool | None = None,
-        min_promote_score: float = DEFAULT_MIN_PROMOTE_SCORE,
+        min_promote_score: float | None = None,
         daily_activity_cap: int = 2,
         user_id: str | None = None,
         now: datetime | None = None,
+        soft_score_gate: bool | None = None,
+        hysteresis_ratio: float = 0.2,
+        store: Any = None,
     ) -> dict[str, Any]:
         """Record a watched video into private_companion via W2 (MemoryPushPort) + W3 (RoleActivity work=None).
 
         Fail-open always: errors never disrupt video browsing or sharing.
         - Enforces Promotion Gate (`should_promote_to_companion_life`) before writing W2/W3.
+        - Supports opt-in `soft_score_gate` hysteresis (lower W2 importance `0.22` on soft-promotion)
+          and structured `gate_audit` persistence whenever `store` is supplied.
         - Enforces a unified local-day `daily_activity_cap` across BOTH W2 and W3 (combining
           video watches and Bilibili comment interactions).
         """
         is_shared = (not bool(silent)) if shared is None else bool(shared)
+        eff_min_score = (
+            float(min_promote_score)
+            if min_promote_score is not None
+            else float(getattr(self.config, "min_promote_score", DEFAULT_MIN_PROMOTE_SCORE))
+        )
+        eff_soft_gate = (
+            bool(soft_score_gate)
+            if soft_score_gate is not None
+            else bool(getattr(self.config, "promote_score_soft_mode", False))
+        )
+
+        platform = _digest_platform(digest)
+        media_id = _digest_media_id(digest)
+        audit_media_key = (
+            str(getattr(digest, "media_key", "") or "").strip()
+            or (f"{platform}:{media_id}" if media_id else f"{platform}:unknown")
+        )
+
         result: dict[str, Any] = {
             "ok": False,
             "silent": bool(silent),
             "promoted": False,
+            "soft_promoted": False,
             "promote_reason": "",
             "w2_pushed": False,
             "w2_memory_id": None,
+            "w2_importance": None,
             "w3_recorded": False,
             "w3_status": "skipped",
             "w3_activity_id": "",
@@ -3276,13 +3370,47 @@ class CompanionBridge:
         promote_ok, promote_reason = should_promote_to_companion_life(
             digest,
             shared=is_shared,
-            min_score=min_promote_score,
+            min_score=eff_min_score,
+            soft_score_gate=eff_soft_gate,
+            hysteresis_ratio=hysteresis_ratio,
+        )
+        is_soft_promoted = bool(
+            promote_ok and promote_reason.startswith("soft_promoted_below_threshold")
         )
         result["promoted"] = promote_ok
+        result["soft_promoted"] = is_soft_promoted
         result["promote_reason"] = promote_reason
+
+        audit_inputs: dict[str, Any] = {
+            "self_score": getattr(digest, "self_score", None) if digest is not None else None,
+            "min_score": eff_min_score,
+            "shared": is_shared,
+            "silent": bool(silent),
+            "soft_score_gate": eff_soft_gate,
+            "confidence": str(getattr(digest, "confidence", "") or "") if digest is not None else "",
+            "is_pure_ad": bool(getattr(digest, "is_pure_ad", False)) if digest is not None else False,
+            "cacheable": bool(getattr(digest, "cacheable", True)) if digest is not None else False,
+        }
         if not promote_ok:
+            await self._safe_record_gate_audit(
+                store,
+                audit_media_key,
+                gate="companion_promote",
+                decision="rejected",
+                reason=promote_reason,
+                inputs=audit_inputs,
+            )
             result["w3_status"] = f"promotion_blocked:{promote_reason}"
             return result
+        if is_soft_promoted:
+            await self._safe_record_gate_audit(
+                store,
+                audit_media_key,
+                gate="companion_promote",
+                decision="soft_promoted",
+                reason=promote_reason,
+                inputs=audit_inputs,
+            )
 
         cap = max(0, int(daily_activity_cap))
         if cap <= 0:
@@ -3302,9 +3430,7 @@ class CompanionBridge:
         _uid, _session, application, target_ctx = resolved
         at = self._resolve_timestamp(application, now)
 
-        platform = _digest_platform(digest)
         platform_cn = _platform_cn_name(platform)
-        media_id = _digest_media_id(digest)
         media_key = f"{platform}:{media_id}" if media_id else f"{platform}:unknown"
 
         role_obj_pre = getattr(getattr(target_ctx, "role_binding", None), "role", None)
@@ -3330,6 +3456,7 @@ class CompanionBridge:
         author = " ".join(str(getattr(digest, "author_name", "") or "").split())[:60]
         title = " ".join(str(getattr(digest, "title_or_desc", "") or "").split())[:90]
         summary = " ".join(str(getattr(digest, "summary", "") or "").split())[:260]
+        taste_reason = " ".join(str(getattr(digest, "taste_reason", "") or "").split())[:120]
         canonical_url = _digest_canonical_url(digest)
 
         mode_label = "自己随手刷了" if silent else "刷到并分享了"
@@ -3340,6 +3467,8 @@ class CompanionBridge:
             checkpoint_parts.append(f"作者：{author}")
         if summary:
             checkpoint_parts.append(f"内容：{summary}")
+        if taste_reason:
+            checkpoint_parts.append(f"观感原因：{taste_reason}")
         if canonical_url:
             checkpoint_parts.append(f"链接：{canonical_url}")
         checkpoint = "；".join(checkpoint_parts)[:800] or description
@@ -3353,6 +3482,9 @@ class CompanionBridge:
                 if callable(getattr(cand, "push", None)):
                     mem_push_port = cand
                     break
+
+        w2_importance = 0.22 if is_soft_promoted else (0.38 if silent else 0.44)
+        result["w2_importance"] = w2_importance
 
         if mem_push_port is not None and callable(getattr(mem_push_port, "push", None)):
             mp_mod = self._import_v2_module(api, "capabilities.memory_push")
@@ -3377,6 +3509,10 @@ class CompanionBridge:
                         ("media_key", media_key),
                         ("silent_browse", bool(silent)),
                     ]
+                    if is_soft_promoted:
+                        meta_items.append(("soft_promoted", True))
+                    if taste_reason:
+                        meta_items.append(("taste_reason", taste_reason))
                     if author:
                         meta_items.append(("author", author))
                     if role_anchor:
@@ -3401,7 +3537,7 @@ class CompanionBridge:
                         tags=("video_watch", platform, "persona_life"),
                         metadata=tuple(meta_items),
                         confidence=0.85,
-                        importance=0.38 if silent else 0.44,
+                        importance=w2_importance,
                         context=push_ctx,
                         visibility="bot_self",
                     )
