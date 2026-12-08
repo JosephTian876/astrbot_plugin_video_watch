@@ -143,6 +143,40 @@ def _normalize_platform_filter(platform_filter: str | None) -> str | None:
     return cleaned
 
 
+DEFAULT_MIN_PROMOTE_SCORE = 6.5
+
+
+def should_promote_to_companion_life(
+    digest: Any,
+    *,
+    shared: bool = False,
+    min_score: float = DEFAULT_MIN_PROMOTE_SCORE,
+) -> tuple[bool, str]:
+    """Promotion Gate deciding whether a watched video qualifies for W2/W3 companion write-back.
+
+    Rejects pure ads, non-cacheable digests, low-confidence results, and unshared videos whose
+    `self_score` falls below `min_score`.
+    """
+    if digest is None:
+        return False, "missing_digest"
+    if bool(getattr(digest, "is_pure_ad", False)):
+        return False, "pure_ad"
+    if not bool(getattr(digest, "cacheable", True)):
+        return False, "not_cacheable"
+    confidence = str(getattr(digest, "confidence", "") or "").strip().lower()
+    if confidence == "low":
+        return False, "low_confidence"
+    raw_score = getattr(digest, "self_score", None)
+    if not shared and raw_score is not None and not isinstance(raw_score, bool):
+        try:
+            score_val = float(raw_score)
+            if score_val == score_val and score_val < float(min_score):
+                return False, f"score_below_threshold({score_val:.1f}<{float(min_score):.1f})"
+        except (TypeError, ValueError):
+            pass
+    return True, "ok"
+
+
 def _digest_platform(digest: Any) -> str:
     raw = str(getattr(digest, "platform", "") or "douyin").strip().lower()
     return "bilibili" if raw in BILIBILI_PLATFORM_NAMES else "douyin"
@@ -3055,11 +3089,22 @@ class CompanionBridge:
                 )
             await asyncio.sleep(min(poll_gap, remaining))
 
+    @staticmethod
+    def should_promote_to_companion_life(
+        digest: Any,
+        *,
+        shared: bool = False,
+        min_score: float = DEFAULT_MIN_PROMOTE_SCORE,
+    ) -> tuple[bool, str]:
+        return should_promote_to_companion_life(digest, shared=shared, min_score=min_score)
+
     async def record_watch_to_companion(
         self,
         digest: Any,
         *,
         silent: bool = True,
+        shared: bool | None = None,
+        min_promote_score: float = DEFAULT_MIN_PROMOTE_SCORE,
         daily_activity_cap: int = 2,
         user_id: str | None = None,
         now: datetime | None = None,
@@ -3067,21 +3112,36 @@ class CompanionBridge:
         """Record a watched video into private_companion via W2 (MemoryPushPort) + W3 (RoleActivity work=None).
 
         Fail-open always: errors never disrupt video browsing or sharing.
+        - Enforces Promotion Gate (`should_promote_to_companion_life`) before writing W2/W3.
         - W2 pushes an idempotent `PUSH_PERSONA_LIFE` (`visibility="bot_self"`) record to `application.memory_push`.
         - W3 records a `RoleActivity(..., work=None)` -> `COMPLETED` receipt in `application.role_life`,
           rate-capped per local day (`daily_activity_cap`, default 2) so it enriches V2 diaries and
           memory ingestion without crowding `MAX_ACTIVITIES=6` slots and without triggering duplicate
           proactive contacts (`ActivityContactEvents` skips `work=None`).
         """
+        is_shared = (not bool(silent)) if shared is None else bool(shared)
         result: dict[str, Any] = {
             "ok": False,
             "silent": bool(silent),
+            "promoted": False,
+            "promote_reason": "",
             "w2_pushed": False,
             "w2_memory_id": None,
             "w3_recorded": False,
             "w3_status": "skipped",
             "w3_activity_id": "",
         }
+        promote_ok, promote_reason = should_promote_to_companion_life(
+            digest,
+            shared=is_shared,
+            min_score=min_promote_score,
+        )
+        result["promoted"] = promote_ok
+        result["promote_reason"] = promote_reason
+        if not promote_ok:
+            result["w3_status"] = f"promotion_blocked:{promote_reason}"
+            return result
+
         api, _source, _version = self.discover_api()
         if api is None:
             result["w3_status"] = "companion_unavailable"
@@ -3294,4 +3354,219 @@ class CompanionBridge:
                         result["w3_status"] = f"error:{type(exc).__name__}"
 
         result["ok"] = bool(result["w2_pushed"] or result["w3_recorded"] or result["w3_status"] == "already_recorded")
+        return result
+
+    async def resolve_role_instruction(self, user_id: str | None = None) -> str:
+        """Public helper returning the active character's persona prompt from private_companion (or '')."""
+        api, _source, _version = self.discover_api()
+        if api is None:
+            return ""
+        resolved = self._resolve_primary_target(api, user_id=user_id, prefer_platform="aiocqhttp")
+        if resolved is None:
+            return ""
+        _uid, _session, application, target_ctx = resolved
+        try:
+            return str(
+                await self._resolve_role_instruction(
+                    api=api,
+                    application=application,
+                    target_ctx=target_ctx,
+                )
+                or ""
+            ).strip()
+        except Exception as exc:
+            logger.debug("resolve_role_instruction failed: %s", exc)
+            return ""
+
+    async def record_comment_interaction_to_companion(
+        self,
+        item: Any,
+        reply_text: str,
+        *,
+        daily_activity_cap: int = 2,
+        user_id: str | None = None,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Fail-open W2/W3 write-back recording a notable Bilibili comment @/reply interaction."""
+        result: dict[str, Any] = {
+            "ok": False,
+            "w2_pushed": False,
+            "w2_memory_id": None,
+            "w3_recorded": False,
+            "w3_status": "skipped",
+            "w3_activity_id": "",
+        }
+        api, _source, _version = self.discover_api()
+        if api is None:
+            result["w3_status"] = "companion_unavailable"
+            return result
+        resolved = self._resolve_primary_target(api, user_id=user_id, prefer_platform="aiocqhttp")
+        if resolved is None:
+            result["w3_status"] = "target_unavailable"
+            return result
+
+        _uid, _session, application, target_ctx = resolved
+        at = self._resolve_timestamp(application, now)
+
+        rpid = str(getattr(item, "rpid", "") or "")
+        feed_kind = str(getattr(item, "feed_kind", "at") or "at")
+        sender_name = " ".join(str(getattr(item, "sender_name", "") or "网友").split())[:40]
+        title = " ".join(str(getattr(item, "title", "") or "").split())[:80]
+        incoming = " ".join(str(getattr(item, "content", "") or "").split())[:180]
+        reply_clean = " ".join(str(reply_text or "").split())[:180]
+        action_word = "@了自己" if feed_kind == "at" else "回复了自己"
+        where = f"《{title}》评论区" if title else "B站评论区"
+        description = f"在{where}回复了{sender_name}的互动"[:160]
+        checkpoint = f"{sender_name}在{where}{action_word}：“{incoming}”，我回复了：“{reply_clean}”"[:800]
+
+        # ---- W2: MemoryPushPort (fail-open) ----
+        mem_push_port = getattr(application, "memory_push", None)
+        if mem_push_port is None:
+            for child in ("journal_writer", "proactive"):
+                nested = getattr(application, child, None)
+                cand = getattr(nested, "memory_push", None) if nested is not None else None
+                if callable(getattr(cand, "push", None)):
+                    mem_push_port = cand
+                    break
+
+        if mem_push_port is not None and callable(getattr(mem_push_port, "push", None)):
+            mp_mod = self._import_v2_module(api, "capabilities.memory_push")
+            if mp_mod is not None:
+                try:
+                    record_cls = getattr(mp_mod, "MemoryPushRecord")
+                    push_fn = getattr(mp_mod, "push_memory")
+                    id_fn = getattr(mp_mod, "push_memory_id")
+                    kind_life = getattr(mp_mod, "PUSH_PERSONA_LIFE", "persona_life")
+
+                    scope = getattr(target_ctx, "scope", None)
+                    role_obj = getattr(getattr(target_ctx, "role_binding", None), "role", None)
+                    role_anchor = (
+                        str(getattr(role_obj, "subject_id", "") or "")
+                        or str(getattr(target_ctx, "key", "") or "default")
+                    )
+                    plat_name = str(getattr(scope, "platform", "") or "")
+                    exec_mod = self._import_v2_module(api, "execution.models")
+                    task_ctx_cls = getattr(exec_mod, "TaskContext", None) if exec_mod is not None else None
+                    push_ctx = (
+                        target_ctx
+                        if (task_ctx_cls is None or isinstance(target_ctx, task_ctx_cls))
+                        else None
+                    )
+                    record = record_cls(
+                        memory_id=id_fn(kind_life, "bili_comment", role_anchor, rpid or "unknown"),
+                        content=f"{description}。{checkpoint}"[:1000],
+                        kind=kind_life,
+                        scope="unknown",
+                        session_id="private_companion_v2:video_watch",
+                        platform=plat_name,
+                        occurred_at=at.isoformat(timespec="seconds"),
+                        tags=("video_watch", "bilibili", "comment_interact", "persona_life"),
+                        metadata=(
+                            ("event_type", "bili_comment_reply"),
+                            ("action_label", "B站评论互动"),
+                            ("rpid", rpid),
+                            ("feed_kind", feed_kind),
+                        ),
+                        confidence=0.85,
+                        importance=0.40,
+                        context=push_ctx,
+                        visibility="bot_self",
+                    )
+                    pushed_id = await push_fn(mem_push_port, record)
+                    if pushed_id:
+                        result["w2_pushed"] = True
+                        result["w2_memory_id"] = pushed_id
+                except Exception as exc:
+                    logger.debug("W2 comment interaction push skipped: %s", exc)
+
+        # ---- W3: RoleActivity(work=None) -> COMPLETED (rate-capped) ----
+        cap = max(0, int(daily_activity_cap))
+        role_life = getattr(application, "role_life", None)
+        if cap <= 0:
+            result["w3_status"] = "cap_disabled"
+        elif role_life is None:
+            result["w3_status"] = "role_life_unavailable"
+        else:
+            rw_models = self._import_v2_module(api, "role_work.models")
+            refs_mod = self._import_v2_module(api, "foundation.refs")
+            if rw_models is not None and refs_mod is not None:
+                activity_cls = getattr(rw_models, "RoleActivity", None)
+                state_enum = getattr(rw_models, "RoleActivityState", None)
+                owner_cls = getattr(refs_mod, "RoleOwnerRef", None)
+                scope = getattr(target_ctx, "scope", None)
+                role_obj = getattr(getattr(target_ctx, "role_binding", None), "role", None)
+                role_id = str(getattr(role_obj, "subject_id", "") or "")
+                ctx_key = str(getattr(target_ctx, "key", "") or role_id or "default")
+                if activity_cls and state_enum and owner_cls and scope is not None and role_id:
+                    _tz_label, zone = self._safe_tzinfo("Asia/Shanghai")
+                    local_day = at.astimezone(zone).date()
+                    day_start_utc = datetime(
+                        local_day.year, local_day.month, local_day.day, tzinfo=zone
+                    ).astimezone(timezone.utc)
+                    activity_id = f"video-comment-{_sha256_hex(f'{ctx_key}:{rpid}')[:24]}"
+                    result["w3_activity_id"] = activity_id
+
+                    def _write_w3_comment() -> str:
+                        owner = owner_cls(scope.installation_id, scope.bot_id, role_id)
+                        if callable(getattr(role_life, "activity", None)):
+                            try:
+                                if role_life.activity(activity_id, owner=owner) is not None:
+                                    return "already_recorded"
+                            except KeyError:
+                                pass
+                        today_count = 0
+                        recent_fn = getattr(role_life, "recent_activities_for_role", None)
+                        if callable(recent_fn):
+                            recent = recent_fn(
+                                owner,
+                                state=state_enum.COMPLETED,
+                                since=day_start_utc,
+                                limit=50,
+                            )
+                            today_count = sum(
+                                1
+                                for act_it in (recent or ())
+                                if str(getattr(act_it, "activity_id", "")).startswith("video-comment-")
+                            )
+                        if today_count >= cap:
+                            return "daily_cap_reached"
+                        act = activity_cls(
+                            activity_id=activity_id,
+                            role_id=role_id,
+                            scope=scope,
+                            started_at=at - timedelta(seconds=15),
+                            state=state_enum.ACTIVE,
+                            description=description,
+                            checkpoint="",
+                            work=None,
+                        )
+                        role_life.add_activity(act)
+                        role_life.transition_activity(
+                            activity_id,
+                            owner=act.owner,
+                            expected_revision=1,
+                            state=state_enum.COMPLETED,
+                            operation_id=f"{activity_id}:completed",
+                            checkpoint=checkpoint,
+                            observed_at=at,
+                        )
+                        notify_fn = getattr(application, "notify", None)
+                        if callable(notify_fn):
+                            try:
+                                notify_fn()
+                            except Exception:
+                                pass
+                        return "recorded"
+
+                    try:
+                        w3_status = await asyncio.to_thread(_write_w3_comment)
+                        result["w3_status"] = w3_status
+                        result["w3_recorded"] = w3_status == "recorded"
+                    except Exception as exc:
+                        logger.debug("W3 comment interaction write-back skipped: %s", exc)
+                        result["w3_status"] = f"error:{type(exc).__name__}"
+
+        result["ok"] = bool(
+            result["w2_pushed"] or result["w3_recorded"] or result["w3_status"] == "already_recorded"
+        )
         return result

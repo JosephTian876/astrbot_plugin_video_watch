@@ -182,9 +182,15 @@ async def test_role_gate_preview_endpoint_and_status_summary(tmp_path: Path) -> 
     api = VideoWatchWebAPI(_FakePlugin(), request_getter=lambda: req_holder["req"])
 
     try:
-        assert api.register() == 19
+        assert api.register() == 25
         routes = {r for r, _h, _m, _d in ctx.registered_web_apis}
         assert f"{API_PREFIX}/test/role-gate" in routes
+        assert f"{API_PREFIX}/watchlist" in routes
+        assert f"{API_PREFIX}/watchlist/add" in routes
+        assert f"{API_PREFIX}/watchlist/delete" in routes
+        assert f"{API_PREFIX}/taste" in routes
+        assert f"{API_PREFIX}/comment-interact/status" in routes
+        assert f"{API_PREFIX}/comment-interact/run" in routes
 
         # 1. GET /status exposes role_gate, QQ-first Bilibili summary, and omits retired bilibili DM platform
         r_status = await api.api_status()
@@ -271,7 +277,7 @@ async def test_role_gate_preview_endpoint_and_status_summary(tmp_path: Path) -> 
         assert r_bili_tog["data"]["code"] == "bilibili_dm_retired"
         assert "B站已统一在 QQ 内完成双向分享与观看" in r_bili_tog["message"]
 
-        assert api.unregister() == 19
+        assert api.unregister() == 25
     finally:
         await store.close()
 
@@ -297,10 +303,10 @@ def test_dashboard_static_contracts_v1_1_0() -> None:
     missing_ids = sorted(js_ids - html_ids)
     assert missing_ids == [], f"Missing DOM IDs referenced in app.js: {missing_ids}"
 
-    # 2. All 19 backend routes exist in app.js as plugin-relative strings (no leading slash / plugin prefix)
+    # 2. All 25 backend routes exist in app.js as plugin-relative strings (no leading slash / plugin prefix)
     api_py_text = (PLUGIN_ROOT / "video_watch" / "web" / "api.py").read_text(encoding="utf-8")
     backend_routes = re.findall(r'f"\{API_PREFIX\}/([^"]+)"', api_py_text)
-    assert len(backend_routes) == 19
+    assert len(backend_routes) == 25
     for route in backend_routes:
         assert f'"{route}"' in js, f"Backend route not wired in app.js: {route}"
     static_eps = re.findall(r'\bapi(?:Get|Post)\(\s*"([^"]+)"', js)

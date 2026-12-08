@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from PIL import Image, ImageDraw, ImageOps
+from PIL import Image, ImageDraw, ImageOps, ImageStat
 
 from ..log_utils import get_logger
 
@@ -510,40 +510,242 @@ def build_contact_sheet(
                 pass
 
 
-async def extract_hybrid_keyframes(
+def _load_grayscale_thumbnail(
+    img_or_path: str | Path | Image.Image,
+    size: tuple[int, int],
+) -> Image.Image:
+    if isinstance(img_or_path, Image.Image):
+        return img_or_path.convert("L").resize(size, Image.Resampling.BILINEAR)
+    with Image.open(img_or_path) as im:
+        return im.convert("L").resize(size, Image.Resampling.BILINEAR)
+
+
+def compute_frame_luma_stats(
+    img_or_path: str | Path | Image.Image,
+) -> tuple[float, float]:
+    """Return `(mean_luma, stddev_luma)` on a downsampled grayscale view of a frame."""
+    thumb = _load_grayscale_thumbnail(img_or_path, (64, 64))
+    try:
+        stat = ImageStat.Stat(thumb)
+        return float(stat.mean[0]), float(stat.stddev[0])
+    finally:
+        thumb.close()
+
+
+def is_solid_or_black_frame(
+    img_or_path: str | Path | Image.Image,
+    *,
+    min_stddev: float = 7.0,
+    min_dark_luma: float = 12.0,
+    min_dark_stddev: float = 12.0,
+) -> bool:
+    """Return True if a frame is near-black, fade-to-white, or low-variance solid color."""
+    try:
+        mean_luma, stddev_luma = compute_frame_luma_stats(img_or_path)
+    except Exception:
+        return False
+    if stddev_luma < min_stddev:
+        return True
+    if mean_luma < min_dark_luma and stddev_luma < min_dark_stddev:
+        return True
+    return False
+
+
+def frame_difference_score(
+    img_or_path_a: str | Path | Image.Image,
+    img_or_path_b: str | Path | Image.Image,
+) -> float:
+    """Compute Mean Absolute Difference (0..255) between two frames on a 32x32 grayscale grid."""
+    a = _load_grayscale_thumbnail(img_or_path_a, (32, 32))
+    b = _load_grayscale_thumbnail(img_or_path_b, (32, 32))
+    try:
+        px_a = a.tobytes()
+        px_b = b.tobytes()
+        if not px_a or len(px_a) != len(px_b):
+            return 255.0
+        total = sum(abs(x - y) for x, y in zip(px_a, px_b))
+        return total / float(len(px_a))
+    finally:
+        a.close()
+        b.close()
+
+
+def frames_are_near_duplicate(
+    img_or_path_a: str | Path | Image.Image,
+    img_or_path_b: str | Path | Image.Image,
+    *,
+    max_mad: float = 5.5,
+) -> bool:
+    """Return True when two frames are visually near-identical."""
+    try:
+        return frame_difference_score(img_or_path_a, img_or_path_b) <= float(max_mad)
+    except Exception:
+        return False
+
+
+def filter_and_dedupe_keyframes(
+    frame_paths: list[Path],
+    *,
+    min_keep: int = 1,
+    max_frames: int | None = None,
+    filter_solid: bool = True,
+    dedupe: bool = True,
+    max_mad: float = 5.5,
+    unlink_dropped: bool = False,
+) -> list[Path]:
+    """Discard near-black/solid frames and consecutive near-duplicates while guaranteeing min_keep."""
+    if not frame_paths:
+        return []
+
+    kept: list[Path] = []
+    dropped: list[Path] = []
+    best_fallback: tuple[float, Path] | None = None
+
+    for fp in frame_paths:
+        if filter_solid:
+            try:
+                mean_luma, stddev_luma = compute_frame_luma_stats(fp)
+            except Exception:
+                mean_luma, stddev_luma = 128.0, 50.0
+            if best_fallback is None or stddev_luma > best_fallback[0]:
+                best_fallback = (stddev_luma, fp)
+            if stddev_luma < 7.0 or (mean_luma < 12.0 and stddev_luma < 12.0):
+                dropped.append(fp)
+                continue
+
+        if dedupe and kept and frames_are_near_duplicate(kept[-1], fp, max_mad=max_mad):
+            dropped.append(fp)
+            continue
+
+        kept.append(fp)
+
+    if len(kept) < min_keep:
+        if not kept and best_fallback is not None:
+            kept.append(best_fallback[1])
+            dropped = [p for p in dropped if p != best_fallback[1]]
+        for fp in list(dropped):
+            if len(kept) >= min_keep:
+                break
+            if fp not in kept:
+                kept.append(fp)
+                dropped.remove(fp)
+
+    if max_frames is not None and max_frames > 0 and len(kept) > max_frames:
+        if max_frames == 1:
+            selected = [kept[0]]
+        else:
+            step = (len(kept) - 1) / float(max_frames - 1)
+            indices = sorted({round(i * step) for i in range(max_frames)})
+            selected = [kept[i] for i in indices]
+        selected_set = set(selected)
+        for fp in kept:
+            if fp not in selected_set:
+                dropped.append(fp)
+        kept = selected
+
+    if unlink_dropped:
+        kept_set = set(kept)
+        for fp in dropped:
+            if fp not in kept_set:
+                try:
+                    fp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+    return kept
+
+
+def _plan_uniform_timestamps(
+    duration_s: float,
+    *,
+    count: int,
+    exclude: list[float] | None = None,
+    min_gap: float = 0.3,
+) -> list[float]:
+    n = max(1, int(count))
+    dur = max(0.0, float(duration_s))
+    if dur <= 0.4:
+        return [round(min(0.1, dur * 0.25), 3)]
+
+    first_ts = round(min(0.25, dur * 0.05), 3)
+    last_ts = round(max(first_ts + 0.1, dur - min(0.35, dur * 0.05)), 3)
+    if last_ts >= dur:
+        last_ts = round(max(0.0, dur - 0.05), 3)
+
+    existing = list(exclude or ())
+    if n == 1:
+        cand = round((first_ts + last_ts) / 2.0, 3)
+        return [cand]
+
+    span = max(0.0, last_ts - first_ts)
+    result: list[float] = []
+    # Sample evenly across [first_ts, last_ts], skipping points too close to `exclude`.
+    grid_size = n + len(existing) + 2
+    for idx in range(grid_size):
+        ts = round(first_ts + (span * idx / max(1, grid_size - 1)), 3)
+        if all(abs(ts - prev) >= min_gap for prev in existing) and all(
+            abs(ts - chosen) >= min_gap for chosen in result
+        ):
+            result.append(ts)
+            if len(result) >= n:
+                break
+    return sorted(result)
+
+
+async def extract_keyframes(
     video_path: str | Path,
     out_dir: str | Path,
     *,
     target_frames: int = 8,
     max_edge: int = 768,
     contact_sheet: bool = False,
+    prefer_scene_cuts: bool = True,
     scene_threshold: float = 0.28,
+    filter_solid_frames: bool = True,
+    deduplicate_frames: bool = True,
+    max_duplicate_mad: float = 5.5,
     ffmpeg_bin: str = "",
     ffprobe_bin: str = "",
     timeout_s: float = 45.0,
 ) -> list[Path]:
-    """Extract keyframes using uniform + scene-change + mandatory first/last frame."""
+    """Extract keyframes with scene-cut detection, solid/black filtering, dedup, and uniform fallback."""
     src = Path(video_path)
     target_dir = Path(out_dir)
     target_dir.mkdir(parents=True, exist_ok=True)
+    n_target = max(1, int(target_frames))
 
     probe = await probe_video(src, ffprobe_bin=ffprobe_bin)
     binary = _require_ffmpeg(ffmpeg_bin)
 
     scene_ts: list[float] = []
-    if probe.duration_s >= 2.0 and target_frames > 2:
+    if prefer_scene_cuts and probe.duration_s >= 2.0 and n_target > 2:
         scene_ts = await detect_scene_timestamps(
             src,
             threshold=scene_threshold,
+            max_scenes=max(16, n_target * 3),
             ffmpeg_bin=binary,
             timeout_s=min(20.0, timeout_s),
         )
 
-    timestamps = plan_hybrid_timestamps(
-        probe.duration_s,
-        target_frames=target_frames,
-        scene_timestamps=scene_ts,
+    # Oversample slightly when filtering/dedup is active so discarded frames don't leave gaps.
+    oversample_count = (
+        min(n_target + 4, max(n_target, int(math.ceil(n_target * 1.4))))
+        if (filter_solid_frames or deduplicate_frames) and probe.duration_s >= 3.0 and n_target > 2
+        else n_target
     )
+
+    if prefer_scene_cuts:
+        timestamps = plan_hybrid_timestamps(
+            probe.duration_s,
+            target_frames=oversample_count,
+            scene_timestamps=scene_ts,
+        )
+    else:
+        timestamps = plan_hybrid_timestamps(
+            probe.duration_s,
+            target_frames=oversample_count,
+            scene_timestamps=None,
+        )
 
     scale_filter = (
         f"scale='if(gt(iw,ih),min(iw,{max_edge}),-2)':"
@@ -551,31 +753,93 @@ async def extract_hybrid_keyframes(
     )
     per_frame_timeout = max(8.0, timeout_s / max(1, len(timestamps)))
 
-    extracted: list[Path] = []
-    labels: list[str] = []
-    for idx, ts in enumerate(timestamps, start=1):
-        out_file = target_dir / f"frame_{idx:02d}_t{int(round(ts)):03d}s.jpg"
-        cmd = [
-            binary,
-            "-y",
-            "-ss",
-            f"{ts:.3f}",
-            "-i",
-            str(src),
-            "-frames:v",
-            "1",
-            "-vf",
-            scale_filter,
-            "-q:v",
-            "3",
-            str(out_file),
-        ]
-        rc, _stdout, _stderr = await _run_subprocess(cmd, timeout_s=per_frame_timeout)
-        if rc == 0 and out_file.is_file() and out_file.stat().st_size > 0:
-            extracted.append(out_file)
-            labels.append(f"F{idx} t={ts:.1f}s")
+    async def _extract_at(ts_list: list[float], start_idx: int) -> list[tuple[float, Path]]:
+        pairs: list[tuple[float, Path]] = []
+        for offset, ts in enumerate(ts_list):
+            idx = start_idx + offset
+            out_file = target_dir / f"frame_{idx:02d}_t{int(round(ts)):03d}s.jpg"
+            cmd = [
+                binary,
+                "-y",
+                "-ss",
+                f"{ts:.3f}",
+                "-i",
+                str(src),
+                "-frames:v",
+                "1",
+                "-vf",
+                scale_filter,
+                "-q:v",
+                "3",
+                str(out_file),
+            ]
+            rc, _stdout, _stderr = await _run_subprocess(cmd, timeout_s=per_frame_timeout)
+            if rc == 0 and out_file.is_file() and out_file.stat().st_size > 0:
+                pairs.append((ts, out_file))
+        return pairs
 
-    if not extracted:
+    extracted_pairs = await _extract_at(timestamps, start_idx=1)
+    attempted_ts = list(timestamps)
+    ts_by_path: dict[Path, float] = {fp: ts for ts, fp in extracted_pairs}
+    raw_paths = [fp for _ts, fp in extracted_pairs]
+
+    if raw_paths and (filter_solid_frames or deduplicate_frames):
+        kept_paths = filter_and_dedupe_keyframes(
+            raw_paths,
+            min_keep=1,
+            max_frames=None,
+            filter_solid=filter_solid_frames,
+            dedupe=deduplicate_frames,
+            max_mad=max_duplicate_mad,
+            unlink_dropped=True,
+        )
+    else:
+        kept_paths = list(raw_paths)
+
+    # Safe uniform fill whenever scene-cut sampling / filtering yielded fewer than target_frames.
+    if len(kept_paths) < n_target and probe.duration_s > 0.5:
+        deficit = n_target - len(kept_paths)
+        min_gap = max(0.25, probe.duration_s / max(6.0, n_target * 3.0))
+        fill_ts = _plan_uniform_timestamps(
+            probe.duration_s,
+            count=deficit + 2,
+            exclude=attempted_ts,
+            min_gap=min_gap,
+        )
+        if fill_ts:
+            fill_pairs = await _extract_at(fill_ts, start_idx=len(attempted_ts) + 1)
+            for ts, fp in fill_pairs:
+                ts_by_path[fp] = ts
+            fill_paths = [fp for _ts, fp in fill_pairs]
+            if fill_paths:
+                combined = sorted(
+                    [*kept_paths, *fill_paths],
+                    key=lambda p: ts_by_path.get(p, 0.0),
+                )
+                if filter_solid_frames or deduplicate_frames:
+                    kept_paths = filter_and_dedupe_keyframes(
+                        combined,
+                        min_keep=min(len(combined), max(1, len(kept_paths))),
+                        max_frames=n_target,
+                        filter_solid=filter_solid_frames,
+                        dedupe=deduplicate_frames,
+                        max_mad=max_duplicate_mad,
+                        unlink_dropped=True,
+                    )
+                else:
+                    kept_paths = combined[:n_target]
+
+    if len(kept_paths) > n_target:
+        kept_paths = filter_and_dedupe_keyframes(
+            kept_paths,
+            min_keep=1,
+            max_frames=n_target,
+            filter_solid=False,
+            dedupe=False,
+            unlink_dropped=True,
+        )
+
+    if not kept_paths:
         fallback_file = target_dir / "frame_01_t000s.jpg"
         cmd = [
             binary,
@@ -592,27 +856,172 @@ async def extract_hybrid_keyframes(
         ]
         rc, _stdout, _stderr = await _run_subprocess(cmd, timeout_s=15.0)
         if rc == 0 and fallback_file.is_file() and fallback_file.stat().st_size > 0:
-            extracted.append(fallback_file)
-            labels.append("F1 t=0.0s")
+            kept_paths.append(fallback_file)
+            ts_by_path[fallback_file] = 0.0
 
-    if not extracted:
+    if not kept_paths:
         raise MediaExtractionError(f"FFmpeg extracted 0 keyframes from {src.name}")
 
-    if contact_sheet and len(extracted) > 1:
+    kept_paths.sort(key=lambda p: ts_by_path.get(p, 0.0))
+    labels = [
+        f"F{idx} t={ts_by_path.get(fp, 0.0):.1f}s"
+        for idx, fp in enumerate(kept_paths, start=1)
+    ]
+
+    if contact_sheet and len(kept_paths) > 1:
         sheet_path = build_contact_sheet(
-            extracted,
+            kept_paths,
             target_dir / "contact_sheet.jpg",
             labels=labels,
             tile_max_edge=max(256, min(max_edge, 512)),
         )
-        for fp in extracted:
+        for fp in kept_paths:
             try:
                 fp.unlink(missing_ok=True)
             except OSError:
                 pass
         return [sheet_path]
 
-    return extracted
+    return kept_paths
+
+
+async def extract_hybrid_keyframes(
+    video_path: str | Path,
+    out_dir: str | Path,
+    *,
+    target_frames: int = 8,
+    max_edge: int = 768,
+    contact_sheet: bool = False,
+    prefer_scene_cuts: bool = True,
+    scene_threshold: float = 0.28,
+    filter_solid_frames: bool = True,
+    deduplicate_frames: bool = True,
+    max_duplicate_mad: float = 5.5,
+    ffmpeg_bin: str = "",
+    ffprobe_bin: str = "",
+    timeout_s: float = 45.0,
+) -> list[Path]:
+    """Extract keyframes using scene-change awareness + uniform fill + solid/duplicate filtering."""
+    return await extract_keyframes(
+        video_path,
+        out_dir,
+        target_frames=target_frames,
+        max_edge=max_edge,
+        contact_sheet=contact_sheet,
+        prefer_scene_cuts=prefer_scene_cuts,
+        scene_threshold=scene_threshold,
+        filter_solid_frames=filter_solid_frames,
+        deduplicate_frames=deduplicate_frames,
+        max_duplicate_mad=max_duplicate_mad,
+        ffmpeg_bin=ffmpeg_bin,
+        ffprobe_bin=ffprobe_bin,
+        timeout_s=timeout_s,
+    )
+
+
+async def extract_segment_for_inspection(
+    video_path: str | Path,
+    out_path: str | Path,
+    *,
+    start_s: float,
+    end_s: float,
+    target_bytes: int = 8_000_000,
+    max_segment_s: float = 180.0,
+    ffmpeg_bin: str = "",
+    ffprobe_bin: str = "",
+    timeout_s: float = 60.0,
+) -> Path:
+    """Slice and compress a video segment (clamped to <= 180s) for targeted re-inspection."""
+    src = Path(video_path)
+    dst = Path(out_path)
+    if not src.is_file():
+        raise MediaExtractionError(f"Source video not found: {src}")
+    dst.parent.mkdir(parents=True, exist_ok=True)
+
+    probe: VideoProbeInfo | None = None
+    try:
+        probe = await probe_video(src, ffprobe_bin=ffprobe_bin)
+    except MediaExtractionError:
+        probe = None
+
+    max_len = min(180.0, max(1.0, float(max_segment_s)))
+    clamped_start = max(0.0, float(start_s))
+    requested_end = float(end_s)
+    if probe is not None and probe.duration_s > 0:
+        if clamped_start >= probe.duration_s:
+            clamped_start = max(0.0, probe.duration_s - 1.0)
+        if requested_end > probe.duration_s:
+            requested_end = probe.duration_s
+
+    raw_dur = requested_end - clamped_start
+    if raw_dur <= 0.0:
+        raw_dur = min(10.0, (probe.duration_s - clamped_start) if (probe and probe.duration_s > clamped_start) else 10.0)
+    seg_duration = max(1.0, min(max_len, raw_dur))
+
+    binary = _require_ffmpeg(ffmpeg_bin)
+    has_audio = probe.has_audio if probe is not None else True
+    audio_bps = 48_000 if has_audio else 0
+    cap_bytes = max(512_000, int(target_bytes))
+
+    passes = [
+        (0.84, 720, "28"),
+        (0.66, 480, "32"),
+    ]
+    last_stderr = ""
+    for safety_factor, max_dim, crf in passes:
+        target_total_bps = int((cap_bytes * 8 * safety_factor) / seg_duration)
+        video_bps = max(140_000, min(1_800_000, target_total_bps - audio_bps))
+        max_edge = max_dim if video_bps >= 420_000 else min(max_dim, 540)
+        scale_filter = (
+            f"scale='if(gt(iw,ih),min(iw,{max_edge}),-2)':"
+            f"'if(gt(iw,ih),-2,min(ih,{max_edge}))'"
+        )
+        cmd: list[str] = [
+            binary,
+            "-y",
+            "-ss",
+            f"{clamped_start:.3f}",
+            "-i",
+            str(src),
+            "-t",
+            f"{seg_duration:.3f}",
+            "-vf",
+            scale_filter,
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-pix_fmt",
+            "yuv420p",
+            "-crf",
+            crf,
+            "-maxrate",
+            f"{video_bps}",
+            "-bufsize",
+            f"{video_bps * 2}",
+            "-movflags",
+            "+faststart",
+        ]
+        if has_audio:
+            cmd.extend(["-c:a", "aac", "-ac", "1", "-ar", "24000", "-b:a", "48k"])
+        else:
+            cmd.append("-an")
+        cmd.append(str(dst))
+
+        rc, _stdout, stderr = await _run_subprocess(cmd, timeout_s=timeout_s)
+        last_stderr = stderr.decode("utf-8", errors="replace").strip()
+        if rc != 0 or not dst.is_file() or dst.stat().st_size == 0:
+            continue
+        if dst.stat().st_size <= cap_bytes:
+            return dst
+
+    if dst.is_file() and dst.stat().st_size > 0:
+        return dst
+    dst.unlink(missing_ok=True)
+    raise MediaExtractionError(
+        f"Failed to extract inspection segment [{clamped_start:.1f}s..{clamped_start + seg_duration:.1f}s] "
+        f"from {src.name}: {last_stderr[:300]}"
+    )
 
 
 async def extract_audio_track(
@@ -665,3 +1074,116 @@ async def extract_audio_track(
             pass
         return None
     return dst
+
+
+def plan_audio_stt_windows(
+    duration_s: float,
+    *,
+    max_window_s: float = 80.0,
+    max_windows: int = 3,
+) -> list[tuple[float, float]]:
+    """Plan up to `max_windows` compact head/mid/tail audio windows (each <= max_window_s) for long-video STT."""
+    dur = max(0.0, float(duration_s))
+    win = max(10.0, min(80.0, float(max_window_s)))
+    cap = max(1, min(3, int(max_windows)))
+    if dur <= 0.0:
+        return []
+    if dur <= win or cap == 1:
+        return [(0.0, round(min(dur, win), 2))]
+    if cap == 2 or dur <= win * 2.0:
+        first_end = round(min(dur, win), 2)
+        tail_start = round(max(first_end, dur - win), 2)
+        if dur - tail_start < 5.0:
+            return [(0.0, first_end)]
+        return [(0.0, first_end), (tail_start, round(dur, 2))]
+
+    head = (0.0, round(win, 2))
+    tail_start = round(max(head[1], dur - win), 2)
+    tail = (tail_start, round(dur, 2))
+    mid_center = dur / 2.0
+    mid_start = round(max(head[1], min(tail_start - win, mid_center - win / 2.0)), 2)
+    mid_end = round(min(tail_start, mid_start + win), 2)
+
+    windows: list[tuple[float, float]] = [head]
+    if mid_end - mid_start >= 5.0:
+        windows.append((mid_start, mid_end))
+    if tail[1] - tail[0] >= 5.0 and tail[0] >= windows[-1][1]:
+        windows.append(tail)
+    return windows[:cap]
+
+
+async def extract_audio_windows(
+    video_path: str | Path,
+    out_dir: str | Path,
+    *,
+    duration_s: float = 0.0,
+    max_window_s: float = 80.0,
+    max_windows: int = 3,
+    ffmpeg_bin: str = "",
+    ffprobe_bin: str = "",
+    timeout_s: float = 45.0,
+) -> list[tuple[float, float, Path]]:
+    """Extract up to 3 compact 16kHz mono MP3 audio windows (head/mid/tail) for long-video STT."""
+    src = Path(video_path)
+    target_dir = Path(out_dir)
+    if not src.is_file():
+        return []
+
+    probe = await probe_video(src, ffprobe_bin=ffprobe_bin)
+    if not probe.has_audio:
+        return []
+    eff_dur = probe.duration_s if probe.duration_s > 0 else max(0.0, float(duration_s))
+    if eff_dur <= 0.0:
+        return []
+
+    windows = plan_audio_stt_windows(
+        eff_dur,
+        max_window_s=max_window_s,
+        max_windows=max_windows,
+    )
+    if not windows:
+        return []
+
+    binary = _require_ffmpeg(ffmpeg_bin)
+    target_dir.mkdir(parents=True, exist_ok=True)
+    per_win_timeout = max(10.0, timeout_s / max(1, len(windows)))
+
+    extracted: list[tuple[float, float, Path]] = []
+    for idx, (w_start, w_end) in enumerate(windows, start=1):
+        w_dur = max(1.0, w_end - w_start)
+        dst = target_dir / f"stt_win_{idx:02d}_{int(w_start):04d}_{int(w_end):04d}.mp3"
+        cmd = [
+            binary,
+            "-y",
+            "-ss",
+            f"{w_start:.2f}",
+            "-i",
+            str(src),
+            "-t",
+            f"{w_dur:.2f}",
+            "-vn",
+            "-ac",
+            "1",
+            "-ar",
+            "16000",
+            "-b:a",
+            "32k",
+            "-f",
+            "mp3",
+            str(dst),
+        ]
+        try:
+            rc, _stdout, stderr = await _run_subprocess(cmd, timeout_s=per_win_timeout)
+        except MediaExtractionError as exc:
+            logger.debug("Audio window %s extraction skipped: %s", idx, exc)
+            continue
+        if rc == 0 and dst.is_file() and dst.stat().st_size >= 128:
+            extracted.append((w_start, w_end, dst))
+        else:
+            err_text = stderr.decode("utf-8", errors="replace").strip()
+            logger.debug("Audio window %s failed for %s: %s", idx, src.name, err_text[:160])
+            try:
+                dst.unlink(missing_ok=True)
+            except OSError:
+                pass
+    return extracted

@@ -1,6 +1,6 @@
 """AstrBot built-in Dashboard Web API backend for astrbot_plugin_video_watch.
 
-Implements all 19 REST routes under `/astrbot_plugin_video_watch/<subpath>` matching the
+Implements all 25 REST routes under `/astrbot_plugin_video_watch/<subpath>` matching the
 AstrBot 4.29.4 PluginView iframe bridge (`window.AstrBotPluginView.apiGet/apiPost`) contract:
 - Every route verifies an authenticated AstrBot Dashboard operator (`request.username`).
 - Every route returns the standard JSON envelope `{"status": "ok"|"error", "message": ..., "data": ...}`.
@@ -301,7 +301,7 @@ def _extract_provider_info(prov: Any, *, active_id: str = "") -> dict[str, Any]:
 
 
 class VideoWatchWebAPI:
-    """Owns and registers all 19 Dashboard Web API routes for `astrbot_plugin_video_watch`."""
+    """Owns and registers all 25 Dashboard Web API routes for `astrbot_plugin_video_watch`."""
 
     def __init__(
         self,
@@ -341,10 +341,16 @@ class VideoWatchWebAPI:
             (f"{API_PREFIX}/test/role-gate", self.api_test_role_gate, ["POST"], "Preview LLM role-state browse gate judgment"),
             (f"{API_PREFIX}/breaker/reset", self.api_breaker_reset, ["POST"], "Reset circuit breaker"),
             (f"{API_PREFIX}/history", self.api_history, ["GET"], "List watched/shared video history"),
+            (f"{API_PREFIX}/watchlist", self.api_watchlist, ["GET"], "List user-recommended watchlist items"),
+            (f"{API_PREFIX}/watchlist/add", self.api_watchlist_add, ["POST"], "Add URL, BV ID, or topic to watchlist"),
+            (f"{API_PREFIX}/watchlist/delete", self.api_watchlist_delete, ["POST"], "Delete a watchlist item by ID"),
+            (f"{API_PREFIX}/taste", self.api_taste, ["GET"], "Read 7-day watch taste profile and 30-day skipped UPs"),
+            (f"{API_PREFIX}/comment-interact/status", self.api_comment_interact_status, ["GET"], "Read Bilibili comment @-interact status and history"),
+            (f"{API_PREFIX}/comment-interact/run", self.api_comment_interact_run, ["POST"], "Trigger one-shot Bilibili comment @-interact poll or dry-run"),
         ]
 
     def register(self) -> int:
-        """Register all 19 routes on `plugin.context.register_web_api()`."""
+        """Register all 25 routes on `plugin.context.register_web_api()`."""
         ctx = getattr(self.plugin, "context", None)
         register_fn = getattr(ctx, "register_web_api", None) if ctx is not None else None
         if not callable(register_fn):
@@ -602,6 +608,63 @@ class VideoWatchWebAPI:
                 pass
         return ""
 
+    def _inspect_stt_status(self, configured_stt_id: str = "") -> dict[str, Any]:
+        """Probe AstrBot's configured STT providers without raising on older/test hosts."""
+        ctx = getattr(self.plugin, "context", None)
+        stt_items: list[dict[str, Any]] = []
+        active_stt_id = ""
+        active_stt_model = ""
+
+        get_using_stt = getattr(ctx, "get_using_stt_provider", None) if ctx is not None else None
+        if callable(get_using_stt):
+            try:
+                using_prov = get_using_stt()
+                if using_prov is not None:
+                    info = _extract_provider_info(using_prov)
+                    active_stt_id = str(info.get("id") or "").strip()
+                    active_stt_model = str(info.get("model") or active_stt_id).strip()
+            except Exception as exc:
+                logger.debug("get_using_stt_provider failed: %s", exc)
+
+        get_all_stt = getattr(ctx, "get_all_stt_providers", None) if ctx is not None else None
+        if callable(get_all_stt):
+            try:
+                for prov in get_all_stt() or ():
+                    info = _extract_provider_info(prov, active_id=active_stt_id)
+                    if info["id"]:
+                        stt_items.append(
+                            {
+                                "id": info["id"],
+                                "model": info["model"],
+                                "type": info["type"],
+                                "is_active": bool(active_stt_id and info["id"] == active_stt_id),
+                            }
+                        )
+            except Exception as exc:
+                logger.debug("get_all_stt_providers failed: %s", exc)
+
+        configured = str(configured_stt_id or "").strip()
+        effective_id = configured or active_stt_id or (stt_items[0]["id"] if stt_items else "")
+        effective_label = ""
+        if effective_id:
+            for item in stt_items:
+                if item["id"] == effective_id:
+                    effective_label = item["model"] or item["id"]
+                    break
+            if not effective_label:
+                effective_label = active_stt_model if effective_id == active_stt_id else effective_id
+
+        available = bool(stt_items or active_stt_id)
+        return {
+            "available": available,
+            "configured_id": configured,
+            "active_id": active_stt_id,
+            "effective_id": effective_id,
+            "effective_label": effective_label,
+            "count": len(stt_items) if stt_items else (1 if active_stt_id else 0),
+            "providers": stt_items,
+        }
+
     # ------------------------------------------------------------------
     # 1. GET /status
     # ------------------------------------------------------------------
@@ -617,6 +680,7 @@ class VideoWatchWebAPI:
         und = cfg.get("understanding", {})
         dy_dm = cfg.get("douyin_dm", {})
         rg_cfg = cfg.get("role_gate", {})
+        ci_cfg = cfg.get("comment_interact", {})
 
         # Douyin account snapshot
         shared_browser = getattr(self.plugin, "shared_browser", None)
@@ -699,7 +763,7 @@ class VideoWatchWebAPI:
             except Exception:
                 pass
 
-        # Daily usage & breakers from SQLite store
+        # Daily usage, breakers & pending watchlist count from SQLite store
         store = getattr(self.plugin, "store", None)
         today_str = datetime.now(timezone.utc).astimezone().strftime("%Y-%m-%d")
         usage = await store.get_daily_usage() if store is not None else {"watches": 0, "shares": 0, "tokens_est": 0}
@@ -712,9 +776,48 @@ class VideoWatchWebAPI:
             }
             for item in raw_breakers
         ]
+        watchlist_pending_count = 0
+        if store is not None and callable(getattr(store, "list_watchlist", None)):
+            try:
+                pending_items = await store.list_watchlist(state="pending", limit=50)
+                watchlist_pending_count = len(pending_items)
+            except Exception:
+                watchlist_pending_count = 0
+
+        ci_today_replies = 0
+        if store is not None and callable(getattr(store, "count_comment_replies_today", None)):
+            try:
+                ci_today_replies = int(await store.count_comment_replies_today())
+            except Exception:
+                ci_today_replies = 0
+        ci_obj = getattr(self.plugin, "comment_interactor", None)
+        ci_live = (
+            dict(ci_obj.status())
+            if (ci_obj is not None and callable(getattr(ci_obj, "status", None)))
+            else {}
+        )
+        comment_interact_summary = {
+            "enabled": bool(ci_live.get("enabled", ci_cfg.get("enabled", False))),
+            "running": bool(ci_live.get("running", False)),
+            "reply_scope": str(ci_live.get("reply_scope", ci_cfg.get("reply_scope", "all")) or "all"),
+            "daily_reply_limit": int(
+                ci_live.get("daily_reply_limit", ci_cfg.get("daily_reply_limit", 10)) or 10
+            ),
+            "today_replies": int(ci_live.get("today_replies", ci_today_replies) or 0),
+            "handle_at": bool(ci_cfg.get("handle_at", True)),
+            "handle_reply": bool(ci_cfg.get("handle_reply", True)),
+        }
 
         active_provider_id = self._active_chat_provider_id()
         vision_provider_id = str(und.get("vision_provider_id") or "")
+        configured_stt_id = str(und.get("stt_provider_id") or "")
+        stt_info = self._inspect_stt_status(configured_stt_id)
+        use_stt_fallback = bool(
+            und.get(
+                "use_stt_fallback",
+                getattr(getattr(self.plugin, "watch_config", None), "use_stt_fallback", True),
+            )
+        )
         model_ready = bool(vision_provider_id or active_provider_id)
         account_ready = dy_logged or bili_logged
         friend_ready = bool(
@@ -730,7 +833,10 @@ class VideoWatchWebAPI:
 
         return _ok(
             {
-                "plugin_version": str(getattr(self.plugin, "PLUGIN_VERSION", "1.1.0")),
+                "plugin_version": str(getattr(self.plugin, "PLUGIN_VERSION", "1.2.0")),
+                "stt_available": stt_info["available"],
+                "stt_provider_id": stt_info["effective_id"],
+                "watchlist_pending_count": watchlist_pending_count,
                 "accounts": {
                     "douyin": {
                         "logged_in": dy_logged,
@@ -760,12 +866,22 @@ class VideoWatchWebAPI:
                     "path_1a_ready": bool(bstat.get("path_1a_available", False)),
                 },
                 "role_gate": rg_status,
+                "comment_interact": comment_interact_summary,
                 "model": {
                     "vision_provider_id": vision_provider_id,
                     "active_provider_id": active_provider_id,
                     "stream_native_video": bool(und.get("stream_native_video", True)),
                     "stream_chunk_idle_timeout_s": int(und.get("stream_chunk_idle_timeout_s", 15) or 15),
                     "understanding_timeout_s": int(und.get("understanding_timeout_s", 60) or 60),
+                    "stt_available": stt_info["available"],
+                    "stt_provider_id": stt_info["effective_id"],
+                    "configured_stt_provider_id": configured_stt_id,
+                    "active_stt_provider_id": stt_info["active_id"],
+                    "stt_provider_label": stt_info["effective_label"],
+                    "stt_provider_count": stt_info["count"],
+                    "use_stt_fallback": use_stt_fallback,
+                    "enable_ad_filter": bool(und.get("enable_ad_filter", True)),
+                    "enable_scene_keyframes": bool(und.get("enable_scene_keyframes", True)),
                 },
                 "usage": {
                     "date": str(usage.get("date", "") or today_str),
@@ -789,6 +905,12 @@ class VideoWatchWebAPI:
                     "enable_qq_miniapp_card": bool(pro.get("enable_qq_miniapp_card", True)),
                     "douyin_share_mode": str(pro.get("douyin_share_mode", "off")),
                     "auto_browse_enabled": bool(pro.get("auto_browse_enabled", False)),
+                    "bili_zone_names": list(pro.get("bili_zone_names") or []),
+                    "enable_bili_rcmd": bool(pro.get("enable_bili_rcmd", True)),
+                    "enable_frequent_up_follow": bool(pro.get("enable_frequent_up_follow", True)),
+                    "explore_rate": float(pro.get("explore_rate", 0.2) if pro.get("explore_rate") is not None else 0.2),
+                    "share_min_score": float(pro.get("share_min_score", 7.0) if pro.get("share_min_score") is not None else 7.0),
+                    "enable_watch_heartbeat": bool(pro.get("enable_watch_heartbeat", False)),
                 },
             }
         )
@@ -802,7 +924,6 @@ class VideoWatchWebAPI:
         ctx = getattr(self.plugin, "context", None)
         active_id = self._active_chat_provider_id()
         chat_providers: list[dict[str, Any]] = []
-        stt_providers: list[dict[str, Any]] = []
 
         get_all = getattr(ctx, "get_all_providers", None) if ctx is not None else None
         if callable(get_all):
@@ -814,19 +935,15 @@ class VideoWatchWebAPI:
             except Exception as exc:
                 logger.debug("get_all_providers failed: %s", exc)
 
-        get_stt = getattr(ctx, "get_all_stt_providers", None) if ctx is not None else None
-        if callable(get_stt):
-            try:
-                for prov in get_stt() or ():
-                    info = _extract_provider_info(prov)
-                    if info["id"]:
-                        stt_providers.append(
-                            {"id": info["id"], "model": info["model"], "type": info["type"]}
-                        )
-            except Exception as exc:
-                logger.debug("get_all_stt_providers failed: %s", exc)
-
-        return _ok({"chat_providers": chat_providers, "stt_providers": stt_providers})
+        stt_info = self._inspect_stt_status()
+        stt_providers = list(stt_info["providers"])
+        return _ok(
+            {
+                "chat_providers": chat_providers,
+                "stt_providers": stt_providers,
+                "active_stt_provider_id": stt_info["active_id"],
+            }
+        )
 
     # ------------------------------------------------------------------
     # 3 & 4. GET / POST /config
@@ -1404,6 +1521,12 @@ class VideoWatchWebAPI:
         platform = str(getattr(digest, "platform", "douyin") or "douyin")
         media_id = str(getattr(digest, "media_id", "") or getattr(digest, "aweme_id", "") or "")
         share_url = str(getattr(digest, "share_url", "") or "")
+        raw_timeline = getattr(digest, "timeline", ()) or ()
+        timeline = [
+            {"at": int(item.get("at", 0) or 0), "text": str(item.get("text") or "")}
+            for item in raw_timeline
+            if isinstance(item, Mapping) and str(item.get("text") or "").strip()
+        ]
         return _ok(
             {
                 "ok": True,
@@ -1417,6 +1540,12 @@ class VideoWatchWebAPI:
                 "spoken_points": list(getattr(digest, "spoken_points", ()) or ()),
                 "mood_and_bgm": str(getattr(digest, "mood_and_bgm", "") or ""),
                 "notable_comments": list(getattr(digest, "notable_comments", ()) or ()),
+                "timeline": timeline,
+                "audio_status": str(getattr(digest, "audio_status", "") or ""),
+                "impression": str(getattr(digest, "impression", "") or ""),
+                "self_score": getattr(digest, "self_score", None),
+                "tname": str(getattr(digest, "tname", "") or ""),
+                "is_pure_ad": bool(getattr(digest, "is_pure_ad", False)),
                 "mode_used": str(getattr(digest, "mode_used", "") or ""),
                 "confidence": str(getattr(digest, "confidence", "") or ""),
                 "elapsed_s": elapsed_s,
@@ -1457,13 +1586,57 @@ class VideoWatchWebAPI:
 
         body = await self._read_json_body()
         user_id = str(body.get("user_id") or "").strip() or None
+        mode = str(body.get("mode") or "browse").strip().lower() or "browse"
+        if mode not in ("browse", "comment_reply"):
+            raise ValueError("mode 仅支持 browse 或 comment_reply")
 
         cfg = self._build_full_config_view()
+        store = getattr(self.plugin, "store", None)
+
+        if mode == "comment_reply":
+            comment_preview_fn = getattr(role_gate, "evaluate_comment_gate_preview", None)
+            if not callable(comment_preview_fn):
+                return _err("评论区 @ 互动状态门禁尚未初始化", code="comment_gate_unavailable")
+            try:
+                pending_count = max(0, int(body.get("pending_count", 1) if body.get("pending_count") is not None else 1))
+            except (TypeError, ValueError):
+                pending_count = 1
+            pending_preview = str(body.get("pending_preview") or "").strip()
+            call_kwargs: dict[str, Any] = {"user_id": user_id}
+            try:
+                sig = inspect.signature(comment_preview_fn)
+                params = sig.parameters
+                accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+            except (TypeError, ValueError):
+                params = {}
+                accepts_var_kw = False
+            if accepts_var_kw or "pending_count" in params:
+                call_kwargs["pending_count"] = pending_count
+            if accepts_var_kw or "pending_preview" in params:
+                call_kwargs["pending_preview"] = pending_preview
+
+            preview = await comment_preview_fn(**call_kwargs)
+            result = dict(preview) if isinstance(preview, Mapping) else {}
+            ci_cfg = cfg.get("comment_interact", {})
+            daily_reply_limit = int(
+                ci_cfg.get("daily_reply_limit", 10) if ci_cfg.get("daily_reply_limit") is not None else 10
+            )
+            daily_replies_used = 0
+            if store is not None and callable(getattr(store, "count_comment_replies_today", None)):
+                try:
+                    daily_replies_used = int(await store.count_comment_replies_today())
+                except Exception:
+                    daily_replies_used = 0
+            result["mode"] = "comment_reply"
+            result["daily_replies_used"] = daily_replies_used
+            result["daily_reply_limit"] = daily_reply_limit
+            result["reply_quota_remaining"] = max(0, daily_reply_limit - daily_replies_used)
+            return _ok(result)
+
         pro = cfg.get("proactive", {})
         daily_share_limit = int(
             pro.get("daily_share_limit", 5) if pro.get("daily_share_limit") is not None else 5
         )
-        store = getattr(self.plugin, "store", None)
         usage = await store.get_daily_usage() if store is not None else {"watches": 0, "shares": 0}
         daily_shares_used = int(usage.get("shares", 0) or 0)
         if "share_quota_remaining" in body and body.get("share_quota_remaining") is not None:
@@ -1474,11 +1647,40 @@ class VideoWatchWebAPI:
         else:
             share_quota_remaining = max(0, daily_share_limit - daily_shares_used)
 
-        preview = await role_gate.evaluate_role_gate_preview(
-            user_id=user_id,
-            share_quota_remaining=share_quota_remaining,
-        )
+        preview_kwargs: dict[str, Any] = {
+            "user_id": user_id,
+            "share_quota_remaining": share_quota_remaining,
+        }
+        preview_fn = role_gate.evaluate_role_gate_preview
+        try:
+            sig = inspect.signature(preview_fn)
+            params = sig.parameters
+            accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        except (TypeError, ValueError):
+            params = {}
+            accepts_var_kw = False
+
+        if (accepts_var_kw or "taste_summary" in params) and store is not None and callable(
+            getattr(store, "get_recent_taste_summary", None)
+        ):
+            try:
+                taste_obj = await store.get_recent_taste_summary(days=7)
+                if isinstance(taste_obj, Mapping):
+                    preview_kwargs["taste_summary"] = str(taste_obj.get("summary_text") or "")
+            except Exception:
+                pass
+        if (accepts_var_kw or "pending_watchlist_count" in params) and store is not None and callable(
+            getattr(store, "list_watchlist", None)
+        ):
+            try:
+                pending_wl = await store.list_watchlist(state="pending", limit=50)
+                preview_kwargs["pending_watchlist_count"] = len(pending_wl)
+            except Exception:
+                pass
+
+        preview = await preview_fn(**preview_kwargs)
         result = dict(preview) if isinstance(preview, Mapping) else {}
+        result["mode"] = "browse"
         result["daily_shares_used"] = daily_shares_used
         result["daily_share_limit"] = daily_share_limit
         result["share_quota_remaining"] = share_quota_remaining
@@ -1521,7 +1723,7 @@ class VideoWatchWebAPI:
         return _ok({"cleared": True}, message="已解除冷却保护")
 
     # ------------------------------------------------------------------
-    # 18. GET /history
+    # 19. GET /history
     # ------------------------------------------------------------------
 
     async def api_history(self) -> dict[str, Any]:
@@ -1542,3 +1744,251 @@ class VideoWatchWebAPI:
 
         items = await store.list_history(platform=plat_filter, limit=limit)
         return _ok({"items": items})
+
+    # ------------------------------------------------------------------
+    # 20, 21, 22. GET /watchlist, POST /watchlist/add, POST /watchlist/delete
+    # ------------------------------------------------------------------
+
+    async def api_watchlist(self) -> dict[str, Any]:
+        self._require_operator()
+        ensure = getattr(self.plugin, "_ensure_initialized", None)
+        if callable(ensure):
+            await ensure()
+
+        state_raw = self._query_param("state", "pending").strip().lower() or "pending"
+        if state_raw not in ("pending", "done", "skipped", "expired", "all"):
+            state_raw = "pending"
+        try:
+            limit = max(1, min(100, int(self._query_param("limit", "50") or "50")))
+        except ValueError:
+            limit = 50
+
+        store = getattr(self.plugin, "store", None)
+        if store is None or not callable(getattr(store, "list_watchlist", None)):
+            return _ok({"items": [], "pending_count": 0, "state": state_raw})
+
+        include_expired = state_raw in ("all", "expired")
+        raw_items = await store.list_watchlist(
+            state=state_raw,
+            include_expired=include_expired,
+            limit=limit,
+        )
+        items = [
+            item.to_dict() if callable(getattr(item, "to_dict", None)) else dict(item)
+            for item in raw_items
+        ]
+        if state_raw == "pending":
+            pending_count = len(items)
+        else:
+            pending_items = await store.list_watchlist(state="pending", limit=50)
+            pending_count = len(pending_items)
+
+        return _ok({"items": items, "pending_count": pending_count, "state": state_raw})
+
+    async def api_watchlist_add(self) -> dict[str, Any]:
+        self._require_operator()
+        ensure = getattr(self.plugin, "_ensure_initialized", None)
+        if callable(ensure):
+            await ensure()
+
+        body = await self._read_json_body()
+        target = str(body.get("target") or body.get("target_ref") or "").strip()
+        if not target:
+            raise ValueError("请先输入视频链接、BV 号、UP 主或想看的主题")
+        note = str(body.get("note") or "").strip()
+        title_hint = str(body.get("title_hint") or "").strip()
+        platform = str(body.get("platform") or "").strip().lower()
+        recommender = str(body.get("recommender") or "面板添加").strip()
+
+        store = getattr(self.plugin, "store", None)
+        if store is None or not callable(getattr(store, "add_watchlist_item", None)):
+            return _err("待看备忘录存储尚未初始化", code="store_unavailable")
+
+        item = await store.add_watchlist_item(
+            target,
+            platform=platform,
+            title_hint=title_hint,
+            note=note,
+            recommender=recommender,
+        )
+        item_dict = item.to_dict() if callable(getattr(item, "to_dict", None)) else dict(item)
+        return _ok({"added": True, "item": item_dict}, message="已加入待看备忘录")
+
+    async def api_watchlist_delete(self) -> dict[str, Any]:
+        self._require_operator()
+        ensure = getattr(self.plugin, "_ensure_initialized", None)
+        if callable(ensure):
+            await ensure()
+
+        body = await self._read_json_body()
+        raw_id = body.get("id")
+        try:
+            item_id = int(raw_id)
+        except (TypeError, ValueError):
+            raise ValueError("缺少有效的待看条目编号")
+        if item_id <= 0:
+            raise ValueError("待看条目编号必须为正整数")
+
+        store = getattr(self.plugin, "store", None)
+        if store is None or not callable(getattr(store, "delete_watchlist_item", None)):
+            return _err("待看备忘录存储尚未初始化", code="store_unavailable")
+
+        deleted = bool(await store.delete_watchlist_item(item_id))
+        return _ok(
+            {"deleted": deleted, "id": item_id},
+            message="已从待看备忘录移除" if deleted else "该待看条目不存在或已删除",
+        )
+
+    # ------------------------------------------------------------------
+    # 23. GET /taste
+    # ------------------------------------------------------------------
+
+    async def api_taste(self) -> dict[str, Any]:
+        self._require_operator()
+        ensure = getattr(self.plugin, "_ensure_initialized", None)
+        if callable(ensure):
+            await ensure()
+
+        try:
+            days = max(1, min(90, int(self._query_param("days", "7") or "7")))
+        except ValueError:
+            days = 7
+
+        store = getattr(self.plugin, "store", None)
+        if store is None or not callable(getattr(store, "get_recent_taste_summary", None)):
+            return _ok(
+                {
+                    "days": days,
+                    "total_count": 0,
+                    "scored_count": 0,
+                    "avg_score": None,
+                    "zones": [],
+                    "liked": [],
+                    "disliked": [],
+                    "recent_items": [],
+                    "recent_watches": [],
+                    "summary_text": "",
+                    "skipped_ups": [],
+                }
+            )
+
+        summary = await store.get_recent_taste_summary(days=days)
+        raw_skipped = (
+            await store.get_skipped_ups()
+            if callable(getattr(store, "get_skipped_ups", None))
+            else {}
+        )
+        clock_fn = getattr(store, "_clock", None)
+        now_ts = float(clock_fn()) if callable(clock_fn) else time.time()
+        skipped_ups: list[dict[str, Any]] = []
+        if isinstance(raw_skipped, Mapping):
+            for mid, info in raw_skipped.items():
+                if not isinstance(info, Mapping):
+                    continue
+                skip_until = float(info.get("skip_until", 0.0) or 0.0)
+                rem_days = max(0.0, round((skip_until - now_ts) / 86_400.0, 1)) if skip_until > 0 else 0.0
+                skipped_ups.append(
+                    {
+                        "up_mid": str(info.get("up_mid") or mid),
+                        "up_name": str(info.get("up_name") or ""),
+                        "count": int(info.get("count", 0) or 0),
+                        "avg_score": info.get("avg_score"),
+                        "last_watched_at": float(info.get("last_watched_at", 0.0) or 0.0),
+                        "skip_until": skip_until,
+                        "remaining_days": rem_days,
+                    }
+                )
+            skipped_ups.sort(key=lambda x: x["last_watched_at"], reverse=True)
+
+        recent_items = list(summary.get("recent_items") or [])
+        payload = dict(summary)
+        payload["recent_items"] = recent_items
+        payload["recent_watches"] = recent_items
+        payload["skipped_ups"] = skipped_ups
+        return _ok(payload)
+
+    # ------------------------------------------------------------------
+    # 24 & 25. GET /comment-interact/status & POST /comment-interact/run
+    # ------------------------------------------------------------------
+
+    async def api_comment_interact_status(self) -> dict[str, Any]:
+        self._require_operator()
+        ensure = getattr(self.plugin, "_ensure_initialized", None)
+        if callable(ensure):
+            await ensure()
+
+        try:
+            limit = max(1, min(100, int(self._query_param("limit", "25") or "25")))
+        except ValueError:
+            limit = 25
+
+        cfg = self._build_full_config_view()
+        ci_cfg = cfg.get("comment_interact", {})
+        store = getattr(self.plugin, "store", None)
+        interactor = getattr(self.plugin, "comment_interactor", None)
+
+        ci_status: dict[str, Any] = (
+            dict(interactor.status())
+            if (interactor is not None and callable(getattr(interactor, "status", None)))
+            else {
+                "enabled": bool(ci_cfg.get("enabled", False)),
+                "running": False,
+                "poll_interval_minutes": int(ci_cfg.get("poll_interval_minutes", 15) or 15),
+                "handle_at": bool(ci_cfg.get("handle_at", True)),
+                "handle_reply": bool(ci_cfg.get("handle_reply", True)),
+                "reply_scope": str(ci_cfg.get("reply_scope", "all") or "all"),
+                "daily_reply_limit": int(ci_cfg.get("daily_reply_limit", 10) or 10),
+                "watch_video_before_reply": bool(ci_cfg.get("watch_video_before_reply", True)),
+                "record_to_companion": bool(ci_cfg.get("record_to_companion", True)),
+            }
+        )
+
+        today_replies = 0
+        if store is not None and callable(getattr(store, "count_comment_replies_today", None)):
+            try:
+                today_replies = int(await store.count_comment_replies_today())
+            except Exception:
+                today_replies = 0
+        ci_status.setdefault("today_replies", today_replies)
+
+        interactions: list[dict[str, Any]] = []
+        if store is not None and callable(getattr(store, "list_comment_interactions", None)):
+            try:
+                raw = await store.list_comment_interactions(limit=limit)
+                interactions = [dict(x) for x in raw if isinstance(x, Mapping)]
+            except Exception:
+                interactions = []
+
+        daily_reply_limit = int(
+            ci_status.get("daily_reply_limit", ci_cfg.get("daily_reply_limit", 10)) or 10
+        )
+        return _ok(
+            {
+                "status": ci_status,
+                "interactions": interactions,
+                "today_replies": int(ci_status.get("today_replies", today_replies) or 0),
+                "daily_reply_limit": daily_reply_limit,
+            }
+        )
+
+    async def api_comment_interact_run(self) -> dict[str, Any]:
+        self._require_operator()
+        ensure = getattr(self.plugin, "_ensure_initialized", None)
+        if callable(ensure):
+            await ensure()
+
+        interactor = getattr(self.plugin, "comment_interactor", None)
+        if interactor is None or not callable(getattr(interactor, "run_once", None)):
+            return _err("B 站评论区 @ 互动模块尚未初始化", code="comment_interact_unavailable")
+
+        body = await self._read_json_body()
+        respect_role_gate = bool(body.get("respect_role_gate", True))
+        dry_run = bool(body.get("dry_run", False))
+
+        res = await interactor.run_once(
+            respect_role_gate=respect_role_gate,
+            dry_run=dry_run,
+        )
+        payload = dict(res) if isinstance(res, Mapping) else {"result": res}
+        msg = "已完成一次评论区巡检演练（未真实发送评论）" if dry_run else "已完成一次 B 站评论区 @ 互动巡检"
+        return _ok(payload, message=msg)

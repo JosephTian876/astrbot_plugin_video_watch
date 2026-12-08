@@ -213,11 +213,45 @@
     const raw = String(mode || "").toLowerCase();
     if (!raw) return "智能理解";
     if (raw.includes("native_video") || raw.includes("stream")) return "原生视频直看";
+    if (raw.includes("stt")) return "多帧画面 + STT 转写";
     if (raw.includes("audio")) return "关键帧 + 音频";
     if (raw.includes("keyframe") || raw.includes("frame")) return "多帧画面 + 字幕";
     if (raw.includes("image") || raw.includes("note") || raw.includes("opus")) return "图文原图直看";
     if (raw.includes("meta") || raw.includes("text")) return "简介与热评理解";
     return "智能理解";
+  }
+
+  function labelAudioStatus(status) {
+    const raw = String(status || "").toLowerCase();
+    if (raw === "speech") return "含清晰口播";
+    if (raw === "music_only") return "纯配乐无口播";
+    if (raw === "silent") return "无声画面";
+    if (raw === "inaudible") return "未听到音频";
+    return "";
+  }
+
+  function labelWatchlistState(st) {
+    const raw = String(st || "pending").toLowerCase();
+    if (raw === "pending") return { text: "待看中", cls: "pill-info" };
+    if (raw === "done") return { text: "已看过", cls: "pill-success" };
+    if (raw === "skipped") return { text: "已跳过", cls: "pill-neutral" };
+    if (raw === "expired") return { text: "已过期", cls: "pill-warning" };
+    return { text: "已记录", cls: "pill-neutral" };
+  }
+
+  function formatTimestampMmSs(seconds) {
+    const num = Math.max(0, Math.floor(Number(seconds) || 0));
+    const m = Math.floor(num / 60);
+    const s = num % 60;
+    return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+  }
+
+  function scoreClass(score) {
+    const n = Number(score);
+    if (!Number.isFinite(n)) return "is-mid";
+    if (n >= 7.5) return "is-high";
+    if (n <= 4.5) return "is-low";
+    return "is-mid";
   }
 
   function labelConfidence(conf) {
@@ -344,12 +378,15 @@
         vision_provider_id: "gemini-flash-vision",
         fallback_provider_ids: [],
         stt_provider_id: "",
+        use_stt_fallback: true,
         try_native_video: true,
         try_native_audio: true,
         max_output_tokens: 4096,
         understanding_timeout_s: 60,
         stream_native_video: true,
         stream_chunk_idle_timeout_s: 15,
+        enable_ad_filter: true,
+        enable_scene_keyframes: true,
       },
       browser: {
         enable_browser_fallback: true,
@@ -365,6 +402,13 @@
         jitter_minutes: 25,
         browse_platforms: ["douyin", "bilibili"],
         browse_sources: ["hot_search", "feed", "popular"],
+        bili_zone_names: ["生活", "动物圈", "美食"],
+        enable_bili_rcmd: true,
+        enable_frequent_up_follow: true,
+        explore_rate: 0.2,
+        share_min_score: 7.0,
+        max_bili_gets_per_run: 12,
+        enable_watch_heartbeat: false,
         interests: ["猫咪日常", "独立游戏"],
         max_candidates_per_run: 5,
         daily_share_limit: 5,
@@ -400,6 +444,7 @@
         worldview_device_gate: false,
         record_watch_to_companion: true,
         daily_activity_cap: 2,
+        min_promote_score: 6.5,
       },
       companion: {
         prefer_private_companion: true,
@@ -418,6 +463,19 @@
         captcha_cooldown_minutes: 120,
         login_wall_cooldown_minutes: 60,
       },
+      comment_interact: {
+        enabled: false,
+        poll_interval_minutes: 15,
+        handle_at: true,
+        handle_reply: true,
+        reply_scope: "all",
+        owner_mid: "",
+        whitelist_mids: [],
+        daily_reply_limit: 10,
+        min_reply_interval_s: 45,
+        watch_video_before_reply: true,
+        record_to_companion: true,
+      },
     };
 
     const mockState = {
@@ -427,6 +485,89 @@
       pollCount: 0,
       breakers: [],
       lastRoleDecision: null,
+      nextWatchlistId: 3,
+      watchlist: [
+        {
+          id: 1,
+          platform: "bilibili",
+          media_key: "bilibili:BV1demo202",
+          target_ref: "https://www.bilibili.com/video/BV1demo202",
+          title_hint: "【示例】冬日烤红薯与热可可的治愈厨房",
+          note: "下班回家看这个超下饭",
+          recommender: "QQ 聊天推荐",
+          state: "pending",
+          created_at: Math.floor(Date.now() / 1000) - 3200,
+          expires_at: Math.floor(Date.now() / 1000) + 250000,
+        },
+        {
+          id: 2,
+          platform: "bilibili",
+          media_key: "",
+          target_ref: "独立游戏幕后开发纪录片",
+          title_hint: "",
+          note: "有空可以搜一搜这类主题",
+          recommender: "面板添加",
+          state: "pending",
+          created_at: Math.floor(Date.now() / 1000) - 18000,
+          expires_at: Math.floor(Date.now() / 1000) + 240000,
+        },
+      ],
+      taste: {
+        days: 7,
+        total_count: 11,
+        scored_count: 11,
+        avg_score: 7.4,
+        zones: [
+          { tname: "动物圈", count: 4, scored_count: 4, avg_score: 8.6 },
+          { tname: "美食", count: 3, scored_count: 3, avg_score: 7.9 },
+          { tname: "科技", count: 2, scored_count: 2, avg_score: 6.5 },
+          { tname: "娱乐", count: 2, scored_count: 2, avg_score: 4.1 },
+        ],
+        liked: ["动物圈", "美食"],
+        disliked: ["娱乐"],
+        summary_text: "近7天看过11条（均分7.4）；偏爱：动物圈(8.6分/4条)、美食(7.9分/3条)；兴致偏低：娱乐(4.1分/2条)",
+        recent_items: [
+          { media_key: "bilibili:BV1demo001", platform: "bilibili", tname: "动物圈", up_mid: "10086", up_name: "演示猫咖日记", title: "雨夜猫咖的橘猫偷喝拿铁全过程", self_score: 8.8, source_tag: "rcmd", watched_at: Math.floor(Date.now() / 1000) - 1800 },
+          { media_key: "douyin:739000000001", platform: "douyin", tname: "美食", up_mid: "20086", up_name: "演示美食家", title: "三分钟学会超嫩滑蛋牛肉饭", self_score: 8.1, source_tag: "feed", watched_at: Math.floor(Date.now() / 1000) - 7200 },
+          { media_key: "bilibili:BV1demo009", platform: "bilibili", tname: "科技", up_mid: "30086", up_name: "演示极客室", title: "十年前的老掌机还能跑什么", self_score: 6.6, source_tag: "zone", watched_at: Math.floor(Date.now() / 1000) - 21600 },
+        ],
+        recent_watches: [
+          { media_key: "bilibili:BV1demo001", platform: "bilibili", tname: "动物圈", up_mid: "10086", up_name: "演示猫咖日记", title: "雨夜猫咖的橘猫偷喝拿铁全过程", self_score: 8.8, source_tag: "rcmd", watched_at: Math.floor(Date.now() / 1000) - 1800 },
+          { media_key: "douyin:739000000001", platform: "douyin", tname: "美食", up_mid: "20086", up_name: "演示美食家", title: "三分钟学会超嫩滑蛋牛肉饭", self_score: 8.1, source_tag: "feed", watched_at: Math.floor(Date.now() / 1000) - 7200 },
+          { media_key: "bilibili:BV1demo009", platform: "bilibili", tname: "科技", up_mid: "30086", up_name: "演示极客室", title: "十年前的老掌机还能跑什么", self_score: 6.6, source_tag: "zone", watched_at: Math.floor(Date.now() / 1000) - 21600 },
+        ],
+        skipped_ups: [
+          { up_mid: "990011", up_name: "演示营销号A", count: 3, avg_score: 3.4, last_watched_at: Math.floor(Date.now() / 1000) - 432000, skip_until: Math.floor(Date.now() / 1000) + 2160000, remaining_days: 25.0 },
+        ],
+      },
+      commentInteractions: [
+        {
+          rpid: "200001",
+          feed_kind: "at",
+          oid: "10001",
+          bvid: "BV1demo001",
+          sender_mid: "123456",
+          sender_name: "路人阿橘",
+          incoming_text: "@演示B站小号 哈哈这只橘猫偷喝奶泡是不是像你上次说的那只",
+          reply_text: "对！！而且它还一脸淡定地擦了擦嘴，太会装无辜了哈哈",
+          decision: "replied",
+          reason: "友好日常互动",
+          created_at: Math.floor(Date.now() / 1000) - 2400,
+        },
+        {
+          rpid: "200002",
+          feed_kind: "reply",
+          oid: "10002",
+          bvid: "BV1demo009",
+          sender_mid: "654321",
+          sender_name: "演示广告号",
+          incoming_text: "点击主页链接免费领取福利课程",
+          reply_text: "",
+          decision: "skipped",
+          reason: "疑似推广引流信息",
+          created_at: Math.floor(Date.now() / 1000) - 9600,
+        },
+      ],
       history: [
         {
           media_key: "bilibili:BV1demo001",
@@ -469,8 +610,13 @@
     function buildStatus() {
       const accountReady = mockState.douyinLoggedIn || mockState.biliLoggedIn;
       const friendReady = true;
+      const pendingCount = mockState.watchlist.filter((item) => item.state === "pending").length;
+      const effectiveSttId = mockConfig.understanding.stt_provider_id || "whisper_default";
       return {
-        plugin_version: "1.1.0",
+        plugin_version: "1.2.0",
+        stt_available: true,
+        stt_provider_id: effectiveSttId,
+        watchlist_pending_count: pendingCount,
         accounts: {
           douyin: {
             logged_in: mockState.douyinLoggedIn,
@@ -506,12 +652,30 @@
           cache_remaining_s: 0,
           last_decision: mockState.lastRoleDecision,
         },
+        comment_interact: {
+          enabled: Boolean(mockConfig.comment_interact.enabled),
+          running: Boolean(mockConfig.comment_interact.enabled && mockState.biliLoggedIn),
+          reply_scope: mockConfig.comment_interact.reply_scope,
+          daily_reply_limit: mockConfig.comment_interact.daily_reply_limit,
+          today_replies: mockState.commentInteractions.filter((x) => x.decision === "replied").length,
+          handle_at: mockConfig.comment_interact.handle_at,
+          handle_reply: mockConfig.comment_interact.handle_reply,
+        },
         model: {
           vision_provider_id: mockConfig.understanding.vision_provider_id,
           active_provider_id: "gemini-flash-vision",
           stream_native_video: mockConfig.understanding.stream_native_video,
           stream_chunk_idle_timeout_s: mockConfig.understanding.stream_chunk_idle_timeout_s,
           understanding_timeout_s: mockConfig.understanding.understanding_timeout_s,
+          stt_available: true,
+          stt_provider_id: effectiveSttId,
+          configured_stt_provider_id: mockConfig.understanding.stt_provider_id || "",
+          active_stt_provider_id: "whisper_default",
+          stt_provider_label: effectiveSttId === "whisper_default" ? "whisper-1" : effectiveSttId,
+          stt_provider_count: 1,
+          use_stt_fallback: mockConfig.understanding.use_stt_fallback !== false,
+          enable_ad_filter: mockConfig.understanding.enable_ad_filter !== false,
+          enable_scene_keyframes: mockConfig.understanding.enable_scene_keyframes !== false,
         },
         usage: {
           date: new Date().toISOString().slice(0, 10),
@@ -535,6 +699,12 @@
           enable_qq_miniapp_card: mockConfig.proactive.enable_qq_miniapp_card,
           douyin_share_mode: mockConfig.proactive.douyin_share_mode,
           auto_browse_enabled: mockConfig.proactive.auto_browse_enabled,
+          bili_zone_names: deepClone(mockConfig.proactive.bili_zone_names || []),
+          enable_bili_rcmd: mockConfig.proactive.enable_bili_rcmd !== false,
+          enable_frequent_up_follow: mockConfig.proactive.enable_frequent_up_follow !== false,
+          explore_rate: mockConfig.proactive.explore_rate ?? 0.2,
+          share_min_score: mockConfig.proactive.share_min_score ?? 7.0,
+          enable_watch_heartbeat: Boolean(mockConfig.proactive.enable_watch_heartbeat),
         },
       };
     }
@@ -558,7 +728,39 @@
               { id: "gpt-4o-mini-chat", model: "gpt-4o-mini", type: "openai", modalities: ["text", "image"], is_active: false, recommended: true },
               { id: "deepseek-chat-only", model: "deepseek-chat", type: "openai", modalities: ["text"], is_active: false, recommended: false },
             ],
-            stt_providers: [],
+            stt_providers: [
+              { id: "whisper_default", model: "whisper-1", type: "openai_stt", is_active: true },
+            ],
+            active_stt_provider_id: "whisper_default",
+          };
+        }
+        if (clean === "watchlist") {
+          const stFilter = params?.state || "pending";
+          const items = stFilter === "all"
+            ? deepClone(mockState.watchlist)
+            : deepClone(mockState.watchlist.filter((item) => item.state === stFilter));
+          const pendingCount = mockState.watchlist.filter((item) => item.state === "pending").length;
+          return { items, pending_count: pendingCount, state: stFilter };
+        }
+        if (clean === "taste") {
+          return deepClone(mockState.taste);
+        }
+        if (clean === "comment-interact/status") {
+          const repliedToday = mockState.commentInteractions.filter((x) => x.decision === "replied").length;
+          return {
+            status: {
+              enabled: Boolean(mockConfig.comment_interact.enabled),
+              running: Boolean(mockConfig.comment_interact.enabled && mockState.biliLoggedIn),
+              poll_interval_minutes: mockConfig.comment_interact.poll_interval_minutes,
+              handle_at: mockConfig.comment_interact.handle_at,
+              handle_reply: mockConfig.comment_interact.handle_reply,
+              reply_scope: mockConfig.comment_interact.reply_scope,
+              daily_reply_limit: mockConfig.comment_interact.daily_reply_limit,
+              today_replies: repliedToday,
+            },
+            interactions: deepClone(mockState.commentInteractions),
+            today_replies: repliedToday,
+            daily_reply_limit: mockConfig.comment_interact.daily_reply_limit,
           };
         }
         if (clean === "config") return deepClone(mockConfig);
@@ -660,11 +862,45 @@
             spoken_points: ["核心原则是控制水温与节奏，不必盲目追求昂贵器材", "作者特意提醒新手最容易踩的两个小误区"],
             mood_and_bgm: "轻快放松的 Lo-Fi 吉他伴奏，整体氛围治愈柔和",
             notable_comments: ["热评 1：眼睛学会了，明天就让手试试", "热评 2：这个配乐一响直接想出门吹风了"],
+            timeline: [
+              { at: 5, text: "开场展示手冲滤杯与 92°C 水温准备" },
+              { at: 38, text: "闷蒸 30 秒，对比粉床鼓包与注水速度差异" },
+              { at: 84, text: "成品试喝并总结两个新手避坑要点" },
+            ],
+            audio_status: "speech",
+            impression: "画面很舒服，节奏不拖沓，听完真的有点想明天早上自己冲一杯。",
+            self_score: 8.4,
+            tname: detected === "bilibili" ? "美食" : "生活",
+            is_pure_ad: false,
             mode_used: "native_video_stream",
             confidence: "high",
             elapsed_s: 4.2,
             share_url: safeHttpUrl(body.url) || "https://www.bilibili.com/",
           };
+        }
+        if (clean === "watchlist/add") {
+          const target = String(body.target || "").trim();
+          if (!target) throw new Error("请先输入视频链接、BV 号或主题");
+          const item = {
+            id: mockState.nextWatchlistId++,
+            platform: detectUrlPlatform(target) || "bilibili",
+            media_key: "",
+            target_ref: target,
+            title_hint: "",
+            note: String(body.note || "").trim(),
+            recommender: "面板添加",
+            state: "pending",
+            created_at: Math.floor(Date.now() / 1000),
+            expires_at: Math.floor(Date.now() / 1000) + 259200,
+          };
+          mockState.watchlist.unshift(item);
+          return { added: true, item: deepClone(item) };
+        }
+        if (clean === "watchlist/delete") {
+          const id = Number(body.id);
+          const before = mockState.watchlist.length;
+          mockState.watchlist = mockState.watchlist.filter((item) => item.id !== id);
+          return { deleted: mockState.watchlist.length < before, id };
         }
         if (clean === "test/selftest") {
           return {
@@ -679,7 +915,44 @@
           };
         }
         if (clean === "test/role-gate") {
+          const mode = String(body.mode || "browse");
+          const sharedSnap = {
+            companion_connected: true,
+            companion_version: "7.5.9",
+            role_name: "演示角色",
+            local_time: { iso: new Date().toISOString().slice(0, 16).replace("T", " "), weekday: "周二", period: "下午" },
+            role_state: { state: "active", stale: false, energy: "充沛", busy: "空闲", mood: "愉悦放松", location: "书房", sleep: "清醒" },
+            sleep_execution_state: "awake",
+            life_lease: null,
+            calendar_count: 1,
+            calendar_preview: [{ kind: "role_plan", title: "晚饭后散步", start: "19:30", end: "20:15" }],
+            active_activities_count: 0,
+            foreground_busy: false,
+            quiet_hours_active: false,
+            proactive_denied: false,
+            minutes_since_last_user_msg: 42,
+            unanswered_proactive_count: 0,
+          };
+          if (mode === "comment_reply") {
+            const repliedToday = mockState.commentInteractions.filter((x) => x.decision === "replied").length;
+            return {
+              mode: "comment_reply",
+              allow_reply: true,
+              max_replies_this_round: 2,
+              tone_hint: "轻松自然、带点俏皮",
+              reason: "预览演示：当前空闲且心情轻松，适合去 B 站评论区回复 1~2 条友好的 @ 提及。",
+              suggested_recheck_minutes: 35,
+              tier: "tier1_llm",
+              provider_used: mockConfig.role_gate.judge_provider_id || "gemini-flash-vision",
+              cached: false,
+              daily_replies_used: repliedToday,
+              daily_reply_limit: mockConfig.comment_interact.daily_reply_limit,
+              reply_quota_remaining: Math.max(0, mockConfig.comment_interact.daily_reply_limit - repliedToday),
+              snapshot_summary: sharedSnap,
+            };
+          }
           const preview = {
+            mode: "browse",
             allow_browse: true,
             allow_share: true,
             share_count_hint: 2,
@@ -693,26 +966,22 @@
             daily_shares_used: 1,
             daily_share_limit: mockConfig.proactive.daily_share_limit,
             share_quota_remaining: Math.max(0, mockConfig.proactive.daily_share_limit - 1),
-            snapshot_summary: {
-              companion_connected: true,
-              companion_version: "7.5.9",
-              role_name: "演示角色",
-              local_time: { iso: new Date().toISOString().slice(0, 16).replace("T", " "), weekday: "周二", period: "下午" },
-              role_state: { state: "active", stale: false, energy: "充沛", busy: "空闲", mood: "愉悦放松", location: "书房", sleep: "清醒" },
-              sleep_execution_state: "awake",
-              life_lease: null,
-              calendar_count: 1,
-              calendar_preview: [{ kind: "role_plan", title: "晚饭后散步", start: "19:30", end: "20:15" }],
-              active_activities_count: 0,
-              foreground_busy: false,
-              quiet_hours_active: false,
-              proactive_denied: false,
-              minutes_since_last_user_msg: 42,
-              unanswered_proactive_count: 0,
-            },
+            snapshot_summary: sharedSnap,
           };
           mockState.lastRoleDecision = preview;
           return preview;
+        }
+        if (clean === "comment-interact/run") {
+          return {
+            dry_run: Boolean(body.dry_run),
+            fetched: 2,
+            actionable: 1,
+            replied: body.dry_run ? 0 : 1,
+            would_reply: 1,
+            skipped: 1,
+            gate_allowed: true,
+            gate_reason: "预览演练：角色当前空闲轻松，检测到 1 条待回复的友好 @ 提及（演练模式未真实发出评论）。",
+          };
         }
         if (clean === "breaker/reset") {
           mockState.breakers = [];
@@ -746,6 +1015,17 @@
     selectedPreset: "",
     selectedDyFriend: "",
     roleGatePreview: null,
+    watchlist: [],
+    watchlistFilter: "pending",
+    watchlistPendingCount: 0,
+    taste: null,
+    commentInteract: {
+      status: null,
+      interactions: [],
+      today_replies: 0,
+      daily_reply_limit: 10,
+    },
+    previewSkinIndex: 0,
     breakerTickTimer: null,
     qr: {
       open: false,
@@ -768,8 +1048,12 @@
   function applyThemeFromHost() {
     const html = document.documentElement;
     const attr = html.getAttribute("data-theme");
-    if (attr === "dark" || attr === "light") {
-      html.style.colorScheme = attr;
+    if (attr === "dark" || attr === "night") {
+      html.style.colorScheme = "dark";
+      return;
+    }
+    if (attr === "light" || attr === "courtyard" || attr === "dawn") {
+      html.style.colorScheme = "light";
       return;
     }
     const ctx = state.bridge && typeof state.bridge.getContext === "function"
@@ -794,8 +1078,10 @@
         if (m.attributeName === "data-theme" || m.attributeName === "class") {
           const html = document.documentElement;
           const attr = html.getAttribute("data-theme");
-          if (attr === "dark" || attr === "light") {
-            html.style.colorScheme = attr;
+          if (attr === "dark" || attr === "night") {
+            html.style.colorScheme = "dark";
+          } else if (attr === "light" || attr === "courtyard" || attr === "dawn") {
+            html.style.colorScheme = "light";
           } else if (html.classList.contains("dark") || html.classList.contains("v-theme--dark")) {
             html.setAttribute("data-theme", "dark");
             html.style.colorScheme = "dark";
@@ -916,7 +1202,7 @@
      ======================================================================== */
 
   function switchTab(tabName) {
-    if (!["overview", "wizard", "sandbox", "settings"].includes(tabName)) return;
+    if (!["overview", "wizard", "taste", "sandbox", "settings"].includes(tabName)) return;
     state.activeTab = tabName;
 
     document.querySelectorAll(".tab-btn").forEach((btn) => {
@@ -932,10 +1218,14 @@
     });
 
     if (tabName === "wizard") {
-      if (state.wizardStep === 2 && !state.friendsLoaded) {
+      if (state.wizardStep === 3 && !state.friendsLoaded) {
         loadFriends();
       }
       renderWizard();
+    } else if (tabName === "taste") {
+      loadWatchlist();
+      loadTaste();
+      loadCommentInteract();
     } else if (tabName === "sandbox") {
       loadHistory();
     } else if (tabName === "settings" && state.config && !state.settingsDirty) {
@@ -945,10 +1235,10 @@
 
   function switchWizardStep(stepNum) {
     const num = Number(stepNum);
-    if (![1, 2, 3].includes(num)) return;
+    if (![1, 2, 3, 4].includes(num)) return;
     state.wizardStep = num;
 
-    [1, 2, 3].forEach((n) => {
+    [1, 2, 3, 4].forEach((n) => {
       const pill = $(`step-pill-${n}`);
       const pane = $(`wizard-step-${n}`);
       if (pill) pill.classList.toggle("is-active", n === num);
@@ -958,11 +1248,16 @@
       }
     });
 
-    if (num === 2) {
+    const fill = $("wiz-progress-fill");
+    if (fill) fill.style.width = `${(num / 4) * 100}%`;
+
+    if (num === 1) {
       renderProviderCards();
+    } else if (num === 2) {
+      syncWizardStep2FromConfig();
+    } else if (num === 3) {
       if (!state.friendsLoaded) loadFriends();
       else renderFriendPanels();
-    } else if (num === 3) {
       syncWizardStep3FromConfig();
     }
   }
@@ -981,13 +1276,20 @@
         apiGet("config").catch(() => null),
       ]);
 
-      if (statusData) state.status = statusData;
+      if (statusData) {
+        state.status = statusData;
+        if (typeof statusData.watchlist_pending_count === "number") {
+          state.watchlistPendingCount = statusData.watchlist_pending_count;
+        }
+      }
       if (providersData) {
         state.providers = {
           chat_providers: Array.isArray(providersData.chat_providers) ? providersData.chat_providers : [],
           stt_providers: Array.isArray(providersData.stt_providers) ? providersData.stt_providers : [],
+          active_stt_provider_id: String(providersData.active_stt_provider_id || ""),
         };
         populateJudgeProviderSelects();
+        populateSttProviderSelect();
       }
       if (configData) {
         state.config = normalizeConfigShape(configData);
@@ -1000,11 +1302,20 @@
 
       renderOverview();
       renderWizard();
-      if (state.activeTab === "sandbox") {
+      if (state.activeTab === "taste") {
+        loadWatchlist(true);
+        loadTaste(true);
+        loadCommentInteract(true);
+      } else if (state.activeTab === "sandbox") {
         loadHistory(true);
       }
       if (!silent) showToast("状态已刷新", "success", 2000);
     } catch (err) {
+      const connPill = $("connection-pill");
+      if (connPill) {
+        connPill.dataset.state = "offline";
+        connPill.textContent = "连接受限";
+      }
       showToast(err.message || "读取状态失败，请稍后重试", "error");
     } finally {
       if (refreshIcon) refreshIcon.classList.remove("is-spinning");
@@ -1050,6 +1361,515 @@
         sel.appendChild(extra);
       }
       sel.value = currentVal;
+    }
+  }
+
+  function populateSttProviderSelect() {
+    const sel = $("cfg-stt-provider");
+    const hint = $("stt-availability-hint");
+    const sttList = Array.isArray(state.providers.stt_providers) ? state.providers.stt_providers : [];
+    const mdl = state.status?.model || {};
+    const sttAvailable = Boolean(sttList.length > 0 || mdl.stt_available || state.status?.stt_available);
+
+    if (sel) {
+      const currentVal = sel.value || String(getNested(state.config, "understanding.stt_provider_id", ""));
+      sel.innerHTML = "";
+      const defOpt = document.createElement("option");
+      defOpt.value = "";
+      defOpt.textContent = "自动使用 AstrBot 默认 STT";
+      sel.appendChild(defOpt);
+      for (const p of sttList) {
+        const opt = document.createElement("option");
+        opt.value = p.id;
+        const base = p.model ? `${p.model}${p.type ? ` (${p.type})` : ""}` : p.id;
+        opt.textContent = p.is_active ? `${base} · 默认` : base;
+        sel.appendChild(opt);
+      }
+      if (currentVal && ![...sel.options].some((o) => o.value === currentVal)) {
+        const extra = document.createElement("option");
+        extra.value = currentVal;
+        extra.textContent = currentVal;
+        sel.appendChild(extra);
+      }
+      sel.value = currentVal;
+    }
+
+    if (hint) {
+      if (sttAvailable) {
+        const activeLabel = mdl.stt_provider_label
+          || (sttList.find((p) => p.is_active)?.model)
+          || (sttList[0]?.model)
+          || mdl.stt_provider_id
+          || "已配置";
+        hint.textContent = `已检测到可用 STT 服务（${activeLabel}），无字幕时可自动转写口播`;
+      } else {
+        hint.textContent = "暂未检测到 AstrBot STT 服务；如需语音转写，请先在 AstrBot 控制台添加 STT 提供商";
+      }
+    }
+  }
+
+  function syncWatchlistBadges(pendingCount) {
+    const cnt = Math.max(0, Number(pendingCount || 0));
+    state.watchlistPendingCount = cnt;
+    const kpiVal = $("kpi-watchlist-val");
+    if (kpiVal) kpiVal.textContent = `${cnt} 条待看`;
+    const tabCount = $("watchlist-tab-count");
+    if (tabCount) {
+      tabCount.textContent = String(cnt);
+      tabCount.hidden = cnt <= 0;
+    }
+  }
+
+  async function loadWatchlist(silent = false) {
+    const listEl = $("watchlist-list");
+    if (!silent && listEl) {
+      listEl.innerHTML = `<div class="empty-state">正在读取待看备忘录…</div>`;
+    }
+    try {
+      const data = await apiGet("watchlist", { state: state.watchlistFilter, limit: 50 });
+      state.watchlist = Array.isArray(data?.items) ? data.items : [];
+      if (typeof data?.pending_count === "number") {
+        syncWatchlistBadges(data.pending_count);
+      }
+      renderWatchlist();
+    } catch (err) {
+      if (listEl) {
+        listEl.innerHTML = `<div class="empty-state">${escapeHtml(err.message || "暂时无法读取待看备忘录")}</div>`;
+      }
+    }
+  }
+
+  function renderWatchlist() {
+    const listEl = $("watchlist-list");
+    const countHint = $("watchlist-count-hint");
+    if (!listEl) return;
+
+    const items = Array.isArray(state.watchlist) ? state.watchlist : [];
+    if (countHint) {
+      countHint.textContent = state.watchlistFilter === "pending"
+        ? `当前共 ${items.length} 条待看（最多保留 20 条，3 天后自动过期）`
+        : `共显示 ${items.length} 条记录（其中 ${state.watchlistPendingCount} 条待看）`;
+    }
+
+    if (items.length === 0) {
+      listEl.innerHTML = `<div class="empty-state">${
+        state.watchlistFilter === "pending"
+          ? "待看备忘录还是空的——粘贴一条 B 站/抖音链接，或写个主题让她下次空闲时先看吧"
+          : "还没有待看备忘录记录"
+      }</div>`;
+      return;
+    }
+
+    listEl.innerHTML = items.map((item) => {
+      const plat = item.platform === "douyin" ? "douyin" : "bilibili";
+      const tagCls = plat === "douyin" ? "tag-douyin" : "tag-bilibili";
+      const stBadge = labelWatchlistState(item.state);
+      const displayTitle = item.title_hint || item.target_ref || "未命名推荐";
+      const showSubRef = Boolean(item.title_hint && item.target_ref && item.title_hint !== item.target_ref);
+      const canTryWatch = Boolean(detectUrlPlatform(item.target_ref) || /^https?:\/\//i.test(String(item.target_ref || "")));
+      const createdText = formatRelativeTime(item.created_at);
+      const remSec = item.expires_at ? Math.max(0, Number(item.expires_at) - Math.floor(Date.now() / 1000)) : 0;
+      const expireHint = item.state === "pending" && remSec > 0
+        ? `约 ${Math.max(1, Math.ceil(remSec / 3600))} 小时后过期`
+        : createdText;
+
+      return `
+        <article class="watchlist-item">
+          <div class="watchlist-item-head">
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+              <span class="platform-tag ${tagCls}">${escapeHtml(labelPlatform(plat))}</span>
+              <span class="status-pill ${stBadge.cls}">${escapeHtml(stBadge.text)}</span>
+            </div>
+            <span class="muted-text text-xs">${escapeHtml(item.recommender || "推荐")}</span>
+          </div>
+          <div class="watchlist-item-title">${escapeHtml(displayTitle)}</div>
+          ${showSubRef ? `<div class="muted-text text-xs" style="word-break:break-all">${escapeHtml(item.target_ref)}</div>` : ""}
+          ${item.note ? `<div class="watchlist-item-note">留言：${escapeHtml(item.note)}</div>` : ""}
+          <div class="watchlist-item-foot">
+            <span>${escapeHtml(expireHint || createdText)}</span>
+            <span class="history-item-actions">
+              ${canTryWatch ? `<button type="button" class="btn btn-ghost btn-xs" data-watch-target="${escapeHtml(item.target_ref)}">去试看</button>` : ""}
+              <button type="button" class="btn btn-danger btn-xs" data-delete-watchlist-id="${escapeHtml(String(item.id))}">移除</button>
+            </span>
+          </div>
+        </article>
+      `;
+    }).join("");
+  }
+
+  async function handleAddWatchlist() {
+    const targetInput = $("watchlist-target-input");
+    const noteInput = $("watchlist-note-input");
+    const btn = $("btn-watchlist-add");
+    const target = String(targetInput?.value || "").trim();
+    const note = String(noteInput?.value || "").trim();
+    if (!target) {
+      showToast("请先输入想让她看的视频链接、BV 号或主题", "warning");
+      return;
+    }
+
+    if (btn) btn.disabled = true;
+    try {
+      await apiPost("watchlist/add", { target, note });
+      if (targetInput) targetInput.value = "";
+      if (noteInput) noteInput.value = "";
+      showToast("已加入待看备忘录，下次空闲刷片会优先看它", "success");
+      await loadWatchlist(true);
+    } catch (err) {
+      showToast(err.message || "添加待看条目失败", "error");
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  async function handleDeleteWatchlist(itemId) {
+    const id = Number(itemId);
+    if (!Number.isFinite(id) || id <= 0) return;
+    try {
+      await apiPost("watchlist/delete", { id });
+      showToast("已从待看备忘录移除", "info", 2000);
+      await loadWatchlist(true);
+    } catch (err) {
+      showToast(err.message || "移除待看条目失败", "error");
+    }
+  }
+
+  async function loadTaste(silent = false) {
+    const summaryBar = $("taste-summary-bar");
+    if (!silent && summaryBar) {
+      summaryBar.textContent = "正在读取近 7 天刷片口味画像…";
+    }
+    try {
+      const data = await apiGet("taste", { days: 7 });
+      state.taste = data || null;
+      renderTaste();
+    } catch (err) {
+      if (summaryBar) {
+        summaryBar.textContent = err.message || "暂时无法读取口味画像";
+      }
+    }
+  }
+
+  function renderTaste() {
+    const data = state.taste || {};
+    const summaryBar = $("taste-summary-bar");
+    const labelsRow = $("taste-labels-row");
+    const zonesGrid = $("taste-zones-grid");
+    const recentWrap = $("taste-recent-wrap");
+    const recentList = $("taste-recent-list");
+    const skipCount = $("skipped-up-count");
+    const skipList = $("skipped-up-list");
+
+    const total = Number(data.total_count || 0);
+    const zones = Array.isArray(data.zones) ? data.zones : [];
+    const liked = Array.isArray(data.liked) ? data.liked : [];
+    const disliked = Array.isArray(data.disliked) ? data.disliked : [];
+    const recent = Array.isArray(data.recent_watches)
+      ? data.recent_watches
+      : (Array.isArray(data.recent_items) ? data.recent_items : []);
+    const skipped = Array.isArray(data.skipped_ups) ? data.skipped_ups : [];
+
+    if (summaryBar) {
+      summaryBar.textContent = data.summary_text || (
+        total > 0
+          ? `近 ${Number(data.days || 7)} 天共记录了 ${total} 条观看作品。`
+          : "近 7 天暂无带评分的刷片记录——等她看过几条视频后，这里会自动长出分区偏好与打分画像。"
+      );
+    }
+
+    if (labelsRow) {
+      const chips = [];
+      for (const z of liked) {
+        chips.push(`<span class="status-pill pill-success">偏爱 · ${escapeHtml(z)}</span>`);
+      }
+      for (const z of disliked) {
+        chips.push(`<span class="status-pill pill-warning">兴致偏低 · ${escapeHtml(z)}</span>`);
+      }
+      labelsRow.hidden = chips.length === 0;
+      labelsRow.innerHTML = chips.join("");
+    }
+
+    if (zonesGrid) {
+      if (zones.length === 0) {
+        zonesGrid.innerHTML = `<div class="empty-state">还没有分区口味统计数据</div>`;
+      } else {
+        zonesGrid.innerHTML = zones.map((z) => {
+          const hasScore = z.avg_score !== null && z.avg_score !== undefined && Number.isFinite(Number(z.avg_score));
+          const avg = hasScore ? Number(z.avg_score) : 0;
+          const pct = hasScore ? Math.max(4, Math.min(100, Math.round((avg / 10) * 100))) : 0;
+          const sCls = hasScore ? scoreClass(avg) : "is-mid";
+          return `
+            <div class="zone-score-card">
+              <div class="zone-score-head">
+                <span class="zone-name">${escapeHtml(z.tname || "未分区")}</span>
+                <span class="score-pill ${sCls}">${hasScore ? `${avg.toFixed(1)} 分` : "暂无评分"}</span>
+              </div>
+              <div class="meter-track"><div class="meter-fill ${sCls === "is-high" ? "meter-emerald" : "meter-primary"}" style="width: ${pct}%"></div></div>
+              <div class="muted-text text-xs tabular">近 ${Number(data.days || 7)} 天看过 ${Number(z.count || 0)} 条</div>
+            </div>
+          `;
+        }).join("");
+      }
+    }
+
+    if (recentWrap && recentList) {
+      if (recent.length === 0) {
+        recentWrap.hidden = true;
+        recentList.innerHTML = "";
+      } else {
+        recentWrap.hidden = false;
+        recentList.innerHTML = recent.slice(0, 10).map((item) => {
+          const plat = item.platform === "douyin" ? "douyin" : "bilibili";
+          const tagCls = plat === "douyin" ? "tag-douyin" : "tag-bilibili";
+          const hasScore = item.self_score !== null && item.self_score !== undefined && Number.isFinite(Number(item.self_score));
+          const scoreNum = hasScore ? Number(item.self_score) : 0;
+          return `
+            <div class="scored-watch-item">
+              <div class="watchlist-item-head">
+                <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+                  <span class="platform-tag ${tagCls}">${escapeHtml(labelPlatform(plat))}</span>
+                  ${item.tname ? `<span class="chip">${escapeHtml(item.tname)}</span>` : ""}
+                </div>
+                ${hasScore ? `<span class="score-pill ${scoreClass(scoreNum)}">${scoreNum.toFixed(1)} / 10</span>` : ""}
+              </div>
+              <div class="watchlist-item-title">${escapeHtml(item.title || item.media_key || "视频作品")}</div>
+              <div class="muted-text text-xs">${item.up_name ? `创作者：${escapeHtml(item.up_name)} · ` : ""}${escapeHtml(formatRelativeTime(item.watched_at))}</div>
+            </div>
+          `;
+        }).join("");
+      }
+    }
+
+    if (skipCount) {
+      skipCount.textContent = `${skipped.length} 位`;
+    }
+    if (skipList) {
+      if (skipped.length === 0) {
+        skipList.innerHTML = `<div class="empty-state">目前没有被自动暂避的创作者</div>`;
+      } else {
+        skipList.innerHTML = skipped.map((u) => {
+          const rem = Number(u.remaining_days || 0);
+          const remLabel = rem > 0 ? `约 ${Math.ceil(rem)} 天后解除` : "即将解除";
+          const avgTxt = u.avg_score !== null && u.avg_score !== undefined ? `均分 ${Number(u.avg_score).toFixed(1)}` : "";
+          return `
+            <div class="skipped-up-card">
+              <div>
+                <div class="watchlist-item-title">${escapeHtml(u.up_name || "创作者")}</div>
+                <div class="muted-text text-xs">自刷 ${Number(u.count || 0)} 条${avgTxt ? ` · ${escapeHtml(avgTxt)}` : ""}</div>
+              </div>
+              <span class="status-pill pill-warning">${escapeHtml(remLabel)}</span>
+            </div>
+          `;
+        }).join("");
+      }
+    }
+  }
+
+  function populateCommentInteractForm() {
+    const ciCfg = (state.config && state.config.comment_interact) || {};
+    const st = state.commentInteract.status || state.status?.comment_interact || {};
+    const enabled = Boolean(ciCfg.enabled !== undefined ? ciCfg.enabled : st.enabled);
+
+    const toggleEl = $("toggle-ci-enabled");
+    if (toggleEl) toggleEl.checked = enabled;
+
+    const pill = $("ci-enabled-pill");
+    if (pill) {
+      pill.textContent = enabled ? (st.running ? "运行中" : "已开启") : "未开启";
+      pill.className = `status-pill ${enabled ? "pill-success" : "pill-neutral"}`;
+    }
+
+    const limit = Number(ciCfg.daily_reply_limit ?? st.daily_reply_limit ?? state.commentInteract.daily_reply_limit ?? 10);
+    const today = Number(state.commentInteract.today_replies ?? st.today_replies ?? 0);
+    const quotaBadge = $("ci-quota-badge");
+    if (quotaBadge) {
+      quotaBadge.textContent = `今日回复 ${today} / ${limit}`;
+      quotaBadge.className = today >= limit && limit > 0 ? "mini-badge is-warn" : "mini-badge";
+    }
+
+    const scopeEl = $("ci-reply-scope");
+    if (scopeEl) scopeEl.value = String(ciCfg.reply_scope || st.reply_scope || "all");
+    const ownerEl = $("ci-owner-mid");
+    if (ownerEl) ownerEl.value = String(ciCfg.owner_mid || "");
+    const limitEl = $("ci-daily-limit");
+    if (limitEl) limitEl.value = String(limit);
+    const wlEl = $("ci-whitelist-mids");
+    if (wlEl) {
+      const wl = Array.isArray(ciCfg.whitelist_mids) ? ciCfg.whitelist_mids : [];
+      wlEl.value = wl.join(", ");
+    }
+    const pollEl = $("ci-poll-interval");
+    if (pollEl) pollEl.value = String(Number(ciCfg.poll_interval_minutes ?? st.poll_interval_minutes ?? 15));
+    const atEl = $("ci-handle-at");
+    if (atEl) atEl.checked = ciCfg.handle_at !== false;
+    const repEl = $("ci-handle-reply");
+    if (repEl) repEl.checked = ciCfg.handle_reply !== false;
+    const watchEl = $("ci-watch-before");
+    if (watchEl) watchEl.checked = ciCfg.watch_video_before_reply !== false;
+    const recEl = $("ci-record-companion");
+    if (recEl) recEl.checked = ciCfg.record_to_companion !== false;
+  }
+
+  async function loadCommentInteract(silent = false) {
+    const listEl = $("ci-history-list");
+    if (!silent && listEl) {
+      listEl.innerHTML = `<div class="empty-state">正在读取评论区互动记录…</div>`;
+    }
+    try {
+      const data = await apiGet("comment-interact/status", { limit: 25 });
+      state.commentInteract = {
+        status: data?.status || null,
+        interactions: Array.isArray(data?.interactions) ? data.interactions : [],
+        today_replies: Number(data?.today_replies || 0),
+        daily_reply_limit: Number(data?.daily_reply_limit || 10),
+      };
+      populateCommentInteractForm();
+      renderCommentInteractHistory();
+    } catch (err) {
+      populateCommentInteractForm();
+      if (listEl) {
+        listEl.innerHTML = `<div class="empty-state">${escapeHtml(err.message || "暂时无法读取评论区互动记录")}</div>`;
+      }
+    }
+  }
+
+  function renderCommentInteractHistory() {
+    const listEl = $("ci-history-list");
+    if (!listEl) return;
+    const items = Array.isArray(state.commentInteract.interactions) ? state.commentInteract.interactions : [];
+    if (items.length === 0) {
+      listEl.innerHTML = `<div class="empty-state">暂时还没有评论区 @ 或回复互动记录</div>`;
+      return;
+    }
+
+    listEl.innerHTML = items.map((item) => {
+      const isAt = String(item.feed_kind || "").toLowerCase() === "at";
+      const dec = String(item.decision || "").toLowerCase();
+      const decPill = dec === "replied" || dec === "reply"
+        ? { text: "已回复", cls: "pill-success" }
+        : (dec === "dry_run" ? { text: "演练命中", cls: "pill-info" } : { text: "已跳过", cls: "pill-neutral" });
+      const sender = item.sender_name || item.sender_mid || "B 站网友";
+      const bvid = String(item.bvid || "").trim();
+      return `
+        <article class="ci-history-item">
+          <div class="watchlist-item-head">
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+              <span class="platform-tag ${isAt ? "tag-bilibili" : "tag-sage"}">${isAt ? "@ 提及" : "评论回复"}</span>
+              <span class="status-pill ${decPill.cls}">${escapeHtml(decPill.text)}</span>
+              ${bvid ? `<span class="chip">${escapeHtml(bvid)}</span>` : ""}
+            </div>
+            <span class="muted-text text-xs">${escapeHtml(formatRelativeTime(item.created_at))}</span>
+          </div>
+          <div class="ci-quote-box"><strong>${escapeHtml(sender)}：</strong>${escapeHtml(item.incoming_text || "（无正文）")}</div>
+          ${item.reply_text ? `<div class="ci-reply-box"><strong>她的回复：</strong>${escapeHtml(item.reply_text)}</div>` : ""}
+          ${item.reason ? `<div class="muted-text text-xs">判断说明：${escapeHtml(item.reason)}</div>` : ""}
+        </article>
+      `;
+    }).join("");
+  }
+
+  async function handleToggleCommentInteract(enable, checkboxEl) {
+    if (checkboxEl) checkboxEl.disabled = true;
+    try {
+      const res = await apiPost("config", { comment_interact: { enabled: Boolean(enable) } });
+      if (res?.config) {
+        state.config = normalizeConfigShape(res.config);
+        if (!state.settingsDirty) state.configSnapshot = deepClone(state.config);
+      } else {
+        setNested(state.config || (state.config = {}), "comment_interact.enabled", Boolean(enable));
+      }
+      showToast(enable ? "已开启 B 站评论区 @ 互动（受角色状态门禁保护）" : "已关闭 B 站评论区 @ 互动", "success");
+      await loadCommentInteract(true);
+      await refreshAll(true);
+    } catch (err) {
+      if (checkboxEl) checkboxEl.checked = !enable;
+      showToast(err.message || "切换评论区互动开关失败", "error");
+    } finally {
+      if (checkboxEl) checkboxEl.disabled = false;
+    }
+  }
+
+  async function handleSaveCommentInteractConfig() {
+    const btn = $("btn-save-ci-config");
+    const limitNum = parseInt($("ci-daily-limit")?.value || "10", 10);
+    const pollNum = parseInt($("ci-poll-interval")?.value || "15", 10);
+    const patch = {
+      comment_interact: {
+        enabled: Boolean($("toggle-ci-enabled")?.checked),
+        reply_scope: $("ci-reply-scope")?.value || "all",
+        owner_mid: String($("ci-owner-mid")?.value || "").trim(),
+        whitelist_mids: parseListText($("ci-whitelist-mids")?.value || ""),
+        daily_reply_limit: Number.isFinite(limitNum) ? Math.max(1, Math.min(30, limitNum)) : 10,
+        poll_interval_minutes: Number.isFinite(pollNum) ? Math.max(5, Math.min(120, pollNum)) : 15,
+        handle_at: Boolean($("ci-handle-at")?.checked),
+        handle_reply: Boolean($("ci-handle-reply")?.checked),
+        watch_video_before_reply: Boolean($("ci-watch-before")?.checked),
+        record_to_companion: Boolean($("ci-record-companion")?.checked),
+      },
+    };
+
+    if (btn) btn.disabled = true;
+    try {
+      const res = await apiPost("config", patch);
+      if (res?.config) {
+        state.config = normalizeConfigShape(res.config);
+        if (!state.settingsDirty) state.configSnapshot = deepClone(state.config);
+      }
+      showToast("B 站评论区 @ 互动配置已保存并生效", "success");
+      await loadCommentInteract(true);
+    } catch (err) {
+      showToast(err.message || "保存评论区互动设置失败", "error");
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  async function handleDryRunCommentInteract() {
+    const btn = $("btn-ci-dry-run");
+    const mount = $("ci-run-result");
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = "演练巡检中…";
+    }
+    if (mount) {
+      mount.hidden = false;
+      mount.innerHTML = `<div class="loading-box" style="margin-top:0"><span class="spinner" aria-hidden="true"></span><div><strong>正在演练巡检 B 站评论区 @ / 回复消息…</strong><p class="muted-text text-sm">纯演练模式，绝不会真实发送任何评论</p></div></div>`;
+    }
+    try {
+      const res = await apiPost("comment-interact/run", { respect_role_gate: true, dry_run: true }, 45000);
+      const fetched = Number(res?.fetched ?? 0);
+      const actionable = Number(res?.actionable ?? 0);
+      const wouldReply = Number(res?.would_reply ?? res?.replied ?? 0);
+      const skipped = Number(res?.skipped ?? 0);
+      const gateReason = res?.gate_reason || res?.reason || "已完成一轮演练巡检（未真实发出任何评论）。";
+      if (mount) {
+        mount.hidden = false;
+        mount.innerHTML = `
+          <div class="rg-verdict-banner ${res?.gate_allowed === false ? "is-block" : "is-silent"}">
+            <div class="rg-verdict-title">评论区巡检演练结果（未真实发评）</div>
+            <div class="rg-verdict-reason">${escapeHtml(gateReason)}</div>
+            <div class="rg-chips" style="margin-top:4px">
+              <span class="chip">拉取消息：${fetched} 条</span>
+              <span class="chip">待评估：${actionable} 条</span>
+              <span class="chip">拟回复：${wouldReply} 条</span>
+              <span class="chip">已过滤/跳过：${skipped} 条</span>
+            </div>
+          </div>
+        `;
+      }
+      showToast("评论区巡检演练完成（未真实发评）", "success");
+      await loadCommentInteract(true);
+    } catch (err) {
+      if (mount) {
+        mount.hidden = false;
+        mount.innerHTML = `<div class="alert-card alert-warning"><div class="alert-card-body"><strong>演练巡检未完成</strong><p class="text-sm" style="margin-top:4px">${escapeHtml(err.message || "请先登录 B 站账号后重试")}</p></div></div>`;
+      }
+      showToast(err.message || "演练巡检失败", "error");
+    } finally {
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = "演练巡检一次（不发评论）";
+      }
     }
   }
 
@@ -1105,9 +1925,9 @@
     const st = state.status;
     if (!st) return;
 
-    $("plugin-version").textContent = `v${st.plugin_version || "1.1.0"}`;
+    $("plugin-version").textContent = `v${st.plugin_version || "1.2.0"}`;
 
-    // 1. Readiness Hero Banner (QQ-first: Bilibili DM no longer required)
+    // 1. Readiness Banner, Connection Pill & 4-KPI Strip
     const cl = st.checklist || {};
     const rg = st.role_gate || {};
     const checkItems = [
@@ -1119,8 +1939,28 @@
     const missingCount = checkItems.filter((i) => !i.done).length;
     const coreMissing = [!cl.account_ready, !cl.model_ready].filter(Boolean).length;
 
+    const connPill = $("connection-pill");
+    if (connPill) {
+      if (state.isStandalone) {
+        connPill.dataset.state = "warn";
+        connPill.textContent = "演示预览";
+      } else if (missingCount === 0) {
+        connPill.dataset.state = "ok";
+        connPill.textContent = "服务在线";
+      } else {
+        connPill.dataset.state = "warn";
+        connPill.textContent = "待完善配置";
+      }
+    }
+
+    const kpiCard = $("kpi-readiness-card");
+    const kpiVal = $("kpi-readiness-val");
+    const kpiSub = $("kpi-readiness-sub");
+    if (kpiCard) kpiCard.dataset.tone = missingCount === 0 ? "ok" : "warn";
+    if (kpiVal) kpiVal.textContent = missingCount === 0 ? "已就绪" : `还差 ${missingCount} 步`;
+    if (kpiSub) kpiSub.textContent = missingCount === 0 ? "双平台看片与门禁正常" : "点击下方快速向导补全";
+
     const banner = $("readiness-banner");
-    const icon = $("readiness-icon");
     const title = $("readiness-title");
     const desc = $("readiness-desc");
     const cta = $("btn-banner-cta");
@@ -1129,7 +1969,6 @@
     banner.classList.remove("is-loading", "is-ready", "is-pending");
     if (missingCount === 0) {
       banner.classList.add("is-ready");
-      icon.textContent = "✓";
       title.textContent = "已就绪 · 全链路正常运行";
       desc.textContent = "账号连接、视频大脑、角色状态门禁与 QQ 智能分享均已就位，随时可以发链接看片或自然分享。";
       cta.textContent = "去试看台测一条";
@@ -1137,12 +1976,11 @@
       wizDot.hidden = true;
     } else {
       banner.classList.add("is-pending");
-      icon.textContent = String(missingCount);
       title.textContent = `还差 ${missingCount} 步即可完整开箱使用`;
       desc.textContent = coreMissing > 0
-        ? "跟着三步开箱引导扫码连上账号并挑好视频大脑，两分钟就能开始一起刷视频。"
+        ? "跟着三步快速向导扫码连上账号并挑好视频大脑，两分钟就能开始一起刷视频。"
         : "基础看片已可用，继续确认分享策略或陪伴联动即可解锁完整体验。";
-      cta.textContent = "去引导配置 →";
+      cta.textContent = "去快速向导 →";
       cta.dataset.action = "wizard";
       wizDot.hidden = false;
     }
@@ -1150,6 +1988,19 @@
     $("readiness-pills").innerHTML = checkItems
       .map((item) => `<span class="check-pill ${item.done ? "is-done" : "is-todo"}">${item.done ? "✓" : "○"} ${escapeHtml(item.label)}</span>`)
       .join("");
+
+    syncWatchlistBadges(st.watchlist_pending_count ?? state.watchlistPendingCount);
+
+    const kpiRgVal = $("kpi-rolegate-val");
+    const kpiRgSub = $("kpi-rolegate-sub");
+    if (kpiRgVal) kpiRgVal.textContent = labelGateMode(rg.gate_mode);
+    if (kpiRgSub) {
+      if (rg.next_recheck_minutes) {
+        kpiRgSub.textContent = `约 ${Number(rg.next_recheck_minutes)} 分钟后动态复检`;
+      } else {
+        kpiRgSub.textContent = st.companion?.detected ? "联动陪伴实时作息" : "独立模式运行";
+      }
+    }
 
     // 2. Breakers Banner
     renderBreakers();
@@ -1255,16 +2106,38 @@
     }
     $("model-vision-name").textContent = resolveProviderDisplayName(mdl.vision_provider_id);
     $("model-active-name").textContent = resolveProviderDisplayName(mdl.active_provider_id);
+    const sttInfoEl = $("model-stt-info");
+    if (sttInfoEl) {
+      const sttAvail = Boolean(mdl.stt_available || st.stt_available);
+      if (mdl.use_stt_fallback === false) {
+        sttInfoEl.textContent = "已关闭";
+      } else if (sttAvail) {
+        const sttLabel = mdl.stt_provider_label || mdl.stt_provider_id || st.stt_provider_id || "默认 STT";
+        sttInfoEl.textContent = `已就绪 · ${sttLabel}`;
+      } else {
+        sttInfoEl.textContent = "未配置 STT（靠字幕/画面）";
+      }
+    }
+    populateSttProviderSelect();
     $("model-stream-info").textContent = mdl.stream_native_video !== false
       ? `流式加速 · ${mdl.understanding_timeout_s || 60}s 保护`
       : `常规模式 · ${mdl.understanding_timeout_s || 60}s 保护`;
 
-    // 7. Usage & Share Summary Card
+    // 7. Usage & Share Summary Card (+ KPI Usage Card)
     const usage = st.usage || {};
     const watches = Number(usage.watches || 0);
     const watchLimit = Math.max(1, Number(usage.daily_watch_limit || 20));
     const shares = Number(usage.shares || 0);
     const shareLimit = Number(usage.daily_share_limit ?? 5);
+
+    const kpiUsageVal = $("kpi-usage-val");
+    const kpiUsageSub = $("kpi-usage-sub");
+    if (kpiUsageVal) {
+      kpiUsageVal.textContent = shareLimit > 0
+        ? `${watches} / ${watchLimit} · ${shares} / ${shareLimit}`
+        : `${watches} / ${watchLimit} · 仅静默`;
+    }
+    if (kpiUsageSub) kpiUsageSub.textContent = usage.date ? `${usage.date} 统计` : "今日统计";
 
     $("usage-date").textContent = usage.date ? `${usage.date} 统计` : "今日统计";
     $("usage-watches-text").textContent = `${watches} / ${watchLimit}`;
@@ -1309,7 +2182,7 @@
     if (decisionToShow && typeof decisionToShow === "object") {
       mount.innerHTML = renderRoleGateDecisionHtml(decisionToShow, Boolean(state.roleGatePreview));
     } else {
-      mount.innerHTML = `<div class="rg-empty-hint">点击「试测此刻状态判断」，即时查看陪伴角色实时状态快照与门禁裁判结论（纯只读预演，不打扰聊天）。</div>`;
+      mount.innerHTML = `<div class="dashed-box">点击右上角「试测此刻状态判断」，即时查看陪伴角色实时状态快照与门禁裁判结论（纯只读预演，不打扰聊天）。</div>`;
     }
   }
 
@@ -1317,20 +2190,32 @@
     const snap = dec.snapshot_summary || {};
     const rs = snap.role_state || {};
     const lt = snap.local_time || {};
-    const allowBrowse = Boolean(dec.allow_browse);
-    const allowShare = Boolean(dec.allow_share);
-    const shareCount = Number(dec.share_count_hint || 0);
+    const isCommentMode = String(dec.mode || "") === "comment_reply" || (dec.allow_reply !== undefined && dec.allow_browse === undefined);
 
     let verdictCls = "is-block";
-    let verdictTitle = "此刻暂不适合刷视频";
-    if (allowBrowse && allowShare) {
-      verdictCls = "is-share";
-      verdictTitle = shareCount > 1
-        ? `此刻适合刷视频并自然分享（建议本轮 ${shareCount} 条）`
-        : "此刻适合刷视频并顺手分享（建议本轮 1 条）";
-    } else if (allowBrowse) {
-      verdictCls = "is-silent";
-      verdictTitle = "此刻适合悄悄静默自刷（只看片不发消息打扰）";
+    let verdictTitle = isCommentMode ? "此刻暂不适合回复评论区 @ 互动" : "此刻暂不适合刷视频";
+    if (isCommentMode) {
+      const allowReply = Boolean(dec.allow_reply);
+      const maxReplies = Number(dec.max_replies_this_round || 0);
+      if (allowReply) {
+        verdictCls = "is-share";
+        verdictTitle = maxReplies > 0
+          ? `此刻适合回复 B 站评论区 @ / 留言（建议本轮最多 ${maxReplies} 条）`
+          : "此刻适合回复 B 站评论区 @ / 留言";
+      }
+    } else {
+      const allowBrowse = Boolean(dec.allow_browse);
+      const allowShare = Boolean(dec.allow_share);
+      const shareCount = Number(dec.share_count_hint || 0);
+      if (allowBrowse && allowShare) {
+        verdictCls = "is-share";
+        verdictTitle = shareCount > 1
+          ? `此刻适合刷视频并自然分享（建议本轮 ${shareCount} 条）`
+          : "此刻适合刷视频并顺手分享（建议本轮 1 条）";
+      } else if (allowBrowse) {
+        verdictCls = "is-silent";
+        verdictTitle = "此刻适合悄悄静默自刷（只看片不发消息打扰）";
+      }
     }
 
     const timeParts = [lt.iso || lt.time || "", lt.weekday || "", lt.period || ""].filter(Boolean);
@@ -1346,7 +2231,9 @@
     if (rs.presence !== undefined && rs.presence !== "") stateChips.push(`状态：${rs.presence}`);
 
     const sleepState = String(snap.sleep_execution_state || "").toLowerCase();
-    const sleepText = sleepState === "sleeping" ? "睡眠执行中" : (sleepState ? sleepState : "未在睡眠");
+    const sleepText = sleepState === "sleeping"
+      ? "睡眠执行中"
+      : ((sleepState === "awake" || !sleepState) ? "清醒未睡" : sleepState);
 
     const leaseObj = snap.life_lease;
     const leaseText = leaseObj && typeof leaseObj === "object"
@@ -1361,9 +2248,10 @@
     const calPreview = Array.isArray(snap.calendar_preview) ? snap.calendar_preview : [];
     const moodKeywords = Array.isArray(dec.mood_keywords) ? dec.mood_keywords.filter(Boolean) : [];
     const providerDisplay = dec.provider_used ? resolveProviderDisplayName(dec.provider_used) : "零消耗规则";
-    const quotaText = dec.daily_share_limit !== undefined
-      ? `今日分享额度：${Number(dec.daily_shares_used || 0)} / ${Number(dec.daily_share_limit || 0)}`
-      : "";
+    const quotaText = isCommentMode
+      ? (dec.daily_reply_limit !== undefined ? `今日评论回复额度：${Number(dec.daily_replies_used || 0)} / ${Number(dec.daily_reply_limit || 10)}` : "")
+      : (dec.daily_share_limit !== undefined ? `今日分享额度：${Number(dec.daily_shares_used || 0)} / ${Number(dec.daily_share_limit || 0)}` : "");
+    const toneHint = String(dec.tone_hint || "").trim();
 
     const snapConnected = Boolean(snap.companion_connected);
     const snapshotBody = snapConnected
@@ -1407,7 +2295,7 @@
 
         <div class="rg-panel">
           <div class="rg-panel-head">
-            <h5>门禁裁判判定</h5>
+            <h5>${isCommentMode ? "评论区 @ 互动裁判判定" : "刷片门禁裁判判定"}</h5>
             <span class="status-pill ${isLivePreview ? "pill-info" : "pill-neutral"}">${isLivePreview ? "刚刚实时试测" : "最近一次记录"}</span>
           </div>
           <div class="rg-verdict-banner ${verdictCls}">
@@ -1417,11 +2305,11 @@
           <div class="rg-chips">
             <span class="chip">层级：${escapeHtml(labelGateTier(dec.tier))}</span>
             <span class="chip">下次复检：约 ${Number(dec.suggested_recheck_minutes || 90)} 分钟后</span>
-            <span class="chip">平台倾向：${escapeHtml(labelPlatformPref(dec.platform_preference))}</span>
+            ${isCommentMode ? (toneHint ? `<span class="chip">建议语气：${escapeHtml(toneHint)}</span>` : "") : `<span class="chip">平台倾向：${escapeHtml(labelPlatformPref(dec.platform_preference))}</span>`}
             <span class="chip">裁判大脑：${escapeHtml(providerDisplay)}</span>
             ${quotaText ? `<span class="chip">${escapeHtml(quotaText)}</span>` : ""}
           </div>
-          ${moodKeywords.length > 0 ? `
+          ${!isCommentMode && moodKeywords.length > 0 ? `
             <div class="rg-chips">
               <span class="muted-text text-xs" style="align-self:center">心境关键词：</span>
               ${moodKeywords.map((kw) => `<span class="rg-kw-chip"># ${escapeHtml(kw)}</span>`).join("")}
@@ -1489,10 +2377,12 @@
     const bili = st.accounts?.bilibili || {};
     const dyPlat = st.platforms?.douyin || {};
 
-    // Stepper completed flags
-    $("step-pill-1").classList.toggle("is-completed", Boolean(cl.account_ready));
-    $("step-pill-2").classList.toggle("is-completed", Boolean(cl.model_ready));
+    // Stepper completed flags (4 steps)
+    $("step-pill-1").classList.toggle("is-completed", Boolean(cl.account_ready && cl.model_ready));
+    $("step-pill-2").classList.toggle("is-completed", Boolean(state.config));
     $("step-pill-3").classList.toggle("is-completed", Boolean(cl.share_ready));
+    const pill4 = $("step-pill-4");
+    if (pill4) pill4.classList.toggle("is-completed", Boolean(state.roleGatePreview));
 
     // Step 1 Douyin card
     const dyState = $("wiz-dy-state");
@@ -1541,8 +2431,134 @@
     }
 
     renderProviderCards();
+    syncWizardStep2FromConfig();
     renderFriendPanels();
     syncWizardStep3FromConfig();
+  }
+
+  function syncWizardStep2FromConfig() {
+    const cfg = state.config || {};
+    const autoBrowse = Boolean(getNested(cfg, "proactive.auto_browse_enabled", state.status?.config_summary?.auto_browse_enabled || false));
+    const gateMode = String(getNested(cfg, "role_gate.gate_mode", state.status?.role_gate?.gate_mode || "auto"));
+    const gateOn = gateMode !== "off";
+    const silentBrowse = Boolean(getNested(cfg, "role_gate.allow_silent_browse", true)) && !Boolean(getNested(cfg, "role_gate.browse_only_when_shareable", false));
+    const writeback = Boolean(getNested(cfg, "role_gate.record_watch_to_companion", true));
+    const useStt = getNested(cfg, "understanding.use_stt_fallback", state.status?.model?.use_stt_fallback) !== false;
+    const adFilter = getNested(cfg, "understanding.enable_ad_filter", true) !== false;
+
+    const pairs = [
+      ["wiz-toggle-auto-browse", "auto_browse", autoBrowse],
+      ["wiz-toggle-role-gate", "role_gate", gateOn],
+      ["wiz-toggle-silent-browse", "silent_browse", silentBrowse],
+      ["wiz-toggle-companion-writeback", "companion_writeback", writeback],
+      ["wiz-toggle-stt", "stt_fallback", useStt],
+      ["wiz-toggle-ad-filter", "ad_filter", adFilter],
+    ];
+    for (const [id, cardKey, checked] of pairs) {
+      const el = $(id);
+      if (el) el.checked = Boolean(checked);
+      const card = document.querySelector(`[data-guide-card="${cardKey}"]`);
+      if (card) card.classList.toggle("is-on", Boolean(checked));
+    }
+
+    const listEl = $("wiz-step2-consequence-list");
+    if (listEl) {
+      const lines = [
+        autoBrowse
+          ? "【自己刷片】已开启：空闲时她会自己逛视频，挑到高分好片再按真人节奏分享到 QQ。"
+          : "【自己刷片】已关闭：她平时不会在后台自己逛视频，只在你发链接给她时立刻看懂陪你聊。",
+        gateOn
+          ? "【作息门禁】已开启：刷片或回评论区 @ 前先看陪伴角色此刻状态，睡觉、上课或忙碌时会自动忍住。"
+          : "【作息门禁】已关闭：不会检查角色此刻有没有空，只按固定时间直接刷片。",
+        silentBrowse
+          ? "【静默自刷】已开启：你忙或免打扰时她也能自己悄悄看 1 条并记在脑子里，不发消息打扰你。"
+          : "【静默自刷】已关闭：只有在能直接发消息分享给你的时段才会打开视频。",
+        writeback
+          ? "【陪伴日记】已开启：高分好片（≥6.5 分、非广告）会记进陪伴插件的日常活动与日记（每天最多 2 条）。"
+          : "【陪伴日记】已关闭：看片记录只留在本插件里，不会进入陪伴插件的日常日记。",
+        useStt
+          ? "【语音转文字】已开启：视觉模型听不到声音且视频没字幕时，自动把口播转成文字，不对着画面瞎猜。"
+          : "【语音转文字】已关闭：遇到无字幕视频时，仅靠关键帧截图与简介理解。",
+        adFilter
+          ? "【广告过滤】已开启：恰饭推广段会被剥离，整条纯广告直接跳过不分享、不污染口味。"
+          : "【广告过滤】已关闭：推广和带货视频也会按普通视频看完。",
+      ];
+      listEl.innerHTML = lines.map((line) => `<li>${escapeHtml(line)}</li>`).join("");
+    }
+  }
+
+  async function handleWizardQuickToggle(patch, toastText, checkboxEl) {
+    if (checkboxEl) checkboxEl.disabled = true;
+    try {
+      const res = await apiPost("config", patch);
+      if (res?.config) {
+        state.config = normalizeConfigShape(res.config);
+        if (!state.settingsDirty) {
+          state.configSnapshot = deepClone(state.config);
+          populateSettingsForm(state.config);
+        }
+      } else {
+        state.config = state.config || {};
+        for (const [sec, fields] of Object.entries(patch || {})) {
+          if (fields && typeof fields === "object") {
+            for (const [k, v] of Object.entries(fields)) {
+              setNested(state.config, `${sec}.${k}`, v);
+            }
+          }
+        }
+      }
+      if (checkboxEl) checkboxEl.disabled = false;
+      syncWizardStep2FromConfig();
+      syncWizardStep3FromConfig();
+      if (toastText) showToast(toastText, "success", 2200);
+      await refreshAll(true);
+    } catch (err) {
+      if (checkboxEl) {
+        checkboxEl.checked = !checkboxEl.checked;
+        checkboxEl.disabled = false;
+      }
+      syncWizardStep2FromConfig();
+      syncWizardStep3FromConfig();
+      showToast(err.message || "保存引导开关失败", "error");
+    } finally {
+      if (checkboxEl) checkboxEl.disabled = false;
+    }
+  }
+
+  async function handleWizardQuickSelftest() {
+    const btn = $("btn-wiz-selftest");
+    const mount = $("wiz-selftest-result");
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = "体检中…";
+    }
+    if (mount) {
+      mount.hidden = false;
+      mount.innerHTML = `<div class="muted-text text-xs">正在检查双平台与看片大脑…</div>`;
+    }
+    try {
+      const res = await apiPost("test/selftest", {}, 60000);
+      const checks = Array.isArray(res?.checks) ? res.checks : [];
+      if (mount) {
+        mount.innerHTML = `
+          <div class="consequence-box" style="margin-top:0">
+            <div class="consequence-box-title">${escapeHtml(res?.summary_text || "全链路体检完成")}</div>
+            ${checks.length > 0 ? `<ul class="consequence-list">${checks.map((c) => `<li>${c.ok ? "✓" : "!"} ${escapeHtml(c.name || "检查项")}：${escapeHtml(c.detail || (c.ok ? "正常" : "异常"))}</li>`).join("")}</ul>` : ""}
+          </div>
+        `;
+      }
+      showToast("一键体检完成", "success", 2000);
+    } catch (err) {
+      if (mount) {
+        mount.innerHTML = `<div class="muted-text text-xs">${escapeHtml(err.message || "体检未完成，请稍后重试")}</div>`;
+      }
+      showToast(err.message || "体检失败", "error");
+    } finally {
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = "运行一键体检";
+      }
+    }
   }
 
   function renderProviderCards() {
@@ -1675,6 +2691,22 @@
     document.querySelectorAll(".preset-card").forEach((card) => {
       card.classList.toggle("is-selected", card.dataset.preset === matched);
     });
+
+    const ciEnabled = Boolean(getNested(state.config, "comment_interact.enabled", state.status?.comment_interact?.enabled || false));
+    const wizCiToggle = $("wiz-toggle-comment-interact");
+    if (wizCiToggle) wizCiToggle.checked = ciEnabled;
+
+    const s3List = $("wiz-step3-consequence-list");
+    if (s3List) {
+      const lines = [
+        `【B 站发到 QQ】当前策略：${labelBiliQqMode(biliQqMode)}（不会启用已退役的 B 站私信）。`,
+        `【QQ 通用 / 抖音通道】QQ：${labelShareMode(qqMode)}；抖音私信：${labelShareMode(dyMode)}。`,
+        ciEnabled
+          ? "【B 站评论区 @ 互动】已开启：有人在 B 站 @ 她时先看角色此刻状态，有空就看完原视频再自然回复（建议小号）。"
+          : "【B 站评论区 @ 互动】已关闭：绝不会在 B 站公开发任何评论。",
+      ];
+      s3List.innerHTML = lines.map((line) => `<li>${escapeHtml(line)}</li>`).join("");
+    }
   }
 
   /* ========================================================================
@@ -1693,15 +2725,30 @@
     const visualList = Array.isArray(data.visual_highlights) ? data.visual_highlights.filter(Boolean) : [];
     const spokenList = Array.isArray(data.spoken_points) ? data.spoken_points.filter(Boolean) : [];
     const comments = Array.isArray(data.notable_comments) ? data.notable_comments.filter(Boolean) : [];
+    const timeline = Array.isArray(data.timeline)
+      ? data.timeline.filter((entry) => entry && typeof entry === "object" && String(entry.text || "").trim())
+      : [];
     const moodText = typeof data.mood_and_bgm === "string"
       ? data.mood_and_bgm.trim()
       : (Array.isArray(data.mood_and_bgm) ? data.mood_and_bgm.filter(Boolean).join(" · ") : "");
+    const impression = typeof data.impression === "string" ? data.impression.trim() : "";
+    const hasScore = data.self_score !== null && data.self_score !== undefined && Number.isFinite(Number(data.self_score));
+    const scoreNum = hasScore ? Number(data.self_score) : 0;
+    const audioLabel = labelAudioStatus(data.audio_status);
+    const tname = String(data.tname || "").trim();
+    const isPureAd = Boolean(data.is_pure_ad);
 
     return `
       <div class="result-card">
         <div class="result-header">
           <div>
-            <span class="platform-tag ${tagCls}">${escapeHtml(labelPlatform(plat))}</span>
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+              <span class="platform-tag ${tagCls}">${escapeHtml(labelPlatform(plat))}</span>
+              ${tname ? `<span class="chip">${escapeHtml(tname)}</span>` : ""}
+              ${hasScore ? `<span class="score-pill ${scoreClass(scoreNum)}">自评 ${scoreNum.toFixed(1)} / 10</span>` : ""}
+              ${audioLabel ? `<span class="mini-badge">${escapeHtml(audioLabel)}</span>` : ""}
+              ${isPureAd ? `<span class="status-pill pill-warning">疑似纯推广/广告</span>` : ""}
+            </div>
             <h4 class="result-title">${escapeHtml(data.title || "已解析的视频作品")}</h4>
             <div class="result-meta">
               ${data.author ? `<span>作者：${escapeHtml(data.author)}</span>` : ""}
@@ -1716,9 +2763,19 @@
 
         <div class="result-summary-box">
           <strong>看懂总结：</strong>${escapeHtml(data.summary || "已完成画面与内容解析。")}
+          ${impression && impression !== String(data.summary || "").trim() ? `<div class="muted-text text-sm" style="margin-top:6px"><strong>主观观感：</strong>${escapeHtml(impression)}</div>` : ""}
         </div>
 
         <div class="result-sections">
+          ${timeline.length > 0 ? `
+            <div class="result-block">
+              <h5>时间线要点</h5>
+              <ul class="timeline-list">
+                ${timeline.map((item) => `<li><span class="timeline-at">[${escapeHtml(formatTimestampMmSs(item.at))}]</span>${escapeHtml(item.text)}</li>`).join("")}
+              </ul>
+            </div>
+          ` : ""}
+
           ${visualList.length > 0 ? `
             <div class="result-block">
               <h5>画面亮点</h5>
@@ -1820,6 +2877,7 @@
     if (!form) return;
 
     populateJudgeProviderSelects();
+    populateSttProviderSelect();
 
     form.querySelectorAll("[data-cfg]").forEach((el) => {
       const path = el.dataset.cfg;
@@ -1839,6 +2897,23 @@
     const platSet = new Set(Array.isArray(browsePlatforms) ? browsePlatforms : []);
     $("cfg-browse-douyin").checked = platSet.has("douyin");
     $("cfg-browse-bilibili").checked = platSet.has("bilibili");
+
+    const zoneNames = getNested(cfg, "proactive.bili_zone_names", []);
+    const zoneList = Array.isArray(zoneNames) ? zoneNames.map((z) => String(z || "").trim()).filter(Boolean) : [];
+    const zoneSet = new Set(zoneList);
+    const presetZoneVals = new Set();
+    const zoneChipsWrap = $("bili-zone-chips");
+    if (zoneChipsWrap) {
+      zoneChipsWrap.querySelectorAll('input[type="checkbox"]').forEach((cb) => {
+        presetZoneVals.add(cb.value);
+        cb.checked = zoneSet.has(cb.value);
+      });
+    }
+    const customZonesInput = $("cfg-bili-zones-custom");
+    if (customZonesInput) {
+      const extraZones = zoneList.filter((z) => !presetZoneVals.has(z));
+      customZonesInput.value = extraZones.join(", ");
+    }
 
     setSettingsDirty(false);
   }
@@ -1872,6 +2947,28 @@
     if ($("cfg-browse-douyin").checked) browsePlatforms.push("douyin");
     if ($("cfg-browse-bilibili").checked) browsePlatforms.push("bilibili");
     setNested(payload, "proactive.browse_platforms", browsePlatforms.length > 0 ? browsePlatforms : ["douyin", "bilibili"]);
+
+    const selectedZones = [];
+    const seenZones = new Set();
+    const zoneChipsWrap = $("bili-zone-chips");
+    if (zoneChipsWrap) {
+      zoneChipsWrap.querySelectorAll('input[type="checkbox"]').forEach((cb) => {
+        if (cb.checked && !seenZones.has(cb.value)) {
+          seenZones.add(cb.value);
+          selectedZones.push(cb.value);
+        }
+      });
+    }
+    const customZonesInput = $("cfg-bili-zones-custom");
+    if (customZonesInput) {
+      for (const z of parseListText(customZonesInput.value)) {
+        if (!seenZones.has(z)) {
+          seenZones.add(z);
+          selectedZones.push(z);
+        }
+      }
+    }
+    setNested(payload, "proactive.bili_zone_names", selectedZones);
 
     return payload;
   }
@@ -2236,27 +3333,44 @@
     }
   }
 
-  async function handleTestRoleGate() {
-    const btn = $("btn-test-role-gate");
-    const loading = $("rg-loading");
-    const mount = $("rg-preview-mount");
-    btn.disabled = true;
-    const orig = btn.textContent;
-    btn.textContent = "判断中…";
-    loading.hidden = false;
+  async function handleTestRoleGate(mode = "browse", customMount = null, customBtn = null) {
+    const isComment = mode === "comment_reply";
+    const btn = customBtn || (isComment ? $("btn-test-comment-gate") : $("btn-test-role-gate"));
+    const loading = customMount ? null : $("rg-loading");
+    const mount = customMount || $("rg-preview-mount");
+    if (btn) {
+      btn.disabled = true;
+      btn.dataset.origLabel = btn.textContent;
+      btn.textContent = "判断中…";
+    }
+    if (loading) loading.hidden = false;
+    if (customMount) {
+      customMount.hidden = false;
+      customMount.innerHTML = `<div class="loading-box" style="margin-top:0"><span class="spinner" aria-hidden="true"></span><div><strong>正在读取角色此刻状态并评估是否适合回复 @ 互动…</strong><p class="muted-text text-sm">纯只读预演，绝不会真实发送评论</p></div></div>`;
+    }
 
     try {
-      const res = await apiPost("test/role-gate", {}, 35000);
-      state.roleGatePreview = res || {};
-      mount.innerHTML = renderRoleGateDecisionHtml(state.roleGatePreview, true);
-      showToast("已完成此刻状态判断预演", "success", 2200);
+      const payload = isComment ? { mode: "comment_reply", pending_count: 1 } : { mode: "browse" };
+      const res = await apiPost("test/role-gate", payload, 35000);
+      const decision = Object.assign({ mode }, res || {});
+      if (!customMount) state.roleGatePreview = decision;
+      if (mount) {
+        mount.hidden = false;
+        mount.innerHTML = renderRoleGateDecisionHtml(decision, true);
+      }
+      showToast(isComment ? "已完成此刻 @ 回复状态判断预演" : "已完成此刻刷片状态判断预演", "success", 2200);
     } catch (err) {
-      mount.innerHTML = `<div class="alert-card alert-warning"><div class="alert-card-body"><strong>状态判断试测未完成</strong><p class="text-sm" style="margin-top:4px">${escapeHtml(err.message || "请检查陪伴插件或裁判模型配置后重试")}</p></div></div>`;
+      if (mount) {
+        mount.hidden = false;
+        mount.innerHTML = `<div class="alert-card alert-warning"><div class="alert-card-body"><strong>状态判断试测未完成</strong><p class="text-sm" style="margin-top:4px">${escapeHtml(err.message || "请检查陪伴插件或裁判模型配置后重试")}</p></div></div>`;
+      }
       showToast(err.message || "状态判断试测失败", "error");
     } finally {
-      loading.hidden = true;
-      btn.disabled = false;
-      btn.textContent = orig;
+      if (loading) loading.hidden = true;
+      if (btn) {
+        btn.disabled = false;
+        if (btn.dataset.origLabel) btn.textContent = btn.dataset.origLabel;
+      }
     }
   }
 
@@ -2438,18 +3552,29 @@
      ======================================================================== */
 
   function bindEvents() {
-    // Preview theme toggle (only visible in standalone mode)
+    // Preview theme cycler: Courtyard (light) -> Dawn -> Night (dark)
     $("btn-preview-theme").addEventListener("click", () => {
-      const cur = document.documentElement.getAttribute("data-theme");
-      const next = cur === "dark" ? "light" : "dark";
-      document.documentElement.setAttribute("data-theme", next);
-      document.documentElement.style.colorScheme = next;
+      state.previewSkinIndex = (state.previewSkinIndex + 1) % 3;
+      const html = document.documentElement;
+      if (state.previewSkinIndex === 0) {
+        html.setAttribute("data-theme", "light");
+        html.style.colorScheme = "light";
+      } else if (state.previewSkinIndex === 1) {
+        html.setAttribute("data-theme", "dawn");
+        html.style.colorScheme = "light";
+      } else {
+        html.setAttribute("data-theme", "dark");
+        html.style.colorScheme = "dark";
+      }
     });
 
     // Top tabs
     document.querySelectorAll(".tab-btn").forEach((btn) => {
       btn.addEventListener("click", () => switchTab(btn.dataset.tab));
     });
+
+    // KPI Watchlist shortcut
+    $("kpi-watchlist-btn").addEventListener("click", () => switchTab("taste"));
 
     // Top refresh
     $("btn-refresh-all").addEventListener("click", () => refreshAll(false));
@@ -2472,7 +3597,8 @@
       const sec = $("settings-sec-share");
       if (sec) sec.scrollIntoView({ behavior: "smooth", block: "start" });
     });
-    $("btn-test-role-gate").addEventListener("click", handleTestRoleGate);
+    $("btn-test-role-gate").addEventListener("click", () => handleTestRoleGate("browse"));
+    $("btn-test-comment-gate").addEventListener("click", () => handleTestRoleGate("comment_reply"));
     $("btn-goto-role-gate-settings").addEventListener("click", () => {
       switchTab("settings");
       const sec = $("settings-sec-role-gate");
@@ -2481,7 +3607,7 @@
 
     $("btn-goto-model").addEventListener("click", () => {
       switchTab("wizard");
-      switchWizardStep(2);
+      switchWizardStep(1);
     });
     $("btn-run-selftest").addEventListener("click", handleSelfTest);
     $("btn-close-selftest").addEventListener("click", () => {
@@ -2491,7 +3617,8 @@
     $("btn-clear-breakers-quick").addEventListener("click", handleResetBreakers);
     $("btn-open-sandbox-quick").addEventListener("click", () => switchTab("sandbox"));
 
-    // Wizard stepper & nav buttons
+    // Wizard stepper & nav buttons (4 steps)
+    $("btn-wiz-goto-settings").addEventListener("click", () => switchTab("settings"));
     document.querySelectorAll(".step-pill").forEach((pill) => {
       pill.addEventListener("click", () => switchWizardStep(pill.dataset.step));
     });
@@ -2502,6 +3629,75 @@
       switchTab("overview");
       refreshAll(true);
     });
+
+    // Wizard Step 2 plain-Chinese guided toggles
+    $("wiz-toggle-auto-browse").addEventListener("change", (ev) => {
+      const on = ev.target.checked;
+      handleWizardQuickToggle(
+        { proactive: { auto_browse_enabled: on } },
+        on ? "已开启后台定时自己刷片" : "已关闭定时刷片（仅在你发链接时看片）",
+        ev.target
+      );
+    });
+    $("wiz-toggle-role-gate").addEventListener("change", (ev) => {
+      const on = ev.target.checked;
+      const mode = on ? "auto" : "off";
+      $("wiz-rg-mode").value = mode;
+      handleWizardQuickToggle(
+        { role_gate: { gate_mode: mode } },
+        on ? "已开启角色状态门禁（睡眠/忙碌自动忍住）" : "已关闭角色状态门禁",
+        ev.target
+      );
+    });
+    $("wiz-toggle-silent-browse").addEventListener("change", (ev) => {
+      const on = ev.target.checked;
+      handleWizardQuickToggle(
+        { role_gate: { allow_silent_browse: on, browse_only_when_shareable: !on } },
+        on ? "已允许你在忙时悄悄静默自刷" : "已改为仅在可分享时才刷片",
+        ev.target
+      );
+    });
+    $("wiz-toggle-companion-writeback").addEventListener("change", (ev) => {
+      const on = ev.target.checked;
+      handleWizardQuickToggle(
+        { role_gate: { record_watch_to_companion: on } },
+        on ? "已开启高分刷片写进陪伴日常与日记" : "已关闭写回陪伴日记",
+        ev.target
+      );
+    });
+    $("wiz-toggle-stt").addEventListener("change", (ev) => {
+      const on = ev.target.checked;
+      handleWizardQuickToggle(
+        { understanding: { use_stt_fallback: on } },
+        on ? "已开启无字幕语音转文字兜底" : "已关闭语音转文字兜底",
+        ev.target
+      );
+    });
+    $("wiz-toggle-ad-filter").addEventListener("change", (ev) => {
+      const on = ev.target.checked;
+      handleWizardQuickToggle(
+        { understanding: { enable_ad_filter: on } },
+        on ? "已开启恰饭广告过滤" : "已关闭广告过滤",
+        ev.target
+      );
+    });
+
+    // Wizard Step 3 comment-interact quick toggle & Step 4 quick verification buttons
+    $("wiz-toggle-comment-interact").addEventListener("change", (ev) => {
+      const on = ev.target.checked;
+      handleWizardQuickToggle(
+        { comment_interact: { enabled: on } },
+        on ? "已开启 B 站评论区 @ 互动（受角色状态门禁把关）" : "已关闭 B 站评论区 @ 互动",
+        ev.target
+      );
+    });
+    $("btn-wiz-test-gate").addEventListener("click", () => {
+      handleTestRoleGate("browse", $("wiz-gate-result"), $("btn-wiz-test-gate"));
+    });
+    $("btn-wiz-test-comment-gate").addEventListener("click", () => {
+      handleTestRoleGate("comment_reply", $("wiz-gate-result"), $("btn-wiz-test-comment-gate"));
+    });
+    $("btn-wiz-selftest").addEventListener("click", handleWizardQuickSelftest);
 
     // Wizard Step 1 QR & emergency import
     $("btn-wiz-dy-qr").addEventListener("click", () => openQrModal("douyin"));
@@ -2517,7 +3713,10 @@
       try {
         const data = await apiGet("providers");
         state.providers.chat_providers = Array.isArray(data?.chat_providers) ? data.chat_providers : [];
+        state.providers.stt_providers = Array.isArray(data?.stt_providers) ? data.stt_providers : [];
+        state.providers.active_stt_provider_id = String(data?.active_stt_provider_id || "");
         populateJudgeProviderSelects();
+        populateSttProviderSelect();
         renderProviderCards();
         showToast("模型列表已刷新", "success", 1800);
       } catch (err) {
@@ -2568,6 +3767,55 @@
         triggerBtn: $("btn-wiz-try-watch"),
       });
     });
+
+    // Tab 03: Watchlist & Taste controls
+    $("btn-watchlist-add").addEventListener("click", handleAddWatchlist);
+    [$("watchlist-target-input"), $("watchlist-note-input")].forEach((inputEl) => {
+      if (!inputEl) return;
+      inputEl.addEventListener("keydown", (ev) => {
+        if (ev.key === "Enter") {
+          ev.preventDefault();
+          handleAddWatchlist();
+        }
+      });
+    });
+    $("btn-refresh-watchlist").addEventListener("click", () => loadWatchlist());
+    document.querySelectorAll("[data-watchlist-state]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.watchlistFilter = btn.dataset.watchlistState || "pending";
+        document.querySelectorAll("[data-watchlist-state]").forEach((b) => {
+          b.classList.toggle("is-active", b === btn);
+        });
+        loadWatchlist();
+      });
+    });
+    $("watchlist-list").addEventListener("click", (ev) => {
+      const delBtn = ev.target.closest("[data-delete-watchlist-id]");
+      if (delBtn) {
+        handleDeleteWatchlist(delBtn.dataset.deleteWatchlistId);
+        return;
+      }
+      const watchBtn = ev.target.closest("[data-watch-target]");
+      if (watchBtn) {
+        const target = watchBtn.dataset.watchTarget || "";
+        switchTab("sandbox");
+        $("sandbox-url-input").value = target;
+        $("sandbox-url-input").dispatchEvent(new Event("input"));
+        window.scrollTo({ top: 0, behavior: "smooth" });
+      }
+    });
+    $("btn-refresh-taste").addEventListener("click", () => loadTaste());
+
+    // Tab 03 Card 04: Bilibili Comment @-Interact controls
+    $("toggle-ci-enabled").addEventListener("change", (ev) => {
+      handleToggleCommentInteract(ev.target.checked, ev.target);
+    });
+    $("btn-ci-test-gate").addEventListener("click", () => {
+      handleTestRoleGate("comment_reply", $("ci-run-result"), $("btn-ci-test-gate"));
+    });
+    $("btn-ci-dry-run").addEventListener("click", handleDryRunCommentInteract);
+    $("btn-refresh-ci").addEventListener("click", () => loadCommentInteract());
+    $("btn-save-ci-config").addEventListener("click", handleSaveCommentInteractConfig);
 
     // Sandbox tab
     $("sandbox-url-input").addEventListener("input", (ev) => {

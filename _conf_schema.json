@@ -161,6 +161,12 @@
         "_special": "select_provider_stt",
         "default": ""
       },
+      "use_stt_fallback": {
+        "description": "启用 STT 语音转写兜底",
+        "hint": "视觉模型不支持原生视频/音频、且视频无内置字幕时，自动调用 STT 转写音频口播（长视频自动分段带时间戳）。",
+        "type": "bool",
+        "default": true
+      },
       "try_native_video": {
         "description": "优先尝试原生 MP4 直传",
         "hint": "遇到中转站返回 Unsupported MIME type 时会自动无感降级到关键帧路径。",
@@ -196,6 +202,18 @@
         "hint": "首字到达后若中途连续超过该秒数无新内容，立即断流并自动切换回退模型或降级抽帧。",
         "type": "int",
         "default": 15
+      },
+      "enable_ad_filter": {
+        "description": "启用字幕/口播商业广告过滤",
+        "hint": "自动识别并剥离 B 站视频中的蓝链/领券/恰饭赞助片段；若整条视频为纯广告将自动跳过且不消耗分享配额。",
+        "type": "bool",
+        "default": true
+      },
+      "enable_scene_keyframes": {
+        "description": "启用场景切换优先关键帧采样",
+        "hint": "抽帧理解时优先按画面切换点采样，并自动剔除黑屏/纯色与相邻重复帧，不足时再均匀补齐。",
+        "type": "bool",
+        "default": true
       }
     }
   },
@@ -284,7 +302,7 @@
       },
       "browse_sources": {
         "description": "候选发现来源",
-        "hint": "支持 hot_search（热榜）、feed（抖音推荐流）、popular（B站热门榜）、interest_search（按兴趣词搜索）。",
+        "hint": "支持 rcmd（B站首页推荐）、frequent_up（常看UP近期更新）、zones（B站中文分区）、popular（B站热门榜）、hot_search（热榜）、feed（抖音推荐流）、interest_search（按兴趣词搜索）。",
         "type": "list",
         "items": {
           "type": "string"
@@ -294,6 +312,51 @@
           "feed",
           "popular"
         ]
+      },
+      "bili_zone_names": {
+        "description": "B 站偏好中文分区列表",
+        "hint": "填写中文分区名（如 生活、科技、知识、美食、动物圈、游戏、音乐、影视、动画、鬼畜、运动、汽车、时尚、资讯、舞蹈），留空则不按分区拉取。",
+        "type": "list",
+        "items": {
+          "type": "string"
+        },
+        "default": []
+      },
+      "enable_bili_rcmd": {
+        "description": "启用 B 站首页个性化推荐流（WBI rcmd）",
+        "hint": "自主刷片时自动纳入 B 站首页推荐视频（已过滤广告卡片与非视频条目），并参与来源轮换。",
+        "type": "bool",
+        "default": true
+      },
+      "enable_frequent_up_follow": {
+        "description": "追踪常看 UP 主近 3 天新作",
+        "hint": "已登录 B 站小号时，从近期观看历史发现常看 UP 主并拉取其近 3 天更新的新视频（独立空间风控分组保护）。",
+        "type": "bool",
+        "default": true
+      },
+      "explore_rate": {
+        "description": "跨圈探索比例（0.0~1.0）",
+        "hint": "按该概率（默认 0.20 即 20%）主动挑一条陌生分区或未常看 UP 主的优质作品，避免口味固化与信息茧房。",
+        "type": "float",
+        "default": 0.2
+      },
+      "share_min_score": {
+        "description": "主动分享最低自评质量分（1~10）",
+        "hint": "自主刷片看完后模型自评低于该分数的视频仅保留为静默观看，不打扰 QQ 聊天（用户主动推荐进待看备忘录的视频不受此门槛拦截）。",
+        "type": "float",
+        "default": 7.0
+      },
+      "max_bili_gets_per_run": {
+        "description": "单轮自主刷片 B 站 API 请求预算上限",
+        "hint": "限制每轮候选发现期间 B 站 GET 接口总次数（默认 12 次），超额时优先裁剪搜索请求，保护账号免触风控。",
+        "type": "int",
+        "default": 12
+      },
+      "enable_watch_heartbeat": {
+        "description": "上报 B 站观看进度心跳（可选）",
+        "hint": "默认关闭。开启后在已登录 B 站账号观看完成时静默上报播放进度，用于缓慢驯化小号首页推荐流。",
+        "type": "bool",
+        "default": false
       },
       "interests": {
         "description": "偏好兴趣关键词",
@@ -587,6 +650,99 @@
         "hint": "限制每天最多写入多少条刷片经历到角色日常活动表（默认 2 条），避免挤占角色日常日记空间。",
         "type": "int",
         "default": 2
+      },
+      "min_promote_score": {
+        "description": "写入陪伴记忆/日程（W2+W3）最低自评分",
+        "hint": "静默刷片后仅当视频自评质量分不低于该值（默认 6.5）且非纯广告/非低置信度时才晋升写入 private_companion，避免低质内容污染角色记忆。",
+        "type": "float",
+        "default": 6.5
+      }
+    }
+  },
+  "comment_interact": {
+    "description": "B 站评论区 @ 与回复互动（角色状态驱动）",
+    "hint": "安全默认值关闭。开启后定期巡检 B 站收件箱的 @ 与评论回复，先经 private_companion 实时角色状态门禁判断（睡眠/忙碌/情绪低落时自动延后），再结合视频内容与角色人设自然回复。建议仅在专用小号使用。",
+    "type": "object",
+    "items": {
+      "enabled": {
+        "description": "启用 B 站评论区 @ 与回复互动",
+        "hint": "安全默认关闭。开启前请确保已扫码登录 B 站专用小号。",
+        "type": "bool",
+        "default": false
+      },
+      "poll_interval_minutes": {
+        "description": "评论收件箱基准巡检间隔（分钟）",
+        "hint": "基准巡检周期（默认 15 分钟）；若角色状态门禁建议延后复检，会自动遵从门禁动态等待时长。",
+        "type": "int",
+        "default": 15
+      },
+      "handle_at": {
+        "description": "响应评论区 @ 提及",
+        "hint": "监听 B 站收件箱中别人 @ 小号的评论提醒。",
+        "type": "bool",
+        "default": true
+      },
+      "handle_reply": {
+        "description": "响应别人回复我的评论",
+        "hint": "监听 B 站收件箱中别人回复小号评论的提醒。",
+        "type": "bool",
+        "default": true
+      },
+      "reply_scope": {
+        "description": "允许回复的互动对象范围",
+        "hint": "all（所有人，仍受人设与反垃圾过滤保护）/ owner_only（仅回复下方填写的主人 UID）/ whitelist（仅回复白名单 UID）。",
+        "type": "string",
+        "options": [
+          "all",
+          "owner_only",
+          "whitelist"
+        ],
+        "default": "all"
+      },
+      "owner_mid": {
+        "description": "主人 B 站数字 UID（owner_only 模式使用）",
+        "hint": "当互动范围为 owner_only 时，仅响应该 UID 的 @ 与回复。",
+        "type": "string",
+        "default": ""
+      },
+      "whitelist_mids": {
+        "description": "允许回复的 B 站 UID 白名单",
+        "hint": "当互动范围为 whitelist 时，仅响应此列表中的 B 站数字 UID。",
+        "type": "list",
+        "items": {
+          "type": "string"
+        },
+        "default": []
+      },
+      "daily_reply_limit": {
+        "description": "每日评论区回复次数上限",
+        "hint": "硬防风控保护，每天最多公开发出多少条评论回复（默认 10 条）。",
+        "type": "int",
+        "default": 10
+      },
+      "min_reply_interval_s": {
+        "description": "连续两条评论回复最小间隔（秒）",
+        "hint": "同轮发出多条评论回复间的最小冷却间隔（默认 45 秒并叠加随机抖动）。",
+        "type": "int",
+        "default": 45
+      },
+      "max_item_age_hours": {
+        "description": "忽略超时旧提醒（小时）",
+        "hint": "超过该小时数的历史 @ 或回复不再补回（默认 24 小时）。",
+        "type": "int",
+        "default": 24
+      },
+      "watch_video_before_reply": {
+        "description": "回复前先看懂对应视频",
+        "hint": "开启后在回复某条视频下的 @ 或评论前，先查缓存或观看该视频，避免脱离画面瞎接话。",
+        "type": "bool",
+        "default": true
+      },
+      "record_to_companion": {
+        "description": "将有意思的评论互动记入陪伴记忆",
+        "hint": "开启后将互动经历按限额静默写回 private_companion 记忆（失败自动跳过，不影响回复）。",
+        "type": "bool",
+        "default": true
       }
     }
   },

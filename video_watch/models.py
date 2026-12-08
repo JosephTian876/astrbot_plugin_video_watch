@@ -20,6 +20,12 @@ VALID_VIDEO_STATES: frozenset[str] = frozenset(
     ("discovered", "watched", "shared", "skipped", "failed")
 )
 VALID_ANALYSIS_DEPTHS: frozenset[str] = frozenset(("lean", "standard", "deep"))
+VALID_AUDIO_STATUSES: frozenset[str] = frozenset(
+    ("", "speech", "music_only", "silent", "inaudible")
+)
+VALID_WATCHLIST_STATES: frozenset[str] = frozenset(
+    ("pending", "done", "skipped", "expired")
+)
 
 
 def make_media_key(platform: str, media_id: str) -> str:
@@ -398,17 +404,35 @@ class VideoDigest:
     provider_id: str = ""
     tokens_est: int = 0
     created_at: float = field(default_factory=time.time)
+    timeline: tuple[dict[str, Any], ...] = ()
+    audio_status: str = ""
+    impression: str = ""
+    self_score: float | None = None
+    tname: str = ""
+    up_mid: str = ""
+    source_tag: str = ""
+    cacheable: bool = True
+    is_pure_ad: bool = False
 
     def __post_init__(self) -> None:
         if not self.media_key and self.media_id:
             self.media_key = make_media_key(self.platform, self.media_id)
+        if self.timeline:
+            self.timeline = _safe_timeline(self.timeline)
+        elif not isinstance(self.timeline, tuple):
+            self.timeline = ()
+        self.audio_status = _safe_audio_status(self.audio_status)
+        if self.self_score is not None:
+            self.self_score = _safe_optional_score(self.self_score)
 
     @property
     def aweme_id(self) -> str:
         return self.media_id
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        d = asdict(self)
+        d["timeline"] = [dict(item) for item in self.timeline]
+        return d
 
     def to_json(self) -> str:
         return json.dumps(self.to_dict(), ensure_ascii=False)
@@ -446,6 +470,15 @@ class VideoDigest:
             provider_id=str(data.get("provider_id", "")),
             tokens_est=_safe_int(data.get("tokens_est")),
             created_at=_safe_float(data.get("created_at"), default=time.time()),
+            timeline=_safe_timeline(data.get("timeline")),
+            audio_status=_safe_audio_status(data.get("audio_status")),
+            impression=str(data.get("impression", "")),
+            self_score=_safe_optional_score(data.get("self_score")),
+            tname=str(data.get("tname", "")),
+            up_mid=str(data.get("up_mid", "")),
+            source_tag=str(data.get("source_tag", "")),
+            cacheable=_safe_bool(data.get("cacheable"), True),
+            is_pure_ad=_safe_bool(data.get("is_pure_ad"), False),
         )
 
     @classmethod
@@ -456,7 +489,7 @@ class VideoDigest:
         return cls.from_dict(parsed)
 
     def to_prompt_block(self, *, max_chars: int = 1800) -> str:
-        """Render a concise, grounded Chinese context block for LLM/companion injection."""
+        """Render a concise, factual Chinese content block for LLM/companion injection."""
         if self.platform == "bilibili":
             kind_label = "哔哩哔哩图文动态" if self.media_type == "note" else "哔哩哔哩视频"
         else:
@@ -466,6 +499,8 @@ class VideoDigest:
         meta_parts: list[str] = []
         if self.author_name:
             meta_parts.append(f"作者：{self.author_name}")
+        if self.tname:
+            meta_parts.append(f"分区：{self.tname}")
         if self.media_type == "video" and self.duration_s > 0:
             meta_parts.append(f"时长：{self.duration_s:.1f}秒")
         meta_parts.append(f"标识：{self.media_key or self.media_id}")
@@ -475,6 +510,16 @@ class VideoDigest:
             lines.append(f"标题/文案：{self.title_or_desc}")
         if self.summary:
             lines.append(f"核心内容：{self.summary}")
+        if self.impression and self.impression.strip() != self.summary.strip():
+            lines.append(f"观感印象：{self.impression.strip()}")
+        if self.timeline:
+            lines.append("时间线片段：")
+            for entry in self.timeline[:6]:
+                at_s = max(0, _safe_int(entry.get("at")))
+                mm, ss = divmod(at_s, 60)
+                txt = str(entry.get("text") or "").strip()
+                if txt:
+                    lines.append(f"- [{mm:02d}:{ss:02d}] {txt}")
         if self.visual_highlights:
             lines.append("画面亮点：")
             for item in self.visual_highlights[:6]:
@@ -483,6 +528,12 @@ class VideoDigest:
             lines.append("口播/台词要点：")
             for item in self.spoken_points[:6]:
                 lines.append(f"- {item}")
+        if self.audio_status == "inaudible":
+            lines.append("声音情况：本次未能听到音频内容。")
+        elif self.audio_status == "silent":
+            lines.append("声音情况：无声画面。")
+        elif self.audio_status == "music_only":
+            lines.append("声音情况：纯配乐/背景音乐，无口播。")
         if self.mood_and_bgm:
             lines.append(f"氛围与BGM：{self.mood_and_bgm}")
         if self.notable_comments:
@@ -492,11 +543,51 @@ class VideoDigest:
         if self.tags:
             lines.append("标签：" + " ".join(f"#{t.lstrip('#')}" for t in self.tags[:8]))
         if self.confidence == "metadata_only":
-            lines.append("（注：本次仅获取到文案/评论/字幕等元信息，未能查看实际画面，请勿编造未看到的画面细节。）")
+            lines.append("（本次仅获取到标题/文案/评论等文字信息，未实际看到画面。）")
         text = "\n".join(lines).strip()
         if max_chars > 0 and len(text) > max_chars:
             return text[: max_chars - 1].rstrip() + "…"
         return text
+
+
+@dataclass(slots=True)
+class WatchlistItem:
+    """User-recommended video, creator, or topic queued for later proactive watching."""
+
+    id: int = 0
+    platform: str = "bilibili"
+    media_key: str = ""
+    target_ref: str = ""
+    title_hint: str = ""
+    note: str = ""
+    recommender: str = ""
+    state: str = "pending"
+    created_at: float = field(default_factory=time.time)
+    expires_at: float = 0.0
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> WatchlistItem:
+        plat = str(data.get("platform") or "bilibili").strip().lower()
+        if plat not in VALID_PLATFORMS and plat != "auto":
+            plat = "bilibili"
+        state = str(data.get("state") or "pending").strip().lower()
+        if state not in VALID_WATCHLIST_STATES:
+            state = "pending"
+        return cls(
+            id=max(0, _safe_int(data.get("id"))),
+            platform=plat,
+            media_key=str(data.get("media_key") or "").strip(),
+            target_ref=str(data.get("target_ref") or "").strip(),
+            title_hint=str(data.get("title_hint") or "").strip(),
+            note=str(data.get("note") or "").strip(),
+            recommender=str(data.get("recommender") or "").strip(),
+            state=state,
+            created_at=_safe_float(data.get("created_at"), default=time.time()),
+            expires_at=_safe_float(data.get("expires_at"), default=0.0),
+        )
 
 
 @dataclass(slots=True)
@@ -518,6 +609,8 @@ class BrowseCandidate:
     keyword: str = ""
     triage_score: float = 0.0
     media: VideoMedia | None = None
+    tname: str = ""
+    up_mid: str = ""
 
     @property
     def media_key(self) -> str:
@@ -552,6 +645,8 @@ class BrowseCandidate:
             keyword=keyword,
             triage_score=triage_score,
             media=media,
+            tname=media.tname,
+            up_mid=media.author.uid,
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -571,6 +666,8 @@ class BrowseCandidate:
             "source_channel": self.source_channel,
             "keyword": self.keyword,
             "triage_score": self.triage_score,
+            "tname": self.tname,
+            "up_mid": self.up_mid,
             "media": self.media.to_dict() if self.media is not None else None,
         }
 
@@ -863,6 +960,9 @@ class WatchConfig:
     role_gate_mode: str = "auto"
     record_watch_to_companion: bool = True
     daily_activity_cap: int = 2
+    enable_ad_filter: bool = True
+    enable_scene_keyframes: bool = True
+    enable_watch_heartbeat: bool = False
 
     @classmethod
     def from_mapping(cls, cfg: Mapping[str, Any] | None) -> WatchConfig:
@@ -934,10 +1034,13 @@ class WatchConfig:
             ("try_native_video", "enable_native_video"),
             ("try_native_audio", "enable_native_audio"),
             ("stt_provider_id", "stt_provider_id"),
+            ("use_stt_fallback", "use_stt_fallback"),
             ("max_output_tokens", "max_output_tokens"),
             ("understanding_timeout_s", "llm_timeout_s"),
             ("stream_native_video", "stream_native_video"),
             ("stream_chunk_idle_timeout_s", "stream_chunk_idle_timeout_s"),
+            ("enable_ad_filter", "enable_ad_filter"),
+            ("enable_scene_keyframes", "enable_scene_keyframes"),
         ):
             if src_k in understanding and dst_k not in flat:
                 flat[dst_k] = understanding[src_k]
@@ -976,6 +1079,7 @@ class WatchConfig:
             ("max_shares_per_session", "max_shares_per_session"),
             ("multi_share_gap_min_s", "multi_share_gap_min_s"),
             ("multi_share_gap_max_s", "multi_share_gap_max_s"),
+            ("enable_watch_heartbeat", "enable_watch_heartbeat"),
         ):
             if src_k in proactive and dst_k not in flat:
                 flat[dst_k] = proactive[src_k]
@@ -1353,6 +1457,15 @@ class WatchConfig:
                 0,
                 _safe_int(cfg.get("daily_activity_cap"), defaults.daily_activity_cap),
             ),
+            enable_ad_filter=_safe_bool(
+                cfg.get("enable_ad_filter"), defaults.enable_ad_filter
+            ),
+            enable_scene_keyframes=_safe_bool(
+                cfg.get("enable_scene_keyframes"), defaults.enable_scene_keyframes
+            ),
+            enable_watch_heartbeat=_safe_bool(
+                cfg.get("enable_watch_heartbeat"), defaults.enable_watch_heartbeat
+            ),
         )
 
 
@@ -1413,3 +1526,38 @@ def _parse_list_or_csv(value: Any) -> list[str]:
     if isinstance(value, str):
         return [p.strip() for p in value.split(",") if p.strip()]
     return _safe_str_list(value)
+
+
+def _safe_audio_status(value: Any) -> str:
+    cleaned = str(value or "").strip().lower()
+    return cleaned if cleaned in VALID_AUDIO_STATUSES else ""
+
+
+def _safe_optional_score(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return None
+    if num != num:  # NaN guard
+        return None
+    return round(max(1.0, min(10.0, num)), 2)
+
+
+def _safe_timeline(value: Any) -> tuple[dict[str, Any], ...]:
+    if not value or isinstance(value, (str, bytes, Mapping)):
+        return ()
+    entries: list[dict[str, Any]] = []
+    for item in value:
+        if not isinstance(item, Mapping):
+            continue
+        text = " ".join(str(item.get("text") or "").split()).strip()
+        if not text:
+            continue
+        at_val = max(0, _safe_int(item.get("at")))
+        entries.append({"at": at_val, "text": text[:200]})
+        if len(entries) >= 24:
+            break
+    entries.sort(key=lambda x: x["at"])
+    return tuple(entries)

@@ -1,18 +1,18 @@
 name: astrbot_plugin_video_watch
 display_name: 视频陪伴 · 刷视频助手
 author: mofei-114
-version: 1.1.0
+version: 1.2.0
 repo: https://github.com/mofei-114/astrbot_plugin_video_watch
 astrbot_version: ">=4.27.2"
 category: AI 增强
-short_desc: 抖音 + 哔哩哔哩双平台视频理解、角色状态自主刷片门禁、B站 QQ 智能直发与小程序卡片分享插件
-desc: 一站式支持抖音与哔哩哔哩（B站）双平台视频/图文/AI字幕/弹幕/热评多模态理解，内置 AstrBot 原生「视频观看中心」可视化面板；v1.1.0 新增基于角色实时状态与作息的自主刷片门禁（支持静默刷片与记忆/日程写回）、B站默认 QQ 智能三级分享链（短片H.264直发→QQ小程序卡片→纯净链接）及真人化动态多条节拍，零侵入联动 private_companion。
+short_desc: 抖音 + 哔哩哔哩双平台视频理解、多源探索刷片、待看备忘录、角色状态门禁与 B 站 QQ 智能分享插件
+desc: 一站式支持抖音与哔哩哔哩（B站）双平台视频/图文/AI字幕/高信噪比弹幕/热评多模态理解，内置与 private_companion 风格统一的「视频观看中心」面板；v1.2.0 新增多源发现与轮换探索（B站首页推荐/常看UP追踪/中文分区/20%跨圈探索）、待看备忘录（Watchlist）、高信噪比弹幕提纯与商业广告过滤、视频片段回看工具及自评质量晋升门禁，零侵入联动 private_companion。
 description: |
-  视频陪伴 · 刷视频助手（astrbot_plugin_video_watch v1.1.0）。
-  - 角色状态刷片门禁：联动 private_companion 实时角色作息、心情、近期对话与防打扰状态，由轻量模型判断是否适合刷片、是否适合分享、推荐刷片主题与分享条数；支持用户忙碌或夜间时段「静默刷片」并写回角色近期看片记忆与日常活动。
-  - B站默认 QQ 智能三级分享：B站视频默认直接分享到 QQ，按「① 短小H.264直发MP4 + 角色消息 → ② NapCat 官方签名 B站 QQ 小程序卡片 + 角色消息 → ③ 纯净B站链接 + 角色消息」智能降级；先经角色消息投递确认再发视频/卡片，彻底杜绝孤儿视频、重复链接与生硬体积提示。
-  - 真人化动态节拍：支持单轮动态连续分享 1~3 条、随机自然间隔，并在用户新发消息或陪伴插件拦截时立即中止后续队列。
-  - 双平台极速看片与可视化中心：内置「视频观看中心」页面，支持 B 站扫码登录（用于高清视频 / AI 字幕 / 热门刷片与防风控，分享均在 QQ 进行）、视觉/判断模型点选与角色状态门禁试测；同时保留抖音原生私信平台适配器作为可选通道。
+  视频陪伴 · 刷视频助手（astrbot_plugin_video_watch v1.2.0）。
+  - 多源有机发现与口味记忆：融合 B 站 WBI 首页推荐（rcmd）、常看 UP 近 3 天新作、中文分区热门与抖音发现流，配合来源轮换、20% 跨圈探索、低分 UP 自动跳过与单轮 GET 预算护栏；支持 3 天待看备忘录（Watchlist）优先观看用户安利的视频。
+  - 高信噪比多模态理解与回看：内置弹幕提纯、字幕商业广告段过滤、场景切换优先关键帧采样、时间轴/音频状态/自评分结构化输出及 AstrBot 静默删图守卫；新增 rewatch_video_segment（片段精查）与 save_to_watchlist（存待看清单）对话工具。
+  - 角色状态刷片门禁与评论区 @ 互动：联动 private_companion 实时角色作息、心情、口味与待看队列，由轻量模型动态决策刷片/静默/分享与 B 站评论区 @/回复互动时机；静默刷片需达晋升分才写回 W2/W3 陪伴记忆与日程，相关性门控按需唤起记忆。
+  - B站默认 QQ 智能三级分享：B站视频默认直接分享到 QQ，按「① 短小H.264直发MP4 + 角色消息 → ② NapCat 官方签名 B站 QQ 小程序卡片 + 角色消息 → ③ 纯净B站链接 + 角色消息」智能降级，零孤儿投递、零重复链接、零生硬体积提示。
 help: |
   推荐直接使用 AstrBot 后台内置的「视频观看中心」可视化页面完成全部配置、扫码登录与角色状态门禁试测！
 
@@ -29,7 +29,7 @@ help: |
   - /video reset_breaker ：[管理员] 人工核验后手动解除验证码/限流熔断冷却
 
   对话工具（LLM Tools）：
-  - video_watch / video_hot / video_browse / video_selftest
+  - video_watch / video_hot / video_browse / video_selftest / rewatch_video_segment / save_to_watchlist
 tags:
   - 抖音
   - 哔哩哔哩

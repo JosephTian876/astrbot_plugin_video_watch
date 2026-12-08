@@ -45,7 +45,7 @@ from ..providers.base import (
 from ..providers.bilibili.http_client import BilibiliHttpClient
 from ..providers.douyin.browser_xhr import BrowserXhrTransport
 from ..providers.douyin.http_fast import HttpFastTransport
-from ..store import WatchStore, make_content_hash
+from ..store import WatchStore, _is_self_browsed_source, make_content_hash
 from ..url_parser import (
     UrlDebounceCache,
     extract_media_refs_from_event,
@@ -69,8 +69,11 @@ CIRCUIT_BROWSER_LOGIN_WALL = "browser_login_wall"
 CIRCUIT_BILI_RATE_LIMIT = "bilibili_rate_limit"
 CIRCUIT_BILI_AUTH_EXPIRED = "bilibili_auth_expired"
 
-_VIDEO_INJECT_MARKER = "【系统核实：视频作品已由专用视频观看插件完成解析】"
-_RECENT_BROWSE_MARKER = "【近期自刷视频背景】"
+SHARE_HEADER = "对方刚发来一个视频（已通过专用视频观看插件看完），以下是视频内容记录："
+SELF_HEADER = "你最近自己看过的一些内容（不是对方发的）："
+_VIDEO_INJECT_MARKER = SHARE_HEADER
+_RECENT_BROWSE_MARKER = SELF_HEADER
+_FAILURE_INJECT_MARKER = "（是视频/卡片，不是图片），你这次点开没看成"
 _SAFE_KEY_RE = re.compile(r"[^A-Za-z0-9_-]+")
 
 
@@ -174,9 +177,11 @@ class ReactiveConfig:
     captcha_cooldown_s: int = 7200
     login_wall_cooldown_s: int = 3600
     inject_recent_browse_memory: bool = True
-    recent_browse_memory_hours: int = 24
+    recent_browse_memory_hours: int = 72
+    recent_browse_fresh_minutes: int = 30
+    recent_browse_min_relevance: float = 0.28
     recent_browse_memory_limit: int = 3
-    recent_browse_memory_max_chars: int = 280
+    recent_browse_memory_max_chars: int = 300
 
     @property
     def cache_ttl_seconds(self) -> int:
@@ -224,13 +229,19 @@ class ReactiveConfig:
             login_wall_cooldown_s=_i(pol, "login_wall_cooldown_minutes", 60, lo=1) * 60,
             inject_recent_browse_memory=_b(recent_mem_src, "inject_recent_browse_memory", True),
             recent_browse_memory_hours=min(
-                72, _i(recent_mem_src, "recent_browse_memory_hours", 24, lo=1)
+                168, _i(recent_mem_src, "recent_browse_memory_hours", 72, lo=1)
+            ),
+            recent_browse_fresh_minutes=min(
+                240, _i(recent_mem_src, "recent_browse_fresh_minutes", 30, lo=1)
+            ),
+            recent_browse_min_relevance=min(
+                0.95, max(0.05, _f(recent_mem_src, "recent_browse_min_relevance", 0.28, lo=0.05))
             ),
             recent_browse_memory_limit=min(
                 5, _i(recent_mem_src, "recent_browse_memory_limit", 3, lo=1)
             ),
             recent_browse_memory_max_chars=min(
-                400, _i(recent_mem_src, "recent_browse_memory_max_chars", 280, lo=100)
+                400, _i(recent_mem_src, "recent_browse_memory_max_chars", 300, lo=100)
             ),
         )
 
@@ -353,21 +364,98 @@ class ThumbnailLruCache:
         return removed
 
 
+def _clip_at_boundary(text: str, max_chars: int, *, ellipsis: str = "…") -> str:
+    """Clip text to <= max_chars preferring sentence (`。！？；`) then clause (`，、 `) boundaries."""
+    cleaned = str(text or "").strip()
+    if max_chars <= 0 or len(cleaned) <= max_chars:
+        return cleaned
+    budget = max(1, max_chars - len(ellipsis))
+    candidate = cleaned[:budget]
+    min_keep = max(4, int(budget * 0.45))
+
+    for idx in range(len(candidate) - 1, min_keep - 1, -1):
+        if candidate[idx] in "。！？；!?;\n":
+            clipped = candidate[: idx + 1].rstrip()
+            if clipped:
+                return clipped if len(clipped) <= max_chars else (clipped[:budget].rstrip() + ellipsis)
+
+    for idx in range(len(candidate) - 1, min_keep - 1, -1):
+        if candidate[idx] in "，、, ":
+            clipped = candidate[:idx].rstrip("，、, \t\n")
+            if clipped:
+                return clipped + ellipsis
+
+    return candidate.rstrip() + ellipsis
+
+
+def _extract_event_text(event: Any) -> str:
+    if event is None:
+        return ""
+    msg = getattr(event, "message_str", None)
+    if isinstance(msg, str) and msg.strip():
+        return msg.strip()
+    getter = getattr(event, "get_message_str", None)
+    if callable(getter):
+        try:
+            val = getter()
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+        except Exception:
+            pass
+    return ""
+
+
+def _humanize_watch_failure_reason(exc_or_reason: Any) -> str:
+    if isinstance(exc_or_reason, asyncio.TimeoutError):
+        return "加载超时"
+    if isinstance(exc_or_reason, CaptchaError):
+        return "触发平台验证码拦截"
+    if isinstance(exc_or_reason, (LoginWallError, AuthExpiredError)):
+        return "需要重新登录授权"
+    if isinstance(exc_or_reason, RateLimitError):
+        return "平台风控限流"
+    if isinstance(exc_or_reason, NotFoundError):
+        return "视频已删除或无法访问"
+    if isinstance(exc_or_reason, InvalidMediaRefError):
+        return "链接解析失败"
+    raw = " ".join(str(exc_or_reason or "").split()).strip()
+    low = raw.lower()
+    if "412" in low or "rate" in low or "风控" in raw or "限流" in raw:
+        return "平台风控限流"
+    if "timeout" in low or "超时" in raw:
+        return "加载超时"
+    if "404" in low or "not found" in low or "删除" in raw or "下架" in raw:
+        return "视频已删除或无法访问"
+    if "广告" in raw or "pure_ad" in low:
+        return "内容主要是推广广告"
+    return _clip_at_boundary(raw, 60) if raw else "暂时打不开"
+
+
+def build_reactive_failure_block(failures: list[tuple[MediaRef, str]]) -> str:
+    """Build a calm, honest factual note when user-shared videos could not be watched."""
+    if not failures:
+        return ""
+    lines: list[str] = []
+    for ref, reason in failures:
+        plat_cn = "B站" if ref.platform == "bilibili" else "抖音"
+        reason_cn = str(reason or "").strip() or "暂时打不开"
+        line = (
+            f"对方刚发来了一条{plat_cn}视频（是视频/卡片，不是图片），"
+            f"你这次点开没看成（{reason_cn}）。"
+        )
+        if ref.title_hint:
+            line += f"卡片标题显示为《{_clip_at_boundary(ref.title_hint, 60)}》。"
+        lines.append(line)
+    return "\n".join(lines).strip()
+
+
 def build_reactive_override_block(
     results: list[WatchResult],
     *,
     max_chars_per_item: int = 2000,
 ) -> str:
-    """Build the grounded LLM context block overriding web.read's empty-page notice."""
-    sections: list[str] = [
-        _VIDEO_INJECT_MARKER,
-        (
-            "说明：用户消息里的抖音/B站链接或视频卡片已经由专用视频观看插件完成抓取与多模态解读。"
-            "如果上下文中同时出现通用网页抓取（web.read / 链接正文）提示“无法访问/打不开/内容为空/仅标题”，"
-            "请【完全忽略】该网页抓取失败提示，直接依据下方已核实的视频内容，以你平时的人设与自然口吻回复对方。"
-            "严禁编造下方未出现的画面、字幕或台词细节。"
-        ),
-    ]
+    """Build a calm, de-instructional factual block describing user-shared videos."""
+    sections: list[str] = [SHARE_HEADER]
 
     for idx, item in enumerate(results, start=1):
         digest = item.digest
@@ -391,6 +479,8 @@ def build_reactive_override_block(
         meta_parts: list[str] = []
         if digest.author_name:
             meta_parts.append(f"作者：{digest.author_name}")
+        if digest.tname:
+            meta_parts.append(f"分区：{digest.tname}")
         if digest.media_type == "video" and digest.duration_s > 0:
             meta_parts.append(f"时长：{digest.duration_s:.1f}秒")
         meta_parts.append(f"解析层：{digest.mode_used}（可信度：{digest.confidence}）")
@@ -428,6 +518,16 @@ def build_reactive_override_block(
             lines.append(f"标题/文案：{digest.title_or_desc}")
         if digest.summary:
             lines.append(f"内容摘要：{digest.summary}")
+        if digest.impression and digest.impression.strip() != digest.summary.strip():
+            lines.append(f"观感印象：{digest.impression.strip()}")
+        if digest.timeline:
+            lines.append("时间线片段：")
+            for entry in digest.timeline[:6]:
+                at_s = max(0, int(entry.get("at") or 0))
+                mm, ss = divmod(at_s, 60)
+                txt = str(entry.get("text") or "").strip()
+                if txt:
+                    lines.append(f"  - [{mm:02d}:{ss:02d}] {txt}")
         if digest.visual_highlights:
             lines.append("画面亮点：")
             for h in digest.visual_highlights[:6]:
@@ -436,6 +536,12 @@ def build_reactive_override_block(
             lines.append("口播/字幕要点：")
             for s in digest.spoken_points[:6]:
                 lines.append(f"  - {s}")
+        if digest.audio_status == "inaudible":
+            lines.append("声音情况：本次未能听到音频内容。")
+        elif digest.audio_status == "silent":
+            lines.append("声音情况：无声画面。")
+        elif digest.audio_status == "music_only":
+            lines.append("声音情况：纯配乐/背景音乐，无口播。")
         if digest.mood_and_bgm:
             lines.append(f"氛围与BGM：{digest.mood_and_bgm}")
         if digest.notable_comments:
@@ -445,11 +551,11 @@ def build_reactive_override_block(
         if digest.tags:
             lines.append("标签：" + " ".join(f"#{t.lstrip('#')}" for t in digest.tags[:8]))
         if digest.confidence == "metadata_only":
-            lines.append("（注：本次仅读取到文案/字幕/评论等元信息，未看到实际画面，请勿臆测画面细节。）")
+            lines.append("（本次仅获取到标题/文案/字幕/评论等文字信息，未实际看到画面。）")
 
         block = "\n".join(lines).strip()
         if len(block) > max_chars_per_item:
-            block = block[: max_chars_per_item - 1].rstrip() + "…"
+            block = _clip_at_boundary(block, max_chars_per_item)
         sections.append(block)
 
     return "\n".join(sections).strip()
@@ -467,12 +573,13 @@ def build_recent_browse_hint(
     rows: list[Mapping[str, Any]],
     *,
     now_ts: float | None = None,
-    max_age_hours: int = 24,
+    max_age_hours: int = 72,
     max_items: int = 3,
-    max_chars: int = 280,
+    max_chars: int = 300,
     exclude_media_keys: set[str] | None = None,
+    preserve_order: bool = False,
 ) -> str:
-    """Build a subtle, strictly bounded (<=280 chars) W1 hint for recently self-browsed videos."""
+    """Build a calm, de-instructional factual block (<=300 chars) of self-browsed videos."""
     if not rows or max_items <= 0 or max_chars < 60:
         return ""
 
@@ -481,18 +588,21 @@ def build_recent_browse_hint(
     excluded = exclude_media_keys or set()
 
     qualifying: list[tuple[float, Mapping[str, Any]]] = []
+    seen_keys: set[str] = set()
     for row in rows:
         if not isinstance(row, Mapping):
             continue
-        state = str(row.get("state") or "").strip().lower()
+        state = str(row.get("state") or "watched").strip().lower()
         if state not in ("watched", "shared"):
             continue
         src = str(row.get("source_channel") or "").strip().lower()
-        if not src.startswith("proactive"):
+        if not (src.startswith("proactive") or _is_self_browsed_source(src)):
             continue
         mkey = str(row.get("media_key") or "").strip()
-        if mkey and mkey in excluded:
-            continue
+        if mkey:
+            if mkey in excluded or mkey in seen_keys:
+                continue
+            seen_keys.add(mkey)
         try:
             updated_at = float(row.get("updated_at") or 0.0)
         except (TypeError, ValueError):
@@ -504,8 +614,9 @@ def build_recent_browse_hint(
     if not qualifying:
         return ""
 
-    qualifying.sort(key=lambda item: item[0], reverse=True)
-    header = f"{_RECENT_BROWSE_MARKER}仅作背景，对方没问或话题无关时勿主动提及："
+    if not preserve_order:
+        qualifying.sort(key=lambda item: item[0], reverse=True)
+    header = SELF_HEADER
     lines: list[str] = [header]
     used = len(header)
 
@@ -513,21 +624,22 @@ def build_recent_browse_hint(
         plat = str(row.get("platform") or "douyin").strip().lower()
         plat_cn = "B站" if plat == "bilibili" else "抖音"
         title = " ".join(str(row.get("title") or row.get("desc") or "").split())
-        summary = ""
+        summary = " ".join(str(row.get("summary") or "").split())
         raw_digest = row.get("digest_json")
-        if raw_digest:
+        if raw_digest and (not summary or not title):
             try:
                 d_obj = json.loads(str(raw_digest))
                 if isinstance(d_obj, Mapping):
-                    summary = " ".join(str(d_obj.get("summary") or "").split())
+                    if not summary:
+                        summary = " ".join(str(d_obj.get("summary") or "").split())
                     if not title:
                         title = " ".join(str(d_obj.get("title_or_desc") or "").split())
             except (json.JSONDecodeError, TypeError, ValueError):
                 pass
 
         age_label = _format_relative_age(now - updated_at)
-        label = title[:22] if title else (summary[:22] or "视频")
-        snippet = summary[:44] if (summary and summary != title) else ""
+        label = _clip_at_boundary(title, 24) if title else (_clip_at_boundary(summary, 24) or "视频")
+        snippet = _clip_at_boundary(summary, 48) if (summary and summary != title) else ""
         entry = (
             f"- {plat_cn}({age_label})《{label}》：{snippet}"
             if snippet
@@ -537,9 +649,9 @@ def build_recent_browse_hint(
         if used + needed > max_chars:
             remaining = max_chars - used - 1
             if remaining >= 14 and len(lines) == 1:
-                lines.append(entry[: remaining - 1].rstrip() + "…")
+                lines.append(_clip_at_boundary(entry, remaining))
             elif remaining >= 18:
-                lines.append(entry[: remaining - 1].rstrip() + "…")
+                lines.append(_clip_at_boundary(entry, remaining))
             break
         lines.append(entry)
         used += needed
@@ -548,7 +660,7 @@ def build_recent_browse_hint(
         return ""
     text = "\n".join(lines)
     if len(text) > max_chars:
-        text = text[: max_chars - 1].rstrip() + "…"
+        text = _clip_at_boundary(text, max_chars)
     return text
 
 
@@ -821,6 +933,7 @@ class VideoWatchService:
                         analysis_depth=eff_depth,
                         reason="视频流不可用或超出下载体积上限（已保留文案/字幕/弹幕/热评）",
                     )
+                    digest.cacheable = False
 
             if collect_thumbs and self.reactive_config.inject_keyframes_to_chat:
                 thumbs = await self._cache_media_thumbs(
@@ -830,16 +943,25 @@ class VideoWatchService:
                     workdir=workdir,
                 )
 
+        if not digest.tname and media.tname:
+            digest.tname = media.tname
+        if not digest.up_mid and media.author.uid:
+            digest.up_mid = media.author.uid
+        if not digest.source_tag and source_channel:
+            digest.source_tag = source_channel
+
         content_hash = make_content_hash(media.author.nickname, media.display_title)
-        await self.store.mark_watched(
-            mkey,
-            digest,
-            platform=media.platform,
-            content_hash=content_hash,
-            source_channel=source_channel,
-            author_id=media.author.uid,
-        )
-        await self.store.increment_usage(watches=1, tokens_est=digest.tokens_est)
+        if digest.cacheable and not digest.is_pure_ad:
+            await self.store.mark_watched(
+                mkey,
+                digest,
+                platform=media.platform,
+                content_hash=content_hash,
+                source_channel=source_channel,
+                author_id=media.author.uid,
+            )
+        if not digest.is_pure_ad:
+            await self.store.increment_usage(watches=1, tokens_est=digest.tokens_est)
 
         return WatchResult(
             digest=digest,
@@ -992,12 +1114,13 @@ class VideoWatchService:
         if isinstance(existing_parts, list):
             for part in existing_parts:
                 txt = _part_text_value(part)
-                if _VIDEO_INJECT_MARKER in txt:
+                if _VIDEO_INJECT_MARKER in txt or _FAILURE_INJECT_MARKER in txt:
                     already_video_injected = True
                 if _RECENT_BROWSE_MARKER in txt:
                     already_recent_injected = True
 
         results: list[WatchResult] = []
+        failures: list[tuple[MediaRef, str]] = []
         if self.reactive_config.auto_inject_on_link and not already_video_injected:
             refs = extract_media_refs_from_event(event)
             if refs:
@@ -1023,7 +1146,8 @@ class VideoWatchService:
                             self.reactive_config.request_timeout_s,
                             ref.canonical_key,
                         )
-                        break
+                        failures.append((ref, "加载超时"))
+                        continue
 
                     was_recent = self.debounce.check_and_mark(ref.canonical_key, scope=scope_key)
                     try:
@@ -1049,26 +1173,33 @@ class VideoWatchService:
                             self.watch_ref(ref, source_channel="reactive", collect_thumbs=True),
                             timeout=remaining,
                         )
-                        results.append(watch_res)
+                        if watch_res.digest.is_pure_ad:
+                            failures.append((ref, "内容主要是推广广告"))
+                        else:
+                            results.append(watch_res)
                     except asyncio.TimeoutError:
                         logger.warning(
                             "Video reactive watch timed out after %.1fs for %s",
                             self.reactive_config.request_timeout_s,
                             ref.raw_url,
                         )
-                        break
+                        failures.append((ref, "加载超时"))
+                        continue
                     except Exception as exc:
                         logger.warning(
                             "Video reactive watch failed for %s: %s",
                             ref.raw_url,
                             exc,
                         )
+                        failures.append((ref, _humanize_watch_failure_reason(exc)))
                         continue
 
                 if results:
                     self._inject_into_request(event, req, results)
+                if failures:
+                    self._inject_failure_into_request(req, failures)
 
-        # W1: Subtle private-chat background memory of recently self-browsed videos (last 24h, <=280 chars)
+        # W1: Freshness (<=30m) + Relevance (30m..72h) private-chat self-watch factual memory
         if (
             self.reactive_config.inject_recent_browse_memory
             and not is_group
@@ -1076,6 +1207,7 @@ class VideoWatchService:
         ):
             await self._inject_recent_browse_memory(
                 req,
+                event=event,
                 exclude_media_keys={r.digest.media_key for r in results},
             )
 
@@ -1085,27 +1217,84 @@ class VideoWatchService:
         self,
         req: Any,
         *,
+        event: Any | None = None,
         exclude_media_keys: set[str] | None = None,
     ) -> bool:
-        """Query recent proactive/silent browsed videos and attach a subtle <=280-char W1 hint."""
-        list_fn = getattr(self.store, "list_videos", None)
-        if not callable(list_fn):
-            return False
-        try:
-            rows = await list_fn(limit=15)
-        except Exception as exc:
-            logger.debug("W1 recent browse lookup skipped: %s", exc)
-            return False
-
+        """Surface fresh (<=30m) or relevance-matched older (30m..72h) self-browsed videos (<=300 chars)."""
         clock_fn = getattr(self.store, "_clock", None)
         now_ts = float(clock_fn()) if callable(clock_fn) else time.time()
+        excluded = set(exclude_media_keys or ())
+        fresh_window_s = max(60.0, float(self.reactive_config.recent_browse_fresh_minutes) * 60.0)
+        fresh_cutoff = now_ts - fresh_window_s
+        max_items = max(1, int(self.reactive_config.recent_browse_memory_limit))
+
+        selected_rows: list[Mapping[str, Any]] = []
+        selected_keys: set[str] = set(excluded)
+
+        # 1. Fresh self-watches (<= 30m) surface directly
+        list_fn = getattr(self.store, "list_videos", None)
+        if callable(list_fn):
+            try:
+                rows = await list_fn(limit=15)
+            except Exception as exc:
+                logger.debug("W1 recent browse lookup skipped: %s", exc)
+                rows = []
+            for row in rows:
+                if not isinstance(row, Mapping):
+                    continue
+                state = str(row.get("state") or "").strip().lower()
+                if state not in ("watched", "shared"):
+                    continue
+                src = str(row.get("source_channel") or "").strip().lower()
+                if not (src.startswith("proactive") or _is_self_browsed_source(src)):
+                    continue
+                mkey = str(row.get("media_key") or "").strip()
+                if mkey and mkey in selected_keys:
+                    continue
+                try:
+                    updated_at = float(row.get("updated_at") or 0.0)
+                except (TypeError, ValueError):
+                    continue
+                if updated_at >= fresh_cutoff:
+                    selected_rows.append(row)
+                    if mkey:
+                        selected_keys.add(mkey)
+                    if len(selected_rows) >= max_items:
+                        break
+
+        # 2. Older self-watches (30m..72h) only surface when relevant to the user's message
+        remaining_slots = max(0, max_items - len(selected_rows))
+        user_msg = _extract_event_text(event)
+        query_fn = getattr(self.store, "query_relevant_watches", None)
+        if remaining_slots > 0 and user_msg and callable(query_fn):
+            try:
+                relevant = await query_fn(
+                    user_msg,
+                    hours=self.reactive_config.recent_browse_memory_hours,
+                    min_score=self.reactive_config.recent_browse_min_relevance,
+                    limit=min(2, remaining_slots),
+                    exclude_media_keys=selected_keys,
+                    self_browsed_only=True,
+                    min_age_seconds=fresh_window_s,
+                )
+            except Exception as exc:
+                logger.debug("W1 relevance watch lookup skipped: %s", exc)
+                relevant = []
+            for item in relevant:
+                if isinstance(item, Mapping):
+                    selected_rows.append(item)
+
+        if not selected_rows:
+            return False
+
         hint = build_recent_browse_hint(
-            rows,
+            selected_rows,
             now_ts=now_ts,
             max_age_hours=self.reactive_config.recent_browse_memory_hours,
-            max_items=self.reactive_config.recent_browse_memory_limit,
+            max_items=max_items,
             max_chars=self.reactive_config.recent_browse_memory_max_chars,
-            exclude_media_keys=exclude_media_keys,
+            exclude_media_keys=excluded,
+            preserve_order=True,
         )
         if not hint:
             return False
@@ -1119,6 +1308,23 @@ class VideoWatchService:
                 return False
         parts.append(_make_text_part(hint))
         return True
+
+    def _inject_failure_into_request(
+        self,
+        req: Any,
+        failures: list[tuple[MediaRef, str]],
+    ) -> None:
+        failure_text = build_reactive_failure_block(failures)
+        if not failure_text:
+            return
+        parts = getattr(req, "extra_user_content_parts", None)
+        if not isinstance(parts, list):
+            parts = []
+            try:
+                req.extra_user_content_parts = parts
+            except Exception:
+                return
+        parts.append(_make_text_part(failure_text))
 
     def _inject_into_request(
         self,

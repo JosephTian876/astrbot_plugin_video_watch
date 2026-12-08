@@ -48,6 +48,7 @@ DEFAULT_STALE_STATE_MINUTES = 360
 DEFAULT_CACHE_TTL_MINUTES = 45
 DEFAULT_JUDGE_TIMEOUT_S = 15.0
 DEFAULT_MAX_SHARE_COUNT_HINT = 3
+DEFAULT_MIN_PROMOTE_SCORE = 6.5
 
 _BACKOFF_SCHEDULE_MINUTES: tuple[int, ...] = (15, 30, 60)
 _THINK_TAG_RE = re.compile(r"<think>.*?</think>", re.IGNORECASE | re.DOTALL)
@@ -171,6 +172,7 @@ class RoleGateConfig:
     max_recheck_minutes: int = DEFAULT_MAX_RECHECK_MINUTES
     stale_state_minutes: int = DEFAULT_STALE_STATE_MINUTES
     max_share_count_hint: int = DEFAULT_MAX_SHARE_COUNT_HINT
+    min_promote_score: float = DEFAULT_MIN_PROMOTE_SCORE
     worldview_device_gate: bool = False
     configured_interests: list[str] = field(default_factory=list)
     available_platforms: list[str] = field(default_factory=lambda: ["douyin", "bilibili"])
@@ -282,6 +284,12 @@ class RoleGateConfig:
                 DEFAULT_MAX_SHARE_COUNT_HINT,
                 lo=0,
                 hi=3,
+            ),
+            min_promote_score=_as_float(
+                _pick("min_promote_score", default=DEFAULT_MIN_PROMOTE_SCORE),
+                DEFAULT_MIN_PROMOTE_SCORE,
+                lo=1.0,
+                hi=10.0,
             ),
             worldview_device_gate=_as_bool(
                 _pick("worldview_device_gate", default=False),
@@ -603,12 +611,34 @@ class RoleBrowseDecision:
         return asdict(self)
 
 
+@dataclass(slots=True)
+class RoleCommentDecision:
+    """Result of evaluating whether the character should reply to Bilibili comment @/replies now."""
+
+    allow_reply: bool
+    reason: str = ""
+    suggested_recheck_minutes: int = 30
+    max_replies_this_round: int = 1
+    tone_hint: str = ""
+    tier: DecisionTier = "tier1_llm"
+    provider_used: str = ""
+    cached: bool = False
+    evaluated_at: float = 0.0
+    snapshot_fingerprint: str = ""
+    snapshot_summary: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
 def build_role_gate_prompts(
     snapshot: RoleContextSnapshot,
     config: RoleGateConfig,
     *,
     share_channel_available: bool = True,
     share_block_reason: str = "",
+    taste_summary: str = "",
+    pending_watchlist_count: int = 0,
 ) -> tuple[str, str]:
     """Build `(system_prompt, user_prompt)` for the Tier 1 lightweight LLM Judge."""
     worldview_rule = (
@@ -629,6 +659,16 @@ def build_role_gate_prompts(
             "请直接返回 `allow_browse: false, allow_share: false, share_count_hint: 0`。"
         )
     )
+    extra_context_note = ""
+    if int(pending_watchlist_count or 0) > 0:
+        extra_context_note = (
+            "8. 若 `pending_watchlist_count > 0`，说明待看清单里有对方之前推荐、角色还没来得及看的视频，"
+            "在角色此刻方便放松时可自然优先放行去补看（并可参考 `recent_watch_taste` 调整 `mood_keywords`）。\n"
+        )
+    elif str(taste_summary or "").strip():
+        extra_context_note = (
+            "8. 可参考 `recent_watch_taste`（近期自刷口味偏好）生成更贴合角色近期兴趣的 `mood_keywords`。\n"
+        )
 
     system_prompt = (
         "你是角色生活节奏门禁裁判。根据下方已核实的实时状态快照，从角色本人的生活作息与社交分寸出发，"
@@ -646,6 +686,7 @@ def build_role_gate_prompts(
         "才自然给到 2（极少数特别闲聊兴致高时给 3），避免机械刷屏。\n"
         f"{worldview_rule}\n"
         "7. 仅输出一个严格合法的 JSON 对象，不要包含 Markdown 代码块、解释文字或多余字段。\n"
+        f"{extra_context_note}"
         "输出 JSON 结构：\n"
         '{"allow_browse": boolean, "allow_share": boolean, "share_count_hint": int(0..3), '
         '"reason": "简短中文理由(<=80字)", "suggested_recheck_minutes": int(15..360), '
@@ -660,6 +701,12 @@ def build_role_gate_prompts(
         share_channel_available=share_channel_available,
         share_block_reason=share_block_reason,
     )
+    cleaned_taste = " ".join(str(taste_summary or "").split()).strip()
+    if cleaned_taste:
+        payload["recent_watch_taste"] = cleaned_taste[:260]
+    wl_count = max(0, int(pending_watchlist_count or 0))
+    if wl_count > 0:
+        payload["pending_watchlist_count"] = wl_count
     user_prompt = (
         "请根据以下实时角色状态快照输出 JSON 判定：\n"
         + json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
@@ -764,6 +811,98 @@ def parse_role_gate_response(
     )
 
 
+def build_comment_gate_prompts(
+    snapshot: RoleContextSnapshot,
+    config: RoleGateConfig,
+    *,
+    pending_count: int = 0,
+    pending_preview: str = "",
+) -> tuple[str, str]:
+    """Build `(system_prompt, user_prompt)` for the Tier 1 comment-reply role-state judge."""
+    worldview_rule = (
+        "5. 若角色设定明确禁止或不符合使用B站评论区互动，可据此保守判定。"
+        if config.worldview_device_gate
+        else (
+            "5. 世界观与时代豁免：无论角色设定是古代、奇幻、科幻还是架空背景，"
+            "都只根据她的【日程安排、精力、情绪与空闲程度】判断是否适合回复评论区 @/回复，"
+            "绝不要因为“古代/异世界没有手机或B站”而拒绝。"
+        )
+    )
+    system_prompt = (
+        "你是角色生活节奏门禁裁判。根据下方已核实的实时状态快照，从角色本人的生活作息、精力与心情出发，"
+        "判断她【此刻】是否适合打开 B 站消息通知、回复评论区的 @ 提及或评论回复。\n"
+        "判定原则：\n"
+        "1. 综合参考 local_time、role_state、sleep_execution、life_lease、calendar、active_activities 与 chat_context。\n"
+        "2. 角色正在睡觉、上课/开会/考试/专心忙碌、外出赶路/聚会（life_lease 或日程明确占用且不宜看手机）、"
+        "或精力极低/情绪很差不想应付评论区时，应返回 `allow_reply: false`，并给出合理的 `suggested_recheck_minutes`（10..240）。\n"
+        "3. 如果 `role_state.stale` 为 true 或状态为 unknown/disabled，不要把过期的忙碌/困倦当成此刻事实，"
+        "主要参考 local_time、calendar、active_activities 和近期状态。\n"
+        "4. `max_replies_this_round`（0..3）：`allow_reply=false` 时必须为 0；普通空档回 1~2 条，非常清闲兴致好时最多 3 条。\n"
+        f"{worldview_rule}\n"
+        "6. 仅输出一个严格合法的 JSON 对象，不要包含 Markdown 代码块或多余文字。\n"
+        "输出 JSON 结构：\n"
+        '{"allow_reply": boolean, "reason": "简短中文理由(<=80字)", '
+        '"suggested_recheck_minutes": int(10..240), '
+        '"max_replies_this_round": int(0..3), '
+        '"tone_hint": "此刻回复评论区的自然情绪/语气提示(<=40字)"}'
+    )
+    payload = snapshot.to_prompt_dict(
+        stale_state_minutes=config.stale_state_minutes,
+        configured_interests=config.configured_interests,
+        available_platforms=("bilibili",),
+        share_channel_available=True,
+    )
+    payload["pending_comment_count"] = max(0, int(pending_count or 0))
+    preview = " ".join(str(pending_preview or "").split()).strip()
+    if preview:
+        payload["pending_comment_preview"] = preview[:240]
+    user_prompt = (
+        "请根据以下实时角色状态快照与待回复评论概况输出 JSON 判定：\n"
+        + json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    )
+    return system_prompt, user_prompt
+
+
+def parse_comment_gate_response(
+    raw_text: str,
+    *,
+    provider_used: str = "",
+    snapshot_fingerprint: str = "",
+    snapshot_summary: dict[str, Any] | None = None,
+    evaluated_at: float = 0.0,
+) -> RoleCommentDecision:
+    """Strictly parse, validate, and clamp a Tier 1 LLM comment-interaction JSON verdict."""
+    data = _extract_json_object(raw_text)
+    if "allow_reply" not in data or not isinstance(data.get("allow_reply"), bool):
+        raise ValueError("comment judge response missing boolean allow_reply")
+
+    allow_reply = bool(data["allow_reply"])
+    recheck = _as_int(data.get("suggested_recheck_minutes"), 30, lo=10, hi=240)
+    if not allow_reply:
+        max_replies = 0
+    else:
+        max_replies = _as_int(data.get("max_replies_this_round"), 1, lo=1, hi=3)
+
+    reason = " ".join(str(data.get("reason") or "").split()).strip()[:100]
+    if not reason:
+        reason = "角色此刻方便回复评论区互动" if allow_reply else "角色此刻暂不方便回复评论区"
+    tone_hint = " ".join(str(data.get("tone_hint") or "").split()).strip()[:60]
+
+    return RoleCommentDecision(
+        allow_reply=allow_reply,
+        reason=reason,
+        suggested_recheck_minutes=recheck,
+        max_replies_this_round=max_replies,
+        tone_hint=tone_hint,
+        tier="tier1_llm",
+        provider_used=provider_used,
+        cached=False,
+        evaluated_at=evaluated_at,
+        snapshot_fingerprint=snapshot_fingerprint,
+        snapshot_summary=dict(snapshot_summary or {}),
+    )
+
+
 class RoleBrowseGate:
     """Two-tier role-state browse gate with fingerprint caching and fail-closed/open semantics."""
 
@@ -787,6 +926,10 @@ class RoleBrowseGate:
         self._cache_expires_mono: float = 0.0
         self._last_decision: RoleBrowseDecision | None = None
         self._consecutive_errors: int = 0
+        self._cached_comment_decision: RoleCommentDecision | None = None
+        self._comment_cache_expires_mono: float = 0.0
+        self._last_comment_decision: RoleCommentDecision | None = None
+        self._comment_consecutive_errors: int = 0
 
     def update_config(self, config: RoleGateConfig | Mapping[str, Any] | None) -> None:
         self.config = (
@@ -799,6 +942,8 @@ class RoleBrowseGate:
     def clear_cache(self) -> None:
         self._cached_decision = None
         self._cache_expires_mono = 0.0
+        self._cached_comment_decision = None
+        self._comment_cache_expires_mono = 0.0
 
     def _next_error_backoff_minutes(self) -> int:
         idx = min(max(0, self._consecutive_errors - 1), len(_BACKOFF_SCHEDULE_MINUTES) - 1)
@@ -849,6 +994,8 @@ class RoleBrowseGate:
         force_fresh: bool = False,
         share_quota_remaining: int | None = None,
         now: datetime | None = None,
+        taste_summary: str = "",
+        pending_watchlist_count: int = 0,
     ) -> RoleBrowseDecision:
         """Evaluate whether browsing and/or sharing is appropriate right now."""
         now_mono = self._clock()
@@ -899,10 +1046,16 @@ class RoleBrowseGate:
             self._last_decision = decision
             return decision
 
-        fp = snapshot.fingerprint()
+        wl_count = max(0, int(pending_watchlist_count or 0))
+        base_fp = snapshot.fingerprint()
+        fp = f"{base_fp}:wl{wl_count}" if wl_count > 0 else base_fp
         pub_summary = snapshot.to_public_dict(
             stale_state_minutes=self.config.stale_state_minutes,
         )
+        if wl_count > 0:
+            pub_summary["pending_watchlist_count"] = wl_count
+        if str(taste_summary or "").strip():
+            pub_summary["recent_watch_taste"] = " ".join(str(taste_summary).split()).strip()[:200]
         share_ok, share_block_reason = snapshot.is_share_channel_available(
             share_quota_remaining=share_quota_remaining
         )
@@ -1021,6 +1174,8 @@ class RoleBrowseGate:
             self.config,
             share_channel_available=share_ok,
             share_block_reason=share_block_reason,
+            taste_summary=taste_summary,
+            pending_watchlist_count=wl_count,
         )
 
         try:
@@ -1105,12 +1260,255 @@ class RoleBrowseGate:
         *,
         user_id: str | None = None,
         share_quota_remaining: int | None = None,
+        taste_summary: str = "",
+        pending_watchlist_count: int = 0,
     ) -> dict[str, Any]:
         """Force a fresh evaluation for Dashboard's '试测此刻状态判断' preview button."""
         decision = await self.evaluate(
             user_id=user_id,
             force_fresh=True,
             share_quota_remaining=share_quota_remaining,
+            taste_summary=taste_summary,
+            pending_watchlist_count=pending_watchlist_count,
+        )
+        return decision.to_dict()
+
+    def _next_comment_error_backoff_minutes(self) -> int:
+        idx = min(max(0, self._comment_consecutive_errors - 1), len(_BACKOFF_SCHEDULE_MINUTES) - 1)
+        raw = _BACKOFF_SCHEDULE_MINUTES[idx]
+        return max(10, min(240, raw))
+
+    def _handle_comment_judge_failure(
+        self,
+        *,
+        reason: str,
+        now_mono: float,
+        fp: str,
+        pub_summary: dict[str, Any],
+        provider_used: str = "",
+    ) -> RoleCommentDecision:
+        self._comment_consecutive_errors += 1
+        backoff_m = self._next_comment_error_backoff_minutes()
+        if self.config.fail_closed_when_companion_connected:
+            decision = RoleCommentDecision(
+                allow_reply=False,
+                reason=f"{reason}，已安全拦截（{backoff_m}分钟后重试）",
+                suggested_recheck_minutes=backoff_m,
+                max_replies_this_round=0,
+                tier="fallback_closed",
+                provider_used=provider_used,
+                evaluated_at=now_mono,
+                snapshot_fingerprint=fp,
+                snapshot_summary=pub_summary,
+            )
+        else:
+            decision = RoleCommentDecision(
+                allow_reply=True,
+                reason=f"{reason}，按配置降级放行",
+                suggested_recheck_minutes=backoff_m,
+                max_replies_this_round=1,
+                tier="fallback_open",
+                provider_used=provider_used,
+                evaluated_at=now_mono,
+                snapshot_fingerprint=fp,
+                snapshot_summary=pub_summary,
+            )
+        self._last_comment_decision = decision
+        return decision
+
+    async def evaluate_comment_interaction(
+        self,
+        *,
+        user_id: str | None = None,
+        pending_count: int = 0,
+        pending_preview: str = "",
+        force_fresh: bool = False,
+        now: datetime | None = None,
+    ) -> RoleCommentDecision:
+        """Evaluate whether the character should reply to Bilibili comment @/replies right now."""
+        now_mono = self._clock()
+        now_utc = (
+            now.astimezone(timezone.utc)
+            if isinstance(now, datetime) and now.tzinfo is not None
+            else (now.replace(tzinfo=timezone.utc) if isinstance(now, datetime) else datetime.now(timezone.utc))
+        )
+
+        # 1. Gate disabled explicitly -> fail-open
+        if self.config.gate_mode == "off":
+            decision = RoleCommentDecision(
+                allow_reply=True,
+                reason="角色状态门禁已关闭，按默认策略允许回复评论区互动",
+                suggested_recheck_minutes=30,
+                max_replies_this_round=2,
+                tier="disabled",
+                evaluated_at=now_mono,
+            )
+            self._last_comment_decision = decision
+            return decision
+
+        # 2. Collect read-only companion context snapshot
+        snapshot: RoleContextSnapshot | None = None
+        try:
+            snapshot = await self.bridge.collect_role_context_snapshot(
+                user_id=user_id,
+                now=now_utc,
+            )
+        except Exception as exc:
+            logger.warning("RoleBrowseGate comment snapshot collection failed: %s", exc)
+            snapshot = None
+
+        if snapshot is None or not snapshot.companion_connected:
+            decision = RoleCommentDecision(
+                allow_reply=True,
+                reason="未检测到 private_companion，按独立模式放行评论区互动",
+                suggested_recheck_minutes=30,
+                max_replies_this_round=2,
+                tier="standalone",
+                evaluated_at=now_mono,
+            )
+            self._last_comment_decision = decision
+            return decision
+
+        fp = snapshot.fingerprint()
+        pub_summary = snapshot.to_public_dict(
+            stale_state_minutes=self.config.stale_state_minutes,
+        )
+
+        # 3. Tier 0 — Zero-token hard guardrails (sleeping / foreground_busy)
+        sleep_exec = snapshot.sleep_execution
+        if (
+            self.config.hard_block_on_sleep_execution
+            and isinstance(sleep_exec, Mapping)
+            and str(sleep_exec.get("state") or "").strip().lower() == "sleeping"
+        ):
+            recheck_m = min(240, max(10, self._compute_sleep_recheck_minutes(sleep_exec, now_utc)))
+            decision = RoleCommentDecision(
+                allow_reply=False,
+                reason="角色当前处于睡眠执行中，暂不回复评论区",
+                suggested_recheck_minutes=recheck_m,
+                max_replies_this_round=0,
+                tier="tier0",
+                evaluated_at=now_mono,
+                snapshot_fingerprint=fp,
+                snapshot_summary=pub_summary,
+            )
+            self._last_comment_decision = decision
+            return decision
+
+        if self.config.hard_block_on_foreground_busy and snapshot.chat_context.get("foreground_busy"):
+            decision = RoleCommentDecision(
+                allow_reply=False,
+                reason="角色正在前台回复消息中，稍后再看评论区通知",
+                suggested_recheck_minutes=15,
+                max_replies_this_round=0,
+                tier="tier0",
+                evaluated_at=now_mono,
+                snapshot_fingerprint=fp,
+                snapshot_summary=pub_summary,
+            )
+            self._last_comment_decision = decision
+            return decision
+
+        # 4. State-fingerprint cache hit
+        if (
+            not force_fresh
+            and self.config.cache_ttl_minutes > 0
+            and self._cached_comment_decision is not None
+            and self._cached_comment_decision.snapshot_fingerprint == fp
+            and now_mono < self._comment_cache_expires_mono
+        ):
+            cached = RoleCommentDecision(
+                allow_reply=self._cached_comment_decision.allow_reply,
+                reason=self._cached_comment_decision.reason,
+                suggested_recheck_minutes=self._cached_comment_decision.suggested_recheck_minutes,
+                max_replies_this_round=self._cached_comment_decision.max_replies_this_round,
+                tone_hint=self._cached_comment_decision.tone_hint,
+                tier="cache",
+                provider_used=self._cached_comment_decision.provider_used,
+                cached=True,
+                evaluated_at=now_mono,
+                snapshot_fingerprint=fp,
+                snapshot_summary=pub_summary,
+            )
+            self._last_comment_decision = cached
+            return cached
+
+        # 5. Tier 1 — Lightweight LLM Judge
+        provider_id = ""
+        try:
+            resolve_async = getattr(self.bridge, "resolve_judge_provider_id_async", None)
+            if callable(resolve_async):
+                provider_id = await resolve_async(
+                    user_id=snapshot.target_user_id or user_id,
+                    preferred_provider_id=self.config.judge_provider_id,
+                )
+            else:
+                provider_id = self.bridge.resolve_judge_provider_id(
+                    user_id=snapshot.target_user_id or user_id,
+                    preferred_provider_id=self.config.judge_provider_id,
+                )
+        except Exception as exc:
+            logger.warning("RoleBrowseGate comment provider resolution failed: %s", exc)
+            provider_id = ""
+
+        if not provider_id:
+            return self._handle_comment_judge_failure(
+                reason="未找到可用的轻量判定模型提供商",
+                now_mono=now_mono,
+                fp=fp,
+                pub_summary=pub_summary,
+            )
+
+        system_prompt, user_prompt = build_comment_gate_prompts(
+            snapshot,
+            self.config,
+            pending_count=pending_count,
+            pending_preview=pending_preview,
+        )
+        try:
+            raw_text = await self._invoke_judge_llm(
+                provider_id=provider_id,
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+            )
+            decision = parse_comment_gate_response(
+                raw_text,
+                provider_used=provider_id,
+                snapshot_fingerprint=fp,
+                snapshot_summary=pub_summary,
+                evaluated_at=now_mono,
+            )
+        except Exception as exc:
+            logger.warning("RoleBrowseGate comment LLM judge failed (%s): %s", provider_id, exc)
+            return self._handle_comment_judge_failure(
+                reason=f"评论区状态裁判调用或解析失败（{type(exc).__name__}）",
+                now_mono=now_mono,
+                fp=fp,
+                pub_summary=pub_summary,
+                provider_used=provider_id,
+            )
+
+        self._comment_consecutive_errors = 0
+        self._last_comment_decision = decision
+        if self.config.cache_ttl_minutes > 0:
+            ttl_m = min(int(self.config.cache_ttl_minutes), int(decision.suggested_recheck_minutes))
+            self._cached_comment_decision = decision
+            self._comment_cache_expires_mono = now_mono + max(60.0, float(ttl_m) * 60.0)
+        return decision
+
+    async def evaluate_comment_gate_preview(
+        self,
+        *,
+        user_id: str | None = None,
+        pending_count: int = 0,
+        pending_preview: str = "",
+    ) -> dict[str, Any]:
+        """Force a fresh comment-reply gate evaluation for Dashboard preview."""
+        decision = await self.evaluate_comment_interaction(
+            user_id=user_id,
+            pending_count=pending_count,
+            pending_preview=pending_preview,
+            force_fresh=True,
         )
         return decision.to_dict()
 
@@ -1124,6 +1522,7 @@ class RoleBrowseGate:
             "judge_provider_id": self.config.judge_provider_id,
             "allow_silent_browse": self.config.silent_browse_permitted,
             "fail_closed": self.config.fail_closed_when_companion_connected,
+            "min_promote_score": self.config.min_promote_score,
             "consecutive_errors": self._consecutive_errors,
             "cache_active": cache_active,
             "cache_remaining_s": (
@@ -1132,6 +1531,9 @@ class RoleBrowseGate:
                 else 0.0
             ),
             "last_decision": self._last_decision.to_dict() if self._last_decision else None,
+            "last_comment_decision": (
+                self._last_comment_decision.to_dict() if self._last_comment_decision else None
+            ),
         }
 
 
@@ -1141,10 +1543,13 @@ __all__ = [
     "PlatformPreference",
     "RoleBrowseDecision",
     "RoleBrowseGate",
+    "RoleCommentDecision",
     "RoleContextSnapshot",
     "RoleGateConfig",
     "VALID_GATE_MODES",
     "VALID_PLATFORM_PREFERENCES",
+    "build_comment_gate_prompts",
     "build_role_gate_prompts",
+    "parse_comment_gate_response",
     "parse_role_gate_response",
 ]

@@ -26,6 +26,10 @@ if __package__:
         VideoExtensionAPI,
         redact_identifier,
     )
+    from .video_watch.companion.comment_interact import (
+        BilibiliCommentInteractor,
+        CommentInteractConfig,
+    )
     from .video_watch.companion.proactive import (
         ChannelOverride,
         ProactiveBrowseOrchestrator,
@@ -43,10 +47,16 @@ if __package__:
     from .video_watch.companion.role_gate import RoleBrowseGate, RoleGateConfig
     from .video_watch.media import (
         VideoUnderstandingEngine,
+        async_media_workdir,
         find_ffmpeg_tools,
         provider_supports_image,
     )
-    from .video_watch.models import VALID_ANALYSIS_DEPTHS, AnalysisDepth, WatchConfig
+    from .video_watch.models import (
+        VALID_ANALYSIS_DEPTHS,
+        AnalysisDepth,
+        WatchConfig,
+        make_media_key,
+    )
     from .video_watch.providers.base import (
         BrowserUnavailableError,
         CaptchaError,
@@ -58,6 +68,7 @@ if __package__:
         BilibiliAuthManager,
         BilibiliHttpClient,
     )
+    from .video_watch.providers.bilibili.comment_client import BilibiliCommentClient
     from .video_watch.providers.douyin import (
         BrowserXhrTransport,
         DouyinDmClient,
@@ -73,7 +84,13 @@ if __package__:
         unbind_shared_runtime,
     )
     from .video_watch.store import WatchStore, migrate_legacy_douyin_data
-    from .video_watch.url_parser import extract_media_refs_from_event
+    from .video_watch.url_parser import (
+        extract_media_refs_from_event,
+        extract_media_refs_from_text,
+        is_valid_avid,
+        is_valid_aweme_id,
+        is_valid_bvid,
+    )
     from .video_watch.web import VideoWatchWebAPI
 else:
     from video_watch.companion.bridge import (
@@ -81,6 +98,10 @@ else:
         CompanionBridgeConfig,
         VideoExtensionAPI,
         redact_identifier,
+    )
+    from video_watch.companion.comment_interact import (
+        BilibiliCommentInteractor,
+        CommentInteractConfig,
     )
     from video_watch.companion.proactive import (
         ChannelOverride,
@@ -99,10 +120,16 @@ else:
     from video_watch.companion.role_gate import RoleBrowseGate, RoleGateConfig
     from video_watch.media import (
         VideoUnderstandingEngine,
+        async_media_workdir,
         find_ffmpeg_tools,
         provider_supports_image,
     )
-    from video_watch.models import VALID_ANALYSIS_DEPTHS, AnalysisDepth, WatchConfig
+    from video_watch.models import (
+        VALID_ANALYSIS_DEPTHS,
+        AnalysisDepth,
+        WatchConfig,
+        make_media_key,
+    )
     from video_watch.providers.base import (
         BrowserUnavailableError,
         CaptchaError,
@@ -114,6 +141,7 @@ else:
         BilibiliAuthManager,
         BilibiliHttpClient,
     )
+    from video_watch.providers.bilibili.comment_client import BilibiliCommentClient
     from video_watch.providers.douyin import (
         BrowserXhrTransport,
         DouyinDmClient,
@@ -129,17 +157,23 @@ else:
         unbind_shared_runtime,
     )
     from video_watch.store import WatchStore, migrate_legacy_douyin_data
-    from video_watch.url_parser import extract_media_refs_from_event
+    from video_watch.url_parser import (
+        extract_media_refs_from_event,
+        extract_media_refs_from_text,
+        is_valid_avid,
+        is_valid_aweme_id,
+        is_valid_bvid,
+    )
     from video_watch.web import VideoWatchWebAPI
 
 # Keep explicit reference so static analyzers preserve Douyin adapter registration side effect.
-# NOTE: Bilibili DM platform adapter is intentionally retired in v1.1.0; all Bilibili watching
+# NOTE: Bilibili DM platform adapter is intentionally retired in v1.1.0+; all Bilibili watching
 # and sharing happen directly in QQ while BilibiliAuthManager + BilibiliHttpClient stay active.
 _ = _douyin_adapter_module
 
 PLUGIN_NAME = "astrbot_plugin_video_watch"
 LEGACY_PLUGIN_NAME = "astrbot_plugin_douyin_watch"
-PLUGIN_VERSION = "1.1.0"
+PLUGIN_VERSION = "1.2.0"
 
 
 def build_watch_config(
@@ -194,6 +228,10 @@ def build_watch_config(
         "enable_native_video": _bool(und, "try_native_video", True),
         "enable_native_audio": _bool(und, "try_native_audio", True),
         "stt_provider_id": str(und.get("stt_provider_id") or "").strip(),
+        "use_stt_fallback": _bool(und, "use_stt_fallback", True),
+        "enable_ad_filter": _bool(und, "enable_ad_filter", True),
+        "enable_scene_keyframes": _bool(und, "enable_scene_keyframes", True),
+        "enable_watch_heartbeat": _bool(pro, "enable_watch_heartbeat", False),
         "frames_target": _int(ext, "frames_target", 0, lo=0),
         "frame_max_edge": _int(ext, "frame_max_edge", 0, lo=0),
         "native_video_max_duration_s": float(max_duration_s),
@@ -318,6 +356,9 @@ class VideoWatchPlugin(Star):
             self.config
         )
         self.role_gate_config: RoleGateConfig = RoleGateConfig.from_plugin_config(self.config)
+        self.comment_interact_config: CommentInteractConfig = (
+            CommentInteractConfig.from_plugin_config(self.config)
+        )
 
         self.store: WatchStore | None = None
         # Douyin stack
@@ -325,9 +366,10 @@ class VideoWatchPlugin(Star):
         self.shared_browser: SharedBrowserManager | None = None
         self.dm_client: DouyinDmClient | None = None
         self.browser_transport: BrowserXhrTransport | None = None
-        # Bilibili stack (100% pure HTTP for auth, HD video, AI subtitles, popular & search; DM adapter retired)
+        # Bilibili stack (100% pure HTTP for auth, HD video, AI subtitles, popular, search & comment @-interact; DM adapter retired)
         self.bili_auth: BilibiliAuthManager | None = None
         self.bili_http_client: BilibiliHttpClient | None = None
+        self.bili_comment_client: BilibiliCommentClient | None = None
         self.bili_dm_client: Any = None
 
         self.understand_engine: VideoUnderstandingEngine | None = None
@@ -335,6 +377,7 @@ class VideoWatchPlugin(Star):
         self.role_gate: RoleBrowseGate | None = None
         self.reactive: VideoWatchService | None = None
         self.proactive: ProactiveBrowseOrchestrator | None = None
+        self.comment_interactor: BilibiliCommentInteractor | None = None
         self.web_api: VideoWatchWebAPI | None = None
 
         self.extension_api: VideoExtensionAPI = VideoExtensionAPI(PLUGIN_VERSION, self.bridge)
@@ -431,10 +474,12 @@ class VideoWatchPlugin(Star):
         #    Bilibili DM platform adapter retired in v1.1.0 so AstrBot never spawns bilibili_main)
         self.bili_auth = BilibiliAuthManager(self.data_dir)
         self.bili_http_client = BilibiliHttpClient(self.bili_auth, self.watch_config)
+        self.bili_comment_client = BilibiliCommentClient(self.bili_auth, self.watch_config)
         self.bili_dm_client = None
         self._reattach_live_platform_adapters()
 
-        # 3. Unified multimodal engine, companion bridge, role gate, reactive & proactive orchestrators
+        # 3. Unified multimodal engine, companion bridge, role gate, reactive, proactive & comment interactor
+        self.comment_interact_config = CommentInteractConfig.from_plugin_config(self.config)
         self.understand_engine = VideoUnderstandingEngine(self.context, self.watch_config)
         self.bridge = CompanionBridge(self.context, self.bridge_config)
         self.role_gate = RoleBrowseGate(
@@ -470,20 +515,33 @@ class VideoWatchPlugin(Star):
             role_gate=self.role_gate,
         )
 
+        self.comment_interactor = BilibiliCommentInteractor(
+            comment_client=self.bili_comment_client,
+            watch_service=self.reactive,
+            bridge=self.bridge,
+            role_gate=self.role_gate,
+            store=self.store,
+            config=self.comment_interact_config,
+            context=self.context,
+        )
+
         # 4. Mount built-in AstrBot Dashboard Web API
         self.web_api = VideoWatchWebAPI(self)
         mounted_routes = self.web_api.register()
 
         if self.proactive_config.auto_browse_enabled:
             self.proactive.start()
+        if self.comment_interact_config.enabled:
+            self.comment_interactor.start()
 
         logger.info(
-            "[%s] v%s initialized (data_dir=%s, web_routes=%d, auto_browse=%s, role_gate=%s, qq=%s, bili_qq=%s, douyin=%s)",
+            "[%s] v%s initialized (data_dir=%s, web_routes=%d, auto_browse=%s, comment_interact=%s, role_gate=%s, qq=%s, bili_qq=%s, douyin=%s)",
             PLUGIN_NAME,
             PLUGIN_VERSION,
             self.data_dir,
             mounted_routes,
             self.proactive_config.auto_browse_enabled,
+            self.comment_interact_config.enabled,
             self.role_gate_config.gate_mode,
             self.proactive_config.qq_share_mode,
             self.proactive_config.bilibili_qq_share_mode,
@@ -499,6 +557,7 @@ class VideoWatchPlugin(Star):
         self.proactive_config = ProactiveConfig.from_plugin_config(self.config)
         self.bridge_config = CompanionBridgeConfig.from_plugin_config(self.config)
         self.role_gate_config = RoleGateConfig.from_plugin_config(self.config)
+        self.comment_interact_config = CommentInteractConfig.from_plugin_config(self.config)
 
         self.bridge.config = self.bridge_config
         if self.role_gate is not None:
@@ -509,6 +568,8 @@ class VideoWatchPlugin(Star):
             self.http_transport.config = self.watch_config
         if self.bili_http_client is not None:
             self.bili_http_client.config = self.watch_config
+        if self.bili_comment_client is not None:
+            self.bili_comment_client.config = self.watch_config
         if self.shared_browser is not None:
             self.shared_browser.config = self.watch_config
             if self.dm_client is not None:
@@ -532,9 +593,15 @@ class VideoWatchPlugin(Star):
                 self.proactive.start()
             elif not self.proactive_config.auto_browse_enabled and self.proactive.is_running:
                 await self.proactive.stop()
+        if self.comment_interactor is not None:
+            self.comment_interactor.update_config(self.comment_interact_config)
+            if self.comment_interact_config.enabled:
+                self.comment_interactor.start()
+            else:
+                await self.comment_interactor.stop()
 
     async def terminate(self) -> None:
-        """Unregister Web API routes, stop proactive loop, and close all transports & SQLite cleanly."""
+        """Unregister Web API routes, stop proactive & comment loops, and close all transports & SQLite cleanly."""
         if self.web_api is not None:
             try:
                 self.web_api.unregister()
@@ -549,11 +616,18 @@ class VideoWatchPlugin(Star):
             except Exception as exc:
                 logger.warning("[%s] Error stopping proactive task: %s", PLUGIN_NAME, exc)
 
+        if self.comment_interactor is not None:
+            try:
+                await self.comment_interactor.stop()
+            except Exception as exc:
+                logger.warning("[%s] Error stopping comment interactor: %s", PLUGIN_NAME, exc)
+
         for label, obj in (
             ("Douyin DM client", self.dm_client),
             ("Douyin browser transport", self.browser_transport),
             ("Douyin shared browser", self.shared_browser),
             ("Douyin HTTP transport", self.http_transport),
+            ("Bilibili comment client", self.bili_comment_client),
             ("Bilibili HTTP client", self.bili_http_client),
             ("Bilibili auth manager", self.bili_auth),
             ("SQLite store", self.store),
@@ -718,6 +792,189 @@ class VideoWatchPlugin(Star):
         await self._ensure_initialized()
         data = await self.run_structured_selftest()
         return str(data["summary_text"])
+
+    @filter.llm_tool(name="rewatch_video_segment")
+    async def rewatch_video_segment(
+        self,
+        event: AstrMessageEvent,
+        target: str,
+        start_s: int,
+        end_s: int,
+        question: str,
+    ) -> str:
+        """回看并精查抖音或 B 站视频的指定时间片段（单次最多 180 秒），用于核实对方追问的画面细节或台词。
+
+        Args:
+            target(string): 抖音或 B 站视频链接、BV号、av号或作品ID
+            start_s(number): 片段开始秒数（例如 30 表示 00:30）
+            end_s(number): 片段结束秒数（单次跨度上限 180 秒）
+            question(string): 需要在这段画面/声音中确认的具体问题
+        """
+        await self._ensure_initialized()
+        assert self.understand_engine is not None
+        assert self.watch_config is not None
+
+        cleaned = (target or "").strip()
+        if not cleaned:
+            return "请提供需要回看的抖音或 B 站视频链接、BV号或作品ID。"
+
+        s_sec = max(0, int(start_s or 0))
+        e_sec = max(s_sec + 1, int(end_s or (s_sec + 30)))
+        if e_sec - s_sec > 180:
+            e_sec = s_sec + 180
+        q_text = (question or "").strip() or "确认该片段的关键画面与声音细节"
+
+        refs = extract_media_refs_from_text(cleaned)
+        platform = "bilibili"
+        lookup_target: Any = cleaned
+        if refs:
+            platform = refs[0].platform
+            lookup_target = refs[0]
+        elif is_valid_bvid(cleaned) or is_valid_avid(cleaned):
+            platform = "bilibili"
+        elif is_valid_aweme_id(cleaned):
+            platform = "douyin"
+        elif "douyin.com" in cleaned.lower():
+            platform = "douyin"
+
+        provider: Any = self.bili_http_client if platform == "bilibili" else self.http_transport
+        if provider is None:
+            return f"当前平台 {platform} 的视频拉取通道未就绪，无法回看片段。"
+
+        try:
+            if platform == "bilibili":
+                media = await provider.fetch_media(
+                    lookup_target,
+                    include_comments=False,
+                    include_subtitles=False,
+                    include_danmaku=False,
+                )
+            else:
+                media = await provider.fetch_media(
+                    lookup_target,
+                    include_comments=False,
+                    comment_count=0,
+                )
+        except Exception as exc:
+            logger.warning("[%s] rewatch_video_segment fetch_media failed: %s", PLUGIN_NAME, exc)
+            return f"拉取视频信息失败，暂时无法回看该片段：{exc}"
+
+        if media.media_type == "note":
+            return "该作品是图文动态而非视频，无法按时间片段回看。"
+
+        async with async_media_workdir(self.watch_config.temp_dir or None) as workdir:
+            video_dst = workdir / f"rewatch_{platform}_{media.media_id}.mp4"
+            try:
+                video_path = await provider.download_video(
+                    media,
+                    video_dst,
+                    max_bytes=max(self.watch_config.max_download_bytes, 40_000_000),
+                    prefer_lowbr=self.watch_config.prefer_lowbr,
+                )
+            except Exception as exc:
+                logger.warning("[%s] rewatch_video_segment download failed: %s", PLUGIN_NAME, exc)
+                return f"下载视频流失败，无法回看 {s_sec}s-{e_sec}s 片段：{exc}"
+
+            try:
+                res = await self.understand_engine.inspect_video_segment(
+                    video_path,
+                    media,
+                    start_s=s_sec,
+                    end_s=e_sec,
+                    question=q_text,
+                )
+            except Exception as exc:
+                logger.warning("[%s] rewatch_video_segment inspect failed: %s", PLUGIN_NAME, exc)
+                return f"片段精查失败：{exc}"
+
+        finding = str(res.get("finding") or "uncertain")
+        evidence = str(res.get("evidence") or "").strip()
+        moments = res.get("moments") or []
+        label_map = {
+            "found": "已确认看到相关细节",
+            "not_observed": "该片段内未观察到相关内容",
+            "uncertain": "该片段内无法明确确认",
+        }
+        lines = [
+            f"【视频片段回看 {s_sec}s-{e_sec}s】{media.title or media.media_id}",
+            f"核实结果：{label_map.get(finding, finding)}",
+        ]
+        if evidence:
+            lines.append(f"依据：{evidence}")
+        for m in moments[:5]:
+            if isinstance(m, Mapping):
+                at_s = int(m.get("at") or 0)
+                txt = str(m.get("text") or "").strip()
+                if txt:
+                    lines.append(f"- [{at_s // 60:02d}:{at_s % 60:02d}] {txt}")
+        return "\n".join(lines)
+
+    @filter.llm_tool(name="save_to_watchlist")
+    async def save_to_watchlist(
+        self,
+        event: AstrMessageEvent,
+        target: str,
+        note: str = "",
+    ) -> str:
+        """将对方推荐的视频链接、BV号、UP主或主题存入 3 天待看备忘录，等有空刷视频时会优先观看。
+
+        Args:
+            target(string): 抖音/B站链接、BV号、av号、UP主昵称或想看的主题关键词
+            note(string): 可选备注（记录对方为什么推荐、想重点看什么）
+        """
+        await self._ensure_initialized()
+        assert self.store is not None
+
+        cleaned = (target or "").strip()
+        if not cleaned:
+            return "请提供要存入待看备忘录的视频链接、BV号、UP主或主题。"
+
+        platform = ""
+        media_key = ""
+        target_ref = cleaned
+        title_hint = ""
+
+        refs = extract_media_refs_from_text(cleaned)
+        if refs:
+            ref = refs[0]
+            platform = ref.platform
+            target_ref = ref.canonical_url or ref.raw_url or cleaned
+            if ref.media_id:
+                media_key = make_media_key(ref.platform, ref.media_id)
+            title_hint = ref.title_hint or ""
+        elif is_valid_bvid(cleaned) or is_valid_avid(cleaned):
+            platform = "bilibili"
+            media_key = make_media_key("bilibili", cleaned)
+        elif is_valid_aweme_id(cleaned):
+            platform = "douyin"
+            media_key = make_media_key("douyin", cleaned)
+        else:
+            platform = "bilibili"
+            title_hint = cleaned[:80]
+
+        recommender = "user"
+        get_name = getattr(event, "get_sender_name", None)
+        if callable(get_name):
+            try:
+                nm = str(get_name() or "").strip()
+                if nm:
+                    recommender = nm[:40]
+            except Exception:
+                pass
+
+        item = await self.store.add_watchlist_item(
+            target_ref,
+            platform=platform,
+            media_key=media_key,
+            title_hint=title_hint,
+            note=(note or "").strip()[:200],
+            recommender=recommender,
+        )
+        return (
+            f"已加入待看备忘录（#{item.id}，3 天内有效）：{item.target_ref}"
+            + (f"（备注：{item.note}）" if item.note else "")
+            + "。下次有空刷视频时会优先看这条。"
+        )
 
     # ------------------------------------------------------------------
     # Shared Diagnostics, Hot & Browse Formatting
