@@ -209,6 +209,7 @@ def build_watch_config(
         else (cfg.get("dm") if isinstance(cfg.get("dm"), Mapping) else {})
     )
     pol = cfg.get("policy") if isinstance(cfg.get("policy"), Mapping) else {}
+    net = cfg.get("network") if isinstance(cfg.get("network"), Mapping) else {}
 
     def _int(d: Mapping[str, Any], key: str, default: int, lo: int = 0) -> int:
         val = d.get(key, default)
@@ -329,6 +330,9 @@ def build_watch_config(
         "enable_video_archive": _bool(mem, "enable_video_archive", False),
         "archive_after_days": _int(mem, "archive_after_days", 90, lo=1),
         "archive_max_importance": min(1.0, _float(mem, "archive_max_importance", 0.35, lo=0.0)),
+        # Domestic API proxy isolation
+        "proxy_url": str(net.get("proxy_url") or "").strip(),
+        "respect_env_proxy": _bool(net, "respect_env_proxy", False),
     }
     return WatchConfig.from_mapping(flat)
 
@@ -594,7 +598,7 @@ class VideoWatchPlugin(Star):
 
         # 2. Bilibili stack (100% pure HTTP for auth, HD video, AI subtitles, popular & search;
         #    Bilibili DM platform adapter retired in v1.1.0 so AstrBot never spawns bilibili_main)
-        self.bili_auth = BilibiliAuthManager(self.data_dir)
+        self.bili_auth = BilibiliAuthManager(self.data_dir, config=self.watch_config)
         self.bili_http_client = BilibiliHttpClient(self.bili_auth, self.watch_config)
         self.bili_comment_client = BilibiliCommentClient(self.bili_auth, self.watch_config)
         self.bili_dm_client = None
@@ -683,7 +687,16 @@ class VideoWatchPlugin(Star):
         """Hot-apply config edits saved via Dashboard Web API without restarting AstrBot."""
         if self.data_dir is None:
             return
+        prev_proxy = (
+            (self.watch_config.proxy_url, self.watch_config.respect_env_proxy)
+            if self.watch_config is not None
+            else None
+        )
         self.watch_config = build_watch_config(self.config, data_dir=self.data_dir)
+        proxy_changed = prev_proxy is not None and prev_proxy != (
+            self.watch_config.proxy_url,
+            self.watch_config.respect_env_proxy,
+        )
         self.reactive_config = ReactiveConfig.from_plugin_config(self.config)
         self.proactive_config = ProactiveConfig.from_plugin_config(self.config)
         self.bridge_config = CompanionBridgeConfig.from_plugin_config(self.config)
@@ -704,16 +717,28 @@ class VideoWatchPlugin(Star):
             self.understand_engine.config = self.watch_config
         if self.http_transport is not None:
             self.http_transport.config = self.watch_config
+            if proxy_changed:
+                await self.http_transport.close()
         if self.browser_transport is not None:
             self.browser_transport.config = self.watch_config
+        if self.bili_auth is not None:
+            self.bili_auth.config = self.watch_config
+            if proxy_changed:
+                await self.bili_auth.close()
         if self.bili_http_client is not None:
             self.bili_http_client.config = self.watch_config
+            if proxy_changed:
+                await self.bili_http_client.close()
         if self.bili_comment_client is not None:
             self.bili_comment_client.config = self.watch_config
+            if proxy_changed:
+                await self.bili_comment_client.close()
         if self.shared_browser is not None:
             self.shared_browser.config = self.watch_config
             if self.dm_client is not None:
                 self.dm_client.config = self.watch_config
+                if proxy_changed:
+                    await self.dm_client.close()
                 bind_shared_runtime(
                     self.shared_browser,
                     self.dm_client,

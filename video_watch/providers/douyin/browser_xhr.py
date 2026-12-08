@@ -17,6 +17,7 @@ from ...models import (
     VideoMedia,
     WatchConfig,
 )
+from ...network import resolve_playwright_proxy
 from ...url_parser import is_valid_aweme_id, parse_douyin_url
 from ..base import (
     BrowserUnavailableError,
@@ -354,13 +355,15 @@ class BrowserXhrTransport:
         pw_mgr = factory()
         try:
             pw = await pw_mgr.__aenter__()
+            proxy_cfg, proxy_args = resolve_playwright_proxy(self.config)
             ctx, active_channel, effective_headless = await launch_persistent_browser_context(
                 pw,
                 profile_dir=profile_dir,
                 preferred_channel=self.config.browser_channel or "msedge",
                 headless=bool(self.config.browser_headless),
                 viewport={"width": 1280, "height": 800},
-                base_args=DEFAULT_BROWSER_ARGS,
+                base_args=[*DEFAULT_BROWSER_ARGS, *proxy_args],
+                proxy=proxy_cfg,
             )
         except Exception as exc:
             try:

@@ -16,6 +16,7 @@ import httpx
 from PIL import Image
 
 from ...models import DmMessage, DmShareCardResult, FriendContact, WatchConfig
+from ...network import build_httpx_client
 from ...url_parser import is_valid_aweme_id
 from ..base import (
     CaptchaError,
@@ -212,7 +213,8 @@ class DouyinDmClient:
 
     def _get_http_client(self) -> httpx.AsyncClient:
         if self._http_client is None:
-            self._http_client = httpx.AsyncClient(
+            self._http_client = build_httpx_client(
+                self.config,
                 headers={"User-Agent": _DESKTOP_UA},
                 follow_redirects=True,
                 timeout=self.config.http_timeout_s,

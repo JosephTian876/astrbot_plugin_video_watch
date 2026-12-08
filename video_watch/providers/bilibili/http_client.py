@@ -27,6 +27,7 @@ from ...models import (
     VideoStats,
     WatchConfig,
 )
+from ...network import build_httpx_client
 from ...url_parser import is_valid_bvid, parse_single_url
 from ..base import (
     AuthExpiredError,
@@ -856,7 +857,8 @@ class BilibiliHttpClient:
 
     def _get_client(self) -> httpx.AsyncClient:
         if self._client is None:
-            self._client = httpx.AsyncClient(
+            self._client = build_httpx_client(
+                self.config,
                 headers=dict(BILI_DEFAULT_HEADERS),
                 follow_redirects=True,
                 timeout=self.config.http_timeout_s,
@@ -889,7 +891,7 @@ class BilibiliHttpClient:
                 self._owns_cdn_transport = False
             else:
                 self._owns_cdn_transport = True
-            self._cdn_client = httpx.AsyncClient(**kwargs)
+            self._cdn_client = build_httpx_client(self.config, **kwargs)
         # Ensure CDN client jar stays permanently cookie-free across requests/redirects.
         if self._cdn_client.cookies:
             self._cdn_client.cookies.clear()

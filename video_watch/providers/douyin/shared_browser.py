@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Any
 
 from ...models import DmLoginResult, HealthStatus, WatchConfig
+from ...network import resolve_playwright_proxy
 from ..base import BrowserUnavailableError, CaptchaError
 
 from astrbot.api import logger
@@ -568,6 +569,7 @@ async def launch_persistent_browser_context(
     env: Mapping[str, str] | None = None,
     candidates: list[BrowserLaunchCandidate] | None = None,
     launch_timeout_ms: int = 20_000,
+    proxy: Mapping[str, Any] | None = None,
 ) -> tuple[Any, str, bool]:
     """Launch Chromium persistent context with multi-channel, OS exe, headless & lock fallbacks."""
     effective_headless = _should_force_headless(
@@ -613,6 +615,8 @@ async def launch_persistent_browser_context(
                 kwargs["executable_path"] = cand.executable_path
             elif cand.channel:
                 kwargs["channel"] = cand.channel
+            if proxy is not None:
+                kwargs["proxy"] = dict(proxy)
 
             try:
                 ctx = await _call_launch_persistent_context(
@@ -1112,13 +1116,15 @@ class SharedBrowserManager:
         pw_mgr = factory()
         try:
             pw = await pw_mgr.__aenter__()
+            proxy_cfg, proxy_args = resolve_playwright_proxy(self.config)
             ctx, active_channel, effective_headless = await launch_persistent_browser_context(
                 pw,
                 profile_dir=profile_dir,
                 preferred_channel=self.config.browser_channel or "msedge",
                 headless=bool(self.config.browser_headless),
                 viewport={"width": 1440, "height": 900},
-                base_args=DEFAULT_BROWSER_ARGS,
+                base_args=[*DEFAULT_BROWSER_ARGS, *proxy_args],
+                proxy=proxy_cfg,
             )
         except BrowserUnavailableError:
             try:

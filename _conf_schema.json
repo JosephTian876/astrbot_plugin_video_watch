@@ -941,5 +941,24 @@
         "default": 60
       }
     }
+  },
+  "network": {
+    "description": "国内平台网络与代理隔离",
+    "hint": "默认强制直连 B 站与抖音国内接口（不继承系统/环境变量代理），避免宿主机科学代理劫持国内流量诱发 -352、412 或验证码；海外或特殊网络环境可按需显式指定代理。",
+    "type": "object",
+    "items": {
+      "proxy_url": {
+        "description": "国内平台专用代理地址（留空直连）",
+        "hint": "支持 http://、https://、socks5://、socks5h://（如 http://127.0.0.1:7890）。留空且未开启继承环境变量代理时，所有 B 站与抖音请求均强制直连（trust_env=false）。",
+        "type": "string",
+        "default": ""
+      },
+      "respect_env_proxy": {
+        "description": "继承系统 / 环境变量代理（仅留空 proxy_url 时生效）",
+        "hint": "安全默认关闭（false），防止宿主机 HTTP_PROXY / HTTPS_PROXY 劫持国内接口。仅当宿主机代理为国内可用出口时开启。",
+        "type": "bool",
+        "default": false
+      }
+    }
   }
 }

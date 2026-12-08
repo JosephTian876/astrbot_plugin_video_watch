@@ -27,6 +27,8 @@ from uuid import uuid4
 
 from astrbot.api import logger
 
+from ..network import validate_proxy_url
+
 PLUGIN_NAME = "astrbot_plugin_video_watch"
 API_PREFIX = f"/{PLUGIN_NAME}"
 
@@ -567,6 +569,8 @@ def _validate_config_value(
         sval = "" if value is None else str(value).strip()
         if isinstance(options, list) and options and sval not in options:
             raise ValueError(f"配置项 {full_key} 仅支持以下选项：{options}")
+        if full_key == "network.proxy_url" and sval:
+            sval = validate_proxy_url(sval)
         return sval
 
     return copy.deepcopy(value)
@@ -1412,6 +1416,7 @@ class VideoWatchWebAPI:
         rg_cfg = cfg.get("role_gate", {})
         ci_cfg = cfg.get("comment_interact", {})
         mem_cfg = cfg.get("memory", {})
+        net_cfg = cfg.get("network", {})
 
         # Douyin account snapshot
         shared_browser = getattr(self.plugin, "shared_browser", None)
@@ -1722,6 +1727,8 @@ class VideoWatchWebAPI:
                     "explore_rate": _safe_float(pro.get("explore_rate", 0.2), 0.2, lo=0.0, hi=1.0),
                     "share_min_score": _safe_float(pro.get("share_min_score", 7.0), 7.0, lo=0.0, hi=10.0),
                     "enable_watch_heartbeat": bool(pro.get("enable_watch_heartbeat", False)),
+                    "proxy_configured": bool(str(net_cfg.get("proxy_url") or "").strip()),
+                    "respect_env_proxy": bool(net_cfg.get("respect_env_proxy", False)),
                 },
             }
         )

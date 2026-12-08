@@ -27,7 +27,8 @@ from typing import Any
 import httpx
 from astrbot.api import logger
 
-from ...models import BiliAccountInfo
+from ...models import BiliAccountInfo, WatchConfig
+from ...network import build_httpx_client
 from ..base import BilibiliTransportError, RateLimitError
 
 BILI_SPI_URL = "https://api.bilibili.com/x/frontend/finger/spi"
@@ -146,11 +147,18 @@ class BilibiliAuthManager:
         data_dir: str | Path,
         *,
         http_client: httpx.AsyncClient | None = None,
-        timeout_s: float = 15.0,
+        timeout_s: float | None = None,
+        config: WatchConfig | None = None,
     ) -> None:
         self.data_dir = Path(data_dir)
         self.session_path = self.data_dir / "bili_session.json"
-        self.timeout_s = max(3.0, float(timeout_s))
+        self.config = config or WatchConfig()
+        eff_timeout = (
+            float(timeout_s)
+            if timeout_s is not None
+            else float(self.config.http_timeout_s)
+        )
+        self.timeout_s = max(3.0, eff_timeout)
         self._client = http_client
         self._owns_client = http_client is None
         self._buvid_lock = asyncio.Lock()
@@ -180,7 +188,8 @@ class BilibiliAuthManager:
 
     def _get_client(self) -> httpx.AsyncClient:
         if self._client is None:
-            self._client = httpx.AsyncClient(
+            self._client = build_httpx_client(
+                self.config,
                 headers=dict(BILI_DEFAULT_HEADERS),
                 follow_redirects=True,
                 timeout=self.timeout_s,

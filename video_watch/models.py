@@ -914,6 +914,8 @@ class WatchConfig:
     comment_count: int = 8
     http_timeout_s: float = 15.0
     download_timeout_s: float = 45.0
+    proxy_url: str = ""
+    respect_env_proxy: bool = False
     prefer_lowbr: bool = True
     browser_enabled: bool = True
     browser_headless: bool = False
@@ -1026,6 +1028,7 @@ class WatchConfig:
         )
         memory = cfg.get("memory") if isinstance(cfg.get("memory"), Mapping) else {}
         policy = cfg.get("policy") if isinstance(cfg.get("policy"), Mapping) else {}
+        network = cfg.get("network") if isinstance(cfg.get("network"), Mapping) else {}
         douyin_dm = (
             cfg.get("douyin_dm")
             if isinstance(cfg.get("douyin_dm"), Mapping)
@@ -1165,6 +1168,14 @@ class WatchConfig:
                 _safe_float(policy.get("captcha_cooldown_minutes"), 60.0) * 60
             )
 
+        # Network proxy isolation
+        for src_k, dst_k in (
+            ("proxy_url", "proxy_url"),
+            ("respect_env_proxy", "respect_env_proxy"),
+        ):
+            if src_k in network and dst_k not in flat:
+                flat[dst_k] = network[src_k]
+
         # Douyin DM
         for src_k, dst_k in (
             ("watched_conversations", "dm_watched_conversations"),
@@ -1283,6 +1294,10 @@ class WatchConfig:
             ),
             download_timeout_s=_safe_float(
                 cfg.get("download_timeout_s"), defaults.download_timeout_s
+            ),
+            proxy_url=str(cfg.get("proxy_url", defaults.proxy_url) or "").strip(),
+            respect_env_proxy=_safe_bool(
+                cfg.get("respect_env_proxy"), defaults.respect_env_proxy
             ),
             prefer_lowbr=_safe_bool(cfg.get("prefer_lowbr"), defaults.prefer_lowbr),
             browser_enabled=_safe_bool(
