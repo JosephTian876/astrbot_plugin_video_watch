@@ -37,7 +37,9 @@ from .imapi_proto import (
 )
 from .shared_browser import DOUYIN_CHAT_URL, SharedBrowserManager
 
-logger = logging.getLogger(__name__)
+from ...log_utils import get_logger
+
+logger = get_logger(__name__)
 
 # Case-sensitive selector fallback chains verified on live Douyin Web /chat.
 SEL_CONV_ITEMS: tuple[str, ...] = (

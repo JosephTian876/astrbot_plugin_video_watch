@@ -59,7 +59,9 @@ from .reactive import (
     VideoWatchService,
 )
 
-logger = logging.getLogger("astrbot_plugin_video_watch.companion.proactive")
+from ..log_utils import get_logger
+
+logger = get_logger("astrbot_plugin_video_watch.companion.proactive")
 
 QqShareMode = Literal["off", "message_only", "video_only", "video_and_message"]
 DmShareMode = Literal["off", "card_only", "message_only", "card_and_message"]

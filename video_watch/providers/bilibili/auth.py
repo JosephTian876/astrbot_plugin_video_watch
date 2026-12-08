@@ -27,10 +27,11 @@ from typing import Any
 
 import httpx
 
+from ...log_utils import get_logger
 from ...models import BiliAccountInfo
 from ..base import BilibiliTransportError, RateLimitError
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 BILI_SPI_URL = "https://api.bilibili.com/x/frontend/finger/spi"
 BILI_QR_GENERATE_URL = (
@@ -594,9 +595,21 @@ class BilibiliAuthManager:
                 if iu and su:
                     self.last_wbi_urls = (iu, su)
 
-        if code == -101 or not (isinstance(data, Mapping) and data.get("isLogin")):
+        if code in (-352, -412):
+            raise RateLimitError(
+                f"Bilibili /nav rate limited (code={code}): {payload.get('message') if isinstance(payload, Mapping) else ''}"
+            )
+
+        if code == -101 or (
+            code == 0 and isinstance(data, Mapping) and data.get("isLogin") is False
+        ):
             self._clear_auth_only()
             return self.get_account_info()
+
+        if code != 0 or not isinstance(data, Mapping) or not data.get("isLogin"):
+            raise BilibiliTransportError(
+                f"Bilibili /nav unexpected response (code={code}); keeping existing session intact"
+            )
 
         self._mid = int(data.get("mid") or self._mid or 0)
         self._uname = str(data.get("uname") or self._uname or "").strip()

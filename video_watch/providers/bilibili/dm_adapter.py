@@ -29,12 +29,13 @@ from typing import Any
 
 import httpx
 
+from ...log_utils import get_logger
 from ...models import DmMessage, WatchConfig
 from ..base import AuthExpiredError, BilibiliTransportError, RateLimitError
 from .auth import BILI_DESKTOP_UA, BilibiliAuthManager
 from .dm_client import BilibiliDmClient, chunk_bili_dm_text
 
-logger = logging.getLogger("astrbot_plugin_video_watch.providers.bilibili.dm_adapter")
+logger = get_logger("astrbot_plugin_video_watch.providers.bilibili.dm_adapter")
 
 try:
     from astrbot.api.message_components import Image, Plain
@@ -538,7 +539,10 @@ def _safe_register_bilibili_adapter(cls: type) -> type:
     if not _HAS_ASTRBOT:
         return cls
     existing = platform_cls_map.get("bilibili")
+    if existing is cls:
+        return cls
     if existing is not None and existing.__name__ == cls.__name__:
+        platform_cls_map["bilibili"] = cls
         return cls
     return register_platform_adapter(
         "bilibili",
@@ -571,6 +575,8 @@ class BilibiliPlatformAdapter(Platform):
         self._last_send_mono: float = 0.0
         self._rate_limited_until: float = 0.0
         self._auth_expired: bool = False
+        self._consecutive_rate_limits: int = 0
+        self._consecutive_auth_errors: int = 0
         self._poll_state: str = "init"
         self._last_error_text: str = ""
 
@@ -632,6 +638,59 @@ class BilibiliPlatformAdapter(Platform):
     def clear_rate_limit(self) -> None:
         self._rate_limited_until = 0.0
         self._auth_expired = False
+        self._consecutive_rate_limits = 0
+        self._consecutive_auth_errors = 0
+        self._last_error_text = ""
+
+    def _compute_rate_limit_backoff_s(self) -> float:
+        """Progressive short backoff (60s -> 300s -> 900s) instead of instant 2h lockout."""
+        cap = (
+            min(900.0, float(self._watch_config.circuit_breaker_cooldown_s))
+            if self._watch_config is not None
+            else 900.0
+        )
+        cap = max(60.0, cap)
+        steps = (60.0, 300.0, 900.0)
+        idx = max(0, min(len(steps) - 1, self._consecutive_rate_limits - 2))
+        return min(cap, steps[idx])
+
+    def _handle_poll_auth_expired(self, exc: Exception) -> None:
+        """Mark auth expired immediately when credentials are missing, or after 2 consecutive hits."""
+        self._consecutive_auth_errors += 1
+        self._last_error_text = str(exc)
+        if self._auth is None or not self._auth.is_logged_in() or self._consecutive_auth_errors >= 2:
+            self._auth_expired = True
+            self._poll_state = "waiting_login"
+            logger.warning(
+                "Bilibili DM auth expired (consecutive=%d): %s",
+                self._consecutive_auth_errors,
+                exc,
+            )
+        else:
+            logger.warning(
+                "Bilibili DM transient auth error (#1, keeping handle alive until re-verified): %s",
+                exc,
+            )
+
+    def _handle_poll_rate_limit(self, exc: Exception) -> None:
+        """Tolerate a single transient poll hiccup without breaking in-flight replies or client identity."""
+        self._consecutive_rate_limits += 1
+        self._last_error_text = str(exc)
+        if self._consecutive_rate_limits < 2:
+            logger.warning(
+                "Bilibili DM transient rate limit (#1, slowing next poll without dropping client): %s",
+                exc,
+            )
+            return
+        cooldown = self._compute_rate_limit_backoff_s()
+        self._rate_limited_until = time.monotonic() + cooldown
+        self._poll_state = "rate_limited"
+        logger.warning(
+            "Bilibili DM rate limited (consecutive=%d); pausing for %.0fs: %s",
+            self._consecutive_rate_limits,
+            cooldown,
+            exc,
+        )
 
     def is_client_healthy(self) -> bool:
         """True iff Bilibili auth is logged in, DM client bound, not stopped/expired/rate-limited."""
@@ -822,6 +881,8 @@ class BilibiliPlatformAdapter(Platform):
                 self._last_activity_mono = time.monotonic()
                 committed += 1
 
+        self._consecutive_rate_limits = 0
+        self._consecutive_auth_errors = 0
         self._poll_state = "active" if self._is_active_chat() else "idle"
         self._last_error_text = ""
         return committed
@@ -834,6 +895,8 @@ class BilibiliPlatformAdapter(Platform):
             return min(8.0, self._idle_poll_interval())
         if self._poll_state == "rate_limited":
             return max(30.0, self._idle_poll_interval())
+        if self._consecutive_rate_limits > 0 or self._consecutive_auth_errors > 0:
+            return max(15.0, self._idle_poll_interval())
         return self._active_poll_interval() if self._is_active_chat() else self._idle_poll_interval()
 
     async def run(self) -> None:
@@ -848,20 +911,9 @@ class BilibiliPlatformAdapter(Platform):
                 try:
                     await self.poll_once()
                 except AuthExpiredError as exc:
-                    self._auth_expired = True
-                    self._poll_state = "waiting_login"
-                    self._last_error_text = str(exc)
-                    logger.warning("Bilibili DM auth expired: %s", exc)
+                    self._handle_poll_auth_expired(exc)
                 except RateLimitError as exc:
-                    cooldown = (
-                        self._watch_config.circuit_breaker_cooldown_s
-                        if self._watch_config is not None
-                        else 3600
-                    )
-                    self._rate_limited_until = time.monotonic() + max(60, cooldown)
-                    self._poll_state = "rate_limited"
-                    self._last_error_text = str(exc)
-                    logger.warning("Bilibili DM rate limited; pausing for %ss: %s", cooldown, exc)
+                    self._handle_poll_rate_limit(exc)
                 except asyncio.CancelledError:
                     raise
                 except (BilibiliTransportError, Exception) as exc:
@@ -901,7 +953,17 @@ class BilibiliPlatformAdapter(Platform):
         """
         dm_client = self._dm_client
         if dm_client is None or not self.is_client_healthy():
-            raise BilibiliTransportError("Bilibili DM client is not logged in or healthy")
+            reason_bits = [
+                f"dm_client={dm_client is not None}",
+                f"shutting_down={self._is_shutting_down()}",
+                f"auth_bound={self._auth is not None}",
+                f"logged_in={bool(self._auth and self._auth.is_logged_in())}",
+                f"auth_expired={self._auth_expired}",
+                f"rate_limited={self.is_rate_limited()}",
+            ]
+            raise BilibiliTransportError(
+                f"Bilibili DM client is not logged in or healthy ({', '.join(reason_bits)})"
+            )
 
         session_id = str(getattr(session, "session_id", "") or "").strip()
         if not session_id or not session_id.isdigit():
@@ -975,14 +1037,14 @@ class BilibiliPlatformAdapter(Platform):
                             )
                 except AuthExpiredError:
                     self._auth_expired = True
+                    self._last_error_text = "Bilibili DM auth expired during send"
                     raise
-                except RateLimitError:
-                    cooldown = (
-                        self._watch_config.circuit_breaker_cooldown_s
-                        if self._watch_config is not None
-                        else 3600
-                    )
-                    self._rate_limited_until = time.monotonic() + max(60, cooldown)
+                except RateLimitError as exc:
+                    self._consecutive_rate_limits = max(2, self._consecutive_rate_limits + 1)
+                    cooldown = self._compute_rate_limit_backoff_s()
+                    self._rate_limited_until = time.monotonic() + cooldown
+                    self._poll_state = "rate_limited"
+                    self._last_error_text = str(exc)
                     raise
 
                 now_mono = time.monotonic()

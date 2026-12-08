@@ -1070,7 +1070,10 @@
     const dyDmBadge = $("dy-dm-badge");
     const dyToggle = $("toggle-overview-dy-dm");
     dyToggle.checked = Boolean(dyPlat.enabled);
-    if (dyPlat.running) {
+    if (dyPlat.running && dyPlat.client_healthy === false) {
+      dyDmBadge.className = "mini-badge is-warn";
+      dyDmBadge.textContent = dyPlat.poll_state === "waiting_login" ? "等待登录" : "暂不可用";
+    } else if (dyPlat.running) {
       dyDmBadge.className = "mini-badge is-running";
       dyDmBadge.textContent = "运行中";
     } else if (dyPlat.enabled) {
@@ -1111,7 +1114,10 @@
     const biliDmBadge = $("bili-dm-badge");
     const biliToggle = $("toggle-overview-bili-dm");
     biliToggle.checked = Boolean(biliPlat.enabled);
-    if (biliPlat.running) {
+    if (biliPlat.running && biliPlat.client_healthy === false) {
+      biliDmBadge.className = "mini-badge is-warn";
+      biliDmBadge.textContent = biliPlat.rate_limited ? "限流冷却中" : "等待登录恢复";
+    } else if (biliPlat.running) {
       biliDmBadge.className = "mini-badge is-running";
       biliDmBadge.textContent = "运行中";
     } else if (biliPlat.enabled) {
@@ -1153,8 +1159,8 @@
     $("model-vision-name").textContent = resolveProviderDisplayName(mdl.vision_provider_id);
     $("model-active-name").textContent = resolveProviderDisplayName(mdl.active_provider_id);
     $("model-stream-info").textContent = mdl.stream_native_video !== false
-      ? `流式加速 · ${mdl.understanding_timeout_s || 45}s 保护`
-      : `常规模式 · ${mdl.understanding_timeout_s || 45}s 保护`;
+      ? `流式加速 · ${mdl.understanding_timeout_s || 60}s 保护`
+      : `常规模式 · ${mdl.understanding_timeout_s || 60}s 保护`;
 
     // 7. Usage & Share Summary Card
     const usage = st.usage || {};
@@ -2059,7 +2065,7 @@
     }
 
     try {
-      const data = await apiPost("test/watch", { url: trimmed, depth: depth || "standard" }, 90000);
+      const data = await apiPost("test/watch", { url: trimmed, depth: depth || "standard" }, 150000);
       if (loadingEl) loadingEl.hidden = true;
       if (mountEl) {
         mountEl.hidden = false;

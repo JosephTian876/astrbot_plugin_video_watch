@@ -31,7 +31,9 @@ from .dm_client import DouyinDmClient, chunk_dm_text
 from .imapi_proto import sniff_image_ext
 from .shared_browser import SharedBrowserManager
 
-logger = logging.getLogger("astrbot_plugin_video_watch.providers.douyin.dm_adapter")
+from ...log_utils import get_logger
+
+logger = get_logger("astrbot_plugin_video_watch.providers.douyin.dm_adapter")
 
 try:
     from astrbot.api.message_components import Image, Plain
@@ -568,7 +570,10 @@ def _safe_register_douyin_adapter(cls: type) -> type:
     if not _HAS_ASTRBOT:
         return cls
     existing = platform_cls_map.get("douyin")
+    if existing is cls:
+        return cls
     if existing is not None and existing.__name__ == cls.__name__:
+        platform_cls_map["douyin"] = cls
         return cls
     return register_platform_adapter(
         "douyin",

@@ -153,7 +153,7 @@ _ = (_douyin_adapter_module, _bili_adapter_module)
 
 PLUGIN_NAME = "astrbot_plugin_video_watch"
 LEGACY_PLUGIN_NAME = "astrbot_plugin_douyin_watch"
-PLUGIN_VERSION = "1.0.0"
+PLUGIN_VERSION = "1.0.1"
 
 
 def build_watch_config(
@@ -229,7 +229,7 @@ def build_watch_config(
         "provider_id": str(und.get("vision_provider_id") or "").strip(),
         "fallback_provider_ids": und.get("fallback_provider_ids") or [],
         "max_output_tokens": max(2048, _int(und, "max_output_tokens", 4096, lo=2048)),
-        "llm_timeout_s": float(_int(und, "understanding_timeout_s", 45, lo=5)),
+        "llm_timeout_s": float(min(300, _int(und, "understanding_timeout_s", 60, lo=10))),
         "stream_native_video": _bool(und, "stream_native_video", True),
         "stream_chunk_idle_timeout_s": _float(und, "stream_chunk_idle_timeout_s", 15.0, lo=2.0),
         "digest_cache_ttl_s": cache_ttl_hours * 3600,
@@ -355,10 +355,62 @@ class VideoWatchPlugin(Star):
             fallback.mkdir(parents=True, exist_ok=True)
             return fallback
 
+    def _reattach_live_platform_adapters(self) -> None:
+        """Re-bind already-running Douyin/Bilibili platform adapters after plugin hot-reload."""
+        if self.data_dir is None:
+            return
+        pm = getattr(self.context, "platform_manager", None)
+        get_insts = getattr(pm, "get_insts", None) if pm is not None else None
+        if not callable(get_insts):
+            return
+        try:
+            insts = list(get_insts() or ())
+        except Exception:
+            return
+        for inst in insts:
+            meta_fn = getattr(inst, "meta", None)
+            meta = meta_fn() if callable(meta_fn) else None
+            pname = str(getattr(meta, "name", "") or "").strip().lower()
+            attach_fn = getattr(inst, "attach_shared_runtime", None)
+            if not callable(attach_fn):
+                continue
+            if pname == "bilibili" and self.bili_auth is not None and self.bili_dm_client is not None:
+                try:
+                    attach_fn(
+                        self.bili_auth,
+                        self.bili_dm_client,
+                        watch_config=self.watch_config,
+                        temp_dir=self.data_dir / "tmp",
+                        peer_map_path=self.data_dir / "bili_peer_map.json",
+                    )
+                except Exception as exc:
+                    logger.warning("[%s] Failed to reattach live bilibili adapter: %s", PLUGIN_NAME, exc)
+            elif pname == "douyin" and self.shared_browser is not None and self.dm_client is not None:
+                try:
+                    attach_fn(
+                        self.shared_browser,
+                        self.dm_client,
+                        watch_config=self.watch_config,
+                        temp_dir=self.data_dir / "tmp",
+                        peer_map_path=self.data_dir / "dm_peer_map.json",
+                    )
+                except Exception as exc:
+                    logger.warning("[%s] Failed to reattach live douyin adapter: %s", PLUGIN_NAME, exc)
+
     def clear_bilibili_adapter_breaker(self) -> None:
         adapter = get_active_bilibili_adapter()
         if adapter is not None:
             adapter.clear_rate_limit()
+        pm = getattr(self.context, "platform_manager", None)
+        get_insts = getattr(pm, "get_insts", None) if pm is not None else None
+        if callable(get_insts):
+            try:
+                for inst in get_insts() or ():
+                    meta = inst.meta() if callable(getattr(inst, "meta", None)) else None
+                    if getattr(meta, "name", "") == "bilibili" and callable(getattr(inst, "clear_rate_limit", None)):
+                        inst.clear_rate_limit()
+            except Exception:
+                pass
 
     async def initialize(self) -> None:
         """Initialize legacy migration, SQLite store, Douyin + Bilibili stacks, adapters, and Web API."""
@@ -419,6 +471,7 @@ class VideoWatchPlugin(Star):
             temp_dir=self.data_dir / "tmp",
             peer_map_path=self.data_dir / "bili_peer_map.json",
         )
+        self._reattach_live_platform_adapters()
 
         # 3. Unified multimodal engine, companion bridge, reactive & proactive orchestrators
         self.understand_engine = VideoUnderstandingEngine(self.context, self.watch_config)
@@ -506,6 +559,7 @@ class VideoWatchPlugin(Star):
                 temp_dir=self.data_dir / "tmp",
                 peer_map_path=self.data_dir / "bili_peer_map.json",
             )
+        self._reattach_live_platform_adapters()
         if self.reactive is not None:
             self.reactive.watch_config = self.watch_config
             self.reactive.reactive_config = self.reactive_config

@@ -33,7 +33,9 @@ from ..base import (
     parse_comment_dict,
 )
 
-logger = logging.getLogger(__name__)
+from ...log_utils import get_logger
+
+logger = get_logger(__name__)
 
 XHR_DETAIL_PATH = "/aweme/v1/web/aweme/detail/"
 XHR_FEED_PATH = "/aweme/v1/web/tab/feed/"

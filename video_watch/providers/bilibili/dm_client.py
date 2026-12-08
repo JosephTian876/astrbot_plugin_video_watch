@@ -26,6 +26,7 @@ from typing import Any
 import httpx
 from PIL import Image
 
+from ...log_utils import get_logger
 from ...models import (
     DmMessage,
     DmShareCardResult,
@@ -44,7 +45,7 @@ from .auth import BILI_DESKTOP_UA, BilibiliAuthManager
 from .http_client import BilibiliHttpClient, normalize_bili_url
 from .wbi import WbiSigner
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 BILI_DM_GET_SESSIONS_URL = (
     "https://api.vc.bilibili.com/session_svr/v1/session_svr/get_sessions"
@@ -532,37 +533,57 @@ class BilibiliDmClient:
             return []
 
         client = self._get_client()
-        try:
-            resp = await client.get(
-                BILI_DM_FETCH_MSGS_URL,
-                params={
-                    "talker_id": peer_uid,
-                    "session_type": 1,
-                    "begin_seqno": max(0, int(begin_seqno)),
-                    "size": max(1, min(50, int(size))),
-                    "sender_device_id": 1,
-                    "build": 0,
-                    "mobi_app": "web",
-                },
-                headers=headers,
-                timeout=self.config.http_timeout_s,
-            )
-        except httpx.HTTPError as exc:
-            raise BilibiliTransportError(f"fetch_session_msgs failed: {exc}") from exc
+        last_exc: Exception | None = None
+        for attempt in range(2):
+            try:
+                resp = await client.get(
+                    BILI_DM_FETCH_MSGS_URL,
+                    params={
+                        "talker_id": peer_uid,
+                        "session_type": 1,
+                        "begin_seqno": max(0, int(begin_seqno)),
+                        "size": max(1, min(50, int(size))),
+                        "sender_device_id": 1,
+                        "build": 0,
+                        "mobi_app": "web",
+                    },
+                    headers=headers,
+                    timeout=self.config.http_timeout_s,
+                )
+            except httpx.HTTPError as exc:
+                raise BilibiliTransportError(f"fetch_session_msgs failed: {exc}") from exc
 
-        if resp.status_code == 412:
-            raise RateLimitError("Bilibili DM fetch_session_msgs returned HTTP 412")
-        if resp.status_code != 200:
-            raise BilibiliTransportError(
-                f"Bilibili DM fetch_session_msgs returned HTTP {resp.status_code}"
-            )
+            if resp.status_code == 412:
+                if attempt == 0:
+                    try:
+                        await self.auth.ensure_buvid(force_refresh=True)
+                        headers, _cookies = await self._require_auth_headers()
+                    except Exception:
+                        pass
+                    continue
+                raise RateLimitError("Bilibili DM fetch_session_msgs returned HTTP 412")
+            if resp.status_code != 200:
+                raise BilibiliTransportError(
+                    f"Bilibili DM fetch_session_msgs returned HTTP {resp.status_code}"
+                )
 
-        payload = resp.json()
-        _check_bili_dm_code(
-            int(payload.get("code", -1)),
-            str(payload.get("message") or payload.get("msg") or ""),
-            wbi_signer=self.wbi_signer,
-        )
+            payload = resp.json()
+            code = int(payload.get("code", -1))
+            if code == -352 and attempt == 0:
+                self.wbi_signer.invalidate()
+                try:
+                    await self.auth.ensure_buvid(force_refresh=True)
+                    headers, _cookies = await self._require_auth_headers()
+                except Exception:
+                    pass
+                continue
+            _check_bili_dm_code(
+                code,
+                str(payload.get("message") or payload.get("msg") or ""),
+                wbi_signer=self.wbi_signer,
+            )
+            break
+        _ = last_exc
 
         data = payload.get("data") if isinstance(payload.get("data"), Mapping) else {}
         raw_msgs = data.get("messages") or []
@@ -618,68 +639,87 @@ class BilibiliDmClient:
             raise AuthExpiredError("Cannot send Bilibili DM: missing bili_jct CSRF token.")
 
         client = self._get_client()
-        dev_id = str(uuid.uuid4()).upper()
-        signed_query = await self.wbi_signer.sign(
-            {
-                "w_sender_uid": self_mid,
-                "w_receiver_id": target_uid,
-                "w_dev_id": dev_id,
-            },
-            client,
-            headers=headers,
-            cookies=cookies,
-            timeout_s=self.config.http_timeout_s,
-        )
-
-        form_data = {
-            "msg[sender_uid]": str(self_mid),
-            "msg[receiver_id]": str(target_uid),
-            "msg[receiver_type]": "1",
-            "msg[msg_type]": str(int(msg_type)),
-            "msg[msg_status]": "0",
-            "msg[content]": json.dumps(
-                content_obj, ensure_ascii=False, separators=(",", ":")
-            ),
-            "msg[timestamp]": str(int(time.time())),
-            "msg[new_face_version]": "0",
-            "msg[dev_id]": dev_id,
-            "from_firework": "0",
-            "build": "0",
-            "mobi_app": "web",
-            "csrf": csrf,
-            "csrf_token": csrf,
-        }
-
+        payload: Mapping[str, Any] = {}
         # CRITICAL: NEVER auto-retry send_msg on network timeout/ambiguity to avoid duplicate DMs.
-        try:
-            resp = await client.post(
-                BILI_DM_SEND_MSG_URL,
-                params=signed_query,
-                data=form_data,
+        # Only on explicit pre-delivery JSON code=-352 (stale WBI key), refresh WBI once and resend.
+        for attempt in range(2):
+            dev_id = str(uuid.uuid4()).upper()
+            signed_query = await self.wbi_signer.sign(
+                {
+                    "w_sender_uid": self_mid,
+                    "w_receiver_id": target_uid,
+                    "w_dev_id": dev_id,
+                },
+                client,
                 headers=headers,
-                timeout=self.config.http_timeout_s,
-            )
-        except httpx.HTTPError as exc:
-            raise BilibiliTransportError(f"Bilibili send_msg failed (not retried): {exc}") from exc
-
-        if resp.status_code == 412:
-            self.wbi_signer.invalidate()
-            raise RateLimitError("Bilibili send_msg returned HTTP 412")
-        if resp.status_code != 200:
-            raise BilibiliTransportError(
-                f"Bilibili send_msg returned HTTP {resp.status_code}"
+                cookies=cookies,
+                force_refresh=(attempt > 0),
+                timeout_s=self.config.http_timeout_s,
             )
 
-        try:
-            payload = resp.json()
-        except ValueError as exc:
-            raise BilibiliTransportError("Bilibili send_msg returned invalid JSON") from exc
+            form_data = {
+                "msg[sender_uid]": str(self_mid),
+                "msg[receiver_id]": str(target_uid),
+                "msg[receiver_type]": "1",
+                "msg[msg_type]": str(int(msg_type)),
+                "msg[msg_status]": "0",
+                "msg[content]": json.dumps(
+                    content_obj, ensure_ascii=False, separators=(",", ":")
+                ),
+                "msg[timestamp]": str(int(time.time())),
+                "msg[new_face_version]": "0",
+                "msg[dev_id]": dev_id,
+                "from_firework": "0",
+                "build": "0",
+                "mobi_app": "web",
+                "csrf": csrf,
+                "csrf_token": csrf,
+            }
 
-        _check_bili_dm_code(
-            int(payload.get("code", -1)),
-            str(payload.get("message") or payload.get("msg") or ""),
-            wbi_signer=self.wbi_signer,
-        )
+            try:
+                resp = await client.post(
+                    BILI_DM_SEND_MSG_URL,
+                    params=signed_query,
+                    data=form_data,
+                    headers=headers,
+                    timeout=self.config.http_timeout_s,
+                )
+            except httpx.HTTPError as exc:
+                raise BilibiliTransportError(f"Bilibili send_msg failed (not retried): {exc}") from exc
+
+            if resp.status_code == 412:
+                self.wbi_signer.invalidate()
+                raise RateLimitError("Bilibili send_msg returned HTTP 412")
+            if resp.status_code != 200:
+                raise BilibiliTransportError(
+                    f"Bilibili send_msg returned HTTP {resp.status_code}"
+                )
+
+            try:
+                payload = resp.json()
+            except ValueError as exc:
+                raise BilibiliTransportError("Bilibili send_msg returned invalid JSON") from exc
+
+            code = int(payload.get("code", -1))
+            if code == -352 and attempt == 0:
+                logger.warning(
+                    "Bilibili send_msg got code=-352 (WBI stale/risk); refreshing WBI keys & retrying once."
+                )
+                self.wbi_signer.invalidate()
+                try:
+                    await self.auth.ensure_buvid(force_refresh=True)
+                    headers, cookies = await self._require_auth_headers()
+                except Exception:
+                    pass
+                continue
+
+            _check_bili_dm_code(
+                code,
+                str(payload.get("message") or payload.get("msg") or ""),
+                wbi_signer=self.wbi_signer,
+            )
+            break
+
         data = payload.get("data") if isinstance(payload.get("data"), Mapping) else {}
         return int(data.get("msg_key") or 0)
 

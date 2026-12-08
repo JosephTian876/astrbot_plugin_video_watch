@@ -1,14 +1,14 @@
 name: astrbot_plugin_video_watch
 display_name: 视频陪伴 · 刷视频助手
 author: mofei-114
-version: 1.0.0
+version: 1.0.1
 repo: https://github.com/mofei-114/astrbot_plugin_video_watch
 astrbot_version: ">=4.27.2"
 category: AI 增强
 short_desc: 抖音 + 哔哩哔哩双平台视频多模态理解、免折腾可视化引导配置中心、原生私信平台适配器与三端陪伴分享插件
 desc: 一站式支持抖音与哔哩哔哩（B站）双平台视频/图文/AI字幕/弹幕/热评多模态理解，内置 AstrBot 原生「视频观看中心」可视化面板与三步扫码开箱引导；同时提供抖音（共享隐身浏览器 imapi）与 B 站（免浏览器纯 HTTP）原生私信平台适配器，支持 QQ × 抖音 × B 站三通道自由分享组合，零侵入联动 private_companion。
 description: |
-  视频陪伴 · 刷视频助手（astrbot_plugin_video_watch v1.0.0）。
+  视频陪伴 · 刷视频助手（astrbot_plugin_video_watch v1.0.1）。
   - 可视化开箱体验：内置 AstrBot 插件页面「视频观看中心」，三步完成双平台扫码登录、视觉模型点选、聊天好友点选、一键开启私信通道与场景预设切换，全程无需手动查找或填写任何 Cookie、密钥或 UID。
   - 双平台极速看片：自动识别 QQ、抖音私信、B 站私信中的抖音短链/长链/分享口令/QQ 卡片/转发卡片与 B 站 BV/av/b23.tv/opus/QQ 卡片/站内视频卡片；纯 HTTP 极速提取无水印流、B 站官方 AI 字幕/弹幕与高赞热评，采用流式原生视频（15s 块间空闲 + 45s 总超时双层防护）与四级自适应降级理解。
   - 双原生私信平台适配器：内置 @register_platform_adapter("douyin")（共享唯一隐身 Edge 进程）与 @register_platform_adapter("bilibili")（纯 HTTP 零浏览器依赖），支持私信聊天、图片收发、转发视频卡片自动看片以及原生视频卡片分享。

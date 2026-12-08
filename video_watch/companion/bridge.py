@@ -20,7 +20,9 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-logger = logging.getLogger("astrbot_plugin_video_watch.companion.bridge")
+from ..log_utils import get_logger
+
+logger = get_logger("astrbot_plugin_video_watch.companion.bridge")
 
 PRIVATE_COMPANION_STAR_NAME = "astrbot_plugin_private_companion"
 PRIVATE_COMPANION_MAIN_MODULE = "data.plugins.astrbot_plugin_private_companion.main"

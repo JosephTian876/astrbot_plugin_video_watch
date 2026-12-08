@@ -805,7 +805,7 @@ class WatchConfig:
     stt_provider_id: str = ""
     use_stt_fallback: bool = True
     max_output_tokens: int = 4096
-    llm_timeout_s: float = 45.0
+    llm_timeout_s: float = 60.0
     stream_native_video: bool = True
     stream_chunk_idle_timeout_s: float = 15.0
     digest_cache_ttl_s: int = 86_400
@@ -1131,7 +1131,10 @@ class WatchConfig:
                 2048,
                 _safe_int(cfg.get("max_output_tokens"), defaults.max_output_tokens),
             ),
-            llm_timeout_s=_safe_float(cfg.get("llm_timeout_s"), defaults.llm_timeout_s),
+            llm_timeout_s=min(
+                300.0,
+                max(5.0, _safe_float(cfg.get("llm_timeout_s"), defaults.llm_timeout_s)),
+            ),
             stream_native_video=_safe_bool(
                 cfg.get("stream_native_video"), defaults.stream_native_video
             ),

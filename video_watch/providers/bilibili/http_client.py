@@ -40,7 +40,9 @@ from ..base import (
 from .auth import BILI_DEFAULT_HEADERS, BILI_DESKTOP_UA, BilibiliAuthManager
 from .wbi import WbiSigner
 
-logger = logging.getLogger(__name__)
+from ...log_utils import get_logger
+
+logger = get_logger(__name__)
 
 BILI_VIEW_URL = "https://api.bilibili.com/x/web-interface/view"
 BILI_TAGS_URL = "https://api.bilibili.com/x/tag/archive/tags"

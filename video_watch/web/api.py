@@ -25,8 +25,9 @@ from typing import Any
 from uuid import uuid4
 
 from ..companion.bridge import redact_identifier
+from ..log_utils import get_logger
 
-logger = logging.getLogger("astrbot_plugin_video_watch.web.api")
+logger = get_logger("astrbot_plugin_video_watch.web.api")
 
 PLUGIN_NAME = "astrbot_plugin_video_watch"
 API_PREFIX = f"/{PLUGIN_NAME}"
@@ -477,6 +478,7 @@ class VideoWatchWebAPI:
 
         # 2. Check live running status via platform_manager
         pm = getattr(ctx, "platform_manager", None) if ctx is not None else None
+        live_inst: Any = None
         if pm is not None:
             get_stats = getattr(pm, "get_all_stats", None)
             if callable(get_stats):
@@ -500,11 +502,12 @@ class VideoWatchWebAPI:
                 except Exception:
                     pass
             get_insts = getattr(pm, "get_insts", None)
-            if callable(get_insts) and not running:
+            if callable(get_insts):
                 try:
                     for inst in get_insts() or ():
                         meta = inst.meta() if callable(getattr(inst, "meta", None)) else None
                         if getattr(meta, "name", "") == platform_type:
+                            live_inst = inst
                             exists = True
                             plat_id = str(getattr(meta, "id", "") or plat_id)
                             st = str(getattr(getattr(inst, "status", ""), "value", getattr(inst, "status", ""))).lower()
@@ -514,11 +517,44 @@ class VideoWatchWebAPI:
                 except Exception:
                     pass
 
+        client_healthy: bool | None = None
+        poll_state = ""
+        rate_limited = False
+        last_error = ""
+        act: Any = live_inst if callable(getattr(live_inst, "status_snapshot", None)) else None
+        if act is None and platform_type == "bilibili":
+            try:
+                from ..providers.bilibili.dm_adapter import get_active_bilibili_adapter
+
+                act = get_active_bilibili_adapter()
+            except Exception:
+                act = None
+        elif act is None and platform_type == "douyin":
+            try:
+                from ..providers.douyin.dm_adapter import get_active_douyin_adapter
+
+                act = get_active_douyin_adapter()
+            except Exception:
+                act = None
+        if act is not None and callable(getattr(act, "status_snapshot", None)):
+            try:
+                snap = act.status_snapshot()
+                client_healthy = bool(snap.get("client_healthy", False))
+                poll_state = str(snap.get("poll_state") or "")
+                rate_limited = bool(snap.get("rate_limited", False))
+                last_error = str(snap.get("last_error") or "")
+            except Exception:
+                pass
+
         return {
             "exists": exists,
             "id": plat_id,
             "enabled": enabled,
             "running": running,
+            "client_healthy": client_healthy,
+            "poll_state": poll_state,
+            "rate_limited": rate_limited,
+            "last_error": last_error,
             "label": label,
         }
 
@@ -819,6 +855,19 @@ class VideoWatchWebAPI:
         payload: dict[str, Any] = {"status": status, "message": message}
         if status == "logged_in":
             self._bili_qr_sessions.pop(session_id, None)
+            clear_bili = getattr(self.plugin, "clear_bilibili_adapter_breaker", None)
+            if callable(clear_bili):
+                try:
+                    clear_bili()
+                except Exception:
+                    pass
+            store = getattr(self.plugin, "store", None)
+            if store is not None and callable(getattr(store, "reset_circuit", None)):
+                for ck in ("bilibili_auth_expired", "bilibili_rate_limit"):
+                    try:
+                        await store.reset_circuit(ck)
+                    except Exception:
+                        pass
             info = bili_auth.get_account_info() if callable(getattr(bili_auth, "get_account_info", None)) else None
             if info is not None:
                 payload["account"] = {
@@ -1206,6 +1255,9 @@ class VideoWatchWebAPI:
 
     async def api_platform_toggle(self) -> dict[str, Any]:
         self._require_operator()
+        ensure = getattr(self.plugin, "_ensure_initialized", None)
+        if callable(ensure):
+            await ensure()
         body = await self._read_json_body()
         platform_type = str(body.get("platform") or "").strip().lower()
         if platform_type not in ("douyin", "bilibili"):

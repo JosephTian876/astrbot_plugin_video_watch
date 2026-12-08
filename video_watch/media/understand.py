@@ -33,6 +33,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from ..log_utils import get_logger
 from ..models import AnalysisDepth, VideoDigest, VideoMedia, WatchConfig
 from .extractor import (
     MediaExtractionError,
@@ -43,7 +44,7 @@ from .extractor import (
     probe_video,
 )
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -367,19 +368,28 @@ async def _consume_async_stream(
     on_chunk: Callable[[Any], None],
     total_timeout_s: float,
     chunk_idle_timeout_s: float,
+    first_chunk_timeout_s: float | None = None,
     label: str,
 ) -> None:
-    """Consume an async stream with dual-layer timeout defense (chunk-idle + total deadline).
+    """Consume an async stream with dual-layer timeout defense (TTFT + chunk-idle + total deadline).
 
-    Always closes the underlying stream/iterator in `finally:` so aborted/stalled
-    requests immediately disconnect upstream.
+    Allows a longer first-chunk (TTFT) budget while multimodal inputs (video/frames/audio)
+    are being ingested and reasoned over, then enforces `chunk_idle_timeout_s` between
+    subsequent chunks. Always closes the underlying stream/iterator in `finally:`.
     """
     total_budget = max(0.05, float(total_timeout_s))
     idle_budget = max(0.05, float(chunk_idle_timeout_s))
+    if first_chunk_timeout_s is not None:
+        ttft_budget = max(idle_budget, float(first_chunk_timeout_s))
+    else:
+        floor_ttft = 75.0 if idle_budget >= 2.0 else idle_budget * 3.0
+        ttft_budget = max(idle_budget * 4.0, floor_ttft)
+    ttft_budget = min(total_budget, ttft_budget)
     deadline = time.monotonic() + total_budget
 
     stream_obj: Any = None
     iterator: Any = None
+    got_first_chunk = False
     try:
         raw_stream = open_stream()
         if inspect.isawaitable(raw_stream):
@@ -388,11 +398,12 @@ async def _consume_async_stream(
                 raise TimeoutError(
                     f"{label} total_timeout ({total_budget:.2f}s) before stream opened"
                 )
+            open_timeout = min(remaining, ttft_budget)
             try:
-                stream_obj = await asyncio.wait_for(raw_stream, timeout=remaining)
+                stream_obj = await asyncio.wait_for(raw_stream, timeout=open_timeout)
             except asyncio.TimeoutError as exc:
                 raise TimeoutError(
-                    f"{label} total_timeout ({total_budget:.2f}s) waiting for stream open"
+                    f"{label} first_chunk_timeout ({open_timeout:.2f}s) waiting for stream open"
                 ) from exc
         else:
             stream_obj = raw_stream
@@ -404,8 +415,9 @@ async def _consume_async_stream(
                 raise TimeoutError(
                     f"{label} total_timeout ({total_budget:.2f}s) exceeded"
                 )
-            used_total_cap = remaining <= idle_budget
-            step_timeout = remaining if used_total_cap else idle_budget
+            active_idle = idle_budget if got_first_chunk else ttft_budget
+            used_total_cap = remaining <= active_idle
+            step_timeout = remaining if used_total_cap else active_idle
             try:
                 chunk = await asyncio.wait_for(anext(iterator), timeout=step_timeout)
             except StopAsyncIteration:
@@ -415,13 +427,52 @@ async def _consume_async_stream(
                     raise TimeoutError(
                         f"{label} total_timeout ({total_budget:.2f}s) exceeded"
                     ) from exc
+                timeout_kind = "chunk_idle_timeout" if got_first_chunk else "first_chunk_timeout"
                 raise TimeoutError(
-                    f"{label} chunk_idle_timeout ({idle_budget:.2f}s) exceeded"
+                    f"{label} {timeout_kind} ({active_idle:.2f}s) exceeded"
                 ) from exc
 
+            got_first_chunk = True
             on_chunk(chunk)
     finally:
         await _close_async_stream(stream_obj, iterator)
+
+
+def _clamp_gemini_thinking_for_digest(config: Any) -> None:
+    """Keep video digest latency bounded when provider_source defaults to HIGH thinking.
+
+    Preserves provider safety settings (e.g. BLOCK_NONE) while lowering HIGH/MEDIUM
+    thinking_level to LOW (or capping high thinking_budget to 1024) so structured JSON
+    video summarization does not spend 25-45s silently thinking before the first SSE byte.
+    Never injects thinking_config when the provider did not configure one.
+    """
+    tc = getattr(config, "thinking_config", None)
+    if tc is None:
+        return
+    lvl = getattr(tc, "thinking_level", None)
+    if lvl is not None:
+        lvl_name = str(getattr(lvl, "name", None) or getattr(lvl, "value", None) or lvl).upper()
+        if lvl_name in ("HIGH", "MEDIUM"):
+            low_val: Any = "LOW"
+            try:
+                from google.genai import types as genai_types  # type: ignore[import-not-found]
+
+                tl_enum = getattr(genai_types, "ThinkingLevel", None)
+                if tl_enum is not None and hasattr(tl_enum, "LOW"):
+                    low_val = tl_enum.LOW
+            except Exception:
+                pass
+            try:
+                tc.thinking_level = low_val
+            except Exception:
+                pass
+        return
+    budget = getattr(tc, "thinking_budget", None)
+    if isinstance(budget, int) and budget > 1024:
+        try:
+            tc.thinking_budget = 1024
+        except Exception:
+            pass
 
 
 def _extract_gemini_chunk_delta(chunk: Any) -> tuple[str, str, int]:
@@ -858,37 +909,64 @@ class VideoUnderstandingEngine:
         preferred_ids: tuple[str, ...] = (),
         predicate: Callable[[Any], bool] | None = None,
     ) -> list[tuple[str, Any]]:
-        """Build deduplicated candidate provider list without hardcoding dead models."""
-        candidates: list[Any] = []
+        """Build deduplicated candidate provider list without marching blindly through all host models.
+
+        When the user explicitly configured `preferred_ids` (e.g. `vision_provider_id`) and at least
+        one matched, keep `[explicit preferred] + [configured fallback_provider_ids]` plus at most
+        1 automatic extra fallback (preferring the active chat provider if different) so a single
+        provider hiccup never burns quota or stacks timeouts across 5–10 unrelated host models.
+        """
+        explicit_provs: list[Any] = []
         for pid in preferred_ids:
             if pid:
                 prov = self._lookup_provider(pid)
                 if prov is not None:
-                    candidates.append(prov)
+                    explicit_provs.append(prov)
 
-        active = self._active_chat_provider()
-        if active is not None:
-            candidates.append(active)
-
+        fallback_provs: list[Any] = []
         for pid in self.config.fallback_provider_ids:
             prov = self._lookup_provider(pid)
             if prov is not None:
-                candidates.append(prov)
+                fallback_provs.append(prov)
 
-        candidates.extend(self._all_context_providers())
+        auto_pool: list[Any] = []
+        active = self._active_chat_provider()
+        if active is not None:
+            auto_pool.append(active)
+        auto_pool.extend(self._all_context_providers())
 
         seen: set[str] = set()
         result: list[tuple[str, Any]] = []
-        for prov in candidates:
+
+        def _try_add(prov: Any) -> bool:
             pid = _get_provider_id(prov)
             if not pid or pid in seen:
-                continue
+                return False
             if self._is_provider_marked_dead(pid):
-                continue
+                return False
             if predicate is not None and not predicate(prov):
-                continue
+                return False
             seen.add(pid)
             result.append((pid, prov))
+            return True
+
+        explicit_added = 0
+        for prov in explicit_provs:
+            if _try_add(prov):
+                explicit_added += 1
+
+        for prov in fallback_provs:
+            _try_add(prov)
+
+        # Cap automatic extra fallbacks: 1 when user explicitly picked vision_provider_id, else 3.
+        max_auto = 1 if explicit_added > 0 else 3
+        auto_added = 0
+        for prov in auto_pool:
+            if auto_added >= max_auto:
+                break
+            if _try_add(prov):
+                auto_added += 1
+
         return result
 
     def select_native_video_providers(self) -> list[tuple[str, Any, str]]:
@@ -973,6 +1051,7 @@ class VideoUnderstandingEngine:
                 temperature=0.4,
                 response_modalities=["TEXT"],
             )
+        _clamp_gemini_thinking_for_digest(config)
 
         contents = [
             types.UserContent(
@@ -1120,6 +1199,164 @@ class VideoUnderstandingEngine:
         if not text:
             raise ValueError("OpenAI-compat video relay returned empty text")
         return text, tokens
+
+    async def _call_gemini_native_multimodal(
+        self,
+        provider: Any,
+        *,
+        prompt: str,
+        image_paths: list[str],
+        audio_path: Path | None = None,
+        max_output_tokens: int = 4096,
+    ) -> tuple[str, int]:
+        """Stream JPEG/PNG keyframes (+ optional MP3 audio) directly via Gemini generate_content_stream.
+
+        Avoids non-streaming reverse-proxy first-byte timeouts (e.g. 25s 504) and bypasses
+        chat-oriented request hooks (such as synthetic tool wrappers) on video understanding calls.
+        """
+        from google.genai import types  # type: ignore[import-not-found]
+
+        models_api = getattr(getattr(provider, "client", None), "models", None)
+        stream_fn = getattr(models_api, "generate_content_stream", None)
+        if not callable(stream_fn):
+            raise AttributeError("Gemini provider does not expose generate_content_stream")
+
+        parts: list[Any] = [types.Part.from_text(text=prompt)]
+        for raw_p in image_paths:
+            p = Path(raw_p)
+            if not p.is_file():
+                raise FileNotFoundError(f"Keyframe image not found on disk: {raw_p}")
+            ext = p.suffix.lower()
+            mime = (
+                "image/png"
+                if ext == ".png"
+                else ("image/webp" if ext == ".webp" else "image/jpeg")
+            )
+            parts.append(types.Part.from_bytes(data=p.read_bytes(), mime_type=mime))
+
+        if audio_path is not None and audio_path.is_file():
+            aext = audio_path.suffix.lower()
+            amime = (
+                "audio/wav"
+                if aext == ".wav"
+                else ("audio/mp4" if aext in (".m4a", ".mp4") else "audio/mpeg")
+            )
+            parts.append(types.Part.from_bytes(data=audio_path.read_bytes(), mime_type=amime))
+
+        model = _get_provider_model(provider)
+        eff_max_tokens = max(2048, int(max_output_tokens))
+        payloads = {
+            "model": model,
+            "max_tokens": eff_max_tokens,
+            "temperature": 0.4,
+        }
+
+        config: Any
+        prep = getattr(provider, "_prepare_query_config", None)
+        if callable(prep):
+            sig = inspect.signature(prep)
+            positional_params = [
+                p
+                for p in sig.parameters.values()
+                if p.kind
+                in (
+                    inspect.Parameter.POSITIONAL_ONLY,
+                    inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                )
+            ]
+            if len(positional_params) >= 6:
+                config = await prep(
+                    payloads, None, "auto", _SYSTEM_PROMPT, ["TEXT"], 0.4
+                )
+            else:
+                config = await prep(
+                    payloads, None, "auto", _SYSTEM_PROMPT, ["TEXT"]
+                )
+        else:
+            config = types.GenerateContentConfig(
+                system_instruction=_SYSTEM_PROMPT,
+                max_output_tokens=eff_max_tokens,
+                temperature=0.4,
+                response_modalities=["TEXT"],
+            )
+        _clamp_gemini_thinking_for_digest(config)
+
+        contents = [types.UserContent(parts=parts)]
+        visible_parts: list[str] = []
+        latest_finish = ""
+        latest_tokens = 0
+
+        def _on_gemini_chunk(chunk: Any) -> None:
+            nonlocal latest_finish, latest_tokens
+            delta_text, fr, chunk_tokens = _extract_gemini_chunk_delta(chunk)
+            if delta_text:
+                visible_parts.append(delta_text)
+            if fr:
+                latest_finish = fr
+            if chunk_tokens > 0:
+                latest_tokens = chunk_tokens
+
+        await _consume_async_stream(
+            lambda: stream_fn(model=model, contents=contents, config=config),
+            on_chunk=_on_gemini_chunk,
+            total_timeout_s=self.config.llm_timeout_s,
+            chunk_idle_timeout_s=self.config.stream_chunk_idle_timeout_s,
+            label="Gemini frames/audio stream",
+        )
+        text = "".join(visible_parts).strip()
+        if not text:
+            raise ValueError(
+                f"Gemini frames/audio stream returned empty visible text "
+                f"(finish_reason={latest_finish or 'UNKNOWN'})"
+            )
+        return text, latest_tokens
+
+    async def _call_vlm_for_provider(
+        self,
+        pid: str,
+        prov: Any,
+        *,
+        prompt: str,
+        image_urls: list[str],
+        audio_path: Path | None = None,
+        max_output_tokens: int = 4096,
+    ) -> tuple[str, int]:
+        """Prefer direct Gemini SSE streaming for local keyframes/audio; fall back to AstrBot llm_generate."""
+        all_local_images = bool(image_urls) and all(
+            not str(u).startswith(("http://", "https://")) and Path(u).is_file()
+            for u in image_urls
+        )
+        if (
+            self.config.stream_native_video
+            and all_local_images
+            and is_gemini_native_provider(prov)
+        ):
+            try:
+                return await self._call_gemini_native_multimodal(
+                    prov,
+                    prompt=prompt,
+                    image_paths=image_urls,
+                    audio_path=audio_path,
+                    max_output_tokens=max_output_tokens,
+                )
+            except (TimeoutError, asyncio.TimeoutError):
+                raise
+            except Exception as exc:
+                if is_model_not_found_error(exc) or is_unsupported_media_error(exc):
+                    raise
+                logger.info(
+                    "Direct Gemini multimodal stream failed on %s (%s); falling back to AstrBot llm_generate.",
+                    pid,
+                    exc,
+                )
+
+        return await self._call_astrbot_vlm(
+            pid,
+            prompt=prompt,
+            image_urls=image_urls,
+            audio_urls=[str(audio_path)] if audio_path is not None else None,
+            max_output_tokens=max_output_tokens,
+        )
 
     async def _call_astrbot_vlm(
         self,
@@ -1426,10 +1663,11 @@ class VideoUnderstandingEngine:
                 max_comments=preset.max_comments,
                 frame_count=len(image_strs),
             )
-            for pid, _prov in self.select_vision_providers(require_audio=False):
+            for pid, prov in self.select_vision_providers(require_audio=False):
                 try:
-                    text, tokens = await self._call_astrbot_vlm(
+                    text, tokens = await self._call_vlm_for_provider(
                         pid,
+                        prov,
                         prompt=prompt,
                         image_urls=image_strs,
                         max_output_tokens=max_output_tokens,
@@ -1558,13 +1796,14 @@ class VideoUnderstandingEngine:
             frame_count=len(frame_strs),
             is_contact_sheet=preset.contact_sheet,
         )
-        for pid, _prov in providers:
+        for pid, prov in providers:
             try:
-                text, tokens = await self._call_astrbot_vlm(
+                text, tokens = await self._call_vlm_for_provider(
                     pid,
+                    prov,
                     prompt=prompt,
                     image_urls=frame_strs,
-                    audio_urls=[str(audio_path)],
+                    audio_path=audio_path,
                     max_output_tokens=max_output_tokens,
                 )
             except Exception as exc:
@@ -1621,10 +1860,11 @@ class VideoUnderstandingEngine:
             is_contact_sheet=preset.contact_sheet,
         )
 
-        for pid, _prov in providers:
+        for pid, prov in providers:
             try:
-                text, tokens = await self._call_astrbot_vlm(
+                text, tokens = await self._call_vlm_for_provider(
                     pid,
+                    prov,
                     prompt=prompt,
                     image_urls=frame_strs,
                     max_output_tokens=max_output_tokens,

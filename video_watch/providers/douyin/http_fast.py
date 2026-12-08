@@ -31,7 +31,9 @@ from ..base import (
     parse_router_data_html,
 )
 
-logger = logging.getLogger(__name__)
+from ...log_utils import get_logger
+
+logger = get_logger(__name__)
 
 MOBILE_SAFARI_UA = (
     "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) "

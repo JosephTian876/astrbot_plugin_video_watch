@@ -175,9 +175,9 @@
       },
       "understanding_timeout_s": {
         "description": "单次理解调用超时（秒）",
-        "hint": "单次多模态理解请求的最大等待总秒数。",
+        "hint": "单次多模态理解请求的最大等待总秒数（10～300 秒，默认 60 秒）。",
         "type": "int",
-        "default": 45
+        "default": 60
       },
       "stream_native_video": {
         "description": "原生视频流式接收",

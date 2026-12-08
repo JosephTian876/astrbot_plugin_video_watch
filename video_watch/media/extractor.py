@@ -17,7 +17,9 @@ from typing import Any
 
 from PIL import Image, ImageDraw, ImageOps
 
-logger = logging.getLogger(__name__)
+from ..log_utils import get_logger
+
+logger = get_logger(__name__)
 
 _PTS_TIME_RE = re.compile(r"pts_time:([0-9]+(?:\.[0-9]+)?)")
 

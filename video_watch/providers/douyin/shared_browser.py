@@ -25,7 +25,9 @@ from typing import Any
 from ...models import DmLoginResult, HealthStatus, WatchConfig
 from ..base import BrowserUnavailableError, CaptchaError
 
-logger = logging.getLogger(__name__)
+from ...log_utils import get_logger
+
+logger = get_logger(__name__)
 
 DOUYIN_HOME_URL = "https://www.douyin.com/"
 DOUYIN_CHAT_URL = "https://www.douyin.com/chat"
