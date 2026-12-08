@@ -38,6 +38,27 @@ BILI_QR_GENERATE_URL = (
 BILI_QR_POLL_URL = "https://passport.bilibili.com/x/passport-login/web/qrcode/poll"
 BILI_NAV_URL = "https://api.bilibili.com/x/web-interface/nav"
 BILI_COOKIE_INFO_URL = "https://passport.bilibili.com/x/passport-login/web/cookie/info"
+BILI_CORRESPOND_URL = "https://www.bilibili.com/correspond/1/{correspond_path}"
+BILI_COOKIE_REFRESH_URL = (
+    "https://passport.bilibili.com/x/passport-login/web/cookie/refresh"
+)
+BILI_CONFIRM_REFRESH_URL = (
+    "https://passport.bilibili.com/x/passport-login/web/confirm/refresh"
+)
+
+# Public RSA-2048 key published by Bilibili Web Passport for correspondPath OAEP-SHA256
+_BILI_CORRESPOND_PUBLIC_KEY_PEM: bytes = (
+    b"-----BEGIN PUBLIC KEY-----\n"
+    b"MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQDLgd2OAkcGVtoE3ThUREbio0Eg\n"
+    b"Uc/prcajMKXvkCKFCWhJYJcLkcM2DKKcSeFpD/j6Boy538YXnR6VhcuUJOhH2x71\n"
+    b"nzPjfdTcqMz7djHum0qSZA0AyCBDABUqCrfNgCiJ00Ra7GmRj+YCK1NJEuewlb40\n"
+    b"JNrRuoEUXpabUzGB8QIDAQAB\n"
+    b"-----END PUBLIC KEY-----\n"
+)
+_REFRESH_CSRF_RE = re.compile(
+    r'<div\s+id=["\']1-name["\'][^>]*>\s*([^<\s]+)\s*</div>',
+    re.IGNORECASE,
+)
 
 BILI_DESKTOP_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -139,6 +160,39 @@ def extract_auth_cookies_from_poll(
     return extracted
 
 
+def build_correspond_path(
+    timestamp_ms: int,
+    *,
+    public_key_pem: bytes = _BILI_CORRESPOND_PUBLIC_KEY_PEM,
+) -> str:
+    """Compute Bilibili Web `correspondPath` by RSA-OAEP(SHA-256) encrypting `refresh_<ts_ms>`."""
+    try:
+        from cryptography.hazmat.primitives import hashes, serialization
+        from cryptography.hazmat.primitives.asymmetric import padding
+    except ImportError as exc:
+        raise RuntimeError(
+            "cryptography package is required for Bilibili cookie RSA-OAEP refresh"
+        ) from exc
+
+    public_key = serialization.load_pem_public_key(public_key_pem)
+    plaintext = f"refresh_{int(timestamp_ms)}".encode("utf-8")
+    ciphertext = public_key.encrypt(
+        plaintext,
+        padding.OAEP(
+            mgf=padding.MGF1(algorithm=hashes.SHA256()),
+            algorithm=hashes.SHA256(),
+            label=None,
+        ),
+    )
+    return ciphertext.hex()
+
+
+def extract_refresh_csrf(html_text: str) -> str:
+    """Extract `refresh_csrf` token from Bilibili `/correspond/1/<path>` HTML page."""
+    match = _REFRESH_CSRF_RE.search(str(html_text or ""))
+    return match.group(1).strip() if match else ""
+
+
 class BilibiliAuthManager:
     """Manages Bilibili `buvid3`/`buvid4` fingerprints, Web QR login, and cookie persistence."""
 
@@ -162,6 +216,7 @@ class BilibiliAuthManager:
         self._client = http_client
         self._owns_client = http_client is None
         self._buvid_lock = asyncio.Lock()
+        self._refresh_lock = asyncio.Lock()
 
         # Fingerprints (kept even after logout!)
         self.buvid3: str = ""
@@ -345,6 +400,23 @@ class BilibiliAuthManager:
     def get_cookie_header(self, *, include_auth: bool = True) -> str:
         cookies = self.get_cookies_dict(include_auth=include_auth)
         return "; ".join(f"{k}={v}" for k, v in cookies.items())
+
+    def get_media_headers(self, *, include_auth: bool = True) -> dict[str, str]:
+        """Return safe read-only HTTP headers for Bilibili media/API resolution (no refresh_token)."""
+        headers = {
+            "User-Agent": BILI_DESKTOP_UA,
+            "Referer": "https://www.bilibili.com/",
+            "Accept": "*/*",
+            "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+        }
+        cookie_hdr = self.get_cookie_header(include_auth=include_auth)
+        if cookie_hdr:
+            headers["Cookie"] = cookie_hdr
+        return headers
+
+    def has_refresh_token(self) -> bool:
+        """Return True when a persisted `refresh_token` is available for silent rotation."""
+        return bool(self._refresh_token)
 
     # ------------------------------------------------------------------
     # buvid3 / buvid4 Anti-412 Fingerprint Injection
@@ -629,8 +701,210 @@ class BilibiliAuthManager:
         self._save_session()
         return self.get_account_info()
 
-    async def check_cookie_health(self) -> dict[str, Any]:
-        """Verify auth session via `/x/web-interface/nav` and `/x/passport-login/web/cookie/info`."""
+    async def refresh_cookies(
+        self,
+        *,
+        timestamp_ms: int | None = None,
+    ) -> dict[str, Any]:
+        """Silently rotate Bilibili Web cookies via RSA-OAEP `correspondPath` + `/cookie/refresh`.
+
+        Keeps existing session intact on any network/protocol error and never logs credentials.
+        """
+        async with self._refresh_lock:
+            if not self.is_logged_in():
+                return {
+                    "ok": False,
+                    "refreshed": False,
+                    "reason": "not_logged_in",
+                    "account": self.get_account_info().to_dict(),
+                }
+            old_refresh_token = self._refresh_token.strip()
+            old_jct = self._bili_jct.strip()
+            if not old_refresh_token:
+                return {
+                    "ok": False,
+                    "refreshed": False,
+                    "reason": "missing_refresh_token",
+                    "account": self.get_account_info().to_dict(),
+                }
+
+            try:
+                await self.ensure_buvid()
+            except Exception as exc:
+                logger.debug("Non-fatal buvid fetch before cookie refresh: %s", exc)
+
+            ts_ms = int(timestamp_ms) if timestamp_ms else int(time.time() * 1000)
+            try:
+                correspond_path = build_correspond_path(ts_ms)
+            except Exception as exc:
+                logger.warning("Bilibili cookie refresh correspondPath failed: %s", type(exc).__name__)
+                return {
+                    "ok": False,
+                    "refreshed": False,
+                    "reason": f"correspond_encrypt_error:{type(exc).__name__}",
+                    "account": self.get_account_info().to_dict(),
+                }
+
+            client = self._get_client()
+            old_headers = dict(BILI_DEFAULT_HEADERS)
+            old_headers["Cookie"] = self.get_cookie_header(include_auth=True)
+
+            # Step 1: Fetch refresh_csrf from correspond page
+            try:
+                corr_resp = await client.get(
+                    BILI_CORRESPOND_URL.format(correspond_path=correspond_path),
+                    headers=old_headers,
+                    timeout=self.timeout_s,
+                )
+            except httpx.HTTPError as exc:
+                logger.debug("Bilibili correspond request failed: %s", type(exc).__name__)
+                return {
+                    "ok": False,
+                    "refreshed": False,
+                    "reason": f"correspond_http_error:{type(exc).__name__}",
+                    "account": self.get_account_info().to_dict(),
+                }
+            if corr_resp.status_code != 200:
+                return {
+                    "ok": False,
+                    "refreshed": False,
+                    "reason": f"correspond_status_{corr_resp.status_code}",
+                    "account": self.get_account_info().to_dict(),
+                }
+
+            refresh_csrf = extract_refresh_csrf(corr_resp.text)
+            if not refresh_csrf:
+                return {
+                    "ok": False,
+                    "refreshed": False,
+                    "reason": "refresh_csrf_missing",
+                    "account": self.get_account_info().to_dict(),
+                }
+
+            # Step 2: Request rotated cookies + next refresh_token
+            try:
+                rot_resp = await client.post(
+                    BILI_COOKIE_REFRESH_URL,
+                    data={
+                        "csrf": old_jct,
+                        "refresh_csrf": refresh_csrf,
+                        "source": "main_web",
+                        "refresh_token": old_refresh_token,
+                    },
+                    headers=old_headers,
+                    timeout=self.timeout_s,
+                )
+            except httpx.HTTPError as exc:
+                logger.debug("Bilibili cookie/refresh request failed: %s", type(exc).__name__)
+                return {
+                    "ok": False,
+                    "refreshed": False,
+                    "reason": f"refresh_http_error:{type(exc).__name__}",
+                    "account": self.get_account_info().to_dict(),
+                }
+            if rot_resp.status_code != 200:
+                return {
+                    "ok": False,
+                    "refreshed": False,
+                    "reason": f"refresh_status_{rot_resp.status_code}",
+                    "account": self.get_account_info().to_dict(),
+                }
+
+            try:
+                rot_payload = rot_resp.json()
+            except ValueError:
+                return {
+                    "ok": False,
+                    "refreshed": False,
+                    "reason": "refresh_invalid_json",
+                    "account": self.get_account_info().to_dict(),
+                }
+
+            rot_code = int(rot_payload.get("code", -1)) if isinstance(rot_payload, Mapping) else -1
+            rot_data = rot_payload.get("data") if isinstance(rot_payload, Mapping) else None
+            if rot_code != 0 or not isinstance(rot_data, Mapping):
+                return {
+                    "ok": False,
+                    "refreshed": False,
+                    "reason": f"refresh_api_code_{rot_code}",
+                    "account": self.get_account_info().to_dict(),
+                }
+
+            new_cookies = extract_auth_cookies_from_poll(rot_resp, rot_data)
+            new_sessdata = new_cookies.get("SESSDATA", "")
+            new_bili_jct = new_cookies.get("bili_jct", "")
+            new_refresh_token = str(rot_data.get("refresh_token") or "").strip()
+            if not new_sessdata or not new_bili_jct:
+                return {
+                    "ok": False,
+                    "refreshed": False,
+                    "reason": "refresh_incomplete_cookies",
+                    "account": self.get_account_info().to_dict(),
+                }
+
+            # Atomically commit new credentials before confirmation call
+            self._sessdata = new_sessdata
+            self._bili_jct = new_bili_jct
+            if new_cookies.get("DedeUserID"):
+                self._dede_user_id = new_cookies["DedeUserID"]
+            if new_cookies.get("DedeUserID__ckMd5"):
+                self._dede_user_id_ckmd5 = new_cookies["DedeUserID__ckMd5"]
+            if new_cookies.get("sid"):
+                self._sid = new_cookies["sid"]
+            if new_refresh_token:
+                self._refresh_token = new_refresh_token
+            self._need_refresh = False
+            if self._dede_user_id.isdigit():
+                self._mid = int(self._dede_user_id)
+            self._save_session()
+
+            # Step 3: Confirm refresh using NEW cookies + OLD refresh_token
+            confirmed = False
+            try:
+                new_headers = dict(BILI_DEFAULT_HEADERS)
+                new_headers["Cookie"] = self.get_cookie_header(include_auth=True)
+                conf_resp = await client.post(
+                    BILI_CONFIRM_REFRESH_URL,
+                    data={
+                        "csrf": self._bili_jct,
+                        "refresh_token": old_refresh_token,
+                    },
+                    headers=new_headers,
+                    timeout=self.timeout_s,
+                )
+                if conf_resp.status_code == 200:
+                    conf_payload = conf_resp.json()
+                    confirmed = (
+                        isinstance(conf_payload, Mapping)
+                        and int(conf_payload.get("code", -1)) == 0
+                    )
+            except Exception as exc:
+                logger.debug("Bilibili confirm/refresh failed softly: %s", type(exc).__name__)
+
+            try:
+                await self.refresh_account_profile()
+            except Exception as exc:
+                logger.debug("Non-fatal profile hydration after cookie refresh: %s", type(exc).__name__)
+
+            logger.info(
+                "Bilibili cookies silently refreshed (uid=%s, confirmed=%s)",
+                self.self_mid,
+                confirmed,
+            )
+            return {
+                "ok": True,
+                "refreshed": True,
+                "confirmed": confirmed,
+                "reason": "refreshed",
+                "account": self.get_account_info().to_dict(),
+            }
+
+    async def check_cookie_health(self, *, auto_refresh: bool = False) -> dict[str, Any]:
+        """Verify auth session via `/x/web-interface/nav` and `/x/passport-login/web/cookie/info`.
+
+        When ``auto_refresh=True`` and Bilibili reports ``refresh=True`` with a persisted
+        ``refresh_token``, silently performs RSA-OAEP cookie rotation before returning.
+        """
         await self.ensure_buvid()
         if not self.is_logged_in():
             return {
@@ -638,6 +912,7 @@ class BilibiliAuthManager:
                 "logged_in": False,
                 "expired": False,
                 "need_refresh": False,
+                "refreshed": False,
                 "reason": "not_logged_in",
                 "account": self.get_account_info().to_dict(),
             }
@@ -649,6 +924,7 @@ class BilibiliAuthManager:
                 "logged_in": False,
                 "expired": True,
                 "need_refresh": False,
+                "refreshed": False,
                 "reason": "auth_expired",
                 "account": info.to_dict(),
             }
@@ -656,6 +932,7 @@ class BilibiliAuthManager:
         client = self._get_client()
         headers = dict(BILI_DEFAULT_HEADERS)
         headers["Cookie"] = self.get_cookie_header(include_auth=True)
+        info_timestamp_ms: int | None = None
         try:
             resp = await client.get(
                 BILI_COOKIE_INFO_URL,
@@ -673,15 +950,27 @@ class BilibiliAuthManager:
                         "logged_in": False,
                         "expired": True,
                         "need_refresh": False,
+                        "refreshed": False,
                         "reason": "auth_expired",
                         "account": self.get_account_info().to_dict(),
                     }
                 data = payload.get("data") if isinstance(payload, Mapping) else None
                 if isinstance(data, Mapping):
                     self._need_refresh = bool(data.get("refresh", False))
+                    raw_ts = data.get("timestamp")
+                    try:
+                        if raw_ts is not None:
+                            info_timestamp_ms = int(raw_ts)
+                    except (TypeError, ValueError):
+                        info_timestamp_ms = None
                     self._save_session()
         except Exception as exc:
             logger.debug("cookie/info health probe failed softly: %s", exc)
+
+        refreshed = False
+        if auto_refresh and self._need_refresh and self._refresh_token:
+            rot = await self.refresh_cookies(timestamp_ms=info_timestamp_ms)
+            refreshed = bool(rot.get("refreshed"))
 
         latest = self.get_account_info()
         return {
@@ -689,7 +978,8 @@ class BilibiliAuthManager:
             "logged_in": True,
             "expired": False,
             "need_refresh": latest.need_refresh,
-            "reason": "need_refresh" if latest.need_refresh else "ok",
+            "refreshed": refreshed,
+            "reason": "refreshed" if refreshed else ("need_refresh" if latest.need_refresh else "ok"),
             "account": latest.to_dict(),
         }
 

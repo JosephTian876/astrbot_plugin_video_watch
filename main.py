@@ -1006,12 +1006,81 @@ class VideoWatchPlugin(Star):
         await self._ensure_initialized()
         return await self._format_browse_candidates(keyword=keyword, platform=platform, limit=limit)
 
-    @filter.llm_tool(name="video_selftest")
-    async def video_selftest(self, event: AstrMessageEvent) -> str:
-        """运行视频观看插件双平台（抖音 + B站）全链路非破坏性自检。"""
+    async def video_selftest(self, event: AstrMessageEvent | None = None) -> str:
+        """运行视频观看插件双平台（抖音 + B站）全链路非破坏性自检（已移出常驻 LLM 工具以节省每轮 Tool Schema Token，保留 /video selftest 与面板按钮）。"""
         await self._ensure_initialized()
         data = await self.run_structured_selftest()
         return str(data["summary_text"])
+
+    # ------------------------------------------------------------------
+    # Read-Only Bilibili Media Headers & Cookie Facade (for Companion Together)
+    # ------------------------------------------------------------------
+
+    def _headers(self) -> dict[str, str]:
+        """Return safe read-only Bilibili request headers (never exposes refresh_token)."""
+        auth = self.bili_auth
+        if auth is None:
+            return {}
+        return auth.get_media_headers(include_auth=True)
+
+    async def check_cookie(self) -> tuple[bool, str]:
+        """Read-only Bilibili session health check facade (duck-typed compatible with Companion Together)."""
+        await self._ensure_initialized()
+        auth = self.bili_auth
+        if auth is None or not auth.is_logged_in():
+            return False, "not_logged_in"
+        try:
+            health = await auth.check_cookie_health(auto_refresh=False)
+        except Exception as exc:
+            logger.debug("Bilibili cookie facade health check failed: %s", type(exc).__name__)
+            return False, f"error:{type(exc).__name__}"
+        if not health.get("ok"):
+            return False, str(health.get("reason") or "invalid")
+        if health.get("need_refresh") and auth.has_refresh_token():
+            return False, "need_refresh"
+        return True, str(health.get("reason") or "ok")
+
+    async def refresh_cookie(self) -> tuple[bool, str]:
+        """Silent Bilibili cookie rotation facade (never logs credentials)."""
+        await self._ensure_initialized()
+        auth = self.bili_auth
+        if auth is None:
+            return False, "auth_unavailable"
+        try:
+            res = await auth.refresh_cookies()
+        except Exception as exc:
+            logger.debug("Bilibili cookie facade refresh failed: %s", type(exc).__name__)
+            return False, f"error:{type(exc).__name__}"
+        return bool(res.get("ok")), str(res.get("reason") or "unknown")
+
+    async def get_bilibili_media_headers(
+        self,
+        *,
+        auto_refresh: bool = True,
+    ) -> dict[str, str]:
+        """Public read-only Bilibili media header facade for ecosystem plugins (e.g. Companion Together).
+
+        Ensures anti-412 buvid fingerprints, optionally performs silent RSA-OAEP cookie rotation
+        when Bilibili signals ``need_refresh=True``, and returns only whitelisted media headers
+        without exposing ``refresh_token`` or logging credentials.
+        """
+        await self._ensure_initialized()
+        auth = self.bili_auth
+        if auth is None:
+            return {}
+        try:
+            await auth.ensure_buvid()
+        except Exception as exc:
+            logger.debug("Bilibili media headers buvid check skipped: %s", type(exc).__name__)
+        if auto_refresh and auth.is_logged_in():
+            try:
+                await auth.check_cookie_health(auto_refresh=True)
+            except Exception as exc:
+                logger.debug(
+                    "Bilibili media headers health/refresh check failed softly: %s",
+                    type(exc).__name__,
+                )
+        return auth.get_media_headers(include_auth=True)
 
     @filter.llm_tool(name="rewatch_video_segment")
     async def rewatch_video_segment(

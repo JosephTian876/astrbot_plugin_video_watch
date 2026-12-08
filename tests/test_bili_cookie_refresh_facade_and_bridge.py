@@ -1,0 +1,445 @@
+"""Unit tests for Bilibili RSA-OAEP cookie refresh, media header facade, tool trim, role timezone, and memory_companion fallback."""
+
+from __future__ import annotations
+
+import ast
+import json
+import logging
+from datetime import datetime, timezone
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import httpx
+import pytest
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import padding, rsa
+
+from video_watch.companion.bridge import CompanionBridge, CompanionBridgeConfig
+from video_watch.models import VideoDigest
+from video_watch.providers.bilibili.auth import (
+    BilibiliAuthManager,
+    build_correspond_path,
+    extract_refresh_csrf,
+)
+
+
+def test_build_correspond_path_oaep_roundtrip_and_extract_csrf() -> None:
+    """Verify RSA-OAEP(SHA-256) correspondPath encryption roundtrip and HTML refresh_csrf parsing."""
+    # 1. Production Bilibili RSA public key encrypts cleanly to lowercase hex
+    hex_path = build_correspond_path(1_733_700_000_123)
+    assert len(hex_path) == 256  # 1024-bit RSA ciphertext = 128 bytes = 256 hex chars
+    assert hex_path == hex_path.lower()
+    int(hex_path, 16)
+
+    # 2. Cryptographic OAEP-SHA256 roundtrip against an ephemeral RSA keypair
+    priv = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    pub_pem = priv.public_key().public_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PublicFormat.SubjectPublicKeyInfo,
+    )
+    ts_ms = 1_750_000_123_456
+    cipher_hex = build_correspond_path(ts_ms, public_key_pem=pub_pem)
+    plain = priv.decrypt(
+        bytes.fromhex(cipher_hex),
+        padding.OAEP(
+            mgf=padding.MGF1(algorithm=hashes.SHA256()),
+            algorithm=hashes.SHA256(),
+            label=None,
+        ),
+    )
+    assert plain == f"refresh_{ts_ms}".encode("utf-8")
+
+    # 3. HTML extraction
+    html = '<html><body><div id="1-name">  csrf_token_998877  </div></body></html>'
+    assert extract_refresh_csrf(html) == "csrf_token_998877"
+    assert extract_refresh_csrf("<html><body>no div</body></html>") == ""
+
+
+@pytest.mark.asyncio
+async def test_bilibili_cookie_auto_refresh_rotation_and_no_secret_logs(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Full RSA-OAEP silent refresh rotates cookies, confirms old refresh_token, persists atomically, and logs zero secrets."""
+    old_sess = "OLD_SESSDATA_SECRET_111"
+    old_jct = "OLD_JCT_SECRET_222"
+    old_rt = "OLD_REFRESH_TOKEN_SECRET_333"
+    new_sess = "NEW_SESSDATA_SECRET_444"
+    new_jct = "NEW_JCT_SECRET_555"
+    new_rt = "NEW_REFRESH_TOKEN_SECRET_666"
+    correspond_csrf = "CORRESPOND_CSRF_SECRET_777"
+
+    session_file = tmp_path / "bili_session.json"
+    session_file.write_text(
+        json.dumps(
+            {
+                "buvid3": "B3_FIXED",
+                "buvid4": "B4_FIXED",
+                "buvid_fetched_at": 9_999_999_999.0,
+                "SESSDATA": old_sess,
+                "bili_jct": old_jct,
+                "DedeUserID": "10086",
+                "refresh_token": old_rt,
+                "need_refresh": True,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    seen_requests: list[tuple[str, str, str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        cookie_hdr = request.headers.get("cookie", "")
+        body_text = request.content.decode("utf-8", errors="ignore")
+        seen_requests.append((request.method, url, cookie_hdr, body_text))
+
+        if "/x/web-interface/nav" in url:
+            return httpx.Response(
+                200,
+                json={
+                    "code": 0,
+                    "data": {
+                        "isLogin": True,
+                        "mid": 10086,
+                        "uname": "测试用户",
+                        "face": "https://example.com/a.jpg",
+                        "level_info": {"current_level": 6},
+                    },
+                },
+            )
+        if "/x/passport-login/web/cookie/info" in url:
+            return httpx.Response(
+                200,
+                json={"code": 0, "data": {"refresh": True, "timestamp": 1_750_000_000_000}},
+            )
+        if "/correspond/1/" in url:
+            assert old_sess in cookie_hdr
+            return httpx.Response(
+                200,
+                text=f'<html><div id="1-name">{correspond_csrf}</div></html>',
+            )
+        if "/x/passport-login/web/cookie/refresh" in url:
+            assert old_sess in cookie_hdr
+            assert f"refresh_csrf={correspond_csrf}" in body_text
+            assert f"refresh_token={old_rt}" in body_text
+            assert f"csrf={old_jct}" in body_text
+            return httpx.Response(
+                200,
+                headers=[
+                    ("set-cookie", f"SESSDATA={new_sess}; Path=/; HttpOnly"),
+                    ("set-cookie", f"bili_jct={new_jct}; Path=/"),
+                    ("set-cookie", "DedeUserID=10086; Path=/"),
+                ],
+                json={"code": 0, "data": {"refresh_token": new_rt}},
+            )
+        if "/x/passport-login/web/confirm/refresh" in url:
+            # Confirm MUST use NEW cookies + NEW csrf + OLD refresh_token
+            assert new_sess in cookie_hdr
+            assert f"csrf={new_jct}" in body_text
+            assert f"refresh_token={old_rt}" in body_text
+            return httpx.Response(200, json={"code": 0, "message": "0"})
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    caplog.set_level(logging.DEBUG)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        auth = BilibiliAuthManager(tmp_path, http_client=client)
+        health = await auth.check_cookie_health(auto_refresh=True)
+
+        assert health["ok"] is True
+        assert health["refreshed"] is True
+        assert health["need_refresh"] is False
+        assert health["reason"] == "refreshed"
+
+        cookies = auth.get_cookies_dict(include_auth=True)
+        assert cookies["SESSDATA"] == new_sess
+        assert cookies["bili_jct"] == new_jct
+
+        # Safe media headers include Cookie/UA/Referer and NEVER refresh_token
+        media_hdrs = auth.get_media_headers(include_auth=True)
+        assert new_sess in media_hdrs["Cookie"]
+        assert "User-Agent" in media_hdrs and "Referer" in media_hdrs
+        assert new_rt not in json.dumps(media_hdrs)
+        assert old_rt not in json.dumps(media_hdrs)
+
+        # Persisted atomically on disk
+        reloaded = BilibiliAuthManager(tmp_path, http_client=client)
+        assert reloaded.get_cookies_dict(include_auth=True)["SESSDATA"] == new_sess
+        assert reloaded.has_refresh_token() is True
+
+    # Zero credentials leaked to video_watch logs
+    vw_logs = "\n".join(
+        rec.getMessage() for rec in caplog.records if rec.name.startswith("video_watch")
+    )
+    for secret in (old_sess, old_jct, old_rt, new_sess, new_jct, new_rt, correspond_csrf):
+        assert secret not in vw_logs
+
+
+@pytest.mark.asyncio
+async def test_bilibili_refresh_failure_preserves_existing_session(tmp_path: Path) -> None:
+    """If Bilibili correspond/refresh fails, existing valid cookies stay untouched."""
+    session_file = tmp_path / "bili_session.json"
+    session_file.write_text(
+        json.dumps(
+            {
+                "buvid3": "B3",
+                "buvid4": "B4",
+                "buvid_fetched_at": 9_999_999_999.0,
+                "SESSDATA": "KEEP_ME_SESS",
+                "bili_jct": "KEEP_ME_JCT",
+                "DedeUserID": "12345",
+                "refresh_token": "KEEP_ME_RT",
+                "need_refresh": True,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(503, text="upstream busy")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        auth = BilibiliAuthManager(tmp_path, http_client=client)
+        res = await auth.refresh_cookies(timestamp_ms=1_750_000_000_000)
+        assert res["ok"] is False
+        assert res["refreshed"] is False
+        assert auth.get_cookies_dict(include_auth=True)["SESSDATA"] == "KEEP_ME_SESS"
+
+
+def test_video_selftest_removed_from_llm_tools_while_command_retained() -> None:
+    """AST guard: video_selftest is no longer decorated as @filter.llm_tool, while /video selftest stays intact."""
+    main_path = Path(__file__).resolve().parent.parent / "main.py"
+    src = main_path.read_text(encoding="utf-8")
+    tree = ast.parse(src)
+
+    plugin_cls = next(
+        n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "VideoWatchPlugin"
+    )
+    llm_tools: list[str] = []
+    has_selftest_method = False
+    has_cmd_selftest = False
+    has_media_headers_facade = False
+
+    for node in plugin_cls.body:
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        if node.name == "video_selftest":
+            has_selftest_method = True
+        if node.name == "cmd_video_selftest":
+            has_cmd_selftest = True
+        if node.name == "get_bilibili_media_headers":
+            has_media_headers_facade = True
+        for dec in node.decorator_list:
+            dec_src = ast.get_source_segment(src, dec) or ""
+            if "llm_tool" in dec_src:
+                llm_tools.append(node.name)
+
+    assert has_selftest_method is True
+    assert has_cmd_selftest is True
+    assert has_media_headers_facade is True
+    assert "video_selftest" not in llm_tools
+    assert set(llm_tools) == {
+        "video_watch",
+        "video_hot",
+        "video_browse",
+        "rewatch_video_segment",
+        "save_to_watchlist",
+        "search_watched",
+    }
+
+
+@pytest.mark.asyncio
+async def test_plugin_bilibili_media_headers_and_duck_facade(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """VideoWatchPlugin exposes get_bilibili_media_headers + check_cookie/refresh_cookie/_headers safely."""
+    from tests.test_main_v1_3_0 import _load_main_with_stubs
+
+    plugin_main = _load_main_with_stubs(monkeypatch, tmp_path)
+
+    session_file = tmp_path / "bili_session.json"
+    session_file.write_text(
+        json.dumps(
+            {
+                "buvid3": "B3_FACADE",
+                "buvid4": "B4_FACADE",
+                "buvid_fetched_at": 9_999_999_999.0,
+                "SESSDATA": "FACADE_SESS",
+                "bili_jct": "FACADE_JCT",
+                "DedeUserID": "20001",
+                "refresh_token": "FACADE_RT",
+                "need_refresh": False,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "/x/web-interface/nav" in url:
+            return httpx.Response(
+                200,
+                json={"code": 0, "data": {"isLogin": True, "mid": 20001, "uname": "测试号"}},
+            )
+        if "/x/passport-login/web/cookie/info" in url:
+            return httpx.Response(
+                200,
+                json={"code": 0, "data": {"refresh": False, "timestamp": 1_750_000_000_000}},
+            )
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        plugin = object.__new__(plugin_main.VideoWatchPlugin)
+        plugin.bili_auth = BilibiliAuthManager(tmp_path, http_client=client)
+
+        async def _noop_init() -> None:
+            return None
+
+        plugin._ensure_initialized = _noop_init  # type: ignore[method-assign]
+
+        hdrs = await plugin.get_bilibili_media_headers(auto_refresh=True)
+        assert "FACADE_SESS" in hdrs["Cookie"]
+        assert "FACADE_RT" not in json.dumps(hdrs)
+        assert plugin._headers()["Cookie"] == hdrs["Cookie"]
+
+        ok, reason = await plugin.check_cookie()
+        assert ok is True and reason == "ok"
+
+
+@pytest.mark.asyncio
+async def test_bridge_uses_role_real_timezone_for_daily_cap_boundary() -> None:
+    """Bridge resolves role's real IANA timezone instead of hardcoded Asia/Shanghai."""
+    bridge = CompanionBridge(context=None, config=CompanionBridgeConfig())
+
+    # 2026-12-09 01:00 UTC:
+    # - Asia/Shanghai (UTC+8) -> 2026-12-09
+    # - America/New_York (UTC-5) -> 2026-12-08
+    at_utc = datetime(2026, 12, 9, 1, 0, tzinfo=timezone.utc)
+    fake_target = SimpleNamespace(
+        key="ctx-ny",
+        user_id="u1",
+        timezone="America/New_York",
+        role_binding=SimpleNamespace(role=SimpleNamespace(subject_id="role-ny")),
+        scope=None,
+    )
+    fake_app = SimpleNamespace(role_life=None)
+
+    status, ctx_key, local_day_iso = await bridge._check_unified_companion_write_cap(
+        api=None,
+        application=fake_app,
+        target_ctx=fake_target,
+        activity_id="video-watch-tz1",
+        cap=2,
+        at=at_utc,
+    )
+    assert status == "allowed"
+    assert ctx_key == "ctx-ny"
+    assert local_day_iso == "2026-12-08"
+
+    # Also verify preferences quiet_timezone is honored when target_ctx has no direct timezone attr
+    fake_target_pref = SimpleNamespace(
+        key="ctx-vienna",
+        user_id="u2",
+        role_binding=SimpleNamespace(role=SimpleNamespace(subject_id="role-vienna")),
+        scope=None,
+    )
+    fake_prefs = SimpleNamespace(values={"quiet_timezone": "Europe/Vienna"})
+    fake_app_pref = SimpleNamespace(
+        role_life=None,
+        proactive=SimpleNamespace(
+            preferences=SimpleNamespace(read=lambda ctx, observed_at=None: fake_prefs)
+        ),
+    )
+    # 2026-12-08 20:00 UTC: Asia/Shanghai is 2026-12-09, Europe/Vienna (UTC+1) is 2026-12-08
+    at_utc2 = datetime(2026, 12, 8, 20, 0, tzinfo=timezone.utc)
+    status2, _, local_day_iso2 = await bridge._check_unified_companion_write_cap(
+        api=None,
+        application=fake_app_pref,
+        target_ctx=fake_target_pref,
+        activity_id="video-watch-tz2",
+        cap=2,
+        at=at_utc2,
+    )
+    assert status2 == "allowed"
+    assert local_day_iso2 == "2026-12-08"
+
+
+@pytest.mark.asyncio
+async def test_bridge_fallback_writes_memory_companion_with_idempotent_external_event_id() -> None:
+    """When private_companion is absent, bridge falls back to memory_companion.record_persona_life idempotently."""
+    calls: list[dict[str, Any]] = []
+
+    class FakeMemoryCompanionBridge:
+        async def record_persona_life(self, *, content: str, **kwargs: Any) -> str:
+            calls.append({"content": content, **kwargs})
+            return f"mc-mem-{len(calls)}"
+
+    fake_mc_star = SimpleNamespace(memory_companion=FakeMemoryCompanionBridge())
+
+    class FakeContext:
+        def get_registered_star(self, name: str) -> Any:
+            if name == "astrbot_plugin_memory_companion":
+                return SimpleNamespace(star_cls=fake_mc_star)
+            return None
+
+        def get_all_stars(self) -> list[Any]:
+            return []
+
+    bridge = CompanionBridge(context=FakeContext(), config=CompanionBridgeConfig())
+    digest = VideoDigest(
+        platform="bilibili",
+        media_id="BV1mc0000001",
+        title_or_desc="夜曲独奏现场",
+        author_name="古典频道",
+        summary="安静耐听的钢琴独奏",
+        taste_reason="音色克制耐听",
+        self_score=8.5,
+    )
+    at = datetime(2026, 12, 9, 10, 0, tzinfo=timezone.utc)
+
+    res1 = await bridge.record_watch_to_companion(digest, silent=True, daily_activity_cap=2, now=at)
+    assert res1["ok"] is True
+    assert res1["w2_pushed"] is True
+    assert res1["w2_memory_id"] == "mc-mem-1"
+    assert res1["w2_backend"] == "memory_companion_direct"
+    assert len(calls) == 1
+    assert calls[0]["external_event_id"] == "video_watch:bilibili:BV1mc0000001"
+    assert calls[0]["metadata"]["external_event_id"] == "video_watch:bilibili:BV1mc0000001"
+
+    # Re-recording the same video is idempotent (no second write)
+    res2 = await bridge.record_watch_to_companion(digest, silent=True, daily_activity_cap=2, now=at)
+    assert res2["ok"] is True
+    assert res2["w3_status"] == "already_recorded"
+    assert len(calls) == 1
+
+    # Comment interaction also falls back with deterministic external_event_id
+    comment_item = SimpleNamespace(
+        rpid=888001,
+        feed_kind="at",
+        sender_name="阿明",
+        title="夜曲独奏现场",
+        content="这段太好听了",
+    )
+    cres = await bridge.record_comment_interaction_to_companion(
+        comment_item, "确实，尾音处理很细腻", daily_activity_cap=2, now=at
+    )
+    assert cres["ok"] is True
+    assert cres["w2_pushed"] is True
+    assert len(calls) == 2
+    assert calls[1]["external_event_id"] == "video_watch:bili_comment:888001"
+
+    # Daily cap (=2) blocks a third write on the same day
+    digest2 = VideoDigest(
+        platform="bilibili",
+        media_id="BV1mc0000002",
+        title_or_desc="第三条视频",
+        author_name="UP2",
+        summary="超过今日上限",
+        self_score=9.0,
+    )
+    res3 = await bridge.record_watch_to_companion(digest2, silent=True, daily_activity_cap=2, now=at)
+    assert res3["ok"] is False
+    assert res3["w3_status"] == "daily_cap_reached"
+    assert len(calls) == 2
