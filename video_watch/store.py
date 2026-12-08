@@ -248,6 +248,12 @@ CREATE INDEX IF NOT EXISTS idx_gate_audit_created
     ON gate_audit (created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_gate_audit_media_key
     ON gate_audit (media_key, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS ui_preferences (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL DEFAULT '',
+    updated_at REAL NOT NULL
+);
 """
 
 _POST_MIGRATION_INDEX_SQL = """
@@ -3834,3 +3840,44 @@ class WatchStore:
         )
         rows = await cur.fetchall()
         return [dict(r) for r in rows]
+
+    # ------------------------------------------------------------------
+    # Dashboard UI Preferences (survives AstrBot opaque-origin iframes)
+    # ------------------------------------------------------------------
+
+    async def get_ui_pref(self, key: str, default: str = "") -> str:
+        """Read a persisted UI preference value by key."""
+        clean_key = str(key or "").strip()
+        if not clean_key:
+            return default
+        conn = self._require_conn()
+        cur = await conn.execute(
+            "SELECT value FROM ui_preferences WHERE key = ?",
+            (clean_key,),
+        )
+        row = await cur.fetchone()
+        if row is None:
+            return default
+        return str(row["value"] or "")
+
+    async def set_ui_pref(self, key: str, value: str) -> str:
+        """Upsert a persisted UI preference value by key."""
+        clean_key = str(key or "").strip()
+        clean_val = str(value or "").strip()
+        if not clean_key:
+            return clean_val
+        now = self._clock()
+        async with self._lock:
+            conn = self._require_conn()
+            await conn.execute(
+                """
+                INSERT INTO ui_preferences (key, value, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET
+                    value = excluded.value,
+                    updated_at = excluded.updated_at
+                """,
+                (clean_key, clean_val, now),
+            )
+            await conn.commit()
+        return clean_val

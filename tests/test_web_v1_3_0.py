@@ -202,8 +202,8 @@ async def test_v1_3_0_all_9_new_routes_end_to_end(tmp_path: Path) -> None:
     api = VideoWatchWebAPI(plugin, request_getter=lambda: req_holder["req"])
 
     try:
-        # 1. Exact 34 routes registered
-        assert api.register() == 34
+        # 1. Exact 35 routes registered
+        assert api.register() == 35
 
         # Seed aged low-quality video (eligible for refresh & archive)
         now_holder["ts"] = 1_750_000_000.0 - 200 * 86_400
@@ -412,7 +412,7 @@ async def test_v1_3_0_all_9_new_routes_end_to_end(tmp_path: Path) -> None:
         assert r_taste["data"]["recent_items"][0]["taste_reason"] == "橘猫反差萌太治愈"
         assert "橘猫反差萌太治愈" in r_taste["data"]["recent_reasons"]
 
-        assert api.unregister() == 34
+        assert api.unregister() == 35
     finally:
         await store.close()
 
@@ -532,7 +532,7 @@ def test_v1_3_0_dashboard_brand_themes_routes_and_static_parity() -> None:
     assert 'data-theme-choice="auto"' in html
     assert "video-watch-theme" in js
 
-    # 3. All 9 new routes wired cleanly without leading slash or prefix
+    # 3. All 10 new routes wired cleanly without leading slash or prefix
     new_routes = (
         "history/search",
         "history/pin",
@@ -543,9 +543,11 @@ def test_v1_3_0_dashboard_brand_themes_routes_and_static_parity() -> None:
         "history/archive",
         "topics",
         "topics/synthesize",
+        "ui/theme",
     )
     for route in new_routes:
         assert f'"{route}"' in js, f"Missing route in app.js: {route}"
+    assert "persistThemeToServer" in js
 
     # 4. All 14 new v1.3.0 config keys wired in index.html and valid in _conf_schema.json
     new_cfg_keys = (
@@ -573,3 +575,62 @@ def test_v1_3_0_dashboard_brand_themes_routes_and_static_parity() -> None:
     visible_html = re.sub(r"<[^>]+>", " ", html)
     for forbidden in ("SESSDATA", "bili_jct", "DedeUserID", "Cookie", "provider_id", "UMO", "aweme_id"):
         assert forbidden not in visible_html, f"Forbidden jargon leaked into visible HTML: {forbidden}"
+
+
+@pytest.mark.asyncio
+async def test_v1_3_0_ui_theme_persistence_survives_opaque_iframe_reopen(tmp_path: Path) -> None:
+    """Theme preference persists via SQLite backend across restarts & opaque-origin iframe reloads."""
+    db_path = tmp_path / "theme_persist.sqlite3"
+    store1 = WatchStore(db_path)
+    await store1.initialize()
+    ctx1 = _FakeContextV13()
+    plugin1 = _make_plugin(store1, ctx1)
+    req_holder: dict[str, Any] = {"req": _FakeReq(username="admin")}
+    api1 = VideoWatchWebAPI(plugin1, request_getter=lambda: req_holder["req"])
+
+    try:
+        # Initially unset -> empty string so client falls back to auto/host
+        st0 = await api1.api_status()
+        assert st0["status"] == "ok"
+        assert st0["data"]["ui"]["theme"] == ""
+
+        # Reject invalid theme names without corrupting state
+        req_holder["req"] = _FakeReq(username="admin", body={"theme": "invalid_neon"})
+        bad = await api1.api_set_ui_theme()
+        assert bad["status"] == "error"
+        assert bad["data"]["code"] == "invalid_argument"
+
+        # Save a dark theme ("walnut") -> returns ok & appears immediately in GET /status
+        req_holder["req"] = _FakeReq(username="admin", body={"theme": "walnut"})
+        saved = await api1.api_set_ui_theme()
+        assert saved["status"] == "ok"
+        assert saved["data"]["theme"] == "walnut"
+
+        req_holder["req"] = _FakeReq(username="admin")
+        st1 = await api1.api_status()
+        assert st1["data"]["ui"]["theme"] == "walnut"
+    finally:
+        await store1.close()
+
+    # Re-open fresh WatchStore + fresh VideoWatchWebAPI (simulating iframe reopen & plugin reload)
+    store2 = WatchStore(db_path)
+    await store2.initialize()
+    ctx2 = _FakeContextV13()
+    plugin2 = _make_plugin(store2, ctx2)
+    req_holder2: dict[str, Any] = {"req": _FakeReq(username="admin")}
+    api2 = VideoWatchWebAPI(plugin2, request_getter=lambda: req_holder2["req"])
+    try:
+        st2 = await api2.api_status()
+        assert st2["status"] == "ok"
+        assert st2["data"]["ui"]["theme"] == "walnut"
+
+        # Switching back to "auto" persists cleanly too
+        req_holder2["req"] = _FakeReq(username="admin", body={"theme": "auto"})
+        saved2 = await api2.api_set_ui_theme()
+        assert saved2["status"] == "ok"
+        assert saved2["data"]["theme"] == "auto"
+        req_holder2["req"] = _FakeReq(username="admin")
+        st3 = await api2.api_status()
+        assert st3["data"]["ui"]["theme"] == "auto"
+    finally:
+        await store2.close()

@@ -498,6 +498,7 @@
       douyinLoggedIn: false,
       biliLoggedIn: true,
       dyEnabled: false,
+      uiTheme: "",
       pollCount: 0,
       breakers: [],
       lastRoleDecision: null,
@@ -685,6 +686,9 @@
       const effectiveSttId = mockConfig.understanding.stt_provider_id || "whisper_default";
       return {
         plugin_version: "1.3.0",
+        ui: {
+          theme: mockState.uiTheme,
+        },
         stt_available: true,
         stt_provider_id: effectiveSttId,
         watchlist_pending_count: pendingCount,
@@ -1139,6 +1143,10 @@
           mockState.breakers = [];
           return { cleared: true };
         }
+        if (clean === "ui/theme") {
+          mockState.uiTheme = normalizeThemeChoice(body.theme);
+          return { theme: mockState.uiTheme };
+        }
         return {};
       },
     };
@@ -1174,6 +1182,8 @@
     contentHashCollisions: [],
     themeChoice: "auto",
     themeMenuOpen: false,
+    themeSaveSeq: 0,
+    userPickedTheme: false,
     sandboxDepth: "standard",
     selectedPreset: "",
     selectedDyFriend: "",
@@ -1249,6 +1259,19 @@
     }
   }
 
+  async function persistThemeToServer(choice) {
+    if (!state.bridge) return;
+    const seq = ++state.themeSaveSeq;
+    try {
+      await apiPost("ui/theme", { theme: choice });
+    } catch (err) {
+      if (seq === state.themeSaveSeq) {
+        console.warn("[VideoWatchDashboard] Failed to persist theme preference:", err);
+        showToast("主题已切换，但同步保存到服务端失败", "warning");
+      }
+    }
+  }
+
   function detectHostDarkPreference() {
     const ctx = state.bridge && typeof state.bridge.getContext === "function"
       ? state.bridge.getContext()
@@ -1308,7 +1331,9 @@
 
     state.themeChoice = normChoice;
     if (persist) {
+      state.userPickedTheme = true;
       writeSavedThemeChoice(normChoice);
+      persistThemeToServer(normChoice);
     }
     if (animate && prevResolved && prevResolved !== resolved) {
       triggerThemeCrossfade();
@@ -1400,6 +1425,9 @@
         state.bridge = rawBridge;
         state.isStandalone = false;
         applyThemeFromHost();
+        if (state.userPickedTheme) {
+          persistThemeToServer(state.themeChoice);
+        }
         return;
       } catch (err) {
         console.warn("[VideoWatchDashboard] Bridge ready failed, falling back to preview mode:", err);
@@ -1566,6 +1594,14 @@
 
       if (statusData) {
         state.status = statusData;
+        const serverTheme = statusData.ui && typeof statusData.ui.theme === "string"
+          ? statusData.ui.theme.trim()
+          : "";
+        if (serverTheme && !state.userPickedTheme) {
+          const normServerTheme = normalizeThemeChoice(serverTheme);
+          writeSavedThemeChoice(normServerTheme);
+          applyThemeChoice(normServerTheme, { persist: false, animate: false });
+        }
         if (typeof statusData.watchlist_pending_count === "number") {
           state.watchlistPendingCount = statusData.watchlist_pending_count;
         }

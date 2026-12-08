@@ -485,6 +485,7 @@ class VideoWatchWebAPI:
         self._registered_routes: list[tuple[str, object]] = []
         self._bili_qr_sessions: dict[str, dict[str, Any]] = {}
         self._douyin_qr_sessions: dict[str, dict[str, Any]] = {}
+        self._ui_theme_fallback: dict[str, str] = {}
         self._schema_defaults, self._allowed_keys, self._schema_meta = _load_schema_defaults()
 
     # ------------------------------------------------------------------
@@ -527,10 +528,11 @@ class VideoWatchWebAPI:
             (f"{API_PREFIX}/taste", self.api_taste, ["GET"], "Read 7-day watch taste profile and 30-day skipped UPs"),
             (f"{API_PREFIX}/comment-interact/status", self.api_comment_interact_status, ["GET"], "Read Bilibili comment @-interact status and history"),
             (f"{API_PREFIX}/comment-interact/run", self.api_comment_interact_run, ["POST"], "Trigger one-shot Bilibili comment @-interact poll or dry-run"),
+            (f"{API_PREFIX}/ui/theme", self.api_set_ui_theme, ["POST"], "Persist dashboard UI theme preference"),
         ]
 
     def register(self) -> int:
-        """Register all 34 routes on `plugin.context.register_web_api()`."""
+        """Register all 35 routes on `plugin.context.register_web_api()`."""
         ctx = getattr(self.plugin, "context", None)
         register_fn = getattr(ctx, "register_web_api", None) if ctx is not None else None
         if not callable(register_fn):
@@ -953,8 +955,63 @@ class VideoWatchWebAPI:
     # 1. GET /status
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _normalize_ui_theme(raw: Any) -> str:
+        val = str(raw or "").strip().lower()
+        aliases = {"system": "auto", "light": "courtyard", "dark": "night"}
+        val = aliases.get(val, val)
+        if val in ("auto", "courtyard", "dawn", "dusk", "night", "walnut", "contrast"):
+            return val
+        return ""
+
+    async def _load_ui_theme(self, username: str) -> str:
+        store = getattr(self.plugin, "store", None)
+        get_pref = getattr(store, "get_ui_pref", None) if store is not None else None
+        if callable(get_pref):
+            for pref_key in (f"theme:{username}", "theme"):
+                try:
+                    raw = await get_pref(pref_key, "")
+                    norm = self._normalize_ui_theme(raw)
+                    if norm:
+                        return norm
+                except Exception:
+                    pass
+        for fb_key in (username, "__default__"):
+            norm = self._normalize_ui_theme(self._ui_theme_fallback.get(fb_key, ""))
+            if norm:
+                return norm
+        return ""
+
+    async def api_set_ui_theme(self) -> dict[str, Any]:
+        username = self._require_operator()
+        ensure = getattr(self.plugin, "_ensure_initialized", None)
+        if callable(ensure):
+            await ensure()
+
+        body = await self._read_json_body()
+        theme = self._normalize_ui_theme(body.get("theme"))
+        if not theme:
+            return _err(
+                "无效的主题名称（支持 auto/courtyard/dawn/dusk/night/walnut/contrast）",
+                code="invalid_argument",
+            )
+
+        self._ui_theme_fallback[username] = theme
+        self._ui_theme_fallback["__default__"] = theme
+        store = getattr(self.plugin, "store", None)
+        set_pref = getattr(store, "set_ui_pref", None) if store is not None else None
+        if callable(set_pref):
+            try:
+                await set_pref(f"theme:{username}", theme)
+                await set_pref("theme", theme)
+            except Exception as exc:
+                logger.warning("[%s] Failed to persist ui theme preference: %s", PLUGIN_NAME, exc)
+                return _err(f"保存主题偏好失败：{exc}", code="store_error")
+
+        return _ok({"theme": theme}, message="主题偏好已保存")
+
     async def api_status(self) -> dict[str, Any]:
-        self._require_operator()
+        username = self._require_operator()
         ensure = getattr(self.plugin, "_ensure_initialized", None)
         if callable(ensure):
             await ensure()
@@ -1185,9 +1242,14 @@ class VideoWatchWebAPI:
             "enable_video_archive": bool(mem_cfg.get("enable_video_archive", False)),
         }
 
+        ui_theme = await self._load_ui_theme(username)
+
         return _ok(
             {
                 "plugin_version": str(getattr(self.plugin, "PLUGIN_VERSION", "1.3.0")),
+                "ui": {
+                    "theme": ui_theme,
+                },
                 "stt_available": stt_info["available"],
                 "stt_provider_id": stt_info["effective_id"],
                 "watchlist_pending_count": watchlist_pending_count,

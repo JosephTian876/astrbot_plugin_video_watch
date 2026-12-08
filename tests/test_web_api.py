@@ -266,10 +266,10 @@ async def test_web_api_all_18_routes_auth_guard_secrets_and_unregister(tmp_path:
     api = VideoWatchWebAPI(_FakePlugin(), request_getter=lambda: req_holder["req"])
 
     try:
-        # 1. Registration & exact 34 routes under /astrbot_plugin_video_watch/...
+        # 1. Registration & exact 35 routes under /astrbot_plugin_video_watch/...
         count = api.register()
-        assert count == 34
-        assert len(ctx.registered_web_apis) == 35  # 1 unrelated + 34 ours
+        assert count == 35
+        assert len(ctx.registered_web_apis) == 36  # 1 unrelated + 35 ours
         for route, _h, _m, _d in ctx.registered_web_apis[1:]:
             assert route.startswith(f"{API_PREFIX}/")
 
@@ -442,7 +442,7 @@ async def test_web_api_all_18_routes_auth_guard_secrets_and_unregister(tmp_path:
 
         # 16. Clean unregister preserves unrelated plugin routes
         removed = api.unregister()
-        assert removed == 34
+        assert removed == 35
         assert len(ctx.registered_web_apis) == 1
         assert ctx.registered_web_apis[0][0] == "/other_plugin/ping"
     finally:
