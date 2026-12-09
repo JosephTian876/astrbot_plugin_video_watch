@@ -648,3 +648,495 @@ class TestTopicDigestProviderSlotV131:
         res3 = asyncio.run(synth_minimal.synthesize_topic("游戏", self._two_items()))
         assert res3["ok"] is True
         assert used_provider_ids[-1] == "direct_topic_llm"
+
+
+# ==============================================================================
+# 4. Unlimited Hard Caps (-1 = 无上限) & Post-PR Security/Proxy Refinements
+# ==============================================================================
+
+
+class TestUnlimitedCapsAndPostPrFixes:
+    """Verify -1 unlimited enforcement across media, reactive, providers, plus direct env & UID masking."""
+
+    def test_understand_note_unlimited_max_note_images_avoids_slice_minus_one_bug(
+        self, tmp_path: Path
+    ) -> None:
+        # 8 local note images (> standard preset.max_note_images=6)
+        img_paths: list[Path] = []
+        for idx in range(1, 9):
+            p = tmp_path / f"img_{idx}.jpg"
+            p.write_bytes(b"\xff\xd8\xff\xe0" + bytes([idx]) * 64 + b"\xff\xd9")
+            img_paths.append(p)
+
+        media = _make_media(5, media_type="note", tname="生活")
+        media.image_urls = [f"https://example.invalid/img_{i}.jpg" for i in range(1, 9)]
+
+        seen_image_counts: list[int] = []
+
+        class _FakeVlmProvider:
+            def meta(self) -> Any:
+                return SimpleNamespace(id="vision_vlm", type="openai_chat_completion", model="gpt-4o-mini")
+
+        class _FakeContext:
+            def get_all_providers(self) -> list[Any]:
+                return [_FakeVlmProvider()]
+
+            async def llm_generate(
+                self,
+                *,
+                chat_provider_id: str,
+                prompt: str,
+                system_prompt: str = "",
+                image_urls: list[str] | None = None,
+                **kwargs: Any,
+            ) -> Any:
+                seen_image_counts.append(len(image_urls or []))
+                return SimpleNamespace(
+                    completion_text=json.dumps(
+                        {
+                            "summary": "全部 8 张配图都完整送入理解。",
+                            "visual_highlights": ["[帧1] 第一张", "[帧8] 第八张"],
+                            "audio_status": "inaudible",
+                        },
+                        ensure_ascii=False,
+                    )
+                )
+
+        # max_note_images=-1 must pass ALL 8 local images (NOT 6 from preset and NEVER 7 from [:-1]!)
+        cfg = WatchConfig(provider_id="vision_vlm", max_note_images=-1)
+        engine = VideoUnderstandingEngine(_FakeContext(), cfg)
+        digest_local = asyncio.run(engine.understand(media, local_image_paths=img_paths))
+        assert digest_local.mode_used == "note_images"
+        assert seen_image_counts[-1] == 8
+
+        # Also verify direct media.image_urls path when no local_image_paths and no transport
+        digest_urls = asyncio.run(engine.understand(media))
+        assert digest_urls.mode_used == "note_images"
+        assert seen_image_counts[-1] == 8
+
+    def test_understand_and_extractor_unlimited_duration_and_download_bytes(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from video_watch.media import extractor as extractor_mod
+        from video_watch.media import understand as understand_mod
+
+        fake_mp4 = tmp_path / "long_video.mp4"
+        fake_mp4.write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"A" * 2048)
+
+        # 1. extractor.compress_for_native_video with max_duration_s=-1.0 skips -t and uses probe duration
+        captured_cmds: list[list[str]] = []
+
+        async def _fake_probe(*_a: Any, **_kw: Any) -> extractor_mod.VideoProbeInfo:
+            return extractor_mod.VideoProbeInfo(
+                duration_s=600.0,
+                width=1280,
+                height=720,
+                video_codec="h264",
+                has_video=True,
+                has_audio=True,
+                size_bytes=50_000_000,
+            )
+
+        async def _fake_run_subproc(cmd: list[str], **_kw: Any) -> tuple[int, bytes, bytes]:
+            captured_cmds.append(list(cmd))
+            out_path = Path(cmd[-1])
+            out_path.write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"B" * 2048)
+            return 0, b"", b""
+
+        monkeypatch.setattr(extractor_mod, "probe_video", _fake_probe)
+        monkeypatch.setattr(extractor_mod, "_require_ffmpeg", lambda _b="": "ffmpeg")
+        monkeypatch.setattr(extractor_mod, "_run_subprocess", _fake_run_subproc)
+
+        out_mp4 = asyncio.run(
+            extractor_mod.compress_for_native_video(
+                fake_mp4,
+                tmp_path / "out_native.mp4",
+                target_bytes=9_500_000,
+                max_duration_s=-1.0,
+            )
+        )
+        assert out_mp4.is_file()
+        assert captured_cmds
+        assert "-t" not in captured_cmds[0]
+        # Verify bitrate was computed from 600s (~100k-200k), NOT from clamped 1.0s (which would hit 1_800_000 max!)
+        maxrate_idx = captured_cmds[0].index("-maxrate")
+        assert int(captured_cmds[0][maxrate_idx + 1]) < 500_000
+
+        # 2. VideoUnderstandingEngine.understand allows 600s video into Tier 1 when native_video_max_duration_s=-1
+        #    and accepts payload when max_download_bytes=-1
+        tier1_called: list[float] = []
+
+        async def _fake_compress(src: Path, dst: Path, *, max_duration_s: float = 120.0, **_kw: Any) -> Path:
+            tier1_called.append(max_duration_s)
+            dst.write_bytes(src.read_bytes())
+            return dst
+
+        monkeypatch.setattr(understand_mod, "compress_for_native_video", _fake_compress)
+
+        async def _fake_openai_create(**_kw: Any) -> Any:
+            return SimpleNamespace(
+                choices=[
+                    SimpleNamespace(
+                        message=SimpleNamespace(
+                            content=json.dumps(
+                                {
+                                    "summary": "超长视频在 -1 无上限模式下正常直传理解。",
+                                    "visual_highlights": ["[画面] 完整十分钟讲解"],
+                                    "audio_status": "speech",
+                                },
+                                ensure_ascii=False,
+                            )
+                        )
+                    )
+                ],
+                usage=SimpleNamespace(total_tokens=250),
+            )
+
+        class _FakeOpenAIVideoProv:
+            provider_config = {
+                "id": "oai_vid",
+                "type": "openai_chat_completion",
+                "model": "gpt-4o",
+                "modalities": ["text", "image"],
+            }
+            client = SimpleNamespace(
+                chat=SimpleNamespace(
+                    completions=SimpleNamespace(create=_fake_openai_create)
+                )
+            )
+
+            def meta(self) -> Any:
+                return SimpleNamespace(id="oai_vid", type="openai_chat_completion")
+
+            def get_model(self) -> str:
+                return "gpt-4o"
+
+        class _FakeCtx:
+            def get_all_providers(self) -> list[Any]:
+                return [_FakeOpenAIVideoProv()]
+
+        long_media = _make_media(6)
+        long_media.duration_ms = 600_000  # 600s > standard 120s preset
+        cfg = WatchConfig(
+            provider_id="oai_vid",
+            max_download_bytes=-1,
+            native_video_max_duration_s=-1.0,
+            max_video_duration_s=-1.0,
+        )
+        engine = VideoUnderstandingEngine(_FakeCtx(), cfg)
+        digest = asyncio.run(engine.understand(long_media, local_video_path=fake_mp4))
+        assert tier1_called == [-1.0]
+        assert digest.mode_used == "native_video_openai"
+
+    def test_douyin_and_bilibili_providers_honor_unlimited_download_and_note_images(
+        self, tmp_path: Path
+    ) -> None:
+        import httpx
+        from video_watch.providers.bilibili.auth import BilibiliAuthManager
+        from video_watch.providers.bilibili.http_client import BilibiliHttpClient
+        from video_watch.providers.douyin.http_fast import HttpFastTransport
+
+        # 1. HttpFastTransport: max_bytes=-1 skips cap; max_images=-1 downloads ALL 4 images
+        payload_bytes = b"M" * 4096
+
+        def _douyin_handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                content=payload_bytes,
+                headers={"content-length": str(len(payload_bytes)), "content-type": "application/octet-stream"},
+            )
+
+        dy_cfg = WatchConfig(max_download_bytes=-1, max_note_images=-1)
+        dy_transport = HttpFastTransport(
+            dy_cfg,
+            client=httpx.AsyncClient(transport=httpx.MockTransport(_douyin_handler)),
+        )
+        dy_media = VideoMedia(
+            platform="douyin",
+            media_id="7000000000000000123",
+            media_type="note",
+            video_urls=["https://cdn.example.invalid/v.mp4"],
+            image_urls=[f"https://cdn.example.invalid/p{i}.jpg" for i in range(1, 5)],
+        )
+        vid_out = asyncio.run(
+            dy_transport.download_video(dy_media, tmp_path / "dy.mp4", max_bytes=-1)
+        )
+        assert vid_out.stat().st_size == len(payload_bytes)
+        dy_imgs = asyncio.run(
+            dy_transport.download_note_images(dy_media, tmp_path / "dy_imgs", max_images=-1)
+        )
+        assert len(dy_imgs) == 4
+        asyncio.run(dy_transport.close())
+
+        # 2. BilibiliHttpClient: max_bytes=-1 skips cap (no 1MB clamp!); max_images=-1 downloads ALL 4 images
+        bili_auth = BilibiliAuthManager(tmp_path / "bili_auth", config=WatchConfig())
+        bili_cfg = WatchConfig(max_download_bytes=-1, max_note_images=-1)
+        bili_client = BilibiliHttpClient(
+            bili_auth,
+            bili_cfg,
+            http_client=httpx.AsyncClient(transport=httpx.MockTransport(_douyin_handler)),
+        )
+        bili_media = VideoMedia(
+            platform="bilibili",
+            media_id="BV1bb411c899",
+            bvid="BV1bb411c899",
+            media_type="note",
+            video_urls=["https://upos.example.invalid/b.mp4"],
+            image_urls=[f"https://i0.hdslb.example.invalid/img_{i}.jpg" for i in range(1, 5)],
+        )
+        bili_vid = asyncio.run(
+            bili_client.download_video(bili_media, tmp_path / "bili.mp4", max_bytes=-1)
+        )
+        assert bili_vid.stat().st_size == len(payload_bytes)
+        bili_imgs = asyncio.run(
+            bili_client.download_note_images(bili_media, tmp_path / "bili_imgs", max_images=-1)
+        )
+        assert len(bili_imgs) == 4
+        asyncio.run(bili_client.close())
+
+    def test_browser_unlimited_max_runs_and_direct_mode_env_proxy_stripping(
+        self, tmp_path: Path
+    ) -> None:
+        from video_watch.providers.douyin.browser_xhr import BrowserXhrTransport
+        from video_watch.providers.douyin.shared_browser import (
+            BrowserLaunchCandidate,
+            SharedBrowserManager,
+            launch_persistent_browser_context,
+        )
+
+        # 1. SharedBrowserManager._should_recycle_locked skips run_limit when browser_max_runs_before_restart=-1,
+        #    while still enforcing RSS safety!
+        mgr = SharedBrowserManager(
+            WatchConfig(
+                browser_max_runs_before_restart=-1,
+                dm_max_rss_mb=500,
+                browser_user_data_dir=str(tmp_path / "profile"),
+            ),
+        )
+        mgr._context = SimpleNamespace(browser=SimpleNamespace(is_connected=lambda: True))
+        mgr.runs_since_start = 9999
+        assert mgr._should_recycle_locked(rss_mb=120.0) == ""
+        assert mgr._should_recycle_locked(rss_mb=650.0).startswith("rss_limit(")
+
+        # 2. BrowserXhrTransport._ensure_context_locked keeps context when browser_max_runs_before_restart=-1
+        xhr = BrowserXhrTransport(
+            WatchConfig(
+                browser_enabled=True,
+                browser_max_runs_before_restart=-1,
+                browser_user_data_dir=str(tmp_path / "xhr_profile"),
+            ),
+        )
+        sentinel_ctx = SimpleNamespace(alive=True)
+        xhr._context = sentinel_ctx
+        xhr._run_count = 9999
+        reused = asyncio.run(xhr._ensure_context_locked())
+        assert reused is sentinel_ctx
+
+        # 3. Direct-mode (--no-proxy-server) strips HTTP_PROXY/HTTPS_PROXY/ALL_PROXY while preserving NO_PROXY
+        captured_kwargs: list[dict[str, Any]] = []
+
+        class _FakeChromium:
+            async def launch_persistent_context(self, **kwargs: Any) -> Any:
+                captured_kwargs.append(dict(kwargs))
+                return SimpleNamespace(ok=True)
+
+        pw = SimpleNamespace(chromium=_FakeChromium())
+        fake_env = {
+            "HTTP_PROXY": "http://127.0.0.1:7890",
+            "HTTPS_PROXY": "http://127.0.0.1:7890",
+            "ALL_PROXY": "socks5://127.0.0.1:7891",
+            "http_proxy": "http://127.0.0.1:7890",
+            "https_proxy": "http://127.0.0.1:7890",
+            "all_proxy": "socks5://127.0.0.1:7891",
+            "NO_PROXY": "localhost,127.0.0.1",
+            "CUSTOM_KEEP": "yes",
+        }
+        asyncio.run(
+            launch_persistent_browser_context(
+                pw,
+                profile_dir=tmp_path / "direct_prof",
+                headless=True,
+                base_args=["--disable-blink-features=AutomationControlled", "--no-proxy-server"],
+                proxy=None,
+                env=fake_env,
+                candidates=[BrowserLaunchCandidate(label="mock", channel="msedge")],
+            )
+        )
+        assert len(captured_kwargs) == 1
+        passed_env = captured_kwargs[0]["env"]
+        for stripped in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
+            assert stripped not in passed_env
+        assert passed_env["NO_PROXY"] == "localhost,127.0.0.1"
+        assert passed_env["CUSTOM_KEEP"] == "yes"
+
+        # 4. Mock-safe TypeError fallback when launcher doesn't accept `env` or `timeout`
+        fallback_calls: list[dict[str, Any]] = []
+
+        class _StrictChromium:
+            async def launch_persistent_context(
+                self,
+                *,
+                user_data_dir: str,
+                headless: bool,
+                locale: str,
+                viewport: dict[str, int],
+                args: list[str],
+                channel: str = "",
+            ) -> Any:
+                fallback_calls.append({"user_data_dir": user_data_dir, "args": args})
+                return SimpleNamespace(ok=True)
+
+        asyncio.run(
+            launch_persistent_browser_context(
+                SimpleNamespace(chromium=_StrictChromium()),
+                profile_dir=tmp_path / "strict_prof",
+                headless=True,
+                base_args=["--no-proxy-server"],
+                proxy=None,
+                env=fake_env,
+                candidates=[BrowserLaunchCandidate(label="mock", channel="msedge")],
+            )
+        )
+        assert len(fallback_calls) == 1
+
+    def test_bilibili_silent_refresh_masks_uid_in_log(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import httpx
+        from video_watch.providers.bilibili import auth as auth_mod
+        from video_watch.providers.bilibili.auth import BilibiliAuthManager
+
+        logged_messages: list[str] = []
+
+        def _capture_info(msg: str, *args: Any, **_kw: Any) -> None:
+            rendered = str(msg) % args if args else str(msg)
+            logged_messages.append(rendered)
+
+        monkeypatch.setattr(auth_mod.logger, "info", _capture_info)
+
+        def _handler(request: httpx.Request) -> httpx.Response:
+            url = str(request.url)
+            if "/correspond/1/" in url:
+                return httpx.Response(200, text='<div id="1-name">mock_refresh_csrf_token</div>')
+            if "/cookie/refresh" in url:
+                return httpx.Response(
+                    200,
+                    json={"code": 0, "data": {"refresh_token": "new_mock_refresh_token"}},
+                    headers=[
+                        ("set-cookie", "SESSDATA=new_sess; Path=/"),
+                        ("set-cookie", "bili_jct=new_jct; Path=/"),
+                        ("set-cookie", "DedeUserID=123456789; Path=/"),
+                    ],
+                )
+            if "/confirm/refresh" in url:
+                return httpx.Response(200, json={"code": 0})
+            if "/x/web-interface/nav" in url:
+                return httpx.Response(
+                    200,
+                    json={"code": 0, "data": {"isLogin": True, "mid": 123456789, "uname": "测试号"}},
+                )
+            return httpx.Response(200, json={"code": 0, "data": {"b_3": "b3", "b_4": "b4"}})
+
+        auth = BilibiliAuthManager(
+            tmp_path / "auth_dir",
+            http_client=httpx.AsyncClient(transport=httpx.MockTransport(_handler)),
+            config=WatchConfig(),
+        )
+        auth._sessdata = "old_sess"
+        auth._bili_jct = "old_jct"
+        auth._dede_user_id = "123456789"
+        auth._refresh_token = "old_mock_refresh_token"
+        auth._buvid3 = "b3_cached"
+        auth._buvid4 = "b4_cached"
+
+        res = asyncio.run(auth.refresh_cookies(timestamp_ms=1700000000000))
+        asyncio.run(auth.close())
+        assert res["ok"] is True
+        assert res["refreshed"] is True
+        assert any("silently refreshed" in m for m in logged_messages)
+        for m in logged_messages:
+            assert "123456789" not in m
+        assert any("***789" in m for m in logged_messages)
+
+    def test_reactive_understand_fetched_media_forwards_unlimited_caps(
+        self, tmp_path: Path
+    ) -> None:
+        from video_watch.companion.reactive import ReactiveConfig, VideoWatchService
+
+        seen_calls: list[tuple[str, Any]] = []
+
+        class _MockProvider:
+            async def download_note_images(
+                self, media: VideoMedia, out_dir: Path, *, max_images: int = 6
+            ) -> list[Path]:
+                seen_calls.append(("note_images", max_images))
+                out_dir.mkdir(parents=True, exist_ok=True)
+                paths: list[Path] = []
+                for i in range(1, len(media.image_urls) + 1):
+                    p = out_dir / f"p{i}.jpg"
+                    p.write_bytes(b"\xff\xd8\xff\xe0" + b"0" * 64 + b"\xff\xd9")
+                    paths.append(p)
+                return paths
+
+            async def download_video(
+                self, media: VideoMedia, dst: Path, *, max_bytes: int = 1000, prefer_lowbr: bool = True
+            ) -> Path:
+                seen_calls.append(("video_bytes", max_bytes))
+                dst.write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"0" * 256)
+                return dst
+
+        class _MockEngine:
+            async def understand(
+                self,
+                media: VideoMedia,
+                *,
+                local_video_path: Path | None = None,
+                local_image_paths: list[Path] | None = None,
+                **kwargs: Any,
+            ) -> VideoDigest:
+                if media.media_type == "note":
+                    seen_calls.append(("engine_note_count", len(local_image_paths or [])))
+                else:
+                    seen_calls.append(("engine_video_ok", local_video_path is not None))
+                return VideoDigest(
+                    platform=media.platform,
+                    media_id=media.media_id,
+                    media_type=media.media_type,
+                    summary="ok",
+                    confidence="high",
+                    mode_used="note_images" if media.media_type == "note" else "native_video",
+                )
+
+        svc = VideoWatchService(
+            context=None,
+            store=SimpleNamespace(),
+            http_transport=_MockProvider(),
+            browser_transport=None,
+            understand_engine=_MockEngine(),
+            watch_config=WatchConfig(max_note_images=-1, max_download_bytes=-1, temp_dir=str(tmp_path)),
+            reactive_config=ReactiveConfig(inject_keyframes_to_chat=False),
+            bili_http_client=_MockProvider(),
+            thumb_cache_dir=tmp_path / "thumbs",
+        )
+
+        note_media = VideoMedia(
+            platform="bilibili",
+            media_id="BV1bb411c877",
+            media_type="note",
+            image_urls=[f"https://example.invalid/{i}.jpg" for i in range(1, 8)],
+        )
+        asyncio.run(svc._understand_fetched_media(note_media, eff_depth="standard", collect_thumbs=False))
+
+        vid_media = VideoMedia(
+            platform="bilibili",
+            media_id="BV1bb411c878",
+            media_type="video",
+            video_urls=["https://example.invalid/v.mp4"],
+        )
+        asyncio.run(svc._understand_fetched_media(vid_media, eff_depth="standard", collect_thumbs=False))
+
+        assert ("note_images", -1) in seen_calls
+        assert ("engine_note_count", 7) in seen_calls
+        assert ("video_bytes", -1) in seen_calls
+        assert ("engine_video_ok", True) in seen_calls
+

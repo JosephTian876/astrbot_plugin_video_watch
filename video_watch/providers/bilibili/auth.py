@@ -66,6 +66,14 @@ BILI_DESKTOP_UA = (
     "Chrome/131.0.0.0 Safari/537.36"
 )
 
+def _mask_uid(uid: Any) -> str:
+    """Mask numeric Bilibili UID for logs (keep at most last 3 digits)."""
+    s = str(uid or "").strip()
+    if not s or s == "0" or len(s) <= 3:
+        return "***"
+    return f"***{s[-3:]}"
+
+
 BILI_DEFAULT_HEADERS: dict[str, str] = {
     "User-Agent": BILI_DESKTOP_UA,
     "Referer": "https://www.bilibili.com/",
@@ -923,7 +931,7 @@ class BilibiliAuthManager:
 
             logger.info(
                 "Bilibili cookies silently refreshed (uid=%s, confirmed=%s)",
-                self.self_mid,
+                _mask_uid(self.self_mid),
                 confirmed,
             )
             return {

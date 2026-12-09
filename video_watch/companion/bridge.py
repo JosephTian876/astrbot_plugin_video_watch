@@ -26,6 +26,7 @@ from zoneinfo import ZoneInfo
 
 from astrbot.api import logger
 
+from ..models import UNLIMITED_CAP, is_unlimited_cap, parse_cap_int
 from .role_gate import RoleContextSnapshot
 
 PRIVATE_COMPANION_STAR_NAME = "astrbot_plugin_private_companion"
@@ -2228,7 +2229,7 @@ class CompanionBridge:
         platform_cn = _platform_cn_name(_digest_platform(digest))
         media_id = _digest_media_id(digest)
         media_type = str(getattr(digest, "media_type", "video") or "video")
-        max_bytes = max(1, int(max_mb)) * 1_000_000
+        max_bytes = UNLIMITED_CAP if is_unlimited_cap(max_mb) else max(1, int(max_mb)) * 1_000_000
 
         chain_kind = "fallback_link"
         video_path: Path | None = Path(media_file_path) if media_file_path else None
@@ -2236,9 +2237,13 @@ class CompanionBridge:
         cover_path: Path | None = Path(cover_image_path) if cover_image_path else None
 
         if media_type == "note" and note_paths:
-            chain = self._build_images_chain(note_paths[:6])
+            chain = self._build_images_chain(note_paths)
             chain_kind = "note_images"
-        elif video_path is not None and video_path.is_file() and video_path.stat().st_size <= max_bytes:
+        elif (
+            video_path is not None
+            and video_path.is_file()
+            and (max_bytes <= 0 or video_path.stat().st_size <= max_bytes)
+        ):
             chain = self._build_video_chain(video_path)
             chain_kind = "video_mp4"
         else:
@@ -4149,10 +4154,12 @@ class CompanionBridge:
         stale_keys = [k for k in self._daily_companion_writes if k[1] != local_day_iso]
         for k in stale_keys:
             self._daily_companion_writes.pop(k, None)
+        if cap == 0:
+            return False, None, "cap_disabled"
         in_proc_ids = self._daily_companion_writes.get((ctx_key, local_day_iso), set())
         if activity_id in in_proc_ids:
             return False, None, "already_recorded"
-        if len(in_proc_ids) >= cap:
+        if not is_unlimited_cap(cap) and len(in_proc_ids) >= cap:
             return False, None, "daily_cap_reached"
 
         meta_out = dict(metadata)
@@ -4215,7 +4222,7 @@ class CompanionBridge:
         local_day = at.astimezone(zone).date()
         local_day_iso = local_day.isoformat()
 
-        if cap <= 0:
+        if cap == 0:
             return "cap_disabled", ctx_key, local_day_iso
 
         # Prune stale day keys in memory
@@ -4264,7 +4271,7 @@ class CompanionBridge:
                     logger.debug("Unified W2/W3 role_life cap probe skipped: %s", exc)
 
         combined_today = max(w3_count, len(in_proc_ids))
-        if combined_today >= cap:
+        if not is_unlimited_cap(cap) and combined_today >= cap:
             return "daily_cap_reached", ctx_key, local_day_iso
         return "allowed", ctx_key, local_day_iso
 
@@ -4372,8 +4379,8 @@ class CompanionBridge:
                 inputs=audit_inputs,
             )
 
-        cap = max(0, int(daily_activity_cap))
-        if cap <= 0:
+        cap = parse_cap_int(daily_activity_cap, 2, min_positive=0)
+        if cap == 0:
             result["w3_status"] = "cap_disabled"
             return result
 
@@ -4554,9 +4561,8 @@ class CompanionBridge:
                     logger.debug("W2 MemoryPushPort write-back skipped: %s", exc)
 
         # ---- W3: Native RoleActivity(work=None) -> COMPLETED (rate-capped) ----
-        cap = max(0, int(daily_activity_cap))
         role_life = getattr(application, "role_life", None)
-        if cap <= 0:
+        if cap == 0:
             result["w3_status"] = "cap_disabled"
         elif role_life is None:
             result["w3_status"] = "role_life_unavailable"
@@ -4598,14 +4604,15 @@ class CompanionBridge:
                                 pass
 
                         # Persistent combined daily cap check (watch + comment)
-                        today_count = self._count_combined_role_life_today(
-                            role_life=role_life,
-                            owner=owner,
-                            state_enum=state_enum,
-                            day_start_utc=day_start_utc,
-                        )
-                        if today_count >= cap:
-                            return "daily_cap_reached"
+                        if not is_unlimited_cap(cap):
+                            today_count = self._count_combined_role_life_today(
+                                role_life=role_life,
+                                owner=owner,
+                                state_enum=state_enum,
+                                day_start_utc=day_start_utc,
+                            )
+                            if today_count >= cap:
+                                return "daily_cap_reached"
 
                         started_at = at - timedelta(seconds=30)
                         act = activity_cls(
@@ -4698,8 +4705,8 @@ class CompanionBridge:
             "w3_status": "skipped",
             "w3_activity_id": "",
         }
-        cap = max(0, int(daily_activity_cap))
-        if cap <= 0:
+        cap = parse_cap_int(daily_activity_cap, 2, min_positive=0)
+        if cap == 0:
             result["w3_status"] = "cap_disabled"
             return result
 
@@ -4881,9 +4888,8 @@ class CompanionBridge:
                     logger.debug("W2 comment interaction push skipped: %s", exc)
 
         # ---- W3: RoleActivity(work=None) -> COMPLETED (rate-capped) ----
-        cap = max(0, int(daily_activity_cap))
         role_life = getattr(application, "role_life", None)
-        if cap <= 0:
+        if cap == 0:
             result["w3_status"] = "cap_disabled"
         elif role_life is None:
             result["w3_status"] = "role_life_unavailable"
@@ -4915,14 +4921,15 @@ class CompanionBridge:
                                     return "already_recorded"
                             except KeyError:
                                 pass
-                        today_count = self._count_combined_role_life_today(
-                            role_life=role_life,
-                            owner=owner,
-                            state_enum=state_enum,
-                            day_start_utc=day_start_utc,
-                        )
-                        if today_count >= cap:
-                            return "daily_cap_reached"
+                        if not is_unlimited_cap(cap):
+                            today_count = self._count_combined_role_life_today(
+                                role_life=role_life,
+                                owner=owner,
+                                state_enum=state_enum,
+                                day_start_utc=day_start_utc,
+                            )
+                            if today_count >= cap:
+                                return "daily_cap_reached"
                         act = activity_cls(
                             activity_id=activity_id,
                             role_id=role_id,

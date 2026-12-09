@@ -25,11 +25,14 @@ from ..media.embedding import (
     embed_text_fail_open,
 )
 from ..models import (
+    UNLIMITED_CAP,
     BrowseCandidate,
     HotTopic,
     VideoDigest,
     VideoMedia,
     WatchConfig,
+    is_unlimited_cap,
+    parse_cap_int,
 )
 from ..providers.base import (
     AuthExpiredError,
@@ -115,6 +118,10 @@ _AD_SPAM_MARKERS: tuple[str, ...] = (
 
 _RERANK_THINK_RE = re.compile(r"<think>.*?</think>", re.IGNORECASE | re.DOTALL)
 _RERANK_FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE)
+
+_NEXT_BROWSE_AT_PREF_KEY = "proactive:next_browse_at"
+_MIN_STARTUP_WARMUP_S = 60.0
+_MIN_FIRST_RUN_DELAY_S = 120.0
 _AFFINITY_PROMPT_LABELS: dict[str, str] = {
     "love": "[超爱]",
     "like": "[喜欢]",
@@ -130,14 +137,21 @@ def choose_organic_session_share_count(
     available_candidates: int = 1,
     rng: random.Random | None = None,
 ) -> int:
-    """Compute an organic per-session share target (`0..3`) bounded by hint, session cap, and daily cap."""
-    hard_cap = min(
-        max(0, int(max_shares_per_session)),
-        max(0, int(remaining_daily_cap)),
-        max(0, int(available_candidates)),
-        3,
-    )
-    hint = max(0, min(3, int(share_count_hint)))
+    """Compute an organic per-session share target bounded by hint, session cap (`-1`=unlimited), and daily cap (`-1`=unlimited)."""
+    avail = max(0, int(available_candidates))
+    session_unlimited = is_unlimited_cap(max_shares_per_session)
+    daily_unlimited = is_unlimited_cap(remaining_daily_cap)
+    bounds: list[int] = [avail]
+    if not session_unlimited:
+        bounds.append(max(0, int(max_shares_per_session)))
+    if not daily_unlimited:
+        bounds.append(max(0, int(remaining_daily_cap)))
+    hard_cap = min(bounds) if bounds else 0
+    if not session_unlimited and int(max_shares_per_session) <= 3:
+        hard_cap = min(hard_cap, 3)
+
+    raw_hint = max(0, int(share_count_hint))
+    hint = raw_hint if (session_unlimited or int(max_shares_per_session) > 3) else min(3, raw_hint)
     if hard_cap <= 0 or hint <= 0:
         return 0
     eff_hint = min(hint, hard_cap)
@@ -147,7 +161,9 @@ def choose_organic_session_share_count(
     picker = rng if rng is not None else random
     if eff_hint == 2:
         return int(picker.choices([1, 2], weights=[0.30, 0.70], k=1)[0])
-    return int(picker.choices([1, 2, 3], weights=[0.15, 0.45, 0.40], k=1)[0])
+    if eff_hint == 3:
+        return int(picker.choices([1, 2, 3], weights=[0.15, 0.45, 0.40], k=1)[0])
+    return eff_hint
 
 
 @dataclass(slots=True)
@@ -312,11 +328,10 @@ class ProactiveConfig:
             "record_watch_to_companion",
             True,
         )
-        daily_act_cap = _i(
-            rg if "daily_activity_cap" in rg else pro,
-            "daily_activity_cap",
+        daily_act_cap = parse_cap_int(
+            (rg if "daily_activity_cap" in rg else pro).get("daily_activity_cap"),
             2,
-            lo=0,
+            min_positive=0,
         )
         min_promote = min(
             10.0,
@@ -343,9 +358,9 @@ class ProactiveConfig:
             browse_platforms=platforms,
             browse_sources=sources,
             interests=_sl(pro, "interests", []),
-            max_candidates_per_run=_i(pro, "max_candidates_per_run", 5, lo=1),
-            daily_share_limit=_i(pro, "daily_share_limit", 5, lo=0),
-            daily_watch_limit=_i(pro, "daily_watch_limit", 20, lo=1),
+            max_candidates_per_run=parse_cap_int(pro.get("max_candidates_per_run"), 5, min_positive=1),
+            daily_share_limit=parse_cap_int(pro.get("daily_share_limit"), 5, min_positive=0),
+            daily_watch_limit=parse_cap_int(pro.get("daily_watch_limit"), 20, min_positive=1),
             dry_run=_b(pro, "dry_run", False),
             min_gap_seconds=_i(pol, "min_gap_seconds", 30, lo=0),
             captcha_cooldown_s=_i(pol, "captcha_cooldown_minutes", 120, lo=1) * 60,
@@ -353,11 +368,11 @@ class ProactiveConfig:
             qq_share_mode=qq_mode,  # type: ignore[arg-type]
             bilibili_qq_share_mode=bili_qq_mode,  # type: ignore[arg-type]
             enable_qq_miniapp_card=_b(pro, "enable_qq_miniapp_card", True),
-            qq_video_max_mb=_i(pro, "qq_video_max_mb", 40, lo=1),
-            qq_video_max_duration_s=_i(pro, "qq_video_max_duration_s", 180, lo=15),
-            max_bili_watch_duration_s=_i(pro, "max_bili_watch_duration_s", 1200, lo=60),
+            qq_video_max_mb=parse_cap_int(pro.get("qq_video_max_mb"), 40, min_positive=1),
+            qq_video_max_duration_s=parse_cap_int(pro.get("qq_video_max_duration_s"), 180, min_positive=15),
+            max_bili_watch_duration_s=parse_cap_int(pro.get("max_bili_watch_duration_s"), 1200, min_positive=60),
             qq_message_include_url=_b(pro, "qq_message_include_url", True),
-            max_shares_per_session=min(3, _i(pro, "max_shares_per_session", 3, lo=1)),
+            max_shares_per_session=parse_cap_int(pro.get("max_shares_per_session"), 3, min_positive=1),
             multi_share_gap_min_s=gap_min,
             multi_share_gap_max_s=gap_max,
             companion_delivery_wait_s=_f(pro, "companion_delivery_wait_s", 35.0, lo=1.0),
@@ -366,7 +381,7 @@ class ProactiveConfig:
             enable_frequent_up_follow=_b(pro, "enable_frequent_up_follow", True),
             explore_rate=explore_rate,
             share_min_score=share_min_score,
-            max_bili_gets_per_run=_i(pro, "max_bili_gets_per_run", 12, lo=1),
+            max_bili_gets_per_run=parse_cap_int(pro.get("max_bili_gets_per_run"), 12, min_positive=1),
             enable_watch_heartbeat=_b(pro, "enable_watch_heartbeat", False),
             pick_provider_id=str(pro.get("pick_provider_id") or "").strip(),
             share_copy_provider_id=str(pro.get("share_copy_provider_id") or "").strip(),
@@ -375,8 +390,14 @@ class ProactiveConfig:
             daily_activity_cap=daily_act_cap,
             min_promote_score=min_promote,
             promote_score_soft_mode=promote_soft,
-            watchlist_ttl_hours=_i(pro, "watchlist_ttl_hours", 72, lo=0),
-            watchlist_nudge_lead_hours=_i(pro, "watchlist_nudge_lead_hours", 24, lo=0),
+            watchlist_ttl_hours=(
+                0 if is_unlimited_cap(pro.get("watchlist_ttl_hours")) else _i(pro, "watchlist_ttl_hours", 72, lo=0)
+            ),
+            watchlist_nudge_lead_hours=(
+                0
+                if is_unlimited_cap(pro.get("watchlist_nudge_lead_hours"))
+                else _i(pro, "watchlist_nudge_lead_hours", 24, lo=0)
+            ),
             watchlist_soft_demote_expired=_b(pro, "watchlist_soft_demote_expired", False),
             keep_rejected_digests=_b(mem, "keep_rejected_digests", False),
             enable_embedding_search=_b(mem, "enable_embedding_search", False),
@@ -643,6 +664,7 @@ class ProactiveBrowseOrchestrator:
         self._last_status: str = "idle"
         self._interest_cursor: int = 0
         self._next_recheck_minutes: int | None = None
+        self._next_browse_at: float | None = None
         self._last_role_decision: RoleBrowseDecision | None = None
         self._last_sources: set[str] = set()
         self._rcmd_fresh_idx: int = 0
@@ -934,22 +956,102 @@ class ProactiveBrowseOrchestrator:
         except Exception as exc:
             logger.debug("Proactive browse task exited with error on stop: %s", exc)
 
+    def _wall_now(self) -> float:
+        store_clock = getattr(self.store, "_clock", None)
+        if callable(store_clock):
+            try:
+                return float(store_clock())
+            except Exception:
+                pass
+        return time.time()
+
+    async def _load_persisted_next_browse_at(self) -> float | None:
+        getter = getattr(self.store, "get_ui_pref", None)
+        if not callable(getter):
+            return None
+        try:
+            raw = getter(_NEXT_BROWSE_AT_PREF_KEY, "")
+            if inspect.isawaitable(raw):
+                raw = await raw
+        except Exception as exc:
+            logger.debug("Failed to load %s from store: %s", _NEXT_BROWSE_AT_PREF_KEY, exc)
+            return None
+        text = str(raw or "").strip()
+        if not text:
+            return None
+        try:
+            ts = float(text)
+        except (TypeError, ValueError):
+            return None
+        if not math.isfinite(ts) or ts <= 0.0:
+            return None
+        return ts
+
+    async def _save_persisted_next_browse_at(self, next_ts: float) -> None:
+        if not math.isfinite(next_ts) or next_ts <= 0.0:
+            return
+        self._next_browse_at = float(next_ts)
+        setter = getattr(self.store, "set_ui_pref", None)
+        if not callable(setter):
+            return
+        try:
+            res = setter(_NEXT_BROWSE_AT_PREF_KEY, f"{float(next_ts):.3f}")
+            if inspect.isawaitable(res):
+                await res
+        except Exception as exc:
+            logger.debug("Failed to save %s to store: %s", _NEXT_BROWSE_AT_PREF_KEY, exc)
+
     def _compute_next_delay_seconds(self) -> float:
         picker = self._rng if self._rng is not None else random
         if self._next_recheck_minutes is not None and self._next_recheck_minutes > 0:
             base_m = float(self._next_recheck_minutes)
             jitter_m = min(float(self.proactive_config.jitter_minutes), max(2.0, base_m * 0.2))
             effective_m = base_m + (picker.uniform(-jitter_m * 0.6, jitter_m) if jitter_m > 0 else 0.0)
-            return max(60.0, effective_m * 60.0)
+            return max(_MIN_STARTUP_WARMUP_S, effective_m * 60.0)
         base_m = float(self.proactive_config.interval_minutes)
         jitter_m = float(self.proactive_config.jitter_minutes)
         effective_m = base_m + (picker.uniform(-jitter_m, jitter_m) if jitter_m > 0 else 0.0)
-        return max(60.0, effective_m * 60.0)
+        return max(_MIN_STARTUP_WARMUP_S, effective_m * 60.0)
+
+    async def _compute_initial_browse_delay(
+        self,
+        *,
+        now: float | None = None,
+        base_wait_s: float | None = None,
+    ) -> float:
+        """Compute startup sleep while preserving persisted `proactive:next_browse_at` across reloads."""
+        now_ts = float(now) if now is not None else self._wall_now()
+        effective_base = (
+            max(_MIN_STARTUP_WARMUP_S, float(base_wait_s))
+            if base_wait_s is not None
+            else self._compute_next_delay_seconds()
+        )
+        persisted_ts = await self._load_persisted_next_browse_at()
+        if persisted_ts is not None:
+            remaining = persisted_ts - now_ts
+            if remaining > 0.0:
+                delay = max(_MIN_STARTUP_WARMUP_S, min(effective_base, remaining))
+                next_ts = now_ts + delay
+                self._next_browse_at = next_ts
+                if persisted_ts > next_ts + 1.0:
+                    await self._save_persisted_next_browse_at(next_ts)
+                return delay
+            self._next_browse_at = now_ts + _MIN_STARTUP_WARMUP_S
+            return _MIN_STARTUP_WARMUP_S
+
+        initial_wait = min(effective_base, max(_MIN_FIRST_RUN_DELAY_S, effective_base * 0.25))
+        await self._save_persisted_next_browse_at(now_ts + initial_wait)
+        return initial_wait
 
     async def _background_loop(self) -> None:
         try:
+            delay = await self._compute_initial_browse_delay()
+            logger.info(
+                "Proactive browse initial delay scheduled: wait=%.0fs (next_browse_at=%.0f)",
+                delay,
+                self._next_browse_at or (self._wall_now() + delay),
+            )
             while not self._stop_event.is_set():
-                delay = self._compute_next_delay_seconds()
                 try:
                     await asyncio.wait_for(self._stop_event.wait(), timeout=delay)
                     break
@@ -972,6 +1074,10 @@ class ProactiveBrowseOrchestrator:
                     raise
                 except Exception:
                     logger.exception("Scheduled video proactive browse cycle failed unexpectedly")
+                if self._stop_event.is_set():
+                    break
+                delay = self._compute_next_delay_seconds()
+                await self._save_persisted_next_browse_at(self._wall_now() + delay)
         except asyncio.CancelledError:
             raise
 
@@ -1856,9 +1962,11 @@ class ProactiveBrowseOrchestrator:
         """Execute Bilibili -> QQ Smart Hybrid 3-Tier Chain with strict zero-orphan guarantee."""
         digest_mid = _digest_media_id(digest)
         canonical_url = _digest_canonical_url(digest)
-        max_mb = max(1, int(self.proactive_config.qq_video_max_mb))
-        max_bytes = max_mb * 1_000_000
-        max_dur_s = float(max(15, int(self.proactive_config.qq_video_max_duration_s)))
+        raw_max_mb = int(self.proactive_config.qq_video_max_mb)
+        max_mb = UNLIMITED_CAP if is_unlimited_cap(raw_max_mb) else max(1, raw_max_mb)
+        max_bytes = UNLIMITED_CAP if is_unlimited_cap(max_mb) else max_mb * 1_000_000
+        raw_max_dur = int(self.proactive_config.qq_video_max_duration_s)
+        max_dur_s = float(UNLIMITED_CAP) if is_unlimited_cap(raw_max_dur) else float(max(15, raw_max_dur))
 
         try_mp4 = smart_mode in ("smart_video_miniapp_link", "smart_video_or_link")
         try_miniapp = (
@@ -1912,7 +2020,11 @@ class ProactiveBrowseOrchestrator:
                         note_imgs = await self.bili_http_client.download_note_images(
                             resolved_media,
                             workdir / "qq_note",
-                            max_images=min(6, self.watch_config.max_note_images),
+                            max_images=(
+                                UNLIMITED_CAP
+                                if is_unlimited_cap(self.watch_config.max_note_images)
+                                else max(1, int(self.watch_config.max_note_images))
+                            ),
                         )
                         if note_imgs:
                             staged_note_paths = note_imgs
@@ -1941,7 +2053,11 @@ class ProactiveBrowseOrchestrator:
                                 prefer_lowbr=self.watch_config.prefer_lowbr,
                                 require_h264=True,
                             )
-                            if dl_path.is_file() and 0 < dl_path.stat().st_size <= max_bytes:
+                            if (
+                                dl_path.is_file()
+                                and dl_path.stat().st_size > 0
+                                and (max_bytes <= 0 or dl_path.stat().st_size <= max_bytes)
+                            ):
                                 staged_video_path = dl_path
                                 chosen_tier = "tier1_video"
                             else:
@@ -2224,9 +2340,11 @@ class ProactiveBrowseOrchestrator:
         """Zero-orphan delivery for Douyin videos when `qq_share_mode == 'video_and_message'`."""
         digest_mid = _digest_media_id(digest)
         canonical_url = _digest_canonical_url(digest)
-        max_mb = max(1, int(self.proactive_config.qq_video_max_mb))
-        max_bytes = max_mb * 1_000_000
-        max_dur_s = float(max(15, int(self.proactive_config.qq_video_max_duration_s)))
+        raw_max_mb = int(self.proactive_config.qq_video_max_mb)
+        max_mb = UNLIMITED_CAP if is_unlimited_cap(raw_max_mb) else max(1, raw_max_mb)
+        max_bytes = UNLIMITED_CAP if is_unlimited_cap(max_mb) else max_mb * 1_000_000
+        raw_max_dur = int(self.proactive_config.qq_video_max_duration_s)
+        max_dur_s = float(UNLIMITED_CAP) if is_unlimited_cap(raw_max_dur) else float(max(15, raw_max_dur))
         qq_umos = self.bridge.resolve_qq_target_umos()
 
         async with async_media_workdir(self.watch_config.temp_dir or None) as workdir:
@@ -2253,7 +2371,11 @@ class ProactiveBrowseOrchestrator:
                         imgs = await self.http_transport.download_note_images(
                             resolved_media,
                             workdir / "qq_note",
-                            max_images=min(6, self.watch_config.max_note_images),
+                            max_images=(
+                                UNLIMITED_CAP
+                                if is_unlimited_cap(self.watch_config.max_note_images)
+                                else max(1, int(self.watch_config.max_note_images))
+                            ),
                         )
                         if imgs:
                             staged_note_paths = imgs
@@ -2269,7 +2391,11 @@ class ProactiveBrowseOrchestrator:
                                 max_bytes=max_bytes,
                                 prefer_lowbr=self.watch_config.prefer_lowbr,
                             )
-                            if dl.is_file() and 0 < dl.stat().st_size <= max_bytes:
+                            if (
+                                dl.is_file()
+                                and dl.stat().st_size > 0
+                                and (max_bytes <= 0 or dl.stat().st_size <= max_bytes)
+                            ):
                                 staged_video_path = dl
                             else:
                                 dl.unlink(missing_ok=True)
@@ -2426,8 +2552,9 @@ class ProactiveBrowseOrchestrator:
         media: VideoMedia | None,
     ) -> ShareOutcome:
         """Download Douyin or Bilibili video/note/cover into an auto-cleaned workdir and send to QQ."""
-        max_mb = max(1, int(self.proactive_config.qq_video_max_mb))
-        max_bytes = max_mb * 1_000_000
+        raw_max_mb = int(self.proactive_config.qq_video_max_mb)
+        max_mb = UNLIMITED_CAP if is_unlimited_cap(raw_max_mb) else max(1, raw_max_mb)
+        max_bytes = UNLIMITED_CAP if is_unlimited_cap(max_mb) else max_mb * 1_000_000
         digest_plat = _digest_platform(digest)
         digest_mid = _digest_media_id(digest)
         provider: Any = self.bili_http_client if digest_plat == "bilibili" else self.http_transport
@@ -2463,7 +2590,11 @@ class ProactiveBrowseOrchestrator:
                         note_paths = await provider.download_note_images(
                             resolved_media,
                             workdir / "qq_note",
-                            max_images=min(6, self.watch_config.max_note_images),
+                            max_images=(
+                                UNLIMITED_CAP
+                                if is_unlimited_cap(self.watch_config.max_note_images)
+                                else max(1, int(self.watch_config.max_note_images))
+                            ),
                         )
                     except Exception as exc:
                         logger.warning("QQ note image download failed for %s: %s", digest_mid, exc)
@@ -2568,14 +2699,21 @@ class ProactiveBrowseOrchestrator:
             and not browser_blocked
         )
 
+        if int(limit) < 0:
+            limit = 50
         pref = (platform_preference or "any").strip().lower()
-        bili_budget = max(1, int(self.proactive_config.max_bili_gets_per_run))
+        bili_budget_unlimited = is_unlimited_cap(self.proactive_config.max_bili_gets_per_run)
+        bili_budget = (
+            UNLIMITED_CAP
+            if bili_budget_unlimited
+            else max(1, int(self.proactive_config.max_bili_gets_per_run))
+        )
         bili_gets_used = 0
         used_sources: set[str] = set()
 
         def _consume_bili_budget(cost: int = 1) -> bool:
             nonlocal bili_gets_used
-            if bili_gets_used + cost > bili_budget:
+            if not bili_budget_unlimited and bili_gets_used + cost > bili_budget:
                 return False
             bili_gets_used += cost
             return True
@@ -3478,7 +3616,11 @@ class ProactiveBrowseOrchestrator:
                 # Topic / UP name saved to watchlist: search across enabled platforms (never blocked by skipped_ups!)
                 found_cands, _ht, search_notes = await self._discover_candidates(
                     keyword=target,
-                    limit=max(3, self.proactive_config.max_candidates_per_run),
+                    limit=(
+                        50
+                        if is_unlimited_cap(self.proactive_config.max_candidates_per_run)
+                        else max(3, self.proactive_config.max_candidates_per_run)
+                    ),
                 )
                 notes.extend(search_notes)
                 for cand in found_cands:
@@ -3681,7 +3823,8 @@ class ProactiveBrowseOrchestrator:
             self._last_run_mono = now_mono
 
             usage = await self.store.get_daily_usage()
-            if usage["watches"] >= self.proactive_config.daily_watch_limit:
+            watch_unlimited = is_unlimited_cap(self.proactive_config.daily_watch_limit)
+            if not watch_unlimited and usage["watches"] >= self.proactive_config.daily_watch_limit:
                 self._last_status = "watch_cap_reached"
                 return BrowseRunResult(
                     status="watch_cap_reached",
@@ -3692,8 +3835,11 @@ class ProactiveBrowseOrchestrator:
                     ],
                 )
 
-            remaining_share_cap = max(
-                0, int(self.proactive_config.daily_share_limit) - int(usage["shares"])
+            share_unlimited = is_unlimited_cap(self.proactive_config.daily_share_limit)
+            remaining_share_cap = (
+                UNLIMITED_CAP
+                if share_unlimited
+                else max(0, int(self.proactive_config.daily_share_limit) - int(usage["shares"]))
             )
 
             notes: list[str] = []
@@ -3707,7 +3853,7 @@ class ProactiveBrowseOrchestrator:
             role_decision: RoleBrowseDecision | None = None
             if self.role_gate is not None and not bypass_role_gate:
                 role_decision = await self._safe_evaluate_role_gate(
-                    share_quota_remaining=remaining_share_cap,
+                    share_quota_remaining=None if share_unlimited else remaining_share_cap,
                     taste_summary=taste_summary_text,
                     pending_watchlist_count=len(pending_watchlist),
                 )
@@ -3732,7 +3878,8 @@ class ProactiveBrowseOrchestrator:
                 and (not role_decision.allow_share or role_decision.share_count_hint <= 0)
             )
             share_capped = (
-                self.proactive_config.daily_share_limit <= 0 or remaining_share_cap <= 0
+                not share_unlimited
+                and (self.proactive_config.daily_share_limit == 0 or remaining_share_cap <= 0)
             )
             persona_taste_profile = await self._safe_build_persona_taste_profile()
 
@@ -3764,7 +3911,11 @@ class ProactiveBrowseOrchestrator:
 
             raw_candidates, hot_topics, disc_notes = await self._discover_candidates(
                 keyword=keyword,
-                limit=self.proactive_config.max_candidates_per_run,
+                limit=(
+                    50
+                    if is_unlimited_cap(self.proactive_config.max_candidates_per_run)
+                    else self.proactive_config.max_candidates_per_run
+                ),
                 mood_keywords=mood_keywords,
                 platform_preference=platform_pref,
             )
@@ -3847,11 +3998,16 @@ class ProactiveBrowseOrchestrator:
                 )
                 # Optional opt-in LLM persona candidate rerank (0 extra calls when pick_provider_id == "")
                 if len(triaged) >= 2 and self._pick_provider_id():
+                    rerank_pick = (
+                        min(len(triaged), 10)
+                        if is_unlimited_cap(self.proactive_config.max_shares_per_session)
+                        else max(1, int(self.proactive_config.max_shares_per_session))
+                    )
                     triaged = await self._llm_rerank_candidates(
                         triaged,
                         persona_taste_profile=persona_taste_profile,
                         taste_summary=taste_summary_text,
-                        max_pick=max(1, min(3, int(self.proactive_config.max_shares_per_session))),
+                        max_pick=rerank_pick,
                         notes=notes,
                     )
 
@@ -4003,7 +4159,11 @@ class ProactiveBrowseOrchestrator:
                     rng=self._rng,
                 )
             else:
-                session_target = min(1, remaining_share_cap, len(triaged))
+                session_target = (
+                    min(1, len(triaged))
+                    if share_unlimited
+                    else min(1, remaining_share_cap, len(triaged))
+                )
 
             session_target = max(1, session_target)
             baseline_user_input_at = (
@@ -4022,10 +4182,18 @@ class ProactiveBrowseOrchestrator:
             for idx, (cand_score, cand_reason, cand) in enumerate(triaged[:session_target]):
                 if idx > 0 and shared_count > 0:
                     cur_usage = await self.store.get_daily_usage()
-                    if (
-                        cur_usage["watches"] >= self.proactive_config.daily_watch_limit
-                        or cur_usage["shares"] >= self.proactive_config.daily_share_limit
-                    ):
+                    watch_hit = (
+                        not watch_unlimited
+                        and cur_usage["watches"] >= self.proactive_config.daily_watch_limit
+                    )
+                    share_hit = (
+                        not share_unlimited
+                        and (
+                            self.proactive_config.daily_share_limit == 0
+                            or cur_usage["shares"] >= self.proactive_config.daily_share_limit
+                        )
+                    )
+                    if watch_hit or share_hit:
                         notes.append("达到每日观看或分享上限，结束本轮连续分享")
                         break
 
@@ -4438,6 +4606,7 @@ class ProactiveBrowseOrchestrator:
             "interval_minutes": self.proactive_config.interval_minutes,
             "jitter_minutes": self.proactive_config.jitter_minutes,
             "next_recheck_minutes": self._next_recheck_minutes,
+            "next_browse_at": self._next_browse_at,
             "browse_platforms": list(self.proactive_config.browse_platforms),
             "browse_sources": list(self.proactive_config.browse_sources),
             "bili_zone_names": list(self.proactive_config.bili_zone_names),

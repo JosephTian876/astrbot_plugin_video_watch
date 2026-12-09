@@ -1210,12 +1210,22 @@ class VideoWatchService:
             local_note_paths: list[Path] | None = None
 
             if media.media_type == "note":
-                if media.image_urls and provider is not None and hasattr(provider, "download_note_images"):
+                eff_max_images = (
+                    -1
+                    if self.watch_config.max_note_images < 0
+                    else self.watch_config.max_note_images
+                )
+                if (
+                    media.image_urls
+                    and eff_max_images != 0
+                    and provider is not None
+                    and hasattr(provider, "download_note_images")
+                ):
                     try:
                         local_note_paths = await provider.download_note_images(
                             media,
                             workdir / "note_imgs",
-                            max_images=self.watch_config.max_note_images,
+                            max_images=eff_max_images,
                         )
                     except Exception as exc:
                         logger.warning("Note image download failed for %s: %s", mkey, exc)
@@ -1229,6 +1239,11 @@ class VideoWatchService:
                     umo=umo,
                 )
             else:
+                eff_max_bytes = (
+                    -1
+                    if self.watch_config.max_download_bytes <= 0
+                    else self.watch_config.max_download_bytes
+                )
                 if (
                     media.preferred_download_urls(prefer_lowbr=self.watch_config.prefer_lowbr)
                     and provider is not None
@@ -1238,7 +1253,7 @@ class VideoWatchService:
                         local_video_path = await provider.download_video(
                             media,
                             workdir / f"{_safe_thumb_prefix(mkey)}.mp4",
-                            max_bytes=self.watch_config.max_download_bytes,
+                            max_bytes=eff_max_bytes,
                             prefer_lowbr=self.watch_config.prefer_lowbr,
                         )
                     except Exception as exc:
@@ -1257,10 +1272,15 @@ class VideoWatchService:
                         umo=umo,
                     )
                 else:
+                    fallback_reason = (
+                        "视频流不可用（已保留文案/字幕/弹幕/热评）"
+                        if eff_max_bytes <= 0
+                        else "视频流不可用或超出下载体积上限（已保留文案/字幕/弹幕/热评）"
+                    )
                     digest = build_metadata_only_digest(
                         media,
                         analysis_depth=eff_depth,
-                        reason="视频流不可用或超出下载体积上限（已保留文案/字幕/弹幕/热评）",
+                        reason=fallback_reason,
                     )
                     digest.cacheable = False
 

@@ -27,6 +27,7 @@ from uuid import uuid4
 
 from astrbot.api import logger
 
+from ..models import UNLIMITED_CAP, is_unlimited_cap
 from ..network import validate_proxy_url
 
 PLUGIN_NAME = "astrbot_plugin_video_watch"
@@ -275,8 +276,32 @@ _CONFIG_NUMERIC_BOUNDS: dict[tuple[str, str], tuple[int | float | None, int | fl
     ("proactive", "watchlist_ttl_hours"): (0, 8760),
     ("proactive", "watchlist_nudge_lead_hours"): (0, 720),
     ("role_gate", "min_promote_score"): (0.0, 10.0),
-    ("role_gate", "daily_activity_cap"): (0, 50),
 }
+
+_UNLIMITED_CAP_KEYS: dict[tuple[str, str], tuple[int, int | None]] = {
+    ("proactive", "daily_watch_limit"): (1, None),
+    ("proactive", "daily_share_limit"): (0, None),
+    ("comment_interact", "daily_reply_limit"): (0, None),
+    ("role_gate", "daily_activity_cap"): (0, 50),
+    ("proactive", "max_shares_per_session"): (1, None),
+    ("proactive", "max_bili_gets_per_run"): (1, None),
+    ("proactive", "max_candidates_per_run"): (1, None),
+    ("proactive", "max_bili_watch_duration_s"): (60, None),
+    ("extract", "max_video_bytes_mb"): (1, None),
+    ("extract", "max_duration_s"): (10, None),
+    ("proactive", "qq_video_max_mb"): (1, None),
+    ("proactive", "qq_video_max_duration_s"): (15, None),
+    ("extract", "max_note_images"): (1, None),
+    ("comment_interact", "max_item_age_hours"): (1, 168),
+    ("browser", "max_runs_before_recycle"): (1, None),
+}
+
+_ZERO_UNLIMITED_NORMALIZE_KEYS: frozenset[tuple[str, str]] = frozenset(
+    {
+        ("proactive", "watchlist_ttl_hours"),
+        ("proactive", "watchlist_nudge_lead_hours"),
+    }
+)
 
 
 _BILI_PURE_MID_RE = re.compile(r"^\d{1,20}$")
@@ -507,6 +532,18 @@ def _validate_config_value(
             raise ValueError(f"配置项 {full_key} 必须为整数")
         if isinstance(options, list) and options and num not in options:
             raise ValueError(f"配置项 {full_key} 仅支持以下取值：{options}")
+        if (sec_name, key) in _ZERO_UNLIMITED_NORMALIZE_KEYS and num == UNLIMITED_CAP:
+            num = 0
+        cap_bounds = _UNLIMITED_CAP_KEYS.get((sec_name, key))
+        if cap_bounds is not None:
+            lo, hi = cap_bounds
+            if num == UNLIMITED_CAP:
+                return UNLIMITED_CAP
+            if num < lo:
+                raise ValueError(f"配置项 {full_key} 仅支持 -1（无上限）或不小于 {lo} 的整数")
+            if hi is not None and num > hi:
+                raise ValueError(f"配置项 {full_key} 不能大于 {hi}")
+            return num
         bounds = _CONFIG_NUMERIC_BOUNDS.get((sec_name, key))
         if bounds is not None:
             lo, hi = bounds
@@ -1545,7 +1582,7 @@ class VideoWatchWebAPI:
         rg_status["daily_activity_cap"] = _safe_int(
             rg_status.get("daily_activity_cap", rg_cfg.get("daily_activity_cap", 2)),
             2,
-            lo=0,
+            lo=-1,
         )
         proactive = getattr(self.plugin, "proactive", None)
         if proactive is not None and callable(getattr(proactive, "status", None)):
@@ -1599,7 +1636,7 @@ class VideoWatchWebAPI:
             "daily_reply_limit": _safe_int(
                 ci_live.get("daily_reply_limit", ci_cfg.get("daily_reply_limit", 10)),
                 10,
-                lo=0,
+                lo=-1,
             ),
             "today_replies": _safe_int(ci_live.get("today_replies", ci_today_replies), 0, lo=0),
             "handle_at": bool(ci_cfg.get("handle_at", True)),
@@ -1760,8 +1797,8 @@ class VideoWatchWebAPI:
                     "date": str(usage.get("date", "") or today_str),
                     "watches": _safe_int(usage.get("watches", 0), 0, lo=0),
                     "shares": _safe_int(usage.get("shares", 0), 0, lo=0),
-                    "daily_watch_limit": _safe_int(pro.get("daily_watch_limit", 20), 20, lo=0),
-                    "daily_share_limit": _safe_int(pro.get("daily_share_limit", 5), 5, lo=0),
+                    "daily_watch_limit": _safe_int(pro.get("daily_watch_limit", 20), 20, lo=-1),
+                    "daily_share_limit": _safe_int(pro.get("daily_share_limit", 5), 5, lo=-1),
                     "tokens_est": _safe_int(usage.get("tokens_est", 0), 0, lo=0),
                 },
                 "breakers": breakers,
@@ -2677,7 +2714,7 @@ class VideoWatchWebAPI:
             preview = await comment_preview_fn(**call_kwargs)
             result = dict(preview) if isinstance(preview, Mapping) else {}
             ci_cfg = cfg.get("comment_interact", {})
-            daily_reply_limit = _safe_int(ci_cfg.get("daily_reply_limit", 10), 10, lo=0)
+            daily_reply_limit = _safe_int(ci_cfg.get("daily_reply_limit", 10), 10, lo=-1)
             daily_replies_used = 0
             if store is not None and callable(getattr(store, "count_comment_replies_today", None)):
                 try:
@@ -2687,24 +2724,36 @@ class VideoWatchWebAPI:
             result["mode"] = "comment_reply"
             result["daily_replies_used"] = daily_replies_used
             result["daily_reply_limit"] = daily_reply_limit
-            result["reply_quota_remaining"] = max(0, daily_reply_limit - daily_replies_used)
+            result["reply_quota_remaining"] = (
+                UNLIMITED_CAP
+                if is_unlimited_cap(daily_reply_limit)
+                else max(0, daily_reply_limit - daily_replies_used)
+            )
             return _ok(result)
 
         pro = cfg.get("proactive", {})
-        daily_share_limit = _safe_int(pro.get("daily_share_limit", 5), 5, lo=0)
+        daily_share_limit = _safe_int(pro.get("daily_share_limit", 5), 5, lo=-1)
         usage = await store.get_daily_usage() if store is not None else {"watches": 0, "shares": 0}
         daily_shares_used = _safe_int(usage.get("shares", 0), 0, lo=0)
+        default_share_rem = (
+            UNLIMITED_CAP
+            if is_unlimited_cap(daily_share_limit)
+            else max(0, daily_share_limit - daily_shares_used)
+        )
         if "share_quota_remaining" in body and body.get("share_quota_remaining") is not None:
             try:
-                share_quota_remaining = max(0, int(body["share_quota_remaining"]))
+                raw_rem = int(body["share_quota_remaining"])
+                share_quota_remaining = UNLIMITED_CAP if is_unlimited_cap(raw_rem) else max(0, raw_rem)
             except (TypeError, ValueError):
-                share_quota_remaining = max(0, daily_share_limit - daily_shares_used)
+                share_quota_remaining = default_share_rem
         else:
-            share_quota_remaining = max(0, daily_share_limit - daily_shares_used)
+            share_quota_remaining = default_share_rem
 
         preview_kwargs: dict[str, Any] = {
             "user_id": user_id,
-            "share_quota_remaining": share_quota_remaining,
+            "share_quota_remaining": (
+                None if is_unlimited_cap(share_quota_remaining) else share_quota_remaining
+            ),
         }
         preview_fn = role_gate.evaluate_role_gate_preview
         try:
@@ -3453,7 +3502,7 @@ class VideoWatchWebAPI:
                 "handle_reply": bool(ci_cfg.get("handle_reply", True)),
                 "reply_scope": str(ci_cfg.get("reply_scope", "all") or "all"),
                 "reply_provider_id": str(ci_cfg.get("reply_provider_id", "") or ""),
-                "daily_reply_limit": _safe_int(ci_cfg.get("daily_reply_limit", 10), 10, lo=0),
+                "daily_reply_limit": _safe_int(ci_cfg.get("daily_reply_limit", 10), 10, lo=-1),
                 "watch_video_before_reply": bool(ci_cfg.get("watch_video_before_reply", True)),
                 "record_to_companion": bool(ci_cfg.get("record_to_companion", True)),
             }
@@ -3536,14 +3585,21 @@ class VideoWatchWebAPI:
         daily_reply_limit = _safe_int(
             ci_status.get("daily_reply_limit", ci_cfg.get("daily_reply_limit", 10)),
             10,
-            lo=0,
+            lo=-1,
+        )
+        today_replies_eff = _safe_int(ci_status.get("today_replies", today_replies), 0, lo=0)
+        reply_quota_remaining = (
+            UNLIMITED_CAP
+            if is_unlimited_cap(daily_reply_limit)
+            else max(0, daily_reply_limit - today_replies_eff)
         )
         return _ok(
             {
                 "status": ci_status,
                 "interactions": interactions,
-                "today_replies": _safe_int(ci_status.get("today_replies", today_replies), 0, lo=0),
+                "today_replies": today_replies_eff,
                 "daily_reply_limit": daily_reply_limit,
+                "reply_quota_remaining": reply_quota_remaining,
                 "bindings": bindings,
                 "companion_targets": companion_targets,
                 "resolved_default_provider": resolved_default_provider,

@@ -27,6 +27,7 @@ from .models import (
     VideoDigest,
     WatchConfig,
     WatchlistItem,
+    is_unlimited_cap,
     make_media_key,
     normalize_persona_affinity,
 )
@@ -2002,8 +2003,10 @@ class WatchStore:
                 f"tokens_soft_cap({tokens}/{config.daily_token_soft_cap})"
             )
 
-        if for_share and (
-            config.daily_share_cap <= 0 or shares >= config.daily_share_cap
+        if (
+            for_share
+            and not is_unlimited_cap(config.daily_share_cap)
+            and (config.daily_share_cap == 0 or shares >= config.daily_share_cap)
         ):
             hard_reasons.append(
                 f"shares_cap({shares}/{max(0, config.daily_share_cap)})"

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import time
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field
@@ -30,6 +31,95 @@ VALID_WATCHLIST_STATES: frozenset[str] = frozenset(
 VALID_PERSONA_AFFINITIES: frozenset[str] = frozenset(
     ("", "love", "like", "neutral", "dislike")
 )
+
+UNLIMITED_CAP: int = -1
+
+
+def is_unlimited_cap(value: int | float | None) -> bool:
+    """Return True when a configured cap/limit uses the `-1` (negative) unlimited sentinel."""
+    if value is None or isinstance(value, bool):
+        return False
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return False
+    return math.isfinite(num) and num < 0
+
+
+def parse_cap_int(
+    raw: Any,
+    default: int,
+    *,
+    min_positive: int = 1,
+    max_positive: int | None = None,
+) -> int:
+    """Parse an integer hard cap where `-1` means unlimited.
+
+    - `-1` returns `UNLIMITED_CAP` (`-1`).
+    - `0` is preserved when `min_positive == 0` (e.g., disabled / silent-only semantics),
+      otherwise clamped to `min_positive`.
+    - Values `< -1` or unparseable/bool inputs fall back cleanly to `default` (clamped).
+    - Positive values `> max_positive` are clamped when `max_positive` is set.
+    """
+    fallback = int(default)
+    if fallback != UNLIMITED_CAP:
+        if fallback < min_positive:
+            fallback = min_positive
+        if max_positive is not None and fallback > max_positive:
+            fallback = max_positive
+
+    if raw is None or isinstance(raw, bool):
+        return fallback
+    if isinstance(raw, int):
+        num = raw
+    elif isinstance(raw, float):
+        if not math.isfinite(raw):
+            return fallback
+        num = int(raw)
+    elif isinstance(raw, str):
+        cleaned = raw.strip()
+        if not cleaned:
+            return fallback
+        try:
+            num = int(cleaned, 10)
+        except ValueError:
+            try:
+                fval = float(cleaned)
+                if not math.isfinite(fval):
+                    return fallback
+                num = int(fval)
+            except ValueError:
+                return fallback
+    else:
+        try:
+            num = int(raw)
+        except (TypeError, ValueError):
+            return fallback
+
+    if num == UNLIMITED_CAP:
+        return UNLIMITED_CAP
+    if num < UNLIMITED_CAP:
+        return fallback
+    if num < min_positive:
+        num = min_positive
+    if max_positive is not None and num > max_positive:
+        num = max_positive
+    return num
+
+
+def format_cap_display(value: int | float | None) -> str:
+    """Format an integer cap for human-readable status text (`'不限'` when `< 0`)."""
+    if is_unlimited_cap(value):
+        return "不限"
+    if value is None or isinstance(value, bool):
+        return "0"
+    try:
+        num = float(value)
+        if not math.isfinite(num):
+            return "0"
+        return str(int(num))
+    except (TypeError, ValueError):
+        return str(value)
 
 
 def make_media_key(platform: str, media_id: str) -> str:
@@ -1066,11 +1156,22 @@ class WatchConfig:
         if "fetch_comments" in extract and not _safe_bool(extract.get("fetch_comments"), True):
             flat["comment_count"] = 0
         if "max_video_bytes_mb" in extract and "max_download_bytes" not in flat:
-            flat["max_download_bytes"] = int(
-                _safe_float(extract.get("max_video_bytes_mb"), 25.0) * 1_000_000
+            mb_cap = parse_cap_int(extract.get("max_video_bytes_mb"), 25, min_positive=1)
+            flat["max_download_bytes"] = (
+                UNLIMITED_CAP if is_unlimited_cap(mb_cap) else mb_cap * 1_000_000
             )
-        if "max_duration_s" in extract and "native_video_max_duration_s" not in flat:
-            flat["native_video_max_duration_s"] = extract["max_duration_s"]
+        if "max_duration_s" in extract:
+            dur_cap = parse_cap_int(extract.get("max_duration_s"), 120, min_positive=10)
+            if "native_video_max_duration_s" not in flat:
+                flat["native_video_max_duration_s"] = (
+                    float(UNLIMITED_CAP) if is_unlimited_cap(dur_cap) else float(dur_cap)
+                )
+            if "max_video_duration_s" not in flat:
+                flat["max_video_duration_s"] = (
+                    float(UNLIMITED_CAP)
+                    if is_unlimited_cap(dur_cap)
+                    else float(max(300, dur_cap * 2))
+                )
 
         # Understanding
         for src_k, dst_k in (
@@ -1132,6 +1233,8 @@ class WatchConfig:
         ):
             if src_k in proactive and dst_k not in flat:
                 flat[dst_k] = proactive[src_k]
+        if "daily_watch_limit" in proactive and "daily_watch_soft_cap" not in flat:
+            flat["daily_watch_soft_cap"] = proactive["daily_watch_limit"]
 
         # Role gate
         for src_k, dst_k in (
@@ -1274,21 +1377,33 @@ class WatchConfig:
             frame_max_edge=max(
                 0, _safe_int(cfg.get("frame_max_edge"), defaults.frame_max_edge)
             ),
-            native_video_max_duration_s=_safe_float(
-                cfg.get("native_video_max_duration_s"),
-                defaults.native_video_max_duration_s,
+            native_video_max_duration_s=(
+                float(UNLIMITED_CAP)
+                if is_unlimited_cap(cfg.get("native_video_max_duration_s"))
+                else _safe_float(
+                    cfg.get("native_video_max_duration_s"),
+                    defaults.native_video_max_duration_s,
+                )
             ),
             native_video_target_bytes=_safe_int(
                 cfg.get("native_video_target_bytes"), defaults.native_video_target_bytes
             ),
-            max_download_bytes=_safe_int(
-                cfg.get("max_download_bytes"), defaults.max_download_bytes
+            max_download_bytes=parse_cap_int(
+                cfg.get("max_download_bytes"),
+                defaults.max_download_bytes,
+                min_positive=1,
             ),
-            max_video_duration_s=_safe_float(
-                cfg.get("max_video_duration_s"), defaults.max_video_duration_s
+            max_video_duration_s=(
+                float(UNLIMITED_CAP)
+                if is_unlimited_cap(cfg.get("max_video_duration_s"))
+                else _safe_float(
+                    cfg.get("max_video_duration_s"), defaults.max_video_duration_s
+                )
             ),
-            max_note_images=_safe_int(
-                cfg.get("max_note_images"), defaults.max_note_images
+            max_note_images=parse_cap_int(
+                cfg.get("max_note_images"),
+                defaults.max_note_images,
+                min_positive=1,
             ),
             comment_count=_safe_int(cfg.get("comment_count"), defaults.comment_count),
             http_timeout_s=_safe_float(
@@ -1317,12 +1432,10 @@ class WatchConfig:
             browser_idle_close_s=_safe_float(
                 cfg.get("browser_idle_close_s"), defaults.browser_idle_close_s
             ),
-            browser_max_runs_before_restart=max(
-                1,
-                _safe_int(
-                    cfg.get("browser_max_runs_before_restart"),
-                    defaults.browser_max_runs_before_restart,
-                ),
+            browser_max_runs_before_restart=parse_cap_int(
+                cfg.get("browser_max_runs_before_restart"),
+                defaults.browser_max_runs_before_restart,
+                min_positive=1,
             ),
             browser_nav_timeout_s=_safe_float(
                 cfg.get("browser_nav_timeout_s"), defaults.browser_nav_timeout_s
@@ -1363,20 +1476,30 @@ class WatchConfig:
             url_debounce_ttl_s=_safe_float(
                 cfg.get("url_debounce_ttl_s"), defaults.url_debounce_ttl_s
             ),
-            daily_watch_soft_cap=_safe_int(
-                cfg.get("daily_watch_soft_cap"), defaults.daily_watch_soft_cap
+            daily_watch_soft_cap=parse_cap_int(
+                cfg.get("daily_watch_soft_cap"),
+                defaults.daily_watch_soft_cap,
+                min_positive=1,
             ),
-            daily_watch_hard_cap=_safe_int(
-                cfg.get("daily_watch_hard_cap"), defaults.daily_watch_hard_cap
+            daily_watch_hard_cap=parse_cap_int(
+                cfg.get("daily_watch_hard_cap"),
+                defaults.daily_watch_hard_cap,
+                min_positive=1,
             ),
-            daily_share_cap=_safe_int(
-                cfg.get("daily_share_cap"), defaults.daily_share_cap
+            daily_share_cap=parse_cap_int(
+                cfg.get("daily_share_cap"),
+                defaults.daily_share_cap,
+                min_positive=0,
             ),
-            daily_token_soft_cap=_safe_int(
-                cfg.get("daily_token_soft_cap"), defaults.daily_token_soft_cap
+            daily_token_soft_cap=parse_cap_int(
+                cfg.get("daily_token_soft_cap"),
+                defaults.daily_token_soft_cap,
+                min_positive=0,
             ),
-            daily_token_hard_cap=_safe_int(
-                cfg.get("daily_token_hard_cap"), defaults.daily_token_hard_cap
+            daily_token_hard_cap=parse_cap_int(
+                cfg.get("daily_token_hard_cap"),
+                defaults.daily_token_hard_cap,
+                min_positive=0,
             ),
             circuit_breaker_cooldown_s=_safe_int(
                 cfg.get("circuit_breaker_cooldown_s"),
@@ -1482,18 +1605,17 @@ class WatchConfig:
             enable_qq_miniapp_card=_safe_bool(
                 cfg.get("enable_qq_miniapp_card"), defaults.enable_qq_miniapp_card
             ),
-            qq_video_max_duration_s=max(
-                15,
-                _safe_int(
-                    cfg.get("qq_video_max_duration_s"), defaults.qq_video_max_duration_s
-                ),
+            qq_video_max_duration_s=parse_cap_int(
+                cfg.get("qq_video_max_duration_s"),
+                defaults.qq_video_max_duration_s,
+                min_positive=15,
             ),
-            max_bili_watch_duration_s=max(
-                60.0,
-                _safe_float(
+            max_bili_watch_duration_s=float(
+                parse_cap_int(
                     cfg.get("max_bili_watch_duration_s"),
-                    defaults.max_bili_watch_duration_s,
-                ),
+                    int(defaults.max_bili_watch_duration_s),
+                    min_positive=60,
+                )
             ),
             douyin_share_mode=str(
                 cfg.get("douyin_share_mode", defaults.douyin_share_mode)
@@ -1504,14 +1626,10 @@ class WatchConfig:
                 or defaults.bilibili_share_mode
             ).strip(),
             browse_platforms=browse_plats,
-            max_shares_per_session=max(
-                1,
-                min(
-                    3,
-                    _safe_int(
-                        cfg.get("max_shares_per_session"), defaults.max_shares_per_session
-                    ),
-                ),
+            max_shares_per_session=parse_cap_int(
+                cfg.get("max_shares_per_session"),
+                defaults.max_shares_per_session,
+                min_positive=1,
             ),
             multi_share_gap_min_s=max(
                 0,
@@ -1543,9 +1661,10 @@ class WatchConfig:
             record_watch_to_companion=_safe_bool(
                 cfg.get("record_watch_to_companion"), defaults.record_watch_to_companion
             ),
-            daily_activity_cap=max(
-                0,
-                _safe_int(cfg.get("daily_activity_cap"), defaults.daily_activity_cap),
+            daily_activity_cap=parse_cap_int(
+                cfg.get("daily_activity_cap"),
+                defaults.daily_activity_cap,
+                min_positive=0,
             ),
             enable_ad_filter=_safe_bool(
                 cfg.get("enable_ad_filter"), defaults.enable_ad_filter

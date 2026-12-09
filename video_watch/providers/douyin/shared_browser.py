@@ -544,20 +544,49 @@ def _cleanup_stale_profile_locks(profile_dir: Path) -> list[str]:
     return removed
 
 
+_DIRECT_MODE_STRIP_PROXY_ENV_KEYS: frozenset[str] = frozenset(
+    {"http_proxy", "https_proxy", "all_proxy"}
+)
+
+
+def _build_direct_browser_env(base_env: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Return a sanitized browser child-process env with HTTP/HTTPS/ALL proxy vars stripped.
+
+    Preserves `NO_PROXY` / `no_proxy` and all non-proxy environment variables.
+    """
+    src = base_env if base_env is not None else os.environ
+    return {
+        str(k): str(v)
+        for k, v in src.items()
+        if str(k).lower() not in _DIRECT_MODE_STRIP_PROXY_ENV_KEYS
+    }
+
+
 async def _call_launch_persistent_context(
     chromium_launcher: Any,
     launch_kwargs: dict[str, Any],
     *,
     timeout_ms: int = 20_000,
 ) -> Any:
-    kwargs_with_timeout = {**launch_kwargs, "timeout": int(timeout_ms)}
-    try:
-        return await chromium_launcher.launch_persistent_context(**kwargs_with_timeout)
-    except TypeError as exc:
-        err_s = str(exc).lower()
-        if "timeout" in err_s or "unexpected keyword" in err_s:
-            return await chromium_launcher.launch_persistent_context(**launch_kwargs)
-        raise
+    current = {**launch_kwargs, "timeout": int(timeout_ms)}
+    while True:
+        try:
+            return await chromium_launcher.launch_persistent_context(**current)
+        except TypeError as exc:
+            err_s = str(exc).lower()
+            if "env" in current and "'env'" in err_s:
+                current = {k: v for k, v in current.items() if k != "env"}
+                continue
+            if "timeout" in current and "'timeout'" in err_s:
+                current = {k: v for k, v in current.items() if k != "timeout"}
+                continue
+            if "timeout" in current and ("timeout" in err_s or "unexpected keyword" in err_s):
+                current = {k: v for k, v in current.items() if k != "timeout"}
+                continue
+            if "env" in current and ("env" in err_s or "unexpected keyword" in err_s):
+                current = {k: v for k, v in current.items() if k != "env"}
+                continue
+            raise
 
 
 async def launch_persistent_browser_context(
@@ -620,6 +649,8 @@ async def launch_persistent_browser_context(
                 kwargs["channel"] = cand.channel
             if proxy is not None:
                 kwargs["proxy"] = dict(proxy)
+            elif "--no-proxy-server" in args:
+                kwargs["env"] = _build_direct_browser_env(env)
 
             try:
                 ctx = await _call_launch_persistent_context(
@@ -1445,9 +1476,11 @@ class SharedBrowserManager:
         if eff_rss_mb > 0 and eff_rss_mb >= self.config.dm_max_rss_mb:
             return f"rss_limit({eff_rss_mb:.0f}MB>={self.config.dm_max_rss_mb}MB)"
 
+        max_runs = int(self.config.browser_max_runs_before_restart)
         if (
             not self._dm_pinned
-            and self.runs_since_start >= self.config.browser_max_runs_before_restart
+            and max_runs > 0
+            and self.runs_since_start >= max_runs
         ):
             return f"run_limit({self.runs_since_start})"
 

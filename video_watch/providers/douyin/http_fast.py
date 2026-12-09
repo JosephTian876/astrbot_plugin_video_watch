@@ -484,7 +484,7 @@ class HttpFastTransport:
                         f"Media CDN returned HTML instead of binary content ({content_type})"
                     )
                 content_length = resp.headers.get("content-length")
-                if content_length:
+                if max_bytes > 0 and content_length:
                     try:
                         if int(content_length) > max_bytes:
                             raise MediaTooLargeError(
@@ -501,7 +501,7 @@ class HttpFastTransport:
                         if not chunk:
                             continue
                         written += len(chunk)
-                        if written > max_bytes:
+                        if max_bytes > 0 and written > max_bytes:
                             raise MediaTooLargeError(
                                 f"Media stream exceeded cap of {max_bytes} bytes"
                             )
@@ -580,12 +580,13 @@ class HttpFastTransport:
         max_bytes_per_image: int = 8_000_000,
     ) -> list[Path]:
         limit = self.config.max_note_images if max_images is None else max_images
-        if limit <= 0 or not media.image_urls:
+        if limit == 0 or not media.image_urls:
             return []
+        selected_urls = list(media.image_urls) if limit < 0 else list(media.image_urls[:limit])
         target_dir = Path(out_dir)
         target_dir.mkdir(parents=True, exist_ok=True)
         downloaded: list[Path] = []
-        for idx, url in enumerate(media.image_urls[:limit], start=1):
+        for idx, url in enumerate(selected_urls, start=1):
             ext = _guess_image_ext(url, "")
             dst = target_dir / f"note_{media.media_id}_{idx:02d}{ext}"
             try:
@@ -601,7 +602,7 @@ class HttpFastTransport:
                 logger.warning(
                     "Skipping failed note image %d/%d for %s: %s",
                     idx,
-                    min(limit, len(media.image_urls)),
+                    len(selected_urls),
                     media.media_key,
                     exc,
                 )

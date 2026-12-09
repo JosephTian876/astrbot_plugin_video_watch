@@ -342,9 +342,11 @@ class BrowserXhrTransport:
     async def _ensure_context_locked(self) -> Any:
         if not self.config.browser_enabled:
             raise BrowserUnavailableError("Browser XHR transport is disabled in config.")
+        max_runs = int(self.config.browser_max_runs_before_restart)
         if (
             self._context is not None
-            and self._run_count >= self.config.browser_max_runs_before_restart
+            and max_runs > 0
+            and self._run_count >= max_runs
         ):
             await self._teardown_locked()
         if self._context is not None:

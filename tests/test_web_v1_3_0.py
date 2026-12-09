@@ -463,9 +463,16 @@ async def test_v1_3_0_config_validation_14_new_keys_and_watchlist_ttl_zero(tmp_p
         assert saved["proactive"]["watchlist_nudge_lead_hours"] == 12
         assert saved["proactive"]["watchlist_soft_demote_expired"] is True
 
+        # 1b. watchlist_ttl_hours == -1 gracefully normalizes to 0 (0 = 永不过期)
+        req_holder["req"] = _FakeReq(username="admin", body={"proactive": {"watchlist_ttl_hours": -1}})
+        r_norm = await api.api_save_config()
+        assert r_norm["status"] == "ok"
+        assert r_norm["data"]["config"]["proactive"]["watchlist_ttl_hours"] == 0
+        assert plugin.config["proactive"]["watchlist_ttl_hours"] == 0
+
         # 2. Invalid values on new keys raise ValueError atomically without mutating plugin.config
         invalid_patches = [
-            {"proactive": {"watchlist_ttl_hours": -1}},
+            {"proactive": {"watchlist_ttl_hours": -2}},
             {"proactive": {"watchlist_nudge_lead_hours": -2}},
             {"proactive": {"watchlist_soft_demote_expired": "yes"}},
             {"role_gate": {"promote_score_soft_mode": 1}},
@@ -1370,8 +1377,38 @@ def test_v1_3_3_settings_6_scoped_pages_compact_picker_and_non_streaming_contrac
         "setQrRefreshBusy",
         "loadingInFlight",
         "openDouyinEmergencyImportIfAvailable",
+        "formatCapDisplay",
     ):
         assert js_tok in js, f"Missing JS helper: {js_tok}"
+
+    # 7. Hard-cap -1=unlimited HTML controls & network.respect_env_proxy two-line .hint-line polish
+    unlimited_cfg_keys = (
+        "proactive.daily_watch_limit",
+        "proactive.daily_share_limit",
+        "proactive.max_shares_per_session",
+        "proactive.max_bili_gets_per_run",
+        "proactive.max_bili_watch_duration_s",
+        "proactive.qq_video_max_mb",
+        "proactive.qq_video_max_duration_s",
+        "role_gate.daily_activity_cap",
+        "extract.max_video_bytes_mb",
+        "extract.max_duration_s",
+        "browser.max_runs_before_recycle",
+    )
+    for cap_key in unlimited_cfg_keys:
+        assert re.search(
+            rf'<input\b[^>]*\bmin="-1"[^>]*\bdata-cfg="{re.escape(cap_key)}"',
+            html,
+        ), f"Expected min='-1' on input for {cap_key}"
+    assert re.search(r'<input\b[^>]*\bid="ci-daily-limit"[^>]*\bmin="-1"', html), (
+        "Expected min='-1' on #ci-daily-limit"
+    )
+    assert html.count("-1 代表") >= 12
+    m_net_row = re.search(
+        r'<label class="toggle-row">[\s\S]*?data-cfg="network\.respect_env_proxy"[\s\S]*?</label>',
+        html,
+    )
+    assert m_net_row and 'class="hint-line hint-on"' in m_net_row.group(0) and 'class="hint-line hint-off"' in m_net_row.group(0)
 
 
 @pytest.mark.asyncio

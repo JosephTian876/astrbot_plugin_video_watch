@@ -339,11 +339,14 @@ async def compress_for_native_video(
         return dst
 
     binary = _require_ffmpeg(ffmpeg_bin)
-    eff_duration = (
-        min(probe.duration_s, max_duration_s)
-        if probe.duration_s > 0
-        else max_duration_s
-    )
+    if max_duration_s > 0:
+        eff_duration = (
+            min(probe.duration_s, max_duration_s)
+            if probe.duration_s > 0
+            else max_duration_s
+        )
+    else:
+        eff_duration = probe.duration_s if probe.duration_s > 0 else 60.0
     eff_duration = max(1.0, eff_duration)
     audio_bps = 48_000 if probe.has_audio else 0
 

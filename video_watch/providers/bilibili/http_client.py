@@ -1671,7 +1671,12 @@ class BilibiliHttpClient:
                         )
                         continue
                     content_len = resp.headers.get("content-length")
-                    if content_len and content_len.isdigit() and int(content_len) > max_bytes:
+                    if (
+                        max_bytes > 0
+                        and content_len
+                        and content_len.isdigit()
+                        and int(content_len) > max_bytes
+                    ):
                         raise MediaTooLargeError(
                             f"Bilibili stream exceeds cap ({int(content_len)} > {max_bytes} bytes)"
                         )
@@ -1683,7 +1688,7 @@ class BilibiliHttpClient:
                             if not chunk:
                                 continue
                             total += len(chunk)
-                            if total > max_bytes:
+                            if max_bytes > 0 and total > max_bytes:
                                 raise MediaTooLargeError(
                                     f"Bilibili stream exceeded max_bytes ({max_bytes})"
                                 )
@@ -1748,7 +1753,10 @@ class BilibiliHttpClient:
         cleanly so QQ clients never render a black screen. When `existing_path` points
         to an already-downloaded file within `max_bytes`, it is reused directly.
         """
-        cap = max(1_000_000, int(max_bytes or self.config.max_download_bytes))
+        raw_cap = int(
+            self.config.max_download_bytes if max_bytes is None else max_bytes
+        )
+        cap = -1 if raw_cap <= 0 else max(1_000_000, raw_cap)
         dst = Path(dest_path)
 
         if require_h264 and media.video_codec and not is_h264_codec(media.video_codec):
@@ -1760,7 +1768,7 @@ class BilibiliHttpClient:
             cand_existing = Path(existing_path)
             if cand_existing.is_file():
                 existing_size = cand_existing.stat().st_size
-                if 512 <= existing_size <= cap:
+                if existing_size >= 512 and (cap <= 0 or existing_size <= cap):
                     if require_h264:
                         await self._verify_h264_if_probeable(cand_existing)
                     return cand_existing
@@ -1784,7 +1792,7 @@ class BilibiliHttpClient:
         aud_tmp = dst.with_suffix(".dash_a.m4s")
         try:
             _, vid_bytes = await self._stream_cdn_file(urls, vid_tmp, max_bytes=cap)
-            remaining = max(512_000, cap - vid_bytes)
+            remaining = -1 if cap <= 0 else max(512_000, cap - vid_bytes)
             try:
                 await self._stream_cdn_file(
                     list(media.dash_audio_urls), aud_tmp, max_bytes=remaining
@@ -1799,7 +1807,7 @@ class BilibiliHttpClient:
                 dst,
                 ffmpeg_bin=self.config.ffmpeg_path,
             )
-            if dst.is_file() and dst.stat().st_size > cap:
+            if cap > 0 and dst.is_file() and dst.stat().st_size > cap:
                 dst.unlink(missing_ok=True)
                 raise MediaTooLargeError(
                     f"Muxed Bilibili MP4 exceeded max_bytes ({cap})"
@@ -1834,13 +1842,20 @@ class BilibiliHttpClient:
         max_images: int | None = None,
     ) -> list[Path]:
         """Download Bilibili opus images without auth cookies."""
-        limit = max(1, int(max_images or self.config.max_note_images))
+        raw_limit = int(
+            self.config.max_note_images if max_images is None else max_images
+        )
+        if raw_limit == 0 or not media.image_urls:
+            return []
+        selected_urls = (
+            list(media.image_urls) if raw_limit < 0 else list(media.image_urls[:raw_limit])
+        )
         target_dir = Path(out_dir)
         target_dir.mkdir(parents=True, exist_ok=True)
         cdn_client = self._get_cdn_client()
 
         paths: list[Path] = []
-        for idx, raw_url in enumerate(media.image_urls[:limit], start=1):
+        for idx, raw_url in enumerate(selected_urls, start=1):
             url = normalize_bili_url(raw_url)
             if not url:
                 continue

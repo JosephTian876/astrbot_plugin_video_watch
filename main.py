@@ -59,11 +59,15 @@ if __package__:
     )
     from .video_watch.media.embedding import embed_text_fail_open
     from .video_watch.models import (
+        UNLIMITED_CAP,
         VALID_ANALYSIS_DEPTHS,
         AnalysisDepth,
         MediaRef,
         WatchConfig,
+        format_cap_display,
+        is_unlimited_cap,
         make_media_key,
+        parse_cap_int,
     )
     from .video_watch.providers.base import (
         BrowserUnavailableError,
@@ -139,11 +143,15 @@ else:
     )
     from video_watch.media.embedding import embed_text_fail_open
     from video_watch.models import (
+        UNLIMITED_CAP,
         VALID_ANALYSIS_DEPTHS,
         AnalysisDepth,
         MediaRef,
         WatchConfig,
+        format_cap_display,
+        is_unlimited_cap,
         make_media_key,
+        parse_cap_int,
     )
     from video_watch.providers.base import (
         BrowserUnavailableError,
@@ -239,12 +247,18 @@ def build_watch_config(
 
     fetch_comments = _bool(ext, "fetch_comments", True)
     comments_count = _int(ext, "comments_count", 8, lo=0) if fetch_comments else 0
-    daily_watch_limit = _int(pro, "daily_watch_limit", 20, lo=1)
-    daily_share_limit = _int(pro, "daily_share_limit", 5, lo=0)
-    max_video_mb = _int(ext, "max_video_bytes_mb", 25, lo=1)
-    max_duration_s = _int(ext, "max_duration_s", 120, lo=10)
+    daily_watch_limit = parse_cap_int(pro.get("daily_watch_limit"), 20, min_positive=1)
+    daily_share_limit = parse_cap_int(pro.get("daily_share_limit"), 5, min_positive=0)
+    max_video_mb = parse_cap_int(ext.get("max_video_bytes_mb"), 25, min_positive=1)
+    max_duration_s = parse_cap_int(ext.get("max_duration_s"), 120, min_positive=10)
     cache_ttl_hours = _int(reac, "cache_ttl_hours", 24, lo=0)
     captcha_cooldown_min = _int(pol, "captcha_cooldown_minutes", 120, lo=1)
+    watchlist_ttl_raw = pro.get("watchlist_ttl_hours", 72)
+    watchlist_nudge_raw = pro.get("watchlist_nudge_lead_hours", 24)
+    watchlist_ttl_hours = 0 if is_unlimited_cap(watchlist_ttl_raw) else _int(pro, "watchlist_ttl_hours", 72, lo=0)
+    watchlist_nudge_lead_hours = (
+        0 if is_unlimited_cap(watchlist_nudge_raw) else _int(pro, "watchlist_nudge_lead_hours", 24, lo=0)
+    )
 
     flat: dict[str, Any] = {
         "analysis_depth": str(ext.get("analysis_depth") or "standard").strip().lower(),
@@ -258,10 +272,18 @@ def build_watch_config(
         "enable_watch_heartbeat": _bool(pro, "enable_watch_heartbeat", False),
         "frames_target": _int(ext, "frames_target", 0, lo=0),
         "frame_max_edge": _int(ext, "frame_max_edge", 0, lo=0),
-        "native_video_max_duration_s": float(max_duration_s),
-        "max_download_bytes": max_video_mb * 1_000_000,
-        "max_video_duration_s": float(max(300, max_duration_s * 2)),
-        "max_note_images": _int(ext, "max_note_images", 6, lo=1),
+        "native_video_max_duration_s": (
+            float(UNLIMITED_CAP) if is_unlimited_cap(max_duration_s) else float(max_duration_s)
+        ),
+        "max_download_bytes": (
+            UNLIMITED_CAP if is_unlimited_cap(max_video_mb) else max_video_mb * 1_000_000
+        ),
+        "max_video_duration_s": (
+            float(UNLIMITED_CAP)
+            if is_unlimited_cap(max_duration_s)
+            else float(max(300, max_duration_s * 2))
+        ),
+        "max_note_images": parse_cap_int(ext.get("max_note_images"), 6, min_positive=1),
         "comment_count": comments_count,
         "prefer_lowbr": _bool(ext, "prefer_lowbr", True),
         "bili_include_subtitles": _bool(ext, "fetch_bilibili_subtitles", True),
@@ -272,7 +294,9 @@ def build_watch_config(
         "browser_channel": str(brw.get("channel") or "msedge").strip() or "msedge",
         "browser_user_data_dir": str(data_dir / "browser_profile"),
         "browser_idle_close_s": float(_int(brw, "idle_close_seconds", 180, lo=15)),
-        "browser_max_runs_before_restart": _int(brw, "max_runs_before_recycle", 15, lo=1),
+        "browser_max_runs_before_restart": parse_cap_int(
+            brw.get("max_runs_before_recycle"), 15, min_positive=1
+        ),
         "browser_nav_timeout_s": float(_int(brw, "page_timeout_s", 25, lo=5)),
         "browser_xhr_wait_s": float(min(20, _int(brw, "page_timeout_s", 25, lo=5))),
         "provider_id": str(und.get("vision_provider_id") or "").strip(),
@@ -281,7 +305,11 @@ def build_watch_config(
         "llm_timeout_s": float(min(300, _int(und, "understanding_timeout_s", 60, lo=10))),
         "digest_cache_ttl_s": cache_ttl_hours * 3600,
         "daily_watch_soft_cap": daily_watch_limit,
-        "daily_watch_hard_cap": max(40, daily_watch_limit * 2),
+        "daily_watch_hard_cap": (
+            UNLIMITED_CAP
+            if is_unlimited_cap(daily_watch_limit)
+            else max(40, daily_watch_limit * 2)
+        ),
         "daily_share_cap": daily_share_limit,
         "circuit_breaker_cooldown_s": captcha_cooldown_min * 60,
         "temp_dir": str(data_dir / "tmp"),
@@ -301,24 +329,28 @@ def build_watch_config(
             pro.get("bilibili_qq_share_mode") or "smart_video_miniapp_link"
         ).strip(),
         "enable_qq_miniapp_card": _bool(pro, "enable_qq_miniapp_card", True),
-        "qq_video_max_duration_s": _int(pro, "qq_video_max_duration_s", 180, lo=15),
+        "qq_video_max_duration_s": parse_cap_int(
+            pro.get("qq_video_max_duration_s"), 180, min_positive=15
+        ),
         "max_bili_watch_duration_s": float(
-            _int(pro, "max_bili_watch_duration_s", 1200, lo=60)
+            parse_cap_int(pro.get("max_bili_watch_duration_s"), 1200, min_positive=60)
         ),
         "douyin_share_mode": str(pro.get("douyin_share_mode") or "off").strip(),
         "browse_platforms": pro.get("browse_platforms") or ["douyin", "bilibili"],
-        "max_shares_per_session": min(3, _int(pro, "max_shares_per_session", 3, lo=1)),
+        "max_shares_per_session": parse_cap_int(
+            pro.get("max_shares_per_session"), 3, min_positive=1
+        ),
         "multi_share_gap_min_s": _int(pro, "multi_share_gap_min_s", 90, lo=0),
         "multi_share_gap_max_s": _int(pro, "multi_share_gap_max_s", 360, lo=0),
         "pick_provider_id": str(pro.get("pick_provider_id") or "").strip(),
         "share_copy_provider_id": str(pro.get("share_copy_provider_id") or "").strip(),
         "role_gate_mode": str(rg.get("gate_mode") or "auto").strip(),
         "record_watch_to_companion": _bool(rg, "record_watch_to_companion", True),
-        "daily_activity_cap": _int(rg, "daily_activity_cap", 2, lo=0),
+        "daily_activity_cap": parse_cap_int(rg.get("daily_activity_cap"), 2, min_positive=0),
         "promote_score_soft_mode": _bool(rg, "promote_score_soft_mode", False),
         # Watchlist lifecycle (v1.3.0)
-        "watchlist_ttl_hours": _int(pro, "watchlist_ttl_hours", 72, lo=0),
-        "watchlist_nudge_lead_hours": _int(pro, "watchlist_nudge_lead_hours", 24, lo=0),
+        "watchlist_ttl_hours": watchlist_ttl_hours,
+        "watchlist_nudge_lead_hours": watchlist_nudge_lead_hours,
         "watchlist_soft_demote_expired": _bool(pro, "watchlist_soft_demote_expired", False),
         # Long-term memory & knowledge management (v1.3.0, all opt-in defaults False)
         "keep_rejected_digests": _bool(mem, "keep_rejected_digests", False),
@@ -730,6 +762,15 @@ class VideoWatchPlugin(Star):
                 await self.http_transport.close()
         if self.browser_transport is not None:
             self.browser_transport.config = self.watch_config
+            if proxy_changed:
+                try:
+                    await self.browser_transport.close()
+                except Exception as exc:
+                    logger.debug(
+                        "[%s] Error closing browser_transport after proxy change: %s",
+                        PLUGIN_NAME,
+                        exc,
+                    )
         if self.bili_auth is not None:
             self.bili_auth.config = self.watch_config
             if proxy_changed:
@@ -744,6 +785,20 @@ class VideoWatchPlugin(Star):
                 await self.bili_comment_client.close()
         if self.shared_browser is not None:
             self.shared_browser.config = self.watch_config
+            if proxy_changed:
+                recycle_fn = getattr(self.shared_browser, "recycle", None)
+                close_fn = getattr(self.shared_browser, "close", None)
+                try:
+                    if callable(recycle_fn):
+                        await recycle_fn()
+                    elif callable(close_fn):
+                        await close_fn()
+                except Exception as exc:
+                    logger.debug(
+                        "[%s] Error recycling shared_browser after proxy change: %s",
+                        PLUGIN_NAME,
+                        exc,
+                    )
             if self.dm_client is not None:
                 self.dm_client.config = self.watch_config
                 if proxy_changed:
@@ -1155,7 +1210,11 @@ class VideoWatchPlugin(Star):
             logger.debug("Bilibili media headers buvid check skipped: %s", type(exc).__name__)
         if auto_refresh and auth.is_logged_in():
             try:
-                await auth.check_cookie_health(auto_refresh=True)
+                maybe_fn = getattr(auth, "maybe_auto_refresh", None)
+                if callable(maybe_fn):
+                    await maybe_fn(force_probe=False)
+                else:
+                    await auth.check_cookie_health(auto_refresh=True)
             except Exception as exc:
                 logger.debug(
                     "Bilibili media headers health/refresh check failed softly: %s",
@@ -1905,23 +1964,24 @@ class VideoWatchPlugin(Star):
         )
         lines: list[str] = [
             f"【视频观看插件状态 v{PLUGIN_VERSION}】",
-            f"- 今日计数：观看 {usage['watches']}/{self.proactive_config.daily_watch_limit} | "
-            f"分享 {usage['shares']}/{self.proactive_config.daily_share_limit} | "
+            f"- 今日计数：观看 {usage['watches']}/{format_cap_display(self.proactive_config.daily_watch_limit)} | "
+            f"分享 {usage['shares']}/{format_cap_display(self.proactive_config.daily_share_limit)} | "
             f"估算 tokens {usage['tokens_est']}",
             f"- 被动注入：enable={self.reactive_config.enable}, auto_inject={self.reactive_config.auto_inject_on_link}, "
             f"keyframes={self.reactive_config.inject_keyframes_to_chat}(max={self.reactive_config.max_chat_keyframes}), "
             f"recent_browse_memory={self.reactive_config.inject_recent_browse_memory}, "
             f"timeout={self.reactive_config.request_timeout_s:.0f}s",
             f"- 角色状态门禁：mode={rgstat.get('gate_mode')}, silent_browse={pstat['allow_silent_browse']}, "
-            f"write_back={pstat['record_watch_to_companion']}(W3 cap={pstat['daily_activity_cap']}), "
+            f"write_back={pstat['record_watch_to_companion']}(W3 cap={format_cap_display(pstat['daily_activity_cap'])}), "
             f"next_recheck={pstat.get('next_recheck_minutes') or pstat['interval_minutes']}m",
             f"- 自主刷片：auto={pstat['auto_browse_enabled']}, running={pstat['loop_running']}, "
             f"platforms={pstat['browse_platforms']}, interval={pstat['interval_minutes']}m±{pstat['jitter_minutes']}m, "
-            f"max_per_session={pstat['max_shares_per_session']}, dry_run={pstat['dry_run']}, last={pstat['last_status']}",
+            f"max_per_session={format_cap_display(pstat['max_shares_per_session'])}, dry_run={pstat['dry_run']}, last={pstat['last_status']}",
             f"- 评论互动：enabled={self.comment_interact_config.enabled}, scope={self.comment_interact_config.reply_scope}, "
             f"bindings={len(ci_bindings)}, reply_model={ci_reply_provider}",
             f"- 分享策略：B站→QQ={pstat['bilibili_qq_share_mode']}(miniapp={pstat['enable_qq_miniapp_card']}, "
-            f"mp4≤{pstat['qq_video_max_duration_s']}s/{pstat['qq_video_max_mb']}MB) | "
+            f"mp4≤{format_cap_display(pstat['qq_video_max_duration_s'])}{'s' if not is_unlimited_cap(pstat['qq_video_max_duration_s']) else ''}/"
+            f"{format_cap_display(pstat['qq_video_max_mb'])}{'MB' if not is_unlimited_cap(pstat['qq_video_max_mb']) else ''}) | "
             f"通用QQ={pstat['qq_share_mode']} | 抖音私信={pstat['douyin_share_mode']}",
             f"- 陪伴联动：loaded={bstat['private_companion_loaded']}({bstat['private_companion_version']}), "
             f"path_1a={bstat['path_1a_available']}, platforms={bstat['target_platforms']}, "

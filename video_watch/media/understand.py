@@ -2217,12 +2217,15 @@ class VideoUnderstandingEngine:
             rescued_fallback: VideoDigest | None = None
 
             # Tier 1: Native MP4 Video (non-streaming, bounded by llm_timeout_s)
-            native_limit_s = min(
-                self.config.native_video_max_duration_s,
-                preset.native_video_max_duration_s,
-            )
+            if self.config.native_video_max_duration_s <= 0:
+                native_limit_s = -1.0
+            else:
+                native_limit_s = min(
+                    self.config.native_video_max_duration_s,
+                    preset.native_video_max_duration_s,
+                )
             can_try_native = self.config.enable_native_video and (
-                duration_s <= 0 or duration_s <= native_limit_s
+                native_limit_s <= 0 or duration_s <= 0 or duration_s <= native_limit_s
             )
             if can_try_native:
                 native_digest = await self._try_tier1_native_video(
@@ -2298,10 +2301,15 @@ class VideoUnderstandingEngine:
             audio_path: Path | None = None
             if self.config.enable_native_audio or self.config.use_stt_fallback:
                 try:
+                    audio_max_dur = (
+                        -1.0
+                        if self.config.max_video_duration_s <= 0
+                        else min(180.0, self.config.max_video_duration_s)
+                    )
                     audio_path = await extract_audio_track(
                         video_path,
                         workdir / "audio.mp3",
-                        max_duration_s=min(180.0, self.config.max_video_duration_s),
+                        max_duration_s=audio_max_dur,
                         ffmpeg_bin=self.config.ffmpeg_path,
                         ffprobe_bin=self.config.ffprobe_path,
                     )
@@ -2494,7 +2502,10 @@ class VideoUnderstandingEngine:
 
             # Route 1: Native non-streaming video (Gemini / OpenAI-compat)
             mp4_bytes = await asyncio.to_thread(seg_path.read_bytes)
-            if mp4_bytes and len(mp4_bytes) <= self.config.max_download_bytes:
+            if mp4_bytes and (
+                self.config.max_download_bytes <= 0
+                or len(mp4_bytes) <= self.config.max_download_bytes
+            ):
                 for pid, prov, mode_name in self.select_native_video_providers():
                     try:
                         if mode_name == "native_video_gemini":
@@ -2598,13 +2609,19 @@ class VideoUnderstandingEngine:
         max_output_tokens: int,
         persona_taste_profile: str = "",
     ) -> VideoDigest:
-        max_imgs = min(preset.max_note_images, self.config.max_note_images)
+        if self.config.max_note_images < 0:
+            max_imgs = -1
+        else:
+            max_imgs = min(preset.max_note_images, self.config.max_note_images)
         async with async_media_workdir(self.config.temp_dir or None) as workdir:
             image_strs: list[str] = []
             if local_image_paths:
+                selected_local = (
+                    local_image_paths if max_imgs < 0 else local_image_paths[:max_imgs]
+                )
                 image_strs = [
                     str(Path(p))
-                    for p in local_image_paths[:max_imgs]
+                    for p in selected_local
                     if Path(p).is_file()
                 ]
             elif transport is not None and hasattr(transport, "download_note_images"):
@@ -2618,7 +2635,11 @@ class VideoUnderstandingEngine:
                         "Note image download failed for %s: %s", media.media_key, exc
                     )
             elif media.image_urls:
-                image_strs = list(media.image_urls[:max_imgs])
+                image_strs = (
+                    list(media.image_urls)
+                    if max_imgs < 0
+                    else list(media.image_urls[:max_imgs])
+                )
 
             if not image_strs:
                 return build_metadata_only_digest(
@@ -2699,7 +2720,10 @@ class VideoUnderstandingEngine:
             )
             return None
 
-        if not mp4_bytes or len(mp4_bytes) > self.config.max_download_bytes:
+        if not mp4_bytes or (
+            self.config.max_download_bytes > 0
+            and len(mp4_bytes) > self.config.max_download_bytes
+        ):
             return None
 
         prompt = _build_user_prompt(

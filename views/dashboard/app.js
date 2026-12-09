@@ -108,6 +108,12 @@
     return `${s} 秒`;
   }
 
+  function formatCapDisplay(val) {
+    const n = Number(val);
+    if (!Number.isFinite(n)) return String(val ?? "");
+    return n < 0 ? "不限" : String(Math.floor(n));
+  }
+
   function formatRelativeTime(value) {
     if (!value) return "";
     let ts = Number(value);
@@ -1316,7 +1322,9 @@
               cached: false,
               daily_replies_used: repliedToday,
               daily_reply_limit: mockConfig.comment_interact.daily_reply_limit,
-              reply_quota_remaining: Math.max(0, mockConfig.comment_interact.daily_reply_limit - repliedToday),
+              reply_quota_remaining: mockConfig.comment_interact.daily_reply_limit < 0
+                ? -1
+                : Math.max(0, mockConfig.comment_interact.daily_reply_limit - repliedToday),
               snapshot_summary: sharedSnap,
             };
           }
@@ -1334,7 +1342,9 @@
             cached: false,
             daily_shares_used: 1,
             daily_share_limit: mockConfig.proactive.daily_share_limit,
-            share_quota_remaining: Math.max(0, mockConfig.proactive.daily_share_limit - 1),
+            share_quota_remaining: mockConfig.proactive.daily_share_limit < 0
+              ? -1
+              : Math.max(0, mockConfig.proactive.daily_share_limit - 1),
             snapshot_summary: sharedSnap,
           };
           mockState.lastRoleDecision = preview;
@@ -2798,8 +2808,8 @@
     const today = Number(state.commentInteract.today_replies ?? st.today_replies ?? 0);
     const quotaBadge = $("ci-quota-badge");
     if (quotaBadge) {
-      quotaBadge.textContent = `今日回复 ${today} / ${limit}`;
-      quotaBadge.className = today >= limit && limit > 0 ? "mini-badge is-warn" : "mini-badge";
+      quotaBadge.textContent = `今日回复 ${today} / ${formatCapDisplay(limit)}`;
+      quotaBadge.className = limit > 0 && today >= limit ? "mini-badge is-warn" : "mini-badge";
     }
 
     const scopeEl = $("ci-reply-scope");
@@ -3123,7 +3133,9 @@
         owner_mid: String($("ci-owner-mid")?.value || "").trim(),
         whitelist_mids: parseListText($("ci-whitelist-mids")?.value || ""),
         reply_provider_id: String($("ci-reply-provider")?.value || "").trim(),
-        daily_reply_limit: Number.isFinite(limitNum) ? Math.max(1, Math.min(30, limitNum)) : 10,
+        daily_reply_limit: Number.isFinite(limitNum)
+          ? (limitNum < 0 ? -1 : Math.max(1, Math.min(30, limitNum)))
+          : 10,
         poll_interval_minutes: Number.isFinite(pollNum) ? Math.max(5, Math.min(120, pollNum)) : 15,
         handle_at: Boolean($("ci-handle-at")?.checked),
         handle_reply: Boolean($("ci-handle-reply")?.checked),
@@ -4031,27 +4043,35 @@
     // 7. Usage & Share Summary Card (+ KPI Usage Card)
     const usage = st.usage || {};
     const watches = Number(usage.watches || 0);
-    const watchLimit = Math.max(1, Number(usage.daily_watch_limit || 20));
+    const rawWatchLimit = Number(usage.daily_watch_limit ?? 20);
+    const watchLimit = Number.isFinite(rawWatchLimit)
+      ? (rawWatchLimit < 0 ? -1 : Math.max(1, rawWatchLimit))
+      : 20;
     const shares = Number(usage.shares || 0);
-    const shareLimit = Number(usage.daily_share_limit ?? 5);
+    const rawShareLimit = Number(usage.daily_share_limit ?? 5);
+    const shareLimit = Number.isFinite(rawShareLimit) ? rawShareLimit : 5;
 
     const kpiUsageVal = $("kpi-usage-val");
     const kpiUsageSub = $("kpi-usage-sub");
     if (kpiUsageVal) {
-      kpiUsageVal.textContent = shareLimit > 0
-        ? `${watches} / ${watchLimit} · ${shares} / ${shareLimit}`
-        : `${watches} / ${watchLimit} · 仅静默`;
+      kpiUsageVal.textContent = shareLimit === 0
+        ? `${watches} / ${formatCapDisplay(watchLimit)} · 仅静默`
+        : `${watches} / ${formatCapDisplay(watchLimit)} · ${shares} / ${formatCapDisplay(shareLimit)}`;
     }
     if (kpiUsageSub) kpiUsageSub.textContent = usage.date ? `${usage.date} 统计` : "今日统计";
 
     $("usage-date").textContent = usage.date ? `${usage.date} 统计` : "今日统计";
-    $("usage-watches-text").textContent = `${watches} / ${watchLimit}`;
-    $("usage-watches-bar").style.width = `${Math.min(100, Math.round((watches / watchLimit) * 100))}%`;
+    $("usage-watches-text").textContent = `${watches} / ${formatCapDisplay(watchLimit)}`;
+    $("usage-watches-bar").style.width = watchLimit < 0
+      ? (watches > 0 ? "18%" : "0%")
+      : `${Math.min(100, Math.round((watches / watchLimit) * 100))}%`;
 
-    $("usage-shares-text").textContent = shareLimit > 0 ? `${shares} / ${shareLimit}` : `${shares}（已关主动）`;
+    $("usage-shares-text").textContent = shareLimit === 0
+      ? `${shares}（已关主动）`
+      : `${shares} / ${formatCapDisplay(shareLimit)}`;
     $("usage-shares-bar").style.width = shareLimit > 0
       ? `${Math.min(100, Math.round((shares / shareLimit) * 100))}%`
-      : "0%";
+      : (shareLimit < 0 && shares > 0 ? "18%" : "0%");
 
     const chips = [
       `B站→QQ：${labelBiliQqMode(biliQqMode)}`,
@@ -4079,14 +4099,17 @@
     const wbPill = $("rg-writeback-pill");
     const rawCap = info.daily_activity_cap;
     const cap = (rawCap !== null && rawCap !== undefined && rawCap !== "" && Number.isFinite(Number(rawCap)))
-      ? Math.max(0, Math.floor(Number(rawCap)))
+      ? Math.floor(Number(rawCap))
       : 2;
     if (info.record_watch_to_companion === false) {
       wbPill.textContent = "未开启写回日常";
       wbPill.className = "mini-badge";
-    } else if (cap <= 0) {
+    } else if (cap === 0) {
       wbPill.textContent = "仅本地记录（不写陪伴日记）";
       wbPill.className = "mini-badge";
+    } else if (cap < 0) {
+      wbPill.textContent = `记忆+日程写回（${formatCapDisplay(cap)}/日）`;
+      wbPill.className = "mini-badge is-running";
     } else {
       wbPill.textContent = `记忆+日程写回（≤${cap}条/日）`;
       wbPill.className = "mini-badge is-running";
@@ -4164,8 +4187,8 @@
     const moodKeywords = Array.isArray(dec.mood_keywords) ? dec.mood_keywords.filter(Boolean) : [];
     const providerDisplay = dec.provider_used ? resolveProviderDisplayName(dec.provider_used) : "零消耗规则";
     const quotaText = isCommentMode
-      ? (dec.daily_reply_limit !== undefined ? `今日评论回复额度：${Number(dec.daily_replies_used ?? 0)} / ${Number(dec.daily_reply_limit ?? 10)}` : "")
-      : (dec.daily_share_limit !== undefined ? `今日分享额度：${Number(dec.daily_shares_used ?? 0)} / ${Number(dec.daily_share_limit ?? 0)}` : "");
+      ? (dec.daily_reply_limit !== undefined ? `今日评论回复额度：${Number(dec.daily_replies_used ?? 0)} / ${formatCapDisplay(dec.daily_reply_limit)}` : "")
+      : (dec.daily_share_limit !== undefined ? `今日分享额度：${Number(dec.daily_shares_used ?? 0)} / ${formatCapDisplay(dec.daily_share_limit)}` : "");
     const toneHint = String(dec.tone_hint || "").trim();
 
     const snapConnected = Boolean(snap.companion_connected);
@@ -4880,7 +4903,7 @@
     const writeback = Boolean(getNested(cfg, "role_gate.record_watch_to_companion", true));
     const rawCap = getNested(cfg, "role_gate.daily_activity_cap", state.status?.role_gate?.daily_activity_cap);
     const activityCap = (rawCap !== null && rawCap !== undefined && rawCap !== "" && Number.isFinite(Number(rawCap)))
-      ? Math.max(0, Math.floor(Number(rawCap)))
+      ? Math.floor(Number(rawCap))
       : 2;
     const useStt = getNested(cfg, "understanding.use_stt_fallback", state.status?.model?.use_stt_fallback) !== false;
     const adFilter = getNested(cfg, "understanding.enable_ad_filter", true) !== false;
@@ -4923,9 +4946,11 @@
           ? "【静默自刷】已开启：你忙或免打扰时她也能自己悄悄看 1 条并记在脑子里，不发消息打扰你。"
           : "【静默自刷】已关闭：只有在能直接发消息分享给你的时段才会打开视频。",
         writeback
-          ? (activityCap > 0
-            ? `【陪伴日记】已开启：高分好视频（≥6.5 分、非广告）会记进陪伴插件的日常活动与日记（每天最多 ${activityCap} 条）。`
-            : "【陪伴日记】已设每日上限 0 条：当前仅本地记录，不会写入陪伴插件的日常日记。")
+          ? (activityCap < 0
+            ? "【陪伴日记】已开启：高分好视频（≥6.5 分、非广告）会记进陪伴插件的日常活动与日记（每日条数不限）。"
+            : (activityCap > 0
+              ? `【陪伴日记】已开启：高分好视频（≥6.5 分、非广告）会记进陪伴插件的日常活动与日记（每天最多 ${formatCapDisplay(activityCap)} 条）。`
+              : "【陪伴日记】已设每日上限 0 条：当前仅本地记录，不会写入陪伴插件的日常日记。"))
           : "【陪伴日记】已关闭：观看记录只留在本插件里，不会进入陪伴插件的日常日记。",
         useStt
           ? "【语音转文字】已开启：视觉模型听不到声音且视频没字幕时，自动把口播转成文字，不对着画面瞎猜。"

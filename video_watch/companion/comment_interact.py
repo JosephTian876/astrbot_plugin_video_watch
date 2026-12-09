@@ -25,6 +25,7 @@ from typing import Any, Literal
 
 from astrbot.api import logger
 
+from ..models import UNLIMITED_CAP, is_unlimited_cap, parse_cap_int
 from ..providers.base import AuthExpiredError, RateLimitError
 from ..providers.bilibili.comment_client import (
     BilibiliCommentClient,
@@ -407,17 +408,16 @@ class CommentInteractConfig:
             whitelist_mids=norm_wl,
             whitelist_bindings=bindings,
             reply_provider_id=str(ci.get("reply_provider_id") or "").strip(),
-            daily_reply_limit=_as_int(ci.get("daily_reply_limit"), 10, lo=1, hi=50),
+            daily_reply_limit=parse_cap_int(ci.get("daily_reply_limit"), 10, min_positive=0),
             min_reply_interval_s=_as_int(ci.get("min_reply_interval_s"), 45, lo=10, hi=600),
-            max_item_age_hours=_as_int(ci.get("max_item_age_hours"), 24, lo=1, hi=168),
+            max_item_age_hours=parse_cap_int(ci.get("max_item_age_hours"), 24, min_positive=1, max_positive=168),
             watch_video_before_reply=_as_bool(ci.get("watch_video_before_reply"), True),
             record_to_companion=_as_bool(ci.get("record_to_companion"), True),
             max_reply_chars=_as_int(ci.get("max_reply_chars"), 300, lo=50, hi=500),
-            daily_activity_cap=_as_int(
+            daily_activity_cap=parse_cap_int(
                 ci.get("daily_activity_cap", rg.get("daily_activity_cap")),
                 2,
-                lo=0,
-                hi=10,
+                min_positive=0,
             ),
         )
 
@@ -1080,10 +1080,16 @@ class BilibiliCommentInteractor:
 
             # 2. Check daily reply cap
             today_count = await self.store.count_comment_replies_today()
-            remaining_cap = max(0, int(self.config.daily_reply_limit) - today_count)
+            reply_unlimited = is_unlimited_cap(self.config.daily_reply_limit)
+            remaining_cap = (
+                UNLIMITED_CAP
+                if reply_unlimited
+                else max(0, int(self.config.daily_reply_limit) - today_count)
+            )
             summary["today_replies"] = today_count
             summary["daily_reply_limit"] = self.config.daily_reply_limit
-            if remaining_cap <= 0:
+            summary["reply_quota_remaining"] = remaining_cap
+            if not reply_unlimited and remaining_cap <= 0:
                 summary["status"] = "daily_cap_reached"
                 self._next_recheck_minutes = max(self.config.poll_interval_minutes, 60)
                 summary["next_recheck_minutes"] = self._next_recheck_minutes
@@ -1124,7 +1130,12 @@ class BilibiliCommentInteractor:
 
             # 4. Zero-LLM deterministic pre-filtering (scope + spam + self-mention + age)
             self_mid_str = normalize_bili_mid(self.comment_client.auth.self_mid)
-            max_age_s = max(3600.0, float(self.config.max_item_age_hours) * 3600.0)
+            age_unlimited = is_unlimited_cap(self.config.max_item_age_hours)
+            max_age_s = (
+                -1.0
+                if age_unlimited
+                else max(3600.0, float(self.config.max_item_age_hours) * 3600.0)
+            )
             actionable: list[tuple[CommentInboxItem, dict[str, Any]]] = []
 
             for item in merged:
@@ -1133,7 +1144,7 @@ class BilibiliCommentInteractor:
                     continue
                 if await self.store.is_comment_handled(item.rpid):
                     continue
-                if item.event_time > 0 and (now_ts - float(item.event_time)) > max_age_s:
+                if not age_unlimited and item.event_time > 0 and (now_ts - float(item.event_time)) > max_age_s:
                     continue
                 sender_info = self._resolve_sender_identity(item.sender_mid)
                 if not sender_info["in_scope"]:
@@ -1177,7 +1188,7 @@ class BilibiliCommentInteractor:
             # 5. Live `private_companion` Role-State Gate (FIRST AND FOREMOST!)
             tone_hint = ""
             role_summary: dict[str, Any] = {}
-            round_limit = min(3, remaining_cap)
+            round_limit = 3 if reply_unlimited else min(3, remaining_cap)
 
             if respect_role_gate:
                 preview_bits = [
@@ -1198,7 +1209,11 @@ class BilibiliCommentInteractor:
                     summary["next_recheck_minutes"] = gate_dec.suggested_recheck_minutes
                     self._last_result = summary
                     return summary
-                round_limit = min(max(1, gate_dec.max_replies_this_round), remaining_cap)
+                round_limit = (
+                    max(1, gate_dec.max_replies_this_round)
+                    if reply_unlimited
+                    else min(max(1, gate_dec.max_replies_this_round), remaining_cap)
+                )
                 self._next_recheck_minutes = min(
                     self.config.poll_interval_minutes,
                     max(10, gate_dec.suggested_recheck_minutes),
