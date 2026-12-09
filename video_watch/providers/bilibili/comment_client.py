@@ -29,6 +29,7 @@ import httpx
 from astrbot.api import logger
 
 from ...models import WatchConfig
+from ...network import build_httpx_client
 from ..base import AuthExpiredError, BilibiliTransportError, RateLimitError
 from .auth import BILI_DEFAULT_HEADERS, BilibiliAuthManager
 
@@ -236,7 +237,8 @@ class BilibiliCommentClient:
 
     def _get_client(self) -> httpx.AsyncClient:
         if self._client is None:
-            self._client = httpx.AsyncClient(
+            self._client = build_httpx_client(
+                self.config,
                 headers=dict(BILI_DEFAULT_HEADERS),
                 follow_redirects=True,
                 timeout=max(5.0, float(self.config.http_timeout_s)),

@@ -2488,6 +2488,34 @@
                 </label>
               </div>
             </article>
+
+            <!-- 04. 国内平台网络与代理隔离 -->
+            <article class="card settings-section" id="settings-section-network">
+              <div class="panel-heading">
+                <div class="section-title-wrap">
+                  <span class="section-index">04</span>
+                  <div>
+                    <h3>国内平台网络与代理隔离</h3>
+                    <p class="panel-sub">默认强制直连 B 站与抖音接口，避免宿主机代理劫持国内流量诱发 -352 / 412 或验证码</p>
+                  </div>
+                </div>
+              </div>
+
+              <div class="settings-grid">
+                <label class="toggle-row">
+                  <span class="toggle-copy"><strong>遵循系统 / 环境变量代理（默认关闭直连）</strong><small>关闭后（推荐默认）：所有 B 站与抖音请求不继承宿主机 HTTP_PROXY / HTTPS_PROXY，避免国内接口误走海外代理触发风控；打开后：仅在下方自定义代理留空时继承系统环境代理。</small></span>
+                  <span class="switch"><input type="checkbox" data-cfg="network.respect_env_proxy"><span class="switch-track"><span class="switch-thumb"></span></span></span>
+                </label>
+              </div>
+
+              <div class="settings-fields-row">
+                <label class="field">
+                  <span class="field-label">国内平台自定义代理地址（留空直连）</span>
+                  <input type="text" class="input" placeholder="留空直连；示例：http://127.0.0.1:7890 或 socks5://127.0.0.1:1080" data-cfg="network.proxy_url" autocomplete="off">
+                  <small class="field-hint">支持 http://、https://、socks5://、socks5h:// 协议；海外服务器或特殊网络出口可在此单独指定代理，保存后自动热重建客户端。</small>
+                </label>
+              </div>
+            </article>
           </div>
 
           <!-- ========== SUBPAGE 3: B 站配置 (bili-basic) ========== -->

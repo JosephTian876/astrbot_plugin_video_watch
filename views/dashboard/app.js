@@ -547,6 +547,10 @@
         captcha_cooldown_minutes: 120,
         login_wall_cooldown_minutes: 60,
       },
+      network: {
+        proxy_url: "",
+        respect_env_proxy: false,
+      },
       comment_interact: {
         enabled: false,
         poll_interval_minutes: 15,

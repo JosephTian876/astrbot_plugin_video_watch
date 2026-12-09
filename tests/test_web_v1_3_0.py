@@ -1246,8 +1246,8 @@ def test_v1_3_3_settings_6_scoped_pages_compact_picker_and_non_streaming_contrac
     all_dups = {k: c for k, c in Counter(all_keys).items() if c > 1}
     assert dups == {}, f"Duplicate data-cfg inside #settings-form: {dups}"
     assert all_dups == {}, f"Duplicate data-cfg across index.html: {all_dups}"
-    assert len(form_keys) == 102
-    assert len(all_keys) == 103
+    assert len(form_keys) == 104
+    assert len(all_keys) == 105
 
     # 2b. Verify ALL 9 model controls live in dedicated `models` sub-page, and other sub-pages stay clean
     m_models = re.search(r'<div id="settings-page-models"[\s\S]*?(?=<div id="settings-page-general-basic")', form_html)

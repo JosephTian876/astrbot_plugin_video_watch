@@ -33,6 +33,7 @@ from ...models import (
     VideoMedia,
     WatchConfig,
 )
+from ...network import build_httpx_client
 from ...url_parser import extract_video_refs_from_text, is_valid_bvid
 from ..base import (
     AuthExpiredError,
@@ -314,7 +315,8 @@ class BilibiliDmClient:
 
     def _get_client(self) -> httpx.AsyncClient:
         if self._client is None:
-            self._client = httpx.AsyncClient(
+            self._client = build_httpx_client(
+                self.config,
                 headers=dict(BILI_DM_HEADERS),
                 follow_redirects=True,
                 timeout=self.config.http_timeout_s,

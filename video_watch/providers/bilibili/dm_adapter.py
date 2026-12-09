@@ -29,6 +29,7 @@ import httpx
 from astrbot.api import logger
 
 from ...models import DmMessage, WatchConfig
+from ...network import build_httpx_client
 from ..base import AuthExpiredError, BilibiliTransportError, RateLimitError
 from .auth import BILI_DESKTOP_UA, BilibiliAuthManager
 from .dm_client import BilibiliDmClient, chunk_bili_dm_text
@@ -366,13 +367,15 @@ async def _download_bili_inbound_image(
     dst_path: Path,
     *,
     timeout_s: float = 12.0,
+    config: WatchConfig | None = None,
 ) -> Path | None:
     """Download a Bilibili DM inbound image (`hdslb.com`) with proper Referer header."""
     cleaned = (url or "").strip()
     if not cleaned:
         return None
     try:
-        async with httpx.AsyncClient(
+        async with build_httpx_client(
+            config,
             headers={
                 "User-Agent": BILI_DESKTOP_UA,
                 "Referer": "https://message.bilibili.com/",

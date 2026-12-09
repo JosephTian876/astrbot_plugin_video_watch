@@ -17,6 +17,7 @@ from ...models import (
     VideoMedia,
     WatchConfig,
 )
+from ...network import build_httpx_client
 from ...url_parser import is_valid_aweme_id, parse_douyin_url
 from ..base import (
     DouyinTransportError,
@@ -83,7 +84,8 @@ class HttpFastTransport:
 
     def _get_client(self) -> httpx.AsyncClient:
         if self._client is None:
-            self._client = httpx.AsyncClient(
+            self._client = build_httpx_client(
+                self.config,
                 headers=dict(_DEFAULT_HEADERS),
                 follow_redirects=True,
                 timeout=httpx.Timeout(
