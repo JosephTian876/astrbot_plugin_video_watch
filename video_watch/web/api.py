@@ -266,6 +266,7 @@ def _load_schema_defaults() -> tuple[
 
 
 _CONFIG_NUMERIC_BOUNDS: dict[tuple[str, str], tuple[int | float | None, int | float | None]] = {
+    ("extract", "max_ffmpeg_concurrency"): (1, 8),
     ("memory", "digest_refresh_ttl_hours"): (1, 8760),
     ("memory", "refresh_candidate_min_age_days"): (0, 3650),
     ("memory", "topic_digest_every_n"): (1, 500),

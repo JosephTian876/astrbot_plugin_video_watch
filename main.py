@@ -53,6 +53,7 @@ if __package__:
     from .video_watch.media import (
         VideoUnderstandingEngine,
         async_media_workdir,
+        configure_ffmpeg_concurrency,
         find_ffmpeg_tools,
         provider_supports_image,
     )
@@ -132,6 +133,7 @@ else:
     from video_watch.media import (
         VideoUnderstandingEngine,
         async_media_workdir,
+        configure_ffmpeg_concurrency,
         find_ffmpeg_tools,
         provider_supports_image,
     )
@@ -264,6 +266,7 @@ def build_watch_config(
         "prefer_lowbr": _bool(ext, "prefer_lowbr", True),
         "bili_include_subtitles": _bool(ext, "fetch_bilibili_subtitles", True),
         "bili_include_danmaku": _bool(ext, "fetch_bilibili_danmaku", True),
+        "max_ffmpeg_concurrency": min(8, _int(ext, "max_ffmpeg_concurrency", 2, lo=1)),
         "browser_enabled": _bool(brw, "enable_browser_fallback", True),
         "browser_headless": _bool(brw, "headless", False),
         "browser_channel": str(brw.get("channel") or "msedge").strip() or "msedge",
@@ -572,6 +575,7 @@ class VideoWatchPlugin(Star):
             logger.warning("[%s] Legacy douyin_watch migration warning: %s", PLUGIN_NAME, exc)
 
         self.watch_config = build_watch_config(self.config, data_dir=self.data_dir)
+        configure_ffmpeg_concurrency(self.watch_config.max_ffmpeg_concurrency)
         self.reactive_config = ReactiveConfig.from_plugin_config(self.config)
         self.proactive_config = ProactiveConfig.from_plugin_config(self.config)
         self.bridge_config = CompanionBridgeConfig.from_plugin_config(self.config)
@@ -715,6 +719,7 @@ class VideoWatchPlugin(Star):
             )
         if self.understand_engine is not None:
             self.understand_engine.config = self.watch_config
+        configure_ffmpeg_concurrency(self.watch_config.max_ffmpeg_concurrency)
         if self.http_transport is not None:
             self.http_transport.config = self.watch_config
             if proxy_changed:

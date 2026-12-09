@@ -8,7 +8,10 @@ import math
 import os
 import re
 import shutil
+import subprocess
+import sys
 import tempfile
+import weakref
 from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
@@ -20,6 +23,49 @@ from PIL import Image, ImageDraw, ImageOps, ImageStat
 from astrbot.api import logger
 
 _PTS_TIME_RE = re.compile(r"pts_time:([0-9]+(?:\.[0-9]+)?)")
+
+DEFAULT_MAX_FFMPEG_CONCURRENCY: int = 2
+_ffmpeg_max_concurrency: int = DEFAULT_MAX_FFMPEG_CONCURRENCY
+_loop_ffmpeg_semaphores: weakref.WeakKeyDictionary[
+    asyncio.AbstractEventLoop, tuple[int, asyncio.Semaphore]
+] = weakref.WeakKeyDictionary()
+
+
+def get_ffmpeg_concurrency() -> int:
+    """Return the currently configured maximum concurrent FFmpeg/FFprobe subprocesses."""
+    return _ffmpeg_max_concurrency
+
+
+def configure_ffmpeg_concurrency(limit: int) -> int:
+    """Configure maximum concurrent FFmpeg/FFprobe subprocesses (clamped to 1..8)."""
+    global _ffmpeg_max_concurrency
+    clamped = max(1, min(8, int(limit)))
+    if clamped != _ffmpeg_max_concurrency:
+        _ffmpeg_max_concurrency = clamped
+        _loop_ffmpeg_semaphores.clear()
+    return _ffmpeg_max_concurrency
+
+
+def _get_ffmpeg_semaphore(max_concurrency: int | None = None) -> asyncio.Semaphore:
+    limit = (
+        max(1, min(8, int(max_concurrency)))
+        if max_concurrency is not None
+        else _ffmpeg_max_concurrency
+    )
+    loop = asyncio.get_running_loop()
+    entry = _loop_ffmpeg_semaphores.get(loop)
+    if entry is None or entry[0] != limit:
+        sem = asyncio.Semaphore(limit)
+        if max_concurrency is None:
+            _loop_ffmpeg_semaphores[loop] = (limit, sem)
+        return sem
+    return entry[1]
+
+
+def _subprocess_creationflags() -> int:
+    if sys.platform == "win32":
+        return int(getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000))
+    return 0
 
 
 class MediaExtractionError(Exception):
@@ -71,6 +117,19 @@ def find_ffmpeg_tools(
     return ffmpeg_bin, ffprobe_bin
 
 
+def _create_media_workdir(
+    base_dir: str | Path | None = None,
+    *,
+    prefix: str = "vwatch_",
+) -> Path:
+    root: str | None = None
+    if base_dir:
+        base_path = Path(base_dir)
+        base_path.mkdir(parents=True, exist_ok=True)
+        root = str(base_path)
+    return Path(tempfile.mkdtemp(prefix=prefix, dir=root))
+
+
 @contextmanager
 def media_workdir(
     base_dir: str | Path | None = None,
@@ -78,12 +137,7 @@ def media_workdir(
     prefix: str = "vwatch_",
 ) -> Iterator[Path]:
     """Create a temporary media working directory and unconditionally remove it on exit."""
-    root: str | None = None
-    if base_dir:
-        base_path = Path(base_dir)
-        base_path.mkdir(parents=True, exist_ok=True)
-        root = str(base_path)
-    work_path = Path(tempfile.mkdtemp(prefix=prefix, dir=root))
+    work_path = _create_media_workdir(base_dir=base_dir, prefix=prefix)
     try:
         yield work_path
     finally:
@@ -97,35 +151,49 @@ async def async_media_workdir(
     prefix: str = "vwatch_",
 ) -> AsyncIterator[Path]:
     """Async context-managed temporary workdir ensuring zero stray MP4s/frames on disk."""
-    with media_workdir(base_dir=base_dir, prefix=prefix) as work_path:
+    work_path = await asyncio.to_thread(
+        _create_media_workdir, base_dir=base_dir, prefix=prefix
+    )
+    try:
         yield work_path
+    finally:
+        await asyncio.to_thread(shutil.rmtree, work_path, True)
 
 
 async def _run_subprocess(
     cmd: list[str],
     *,
     timeout_s: float = 30.0,
+    max_concurrency: int | None = None,
 ) -> tuple[int, bytes, bytes]:
-    proc = await asyncio.create_subprocess_exec(
-        *cmd,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-    )
-    try:
-        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout_s)
-    except asyncio.TimeoutError as exc:
+    sem = _get_ffmpeg_semaphore(max_concurrency)
+    spawn_kwargs: dict[str, Any] = {
+        "stdout": asyncio.subprocess.PIPE,
+        "stderr": asyncio.subprocess.PIPE,
+    }
+    flags = _subprocess_creationflags()
+    if flags:
+        spawn_kwargs["creationflags"] = flags
+
+    async with sem:
+        proc = await asyncio.create_subprocess_exec(*cmd, **spawn_kwargs)
         try:
-            proc.kill()
-        except ProcessLookupError:
-            pass
-        try:
-            await asyncio.wait_for(proc.communicate(), timeout=5.0)
-        except Exception:
-            pass
-        raise MediaExtractionError(
-            f"Subprocess timed out after {timeout_s:.1f}s: {cmd[0]}"
-        ) from exc
-    return proc.returncode or 0, stdout, stderr
+            stdout, stderr = await asyncio.wait_for(
+                proc.communicate(), timeout=timeout_s
+            )
+        except asyncio.TimeoutError as exc:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+            try:
+                await asyncio.wait_for(proc.communicate(), timeout=5.0)
+            except Exception:
+                pass
+            raise MediaExtractionError(
+                f"Subprocess timed out after {timeout_s:.1f}s: {cmd[0]}"
+            ) from exc
+        return proc.returncode or 0, stdout, stderr
 
 
 def _require_ffprobe(ffprobe_bin: str = "") -> str:
@@ -267,7 +335,7 @@ async def compress_for_native_video(
 
     if not needs_trim and not needs_shrink and is_mp4_h264:
         if src.resolve() != dst.resolve():
-            shutil.copy2(src, dst)
+            await asyncio.to_thread(shutil.copy2, src, dst)
         return dst
 
     binary = _require_ffmpeg(ffmpeg_bin)

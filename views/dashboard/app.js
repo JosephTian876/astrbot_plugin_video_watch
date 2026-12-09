@@ -437,6 +437,7 @@
         comments_count: 8,
         fetch_bilibili_subtitles: true,
         fetch_bilibili_danmaku: true,
+        max_ffmpeg_concurrency: 2,
       },
       understanding: {
         vision_provider_id: "gemini-flash-vision",

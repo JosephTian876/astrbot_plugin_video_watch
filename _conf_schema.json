@@ -129,6 +129,12 @@
         "hint": "开启后拉取并抽样高密弹幕，帮助模型准确捕捉 B 站观众吐槽与名场面梗点。",
         "type": "bool",
         "default": true
+      },
+      "max_ffmpeg_concurrency": {
+        "description": "FFmpeg 最大并发处理数",
+        "hint": "限制同时运行的 FFmpeg / FFprobe 转码与抽帧子进程数（默认 2，可调范围 1～8），既保留正常并发能力，又防止突发并发导致 CPU 与内存过载。",
+        "type": "int",
+        "default": 2
       }
     }
   },

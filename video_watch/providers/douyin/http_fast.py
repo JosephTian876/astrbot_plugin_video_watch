@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import time
 from collections.abc import Mapping
 from pathlib import Path
@@ -492,7 +493,10 @@ class HttpFastTransport:
                     except ValueError:
                         pass
 
-                with dst_path.open("wb") as fh:
+                fh = await asyncio.to_thread(dst_path.open, "wb")
+                buf = bytearray()
+                flush_threshold = 262_144
+                try:
                     async for chunk in resp.aiter_bytes(chunk_size=65_536):
                         if not chunk:
                             continue
@@ -501,7 +505,17 @@ class HttpFastTransport:
                             raise MediaTooLargeError(
                                 f"Media stream exceeded cap of {max_bytes} bytes"
                             )
-                        fh.write(chunk)
+                        buf.extend(chunk)
+                        if len(buf) >= flush_threshold:
+                            payload = bytes(buf)
+                            buf.clear()
+                            await asyncio.to_thread(fh.write, payload)
+                    if buf:
+                        payload = bytes(buf)
+                        buf.clear()
+                        await asyncio.to_thread(fh.write, payload)
+                finally:
+                    await asyncio.to_thread(fh.close)
         except Exception:
             try:
                 dst_path.unlink(missing_ok=True)

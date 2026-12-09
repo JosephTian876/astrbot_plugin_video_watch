@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import html
 import re
 import time
@@ -1674,7 +1675,10 @@ class BilibiliHttpClient:
                         raise MediaTooLargeError(
                             f"Bilibili stream exceeds cap ({int(content_len)} > {max_bytes} bytes)"
                         )
-                    with dest_path.open("wb") as fh:
+                    fh = await asyncio.to_thread(dest_path.open, "wb")
+                    buf = bytearray()
+                    flush_threshold = 262_144
+                    try:
                         async for chunk in resp.aiter_bytes(chunk_size=65_536):
                             if not chunk:
                                 continue
@@ -1683,7 +1687,17 @@ class BilibiliHttpClient:
                                 raise MediaTooLargeError(
                                     f"Bilibili stream exceeded max_bytes ({max_bytes})"
                                 )
-                            fh.write(chunk)
+                            buf.extend(chunk)
+                            if len(buf) >= flush_threshold:
+                                payload = bytes(buf)
+                                buf.clear()
+                                await asyncio.to_thread(fh.write, payload)
+                        if buf:
+                            payload = bytes(buf)
+                            buf.clear()
+                            await asyncio.to_thread(fh.write, payload)
+                    finally:
+                        await asyncio.to_thread(fh.close)
                 finally:
                     await resp.aclose()
                 if total >= 512:
