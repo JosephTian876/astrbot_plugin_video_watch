@@ -164,11 +164,12 @@ def test_build_watch_config_v1_3_0_all_14_fields_and_defaults(
     data_dir = tmp_path / "cfg_data"
     main_mod = _load_main_with_stubs(monkeypatch, data_dir)
 
-    assert main_mod.PLUGIN_VERSION == "1.3.2"
+    assert main_mod.PLUGIN_VERSION == "1.3.3"
 
     default_cfg = main_mod.build_watch_config({}, data_dir=data_dir)
     assert default_cfg.taste_provider_id == ""
     assert default_cfg.topic_digest_provider_id == ""
+    assert default_cfg.embedding_provider_id == ""
     assert default_cfg.pick_provider_id == ""
     assert default_cfg.share_copy_provider_id == ""
     assert default_cfg.keep_rejected_digests is False
@@ -189,10 +190,14 @@ def test_build_watch_config_v1_3_0_all_14_fields_and_defaults(
     custom_raw = {
         "understanding": {
             "taste_provider_id": "__chat__",
+            # Legacy v1.3.2 streaming keys must be silently ignored on upgrade
+            "stream_native_video": True,
+            "stream_chunk_idle_timeout_s": 15,
         },
         "memory": {
             "keep_rejected_digests": True,
             "enable_embedding_search": True,
+            "embedding_provider_id": "emb/custom-vec",
             "enable_digest_refresh": True,
             "digest_refresh_ttl_hours": 48,
             "refresh_candidate_min_age_days": 0,
@@ -215,8 +220,11 @@ def test_build_watch_config_v1_3_0_all_14_fields_and_defaults(
         },
     }
     custom_cfg = main_mod.build_watch_config(custom_raw, data_dir=data_dir)
+    assert not hasattr(custom_cfg, "stream_native_video")
+    assert not hasattr(custom_cfg, "stream_chunk_idle_timeout_s")
     assert custom_cfg.taste_provider_id == "__chat__"
     assert custom_cfg.topic_digest_provider_id == "custom/topic-llm"
+    assert custom_cfg.embedding_provider_id == "emb/custom-vec"
     assert custom_cfg.pick_provider_id == "custom/pick-llm"
     assert custom_cfg.share_copy_provider_id == "__chat__"
     assert custom_cfg.keep_rejected_digests is True
@@ -358,6 +366,23 @@ async def test_search_watched_tool_fts5_topic_digest_and_embedding_fail_open(
         res_sem = await plugin.search_watched(ev, "完全不同字面的语义召回", platform="all", top_k=5)
         assert "深空星云光学成像记录" in res_sem
         assert "bilibili:BV1cosmos0002" in res_sem
+
+        # Configured memory.embedding_provider_id is forwarded to embed_text_fail_open(..., provider_id=...)
+        captured_emb_pids: list[str] = []
+
+        async def _spy_embed(
+            _ctx: Any, _text: str, *, provider_id: str = "", **_kw: Any
+        ) -> list[float]:
+            captured_emb_pids.append(provider_id)
+            return [1.0, 0.0, 0.0, 0.0]
+
+        raw_cfg["memory"]["embedding_provider_id"] = "emb/custom-vec"
+        await plugin.apply_config_update()
+        assert plugin.watch_config.embedding_provider_id == "emb/custom-vec"
+        monkeypatch.setattr(main_mod, "embed_text_fail_open", _spy_embed)
+        res_sem_pid = await plugin.search_watched(ev, "定向向量模型语义测试", platform="all", top_k=5)
+        assert captured_emb_pids == ["emb/custom-vec"]
+        assert "深空星云光学成像记录" in res_sem_pid
     finally:
         await plugin.terminate()
 
@@ -498,7 +523,7 @@ def test_v1_3_0_marketplace_metadata_i18n_logo_and_readme_compliance() -> None:
     assert re.search(r"^name:\s*astrbot_plugin_video_watch\s*$", meta_text, re.MULTILINE)
     assert re.search(r"^display_name:\s*我会陪你刷视频\s*$", meta_text, re.MULTILINE)
     assert re.search(r"^author:\s*mofei-114\s*$", meta_text, re.MULTILINE)
-    assert re.search(r"^version:\s*1\.3\.2\s*$", meta_text, re.MULTILINE)
+    assert re.search(r"^version:\s*1\.3\.3\s*$", meta_text, re.MULTILINE)
     assert re.search(
         r"^repo:\s*https://github\.com/mofei-114/astrbot_plugin_video_watch\s*$",
         meta_text,
@@ -519,7 +544,7 @@ def test_v1_3_0_marketplace_metadata_i18n_logo_and_readme_compliance() -> None:
         parsed_meta = yaml.safe_load(meta_text)
         assert parsed_meta["name"] == "astrbot_plugin_video_watch"
         assert parsed_meta["display_name"] == "我会陪你刷视频"
-        assert parsed_meta["version"] == "1.3.2"
+        assert parsed_meta["version"] == "1.3.3"
         assert parsed_meta["category"] == "media"
         assert parsed_meta["social_link"] == "https://github.com/mofei-114"
         assert parsed_meta["links"]["issues"] == "https://github.com/mofei-114/astrbot_plugin_video_watch/issues"

@@ -84,7 +84,7 @@ class _FakeContextV13:
 
 def _make_plugin(store: WatchStore, ctx: _FakeContextV13) -> Any:
     p = types.SimpleNamespace()
-    p.PLUGIN_VERSION = "1.3.2"
+    p.PLUGIN_VERSION = "1.3.3"
     p.context = ctx
     p.config = {
         "reactive": {"enable": True},
@@ -393,7 +393,7 @@ async def test_v1_3_0_all_9_new_routes_end_to_end(tmp_path: Path) -> None:
         req_holder["req"] = _FakeReq(username="admin")
         r_status = await api.api_status()
         assert r_status["status"] == "ok"
-        assert r_status["data"]["plugin_version"] == "1.3.2"
+        assert r_status["data"]["plugin_version"] == "1.3.3"
         mem = r_status["data"]["memory"]
         assert mem["topic_count"] == 1
         assert mem["archived_count"] == 1
@@ -513,11 +513,11 @@ def test_v1_3_0_dashboard_brand_themes_routes_and_static_parity() -> None:
     js = (DASHBOARD_DIR / "app.js").read_text(encoding="utf-8")
     schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
 
-    # 1. Brand rename 「我会陪你刷视频」 + v1.3.1 + local logo.png
+    # 1. Brand rename 「我会陪你刷视频」 + v1.3.3 + local logo.png
     assert "<title>我会陪你刷视频" in html
     assert '<h1 class="brand-title">我会陪你刷视频</h1>' in html
     assert 'src="./logo.png"' in html
-    assert ">v1.3.2<" in html
+    assert ">v1.3.3<" in html
     logo_bytes = (DASHBOARD_DIR / "logo.png").read_bytes()
     assert logo_bytes.startswith(b"\x89PNG\r\n\x1a\n"), "views/dashboard/logo.png must be a valid PNG"
 
@@ -945,8 +945,8 @@ def test_v1_3_1_dashboard_static_parity_and_smart_llm_slots() -> None:
     js = (DASHBOARD_DIR / "app.js").read_text(encoding="utf-8")
     schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
 
-    # 1. Version v1.3.1 + brand intact
-    assert ">v1.3.2<" in html
+    # 1. Version v1.3.3 + brand intact
+    assert ">v1.3.3<" in html
     assert '<h1 class="brand-title">我会陪你刷视频</h1>' in html
 
     # 2. All 5 new v1.3.1 LLM slot data-cfg keys exist in index.html & _conf_schema.json
@@ -1044,3 +1044,218 @@ def test_v1_3_1_guided_wizard_editorial_polish_contracts() -> None:
         assert css_sel in css, f"Missing wizard CSS selector: {css_sel}"
     for js_fn in ("showWizardNotice", "renderWizardIdentityCard", "populateWizardSlotSelects", "renderWizardPersonaStrip", "renderWizardStep3LiveSummary", "renderWizardCommentInteractQuick", "handleWizardAddBinding", "renderWizardStep4"):
         assert js_fn in js, f"Missing wizard JS function: {js_fn}"
+
+
+@pytest.mark.asyncio
+async def test_v1_3_3_embedding_provider_discovery_config_and_search_forwarding(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify v1.3.3 embedding provider discovery, status summary, config validation, search forwarding, and non-streaming status."""
+    store = WatchStore(tmp_path / "watch_v133.db")
+    await store.initialize()
+    try:
+        ctx = _FakeContextV13()
+
+        class _FakeEmbProvider:
+            def __init__(self, pid: str, model: str, ptype: str, dim: int) -> None:
+                self._meta = types.SimpleNamespace(id=pid, model=model, type=ptype)
+                self._dim = dim
+
+            def meta(self) -> Any:
+                return self._meta
+
+            def get_model(self) -> str:
+                return self._meta.model
+
+            def get_dim(self) -> int:
+                return self._dim
+
+        emb_default = _FakeEmbProvider("openai-emb-small", "text-embedding-3-small", "openai_embedding", 1536)
+        emb_local = _FakeEmbProvider("bge-m3-local", "bge-m3", "openai_embedding", 1024)
+        ctx.get_all_embedding_providers = lambda: [emb_default, emb_local]
+        ctx.get_using_embedding_provider = lambda: emb_default
+
+        plugin = _make_plugin(store, ctx)
+        # Simulate legacy keys present in an old user JSON file
+        plugin.config["understanding"]["stream_native_video"] = True
+        plugin.config["understanding"]["stream_chunk_idle_timeout_s"] = 15
+
+        req_holder: dict[str, Any] = {"req": _FakeReq(username="admin")}
+        web_api = VideoWatchWebAPI(plugin, request_getter=lambda: req_holder["req"])
+        assert web_api.register() == 35
+        assert len(ctx.registered_web_apis) == 35
+
+        # 1. GET /providers exposes embedding_providers + active/effective IDs
+        prov_resp = await web_api.api_providers()
+        assert prov_resp["status"] == "ok"
+        pdata = prov_resp["data"]
+        assert len(pdata["embedding_providers"]) == 2
+        assert pdata["active_embedding_provider_id"] == "openai-emb-small"
+        assert pdata["effective_embedding_provider_id"] == "openai-emb-small"
+        assert pdata["embedding_providers"][0]["is_active"] is True
+        assert pdata["embedding_providers"][0]["dim"] == 1536
+        assert pdata["embedding_providers"][1]["id"] == "bge-m3-local"
+
+        # 2. GET /status exposes memory embedding flags and omits removed streaming fields
+        st_resp = await web_api.api_status()
+        assert st_resp["status"] == "ok"
+        sdata = st_resp["data"]
+        assert sdata["plugin_version"] == "1.3.3"
+        assert sdata["memory"]["embedding_available"] is True
+        assert sdata["memory"]["embedding_provider_id"] == ""
+        assert sdata["memory"]["effective_embedding_provider_id"] == "openai-emb-small"
+        assert sdata["memory"]["embedding_provider_label"] == "text-embedding-3-small"
+        assert "stream_native_video" not in sdata["model"]
+        assert "stream_chunk_idle_timeout_s" not in sdata["model"]
+
+        # 3. POST /config validates memory.embedding_provider_id (accepts string, rejects non-string)
+        for bad_val in (123, True, ["bad"]):
+            req_holder["req"] = _FakeReq(username="admin", body={"memory": {"embedding_provider_id": bad_val}})
+            with pytest.raises(ValueError):
+                await web_api.api_save_config()
+
+        req_holder["req"] = _FakeReq(
+            username="admin",
+            body={
+                "memory": {
+                    "enable_embedding_search": True,
+                    "embedding_provider_id": "  bge-m3-local  ",
+                },
+                # Legacy keys in an old client payload are silently skipped
+                "understanding": {
+                    "understanding_timeout_s": 75,
+                    "stream_native_video": True,
+                    "stream_chunk_idle_timeout_s": 20,
+                },
+            },
+        )
+        ok_resp = await web_api.api_save_config()
+        assert ok_resp["status"] == "ok"
+        assert ok_resp["data"]["config"]["memory"]["embedding_provider_id"] == "bge-m3-local"
+        assert ok_resp["data"]["config"]["understanding"]["understanding_timeout_s"] == 75
+        assert "stream_native_video" not in ok_resp["data"]["config"]["understanding"]
+
+        req_holder["req"] = _FakeReq(username="admin")
+        st2 = await web_api.api_status()
+        assert st2["data"]["memory"]["embedding_provider_id"] == "bge-m3-local"
+        assert st2["data"]["memory"]["effective_embedding_provider_id"] == "bge-m3-local"
+        assert st2["data"]["memory"]["embedding_provider_label"] == "bge-m3"
+
+        # 4. GET /history/search forwards memory.embedding_provider_id to embed_text_fail_open
+        captured: dict[str, Any] = {}
+
+        async def _fake_embed(context: Any, text: str, *, provider_id: str = "") -> list[float]:
+            captured["text"] = text
+            captured["provider_id"] = provider_id
+            return [0.1, 0.2, 0.3]
+
+        import video_watch.media.embedding as mem_embed_mod
+
+        monkeypatch.setattr(mem_embed_mod, "embed_text_fail_open", _fake_embed)
+        req_holder["req"] = _FakeReq(username="admin", query={"q": "手冲咖啡"})
+        search_resp = await web_api.api_history_search()
+        assert search_resp["status"] == "ok"
+        assert captured == {"text": "手冲咖啡", "provider_id": "bge-m3-local"}
+
+        # 5. Fallback discovery via ctx.provider_manager.embedding_provider_insts
+        ctx_pm = _FakeContextV13()
+        ctx_pm.provider_manager = types.SimpleNamespace(embedding_provider_insts=[emb_local])
+        plugin_pm = _make_plugin(store, ctx_pm)
+        req_holder["req"] = _FakeReq(username="admin")
+        web_api_pm = VideoWatchWebAPI(plugin_pm, request_getter=lambda: req_holder["req"])
+        prov_pm = await web_api_pm.api_providers()
+        assert prov_pm["status"] == "ok"
+        assert len(prov_pm["data"]["embedding_providers"]) == 1
+        assert prov_pm["data"]["embedding_providers"][0]["id"] == "bge-m3-local"
+    finally:
+        await store.close()
+
+
+def test_v1_3_3_settings_6_scoped_pages_compact_picker_and_non_streaming_contracts() -> None:
+    """Verify v1.3.3 6-page scoped Settings, embedding selector, compact Step 1 vision picker, and zero LLM streaming."""
+    from collections import Counter
+
+    html_path = DASHBOARD_DIR / "index.html"
+    css_path = DASHBOARD_DIR / "styles.css"
+    js_path = DASHBOARD_DIR / "app.js"
+    api_path = PLUGIN_ROOT / "video_watch" / "web" / "api.py"
+
+    for p in (html_path, css_path, js_path, api_path):
+        assert not p.read_bytes().startswith(b"\xef\xbb\xbf"), f"UTF-8 BOM forbidden: {p.name}"
+
+    html = html_path.read_text(encoding="utf-8")
+    css = css_path.read_text(encoding="utf-8")
+    js = js_path.read_text(encoding="utf-8")
+    api_src = api_path.read_text(encoding="utf-8")
+    schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
+
+    # 1. Exact 6 scoped Settings sub-pages inside <form id="settings-form">
+    form_match = re.search(r'<form id="settings-form"[\s\S]*?</form>', html)
+    assert form_match is not None
+    form_html = form_match.group(0)
+    expected_pages = (
+        "general-basic",
+        "general-advanced",
+        "bili-basic",
+        "bili-advanced",
+        "douyin-basic",
+        "douyin-advanced",
+    )
+    assert 'id="settings-subnav"' in html
+    for page_id in expected_pages:
+        assert f'data-settings-page="{page_id}"' in html, f"Missing settings sub-tab: {page_id}"
+        assert f'id="settings-page-{page_id}"' in form_html, f"Missing settings pane: {page_id}"
+        assert f'data-settings-pane="{page_id}"' in form_html
+
+    # 2. Embedding selector + 6 newly exposed Douyin advanced keys, zero duplicates, all in schema
+    assert 'id="cfg-embedding-provider"' in form_html
+    assert 'data-cfg="memory.embedding_provider_id"' in form_html
+    assert 'id="embedding-availability-hint"' in form_html
+    for dy_key in (
+        "browser.channel",
+        "browser.headless",
+        "browser.max_runs_before_recycle",
+        "browser.page_timeout_s",
+        "douyin_dm.daily_recycle_hour",
+        "douyin_dm.login_timeout_s",
+    ):
+        assert f'data-cfg="{dy_key}"' in form_html, f"Missing newly exposed Douyin key: {dy_key}"
+
+    form_keys = re.findall(r'data-cfg="([^"]+)"', form_html)
+    dups = {k: c for k, c in Counter(form_keys).items() if c > 1}
+    assert dups == {}, f"Duplicate data-cfg inside #settings-form: {dups}"
+    assert len(form_keys) == 101
+
+    schema_keys = {
+        f"{sec}.{k}"
+        for sec, sobj in schema.items()
+        if isinstance(sobj, dict)
+        for k in (sobj.get("items") or {})
+    }
+    assert set(form_keys).issubset(schema_keys)
+
+    # 3. Removed streaming keys absent from api.py, index.html, and app.js
+    for removed in ("stream_native_video", "stream_chunk_idle_timeout_s"):
+        assert removed not in api_src
+        assert removed not in html
+        assert removed not in js
+
+    # 4. Compact Step 1 vision picker (single active summary + <select>, no multi-card provider wall)
+    assert 'id="provider-cards-grid"' in html
+    assert 'id="wiz-vision-provider-select"' in html
+    assert 'id="wiz-vision-active-name"' in html
+    assert "provider-picker-card" in css
+    assert "data-provider-id=" not in js
+
+    # 5. Zero forbidden jargon in visible HTML & zero inline on*= handlers
+    visible_html = re.sub(r"<[^>]+>", " ", html)
+    for forbidden in ("SESSDATA", "bili_jct", "DedeUserID", "Cookie", "provider_id", "UMO", "aweme_id"):
+        assert not re.search(forbidden, visible_html, re.IGNORECASE), f"Forbidden jargon in HTML: {forbidden}"
+    assert not re.search(r"\son[a-z]+\s*=", html, re.IGNORECASE)
+
+    # 6. Settings navigation CSS & JS helpers present
+    for css_tok in (".settings-subnav", ".settings-subtab.is-active", ".settings-scope-banner.is-bili", ".settings-scope-banner.is-douyin"):
+        assert css_tok in css
+    for js_tok in ("switchSettingsPage", "populateEmbeddingProviderSelect", "updateEmbeddingAvailabilityHint"):
+        assert js_tok in js

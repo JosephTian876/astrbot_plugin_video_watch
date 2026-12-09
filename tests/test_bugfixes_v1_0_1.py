@@ -7,11 +7,10 @@ Covers:
    while NEVER retrying send_msg on network timeout.
 3. BilibiliPlatformAdapter tolerates transient poll hiccups (no instant 7200s lockout
    or premature get_client()->None drop), and api_bili_qr_poll clears adapter breakers.
-4. VideoUnderstandingEngine._consume_async_stream uses a larger first-chunk (TTFT)
-   budget before chunk #1 arrives, while enforcing chunk_idle_timeout_s after chunk #1.
-5. Tier 2 (keyframes + audio) & Tier 3 (keyframes only) stream directly on Gemini
-   native providers via generate_content_stream (avoiding non-streaming 25s 504s
-   and chat-hook tool wrapping).
+4. VideoUnderstandingEngine enforces unified non-streaming `llm_timeout_s` with zero
+   streaming/chunk-idle wrappers.
+5. Tier 2 (keyframes + audio) & Tier 3 (keyframes only) call non-streaming Gemini
+   native `generate_content` directly (bypassing chat-hook tool wrapping).
 6. _ordered_candidate_providers caps automatic fallback providers when an explicit
    vision_provider_id is configured (avoiding burning through all 9 providers).
 7. video_watch.log_utils routes submodule logs cleanly without breaking standalone tests.
@@ -29,10 +28,8 @@ from typing import Any
 import httpx
 import pytest
 
-from video_watch.media.understand import (
-    VideoUnderstandingEngine,
-    _consume_async_stream,
-)
+from video_watch.media import understand as understand_mod
+from video_watch.media.understand import VideoUnderstandingEngine
 from video_watch.models import VideoMedia, WatchConfig
 from video_watch.providers.base import AuthExpiredError, RateLimitError
 from video_watch.providers.bilibili.auth import BilibiliAuthManager
@@ -265,64 +262,22 @@ async def test_api_bili_qr_poll_clears_adapter_breaker_and_circuits(tmp_path: Pa
 
 
 # ---------------------------------------------------------------------------
-# 4. _consume_async_stream separates first-chunk TTFT from post-first-chunk idle
+# 4. Pure non-streaming Gemini requests under unified llm_timeout_s (v1.3.3)
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.asyncio
-async def test_consume_async_stream_allows_ttft_longer_than_chunk_idle() -> None:
-    async def slow_first_fast_rest():
-        # First chunk arrives after 0.18s (> chunk_idle_timeout_s=0.08s),
-        # subsequent chunks arrive every 0.02s (< 0.08s).
-        await asyncio.sleep(0.18)
-        yield "chunk-1"
-        await asyncio.sleep(0.02)
-        yield "chunk-2"
-
-    received: list[str] = []
-    await _consume_async_stream(
-        slow_first_fast_rest,
-        on_chunk=received.append,
-        total_timeout_s=2.0,
-        chunk_idle_timeout_s=0.08,
-        first_chunk_timeout_s=0.50,
-        label="test stream",
-    )
-    assert received == ["chunk-1", "chunk-2"]
-
-
-@pytest.mark.asyncio
-async def test_consume_async_stream_still_enforces_idle_after_first_chunk() -> None:
-    closed = {"flag": False}
-
-    async def stalls_after_first():
-        try:
-            yield "chunk-1"
-            await asyncio.sleep(5.0)
-            yield "never"
-        finally:
-            closed["flag"] = True
-
-    received: list[str] = []
-    with pytest.raises(TimeoutError, match="chunk_idle_timeout"):
-        await _consume_async_stream(
-            stalls_after_first,
-            on_chunk=received.append,
-            total_timeout_s=2.0,
-            chunk_idle_timeout_s=0.08,
-            first_chunk_timeout_s=0.50,
-            label="test stream",
-        )
-    assert received == ["chunk-1"]
-    assert closed["flag"] is True
+def test_understand_module_removed_streaming_timeout_helpers() -> None:
+    assert not hasattr(understand_mod, "_consume_async_stream")
+    assert not hasattr(understand_mod, "_close_async_stream")
+    assert not hasattr(understand_mod, "_is_streaming_unsupported_error")
 
 
 # ---------------------------------------------------------------------------
-# 5. Tier 2 & Tier 3 stream directly on Gemini providers (bypassing non-stream llm_generate)
+# 5. Tier 2 & Tier 3 call non-streaming Gemini generate_content directly
 # ---------------------------------------------------------------------------
 
 
-class _FakeGeminiStreamProvider:
+class _FakeGeminiNonStreamProvider:
     def __init__(self, pid: str, model: str = "gemini-3.6-flash") -> None:
         self._pid = pid
         self._model = model
@@ -332,11 +287,11 @@ class _FakeGeminiStreamProvider:
             "model": model,
             "modalities": ["text", "image", "audio", "tool_use"],
         }
-        self.stream_calls: list[dict[str, Any]] = []
+        self.generate_calls: list[dict[str, Any]] = []
         self.client = types.SimpleNamespace(
             models=types.SimpleNamespace(
                 generate_content=self._non_stream,
-                generate_content_stream=self._stream,
+                generate_content_stream=self._forbid_stream,
             )
         )
 
@@ -348,33 +303,29 @@ class _FakeGeminiStreamProvider:
     def get_model(self) -> str:
         return self._model
 
+    async def _forbid_stream(self, **kwargs: Any) -> Any:
+        raise AssertionError("Streaming generate_content_stream must NOT be called")
+
     async def _non_stream(self, **kwargs: Any) -> Any:
-        raise AssertionError("Non-streaming generate_content should NOT be called when stream_native_video=True")
-
-    async def _stream(self, **kwargs: Any) -> Any:
-        self.stream_calls.append(kwargs)
-
-        async def _gen():
-            payload = json.dumps(
-                {
-                    "summary": "流式多模态帧+音频总结成功",
-                    "visual_highlights": ["[帧1] 画面清晰"],
-                    "spoken_points": ["口播要点"],
-                    "mood_and_bgm": "轻松",
-                    "notable_comments": [],
-                    "tags": ["测试"],
-                },
-                ensure_ascii=False,
-            )
-            part = types.SimpleNamespace(text=payload, thought=False)
-            cand = types.SimpleNamespace(
-                content=types.SimpleNamespace(parts=[part]),
-                finish_reason="STOP",
-            )
-            usage = types.SimpleNamespace(total_token_count=321)
-            yield types.SimpleNamespace(candidates=[cand], usage_metadata=usage)
-
-        return _gen()
+        self.generate_calls.append(kwargs)
+        payload = json.dumps(
+            {
+                "summary": "非流式多模态帧+音频总结成功",
+                "visual_highlights": ["[帧1] 画面清晰"],
+                "spoken_points": ["口播要点"],
+                "mood_and_bgm": "轻松",
+                "notable_comments": [],
+                "tags": ["测试"],
+            },
+            ensure_ascii=False,
+        )
+        part = types.SimpleNamespace(text=payload, thought=False)
+        cand = types.SimpleNamespace(
+            content=types.SimpleNamespace(parts=[part]),
+            finish_reason="STOP",
+        )
+        usage = types.SimpleNamespace(total_token_count=321)
+        return types.SimpleNamespace(candidates=[cand], usage_metadata=usage)
 
 
 class _FakeAstrBotContext:
@@ -397,11 +348,11 @@ class _FakeAstrBotContext:
 
     async def llm_generate(self, **kwargs: Any) -> Any:
         self.llm_generate_called = True
-        raise AssertionError("Should use Gemini streaming directly instead of non-streaming llm_generate")
+        raise AssertionError("Should use direct non-streaming Gemini generate_content")
 
 
 @pytest.mark.asyncio
-async def test_tier2_keyframes_audio_streams_directly_on_gemini_provider(tmp_path: Path) -> None:
+async def test_tier2_keyframes_audio_calls_non_streaming_gemini_directly(tmp_path: Path) -> None:
     # Minimal fake JPEG & MP3 files
     f1 = tmp_path / "f1.jpg"
     f1.write_bytes(b"\xff\xd8\xff\xe0" + b"\x00" * 32 + b"\xff\xd9")
@@ -441,11 +392,10 @@ async def test_tier2_keyframes_audio_streams_directly_on_gemini_provider(tmp_pat
         sys.modules["google.genai.types"] = types_mod
 
     try:
-        gem = _FakeGeminiStreamProvider("primary/gemini-3.6-flash", "gemini-3.6-flash")
+        gem = _FakeGeminiNonStreamProvider("primary/gemini-3.6-flash", "gemini-3.6-flash")
         ctx = _FakeAstrBotContext([gem], active_id="primary/gemini-3.6-flash")
         cfg = WatchConfig(
             provider_id="primary/gemini-3.6-flash",
-            stream_native_video=True,
             enable_native_audio=True,
             llm_timeout_s=60.0,
         )
@@ -463,8 +413,9 @@ async def test_tier2_keyframes_audio_streams_directly_on_gemini_provider(tmp_pat
         assert digest is not None
         assert digest.mode_used == "keyframes_audio"
         assert digest.provider_id == "primary/gemini-3.6-flash"
-        assert "流式多模态" in digest.summary
-        assert len(gem.stream_calls) == 1
+        assert "非流式多模态" in digest.summary
+        assert digest.tokens_est == 321
+        assert len(gem.generate_calls) == 1
         assert ctx.llm_generate_called is False
     finally:
         if not fake_genai_installed:
@@ -479,13 +430,13 @@ async def test_tier2_keyframes_audio_streams_directly_on_gemini_provider(tmp_pat
 
 def test_ordered_candidate_providers_does_not_march_through_all_9_providers() -> None:
     provs = [
-        _FakeGeminiStreamProvider("primary/gemini-3.6-flash", "gemini-3.6-flash"),
-        _FakeGeminiStreamProvider("chat/gemini-pro", "gemini-2.5-pro"),
-        _FakeGeminiStreamProvider("alt1/gemini-pro", "gemini-2.5-pro"),
-        _FakeGeminiStreamProvider("alt2/gemini-pro", "gemini-2.5-pro"),
-        _FakeGeminiStreamProvider("alt3/gemini-pro", "gemini-2.5-pro"),
-        _FakeGeminiStreamProvider("task/helper-model", "helper-model"),
-        _FakeGeminiStreamProvider("memory/summary-model", "summary-model"),
+        _FakeGeminiNonStreamProvider("primary/gemini-3.6-flash", "gemini-3.6-flash"),
+        _FakeGeminiNonStreamProvider("chat/gemini-pro", "gemini-2.5-pro"),
+        _FakeGeminiNonStreamProvider("alt1/gemini-pro", "gemini-2.5-pro"),
+        _FakeGeminiNonStreamProvider("alt2/gemini-pro", "gemini-2.5-pro"),
+        _FakeGeminiNonStreamProvider("alt3/gemini-pro", "gemini-2.5-pro"),
+        _FakeGeminiNonStreamProvider("task/helper-model", "helper-model"),
+        _FakeGeminiNonStreamProvider("memory/summary-model", "summary-model"),
     ]
     ctx = _FakeAstrBotContext(provs, active_id="chat/gemini-pro")
     cfg = WatchConfig(provider_id="primary/gemini-3.6-flash", fallback_provider_ids=[])

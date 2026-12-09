@@ -419,8 +419,6 @@
         try_native_audio: true,
         max_output_tokens: 4096,
         understanding_timeout_s: 60,
-        stream_native_video: true,
-        stream_chunk_idle_timeout_s: 15,
         enable_ad_filter: true,
         enable_scene_keyframes: true,
       },
@@ -491,6 +489,7 @@
       memory: {
         keep_rejected_digests: false,
         enable_embedding_search: false,
+        embedding_provider_id: "",
         enable_digest_refresh: false,
         digest_refresh_ttl_hours: 168,
         refresh_candidate_min_age_days: 7,
@@ -512,6 +511,7 @@
         daily_recycle_hour: 4,
         inter_bubble_delay_min_s: 1.2,
         inter_bubble_delay_max_s: 2.8,
+        login_timeout_s: 180,
       },
       policy: {
         min_gap_seconds: 30,
@@ -836,8 +836,13 @@
       const friendReady = true;
       const pendingCount = mockState.watchlist.filter((item) => item.state === "pending").length;
       const effectiveSttId = mockConfig.understanding.stt_provider_id || "whisper_default";
+      const configuredEmbId = String(mockConfig.memory.embedding_provider_id || "").trim();
+      const effectiveEmbId = configuredEmbId || "openai-emb-small";
+      const effectiveEmbLabel = effectiveEmbId === "bge-m3-local"
+        ? "bge-m3"
+        : (effectiveEmbId === "openai-emb-small" ? "text-embedding-3-small" : effectiveEmbId);
       return {
-        plugin_version: "1.3.2",
+        plugin_version: "1.3.3",
         ui: {
           theme: mockState.uiTheme,
         },
@@ -853,6 +858,10 @@
           refresh_candidate_count: mockState.refreshCandidates.length,
           keep_rejected_digests: Boolean(mockConfig.memory.keep_rejected_digests),
           enable_embedding_search: Boolean(mockConfig.memory.enable_embedding_search),
+          embedding_available: true,
+          embedding_provider_id: configuredEmbId,
+          effective_embedding_provider_id: effectiveEmbId,
+          embedding_provider_label: effectiveEmbLabel,
           enable_digest_refresh: Boolean(mockConfig.memory.enable_digest_refresh),
           enable_topic_digest: Boolean(mockConfig.memory.enable_topic_digest),
           enable_video_archive: Boolean(mockConfig.memory.enable_video_archive),
@@ -904,8 +913,6 @@
         model: {
           vision_provider_id: mockConfig.understanding.vision_provider_id,
           active_provider_id: "gemini-flash-vision",
-          stream_native_video: mockConfig.understanding.stream_native_video,
-          stream_chunk_idle_timeout_s: mockConfig.understanding.stream_chunk_idle_timeout_s,
           understanding_timeout_s: mockConfig.understanding.understanding_timeout_s,
           stt_available: true,
           stt_provider_id: effectiveSttId,
@@ -971,7 +978,13 @@
             stt_providers: [
               { id: "whisper_default", model: "whisper-1", type: "openai_stt", is_active: true },
             ],
+            embedding_providers: [
+              { id: "openai-emb-small", model: "text-embedding-3-small", type: "openai_embedding", dim: 1536, is_active: true },
+              { id: "bge-m3-local", model: "bge-m3", type: "openai_embedding", dim: 1024, is_active: false },
+            ],
             active_stt_provider_id: "whisper_default",
+            active_embedding_provider_id: "openai-emb-small",
+            effective_embedding_provider_id: String(mockConfig.memory.embedding_provider_id || "").trim() || "openai-emb-small",
             active_chat_provider_id: "gemini-flash-vision",
             active_chat_provider_name: "gemini-2.5-flash",
           };
@@ -1204,7 +1217,7 @@
             checks: [
               { name: "抖音快读接口", ok: true, detail: "连接正常", latency_ms: 82 },
               { name: "哔哩哔哩直连通道", ok: true, detail: "视频/字幕/弹幕接口畅通", latency_ms: 54 },
-              { name: "视频理解大脑", ok: true, detail: "gemini-2.5-flash 可用（流式已开启）", latency_ms: 190 },
+              { name: "视频理解大脑", ok: true, detail: "gemini-2.5-flash 可用（非流式请求 · 60s 总超时）", latency_ms: 190 },
               { name: "陪伴插件联动", ok: true, detail: "已检测到 private_companion v7.5.8", latency_ms: 4 },
               { name: "本地缓存与记录库", ok: true, detail: "读写正常", latency_ms: 6 },
             ],
@@ -1346,12 +1359,22 @@
     bridge: null,
     isStandalone: false,
     activeTab: "overview",
+    activeSettingsPage: "general-basic",
     wizardStep: 1,
     wizardVisited: new Set([1]),
     wizardVerified: { watch: false, selftest: false },
     wizardDataLoaded: false,
     status: null,
-    providers: { chat_providers: [], stt_providers: [], active_stt_provider_id: "", active_chat_provider_id: "", active_chat_provider_name: "" },
+    providers: {
+      chat_providers: [],
+      stt_providers: [],
+      embedding_providers: [],
+      active_stt_provider_id: "",
+      active_embedding_provider_id: "",
+      effective_embedding_provider_id: "",
+      active_chat_provider_id: "",
+      active_chat_provider_name: "",
+    },
     config: null,
     configSnapshot: null,
     settingsDirty: false,
@@ -1754,6 +1777,37 @@
     }
   }
 
+  function switchSettingsPage(pageId) {
+    const validPages = [
+      "general-basic",
+      "general-advanced",
+      "bili-basic",
+      "bili-advanced",
+      "douyin-basic",
+      "douyin-advanced",
+    ];
+    if (!validPages.includes(pageId)) return;
+    state.activeSettingsPage = pageId;
+
+    const subnav = $("settings-subnav");
+    if (subnav) {
+      subnav.querySelectorAll("[data-settings-page]").forEach((btn) => {
+        const active = btn.dataset.settingsPage === pageId;
+        btn.classList.toggle("is-active", active);
+        btn.setAttribute("aria-selected", active ? "true" : "false");
+      });
+    }
+
+    const form = $("settings-form");
+    if (form) {
+      form.querySelectorAll("[data-settings-pane]").forEach((pane) => {
+        const active = pane.dataset.settingsPane === pageId;
+        pane.classList.toggle("is-active", active);
+        pane.hidden = !active;
+      });
+    }
+  }
+
   function switchWizardStep(stepNum) {
     const num = Number(stepNum);
     if (![1, 2, 3, 4].includes(num)) return;
@@ -1789,7 +1843,7 @@
     try {
       const [statusData, providersData, configData] = await Promise.all([
         apiGet("status"),
-        apiGet("providers").catch(() => ({ chat_providers: [], stt_providers: [] })),
+        apiGet("providers").catch(() => ({ chat_providers: [], stt_providers: [], embedding_providers: [] })),
         apiGet("config").catch(() => null),
       ]);
 
@@ -1815,13 +1869,17 @@
         state.providers = {
           chat_providers: Array.isArray(providersData.chat_providers) ? providersData.chat_providers : [],
           stt_providers: Array.isArray(providersData.stt_providers) ? providersData.stt_providers : [],
+          embedding_providers: Array.isArray(providersData.embedding_providers) ? providersData.embedding_providers : [],
           active_stt_provider_id: String(providersData.active_stt_provider_id || ""),
+          active_embedding_provider_id: String(providersData.active_embedding_provider_id || ""),
+          effective_embedding_provider_id: String(providersData.effective_embedding_provider_id || ""),
           active_chat_provider_id: String(providersData.active_chat_provider_id || ""),
           active_chat_provider_name: String(providersData.active_chat_provider_name || ""),
         };
       }
       populateJudgeProviderSelects();
       populateSttProviderSelect();
+      populateEmbeddingProviderSelect();
       populateSmartLlmSlotSelects();
       if (configData && !state.settingsDirty) {
         state.configSnapshot = deepClone(state.config);
@@ -1951,6 +2009,71 @@
         hint.textContent = "暂未检测到 AstrBot STT 服务；如需语音转写，请先在 AstrBot 控制台添加 STT 提供商";
       }
     }
+  }
+
+  function updateEmbeddingAvailabilityHint(selectedId) {
+    const hint = $("embedding-availability-hint");
+    if (!hint) return;
+    const embList = Array.isArray(state.providers.embedding_providers) ? state.providers.embedding_providers : [];
+    const mem = state.status?.memory || {};
+    const embAvailable = Boolean(embList.length > 0 || mem.embedding_available);
+    const picked = String(selectedId || "").trim();
+
+    if (embAvailable) {
+      let label = "";
+      if (picked) {
+        const hit = embList.find((p) => p.id === picked);
+        label = hit ? (hit.model || hit.id) : picked;
+      } else {
+        label = mem.embedding_provider_label
+          || (embList.find((p) => p.is_active)?.model)
+          || (embList[0]?.model)
+          || state.providers.effective_embedding_provider_id
+          || mem.effective_embedding_provider_id
+          || "默认向量模型";
+      }
+      hint.textContent = picked
+        ? `已指定向量模型（${label}）；开启上方「启用向量语义融合检索」后将使用该模型。`
+        : `已检测到可用向量模型（${label}）；开启上方「启用向量语义融合检索」后自动使用。`;
+    } else {
+      hint.textContent = "暂未检测到 AstrBot 向量模型；若在 AstrBot 控制台添加后可在此选择，未配置时自动回退关键词检索。";
+    }
+  }
+
+  function populateEmbeddingProviderSelect(forceFromConfig = false) {
+    const sel = $("cfg-embedding-provider");
+    const embList = Array.isArray(state.providers.embedding_providers) ? state.providers.embedding_providers : [];
+    let currentVal = "";
+
+    if (sel) {
+      const cfgVal = String(getNested(state.config, "memory.embedding_provider_id", ""));
+      const preserveCurrent = !forceFromConfig && state.settingsDirty && sel.dataset.hydrated === "1";
+      currentVal = preserveCurrent ? sel.value : cfgVal;
+      sel.innerHTML = "";
+      const defOpt = document.createElement("option");
+      defOpt.value = "";
+      defOpt.textContent = "自动使用 AstrBot 默认向量模型";
+      sel.appendChild(defOpt);
+      for (const p of embList) {
+        const opt = document.createElement("option");
+        opt.value = p.id;
+        const modelName = p.model || p.id;
+        const dimText = p.dim ? ` (${p.dim}维)` : "";
+        const typeText = p.type ? ` · ${p.type}` : "";
+        opt.textContent = `${modelName}${dimText}${typeText}${p.is_active ? " · 默认" : ""}`;
+        sel.appendChild(opt);
+      }
+      if (currentVal && ![...sel.options].some((o) => o.value === currentVal)) {
+        const extra = document.createElement("option");
+        extra.value = currentVal;
+        extra.textContent = currentVal;
+        sel.appendChild(extra);
+      }
+      sel.value = currentVal;
+      sel.dataset.hydrated = "1";
+    }
+
+    updateEmbeddingAvailabilityHint(currentVal);
   }
 
   function getActiveChatProviderLabel() {
@@ -3333,7 +3456,7 @@
     const st = state.status;
     if (!st) return;
 
-    $("plugin-version").textContent = `v${st.plugin_version || "1.3.2"}`;
+    $("plugin-version").textContent = `v${st.plugin_version || "1.3.3"}`;
 
     // 1. Readiness Banner, Connection Pill & 4-KPI Strip
     const cl = st.checklist || {};
@@ -3527,9 +3650,8 @@
       }
     }
     populateSttProviderSelect();
-    $("model-stream-info").textContent = mdl.stream_native_video !== false
-      ? `流式加速 · ${mdl.understanding_timeout_s || 60}s 保护`
-      : `常规模式 · ${mdl.understanding_timeout_s || 60}s 保护`;
+    populateEmbeddingProviderSelect();
+    $("model-stream-info").textContent = `非流式请求 · ${mdl.understanding_timeout_s || 60}s 总超时`;
 
     // 7. Usage & Share Summary Card (+ KPI Usage Card)
     const usage = st.usage || {};
@@ -4529,53 +4651,104 @@
 
     const currentVisionId = String(
       getNested(state.config, "understanding.vision_provider_id", state.status?.model?.vision_provider_id || "")
-    );
-    const activeId = String(state.status?.model?.active_provider_id || "");
-    const providers = state.providers.chat_providers || [];
+    ).trim();
+    const activeId = String(
+      state.providers.active_chat_provider_id || state.status?.model?.active_provider_id || ""
+    ).trim();
+    const providers = Array.isArray(state.providers.chat_providers) ? state.providers.chat_providers : [];
 
-    const cards = [];
+    const selectedObj = currentVisionId
+      ? providers.find((p) => p.id === currentVisionId) || null
+      : null;
+    const effectiveObj = selectedObj
+      || providers.find((p) => p.id === activeId || p.is_active)
+      || null;
 
-    // Auto-follow card
-    const isAutoSelected = !currentVisionId;
-    cards.push(`
-      <button type="button" class="provider-card ${isAutoSelected ? "is-selected" : ""}" data-provider-id="">
-        <div class="provider-card-head">
-          <span class="provider-title">自动跟随当前聊天大脑</span>
-          ${isAutoSelected ? `<span class="provider-check">✓</span>` : ""}
-        </div>
-        <div class="provider-badges">
-          <span class="badge-active">省心默认</span>
-        </div>
-        <span class="muted-text text-xs">当前自动使用：${escapeHtml(resolveProviderDisplayName(activeId) || "系统默认模型")}</span>
-      </button>
-    `);
+    const isAuto = !currentVisionId;
+    const displayName = isAuto
+      ? "自动跟随当前聊天大脑"
+      : (selectedObj?.model || currentVisionId);
+    const mods = (Array.isArray(effectiveObj?.modalities) ? effectiveObj.modalities : [])
+      .map(labelModality)
+      .filter(Boolean);
+    const uniqueMods = [...new Set(mods)];
 
-    for (const p of providers) {
-      const selected = currentVisionId === p.id;
-      const mods = (Array.isArray(p.modalities) ? p.modalities : [])
-        .map(labelModality)
-        .filter(Boolean);
-      const uniqueMods = [...new Set(mods)];
-      const title = p.model || p.id || "未命名模型";
-      const subLabel = p.type ? `${p.type} 线路` : "可用对话模型";
-
-      cards.push(`
-        <button type="button" class="provider-card ${selected ? "is-selected" : ""}" data-provider-id="${escapeHtml(p.id)}">
-          <div class="provider-card-head">
-            <span class="provider-title">${escapeHtml(title)}</span>
-            ${selected ? `<span class="provider-check">✓</span>` : ""}
-          </div>
-          <div class="provider-badges">
-            ${p.recommended ? `<span class="badge-rec">推荐看视频</span>` : ""}
-            ${p.is_active ? `<span class="badge-active">当前对话中</span>` : ""}
-            ${uniqueMods.map((m) => `<span class="badge-mod">${escapeHtml(m)}</span>`).join("")}
-          </div>
-          <span class="muted-text text-xs">${escapeHtml(subLabel)}</span>
-        </button>
-      `);
+    const badges = [];
+    if (isAuto) badges.push(`<span class="badge-active">省心默认</span>`);
+    if (effectiveObj?.recommended) badges.push(`<span class="badge-rec">推荐看视频</span>`);
+    if (!isAuto && effectiveObj?.is_active) badges.push(`<span class="badge-active">当前对话中</span>`);
+    for (const m of uniqueMods) {
+      badges.push(`<span class="badge-mod">${escapeHtml(m)}</span>`);
     }
 
-    grid.innerHTML = cards.join("");
+    let explainText = "";
+    if (isAuto) {
+      const activeName = resolveProviderDisplayName(activeId) || getActiveChatProviderLabel() || "系统默认模型";
+      explainText = `当前自动使用「${activeName}」，与日常对话保持一致，省心免折腾。`;
+    } else if (selectedObj) {
+      const routeText = selectedObj.type ? `${selectedObj.type} 线路 · ` : "";
+      explainText = selectedObj.recommended
+        ? `${routeText}支持直接理解视频画面或音轨，看视频效果更佳。`
+        : `${routeText}若不支持原生视频，将自动切换关键帧截图与字幕/语音转写。`;
+    } else {
+      explainText = "已使用自定义指定模型；如需更换，可从右侧下拉框挑选其他模型。";
+    }
+
+    const recommendedList = providers.filter((p) => Boolean(p.recommended));
+    const otherList = providers.filter((p) => !p.recommended);
+    const formatOptionLabel = (p) => {
+      const base = p.model || p.id || "未命名模型";
+      const activeTag = p.is_active ? " · 当前对话" : "";
+      const typeTag = p.type ? ` (${p.type})` : "";
+      return `${base}${activeTag}${typeTag}`;
+    };
+
+    const optHtml = [
+      `<option value="">自动跟随当前聊天大脑（省心默认）</option>`,
+    ];
+    if (recommendedList.length > 0) {
+      optHtml.push(
+        `<optgroup label="推荐看视频模型">`
+        + recommendedList
+          .map((p) => `<option value="${escapeHtml(p.id)}">${escapeHtml(formatOptionLabel(p))}</option>`)
+          .join("")
+        + `</optgroup>`
+      );
+    }
+    if (otherList.length > 0) {
+      optHtml.push(
+        `<optgroup label="其他模型">`
+        + otherList
+          .map((p) => `<option value="${escapeHtml(p.id)}">${escapeHtml(formatOptionLabel(p))}</option>`)
+          .join("")
+        + `</optgroup>`
+      );
+    }
+    if (currentVisionId && !selectedObj) {
+      optHtml.push(`<option value="${escapeHtml(currentVisionId)}">${escapeHtml(currentVisionId)}（当前已保存）</option>`);
+    }
+
+    const nameEl = $("wiz-vision-active-name");
+    const countEl = $("wiz-vision-count-pill");
+    const badgesEl = $("wiz-vision-active-badges");
+    const explainEl = $("wiz-vision-active-explain");
+    const sel = $("wiz-vision-provider-select");
+
+    if (nameEl) nameEl.textContent = displayName;
+    if (countEl) {
+      if (providers.length > 0) {
+        countEl.textContent = `共 ${providers.length} 个模型可选`;
+        countEl.hidden = false;
+      } else {
+        countEl.hidden = true;
+      }
+    }
+    if (badgesEl) badgesEl.innerHTML = badges.join("");
+    if (explainEl) explainEl.textContent = explainText;
+    if (sel) {
+      sel.innerHTML = optHtml.join("");
+      sel.value = currentVisionId;
+    }
   }
 
   function renderFriendPanels() {
@@ -4861,6 +5034,7 @@
 
     populateJudgeProviderSelects(true);
     populateSttProviderSelect(true);
+    populateEmbeddingProviderSelect(true);
     populateSmartLlmSlotSelects(true);
 
     form.querySelectorAll("[data-cfg]").forEach((el) => {
@@ -5244,6 +5418,8 @@
   }
 
   async function handleSelectProvider(providerId) {
+    const sel = $("wiz-vision-provider-select");
+    if (sel) sel.disabled = true;
     try {
       const res = await apiPost("config", {
         understanding: { vision_provider_id: providerId },
@@ -5263,7 +5439,11 @@
       showWizardNotice(`已将看视频主大脑切换为「${provDisplay}」，立即生效。`, "ok");
       showToast(`已切换视频大脑为：${provDisplay}`, "success");
     } catch (err) {
+      renderProviderCards();
       showToast(err.message || "切换视频大脑失败", "error");
+    } finally {
+      const nextSel = $("wiz-vision-provider-select");
+      if (nextSel) nextSel.disabled = false;
     }
   }
 
@@ -5612,6 +5792,7 @@
     });
     $("btn-goto-bili-qq-settings").addEventListener("click", () => {
       switchTab("settings");
+      switchSettingsPage("bili-basic");
       const sec = $("settings-sec-share");
       if (sec) sec.scrollIntoView({ behavior: "smooth", block: "start" });
     });
@@ -5619,6 +5800,7 @@
     $("btn-test-comment-gate").addEventListener("click", () => handleTestRoleGate("comment_reply"));
     $("btn-goto-role-gate-settings").addEventListener("click", () => {
       switchTab("settings");
+      switchSettingsPage("general-basic");
       const sec = $("settings-sec-role-gate");
       if (sec) sec.scrollIntoView({ behavior: "smooth", block: "start" });
     });
@@ -5781,11 +5963,15 @@
         const data = await apiGet("providers");
         state.providers.chat_providers = Array.isArray(data?.chat_providers) ? data.chat_providers : [];
         state.providers.stt_providers = Array.isArray(data?.stt_providers) ? data.stt_providers : [];
+        state.providers.embedding_providers = Array.isArray(data?.embedding_providers) ? data.embedding_providers : [];
         state.providers.active_stt_provider_id = String(data?.active_stt_provider_id || "");
+        state.providers.active_embedding_provider_id = String(data?.active_embedding_provider_id || "");
+        state.providers.effective_embedding_provider_id = String(data?.effective_embedding_provider_id || "");
         state.providers.active_chat_provider_id = String(data?.active_chat_provider_id || "");
         state.providers.active_chat_provider_name = String(data?.active_chat_provider_name || "");
         populateJudgeProviderSelects();
         populateSttProviderSelect();
+        populateEmbeddingProviderSelect();
         populateSmartLlmSlotSelects();
         populateWizardSlotSelects();
         renderWizardIdentityCard();
@@ -5800,10 +5986,8 @@
       ev.currentTarget.dataset.userEdited = "1";
     });
     $("btn-save-wiz-rg").addEventListener("click", handleSaveWizardRoleGate);
-    $("provider-cards-grid").addEventListener("click", (ev) => {
-      const card = ev.target.closest(".provider-card");
-      if (!card) return;
-      handleSelectProvider(card.dataset.providerId || "");
+    $("wiz-vision-provider-select").addEventListener("change", (ev) => {
+      handleSelectProvider(ev.currentTarget.value || "");
     });
 
     $("btn-reload-friends").addEventListener("click", () => loadFriends(true));
@@ -6049,6 +6233,50 @@
     });
     $("btn-archive-preview").addEventListener("click", () => handleArchiveVideos(true));
     $("btn-archive-execute").addEventListener("click", () => handleArchiveVideos(false));
+
+    // Settings 6-page scoped sub-navigation & cross-tab shortcuts
+    const settingsSubnav = $("settings-subnav");
+    if (settingsSubnav) {
+      settingsSubnav.addEventListener("click", (ev) => {
+        const btn = ev.target.closest("[data-settings-page]");
+        if (!btn) return;
+        switchSettingsPage(btn.dataset.settingsPage || "");
+      });
+    }
+    const embSel = $("cfg-embedding-provider");
+    if (embSel) {
+      embSel.addEventListener("change", () => {
+        updateEmbeddingAvailabilityHint(embSel.value);
+      });
+    }
+    const gotoBiliCiBtn = $("btn-settings-goto-bili-ci");
+    if (gotoBiliCiBtn) {
+      gotoBiliCiBtn.addEventListener("click", () => {
+        switchTab("taste");
+        const target = $("card-comment-interact");
+        if (target) target.scrollIntoView({ behavior: "smooth", block: "start" });
+      });
+    }
+    const gotoSkippedUpsBtn = $("btn-settings-goto-skipped-ups");
+    if (gotoSkippedUpsBtn) {
+      gotoSkippedUpsBtn.addEventListener("click", () => {
+        switchTab("taste");
+        const target = $("skipped-up-list");
+        if (target) target.scrollIntoView({ behavior: "smooth", block: "start" });
+      });
+    }
+    const gotoDyWizardBtn = $("btn-settings-goto-dy-wizard");
+    if (gotoDyWizardBtn) {
+      gotoDyWizardBtn.addEventListener("click", () => {
+        switchTab("wizard");
+        switchWizardStep(3);
+        const det = $("wiz-douyin-disclosure");
+        if (det) {
+          det.open = true;
+          det.scrollIntoView({ behavior: "smooth", block: "start" });
+        }
+      });
+    }
 
     // Settings form
     const settingsForm = $("settings-form");

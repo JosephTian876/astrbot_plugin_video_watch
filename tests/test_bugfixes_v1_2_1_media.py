@@ -95,27 +95,8 @@ class _FakeGeminiChunk:
         self.usage_metadata = types.SimpleNamespace(total_token_count=tokens)
 
 
-class _FakeAsyncStream:
-    def __init__(self, items: list[Any]) -> None:
-        self._items = list(items)
-        self._idx = 0
-
-    def __aiter__(self) -> _FakeAsyncStream:
-        return self
-
-    async def __anext__(self) -> Any:
-        if self._idx >= len(self._items):
-            raise StopAsyncIteration
-        item = self._items[self._idx]
-        self._idx += 1
-        return item
-
-    async def aclose(self) -> None:
-        return None
-
-
 class _FakeGeminiProvider:
-    def __init__(self, pid: str, stream_factory: Any) -> None:
+    def __init__(self, pid: str, generate_fn: Any) -> None:
         self._pid = pid
         self.provider_config = {
             "id": pid,
@@ -125,8 +106,8 @@ class _FakeGeminiProvider:
         }
         self.client = types.SimpleNamespace(
             models=types.SimpleNamespace(
-                generate_content=self._non_stream,
-                generate_content_stream=stream_factory,
+                generate_content=generate_fn,
+                generate_content_stream=self._forbid_stream,
             )
         )
 
@@ -136,8 +117,8 @@ class _FakeGeminiProvider:
     def get_model(self) -> str:
         return "test-vision-model"
 
-    async def _non_stream(self, **_kw: Any) -> Any:
-        return _FakeGeminiChunk(json.dumps({"summary": "non-stream"}))
+    async def _forbid_stream(self, **_kw: Any) -> Any:
+        raise AssertionError("LLM streaming must NOT be used")
 
 
 class _FakeContext:
@@ -404,7 +385,7 @@ async def test_inaudible_rescue_skips_wasted_vlm_call_when_stt_empty(
         lambda *_a, **_kw: asyncio.sleep(0, result=None),
     )
 
-    stream_calls = {"n": 0}
+    gen_calls = {"n": 0}
     tier1_reply = json.dumps(
         {
             "summary": "纯画面默片演示",
@@ -414,17 +395,17 @@ async def test_inaudible_rescue_skips_wasted_vlm_call_when_stt_empty(
         ensure_ascii=False,
     )
 
-    def _stream_factory(**_kw: Any) -> _FakeAsyncStream:
-        stream_calls["n"] += 1
-        return _FakeAsyncStream([_FakeGeminiChunk(tier1_reply)])
+    async def _generate_fn(**_kw: Any) -> _FakeGeminiChunk:
+        gen_calls["n"] += 1
+        return _FakeGeminiChunk(tier1_reply)
 
     class _DummyStt:
         async def get_text(self, _path: str) -> str:
             return ""
 
-    prov = _FakeGeminiProvider("gem_silent", _stream_factory)
+    prov = _FakeGeminiProvider("gem_silent", _generate_fn)
     ctx = _FakeContext([prov], default_stt=_DummyStt())
-    engine = VideoUnderstandingEngine(ctx, WatchConfig(stream_native_video=True, use_stt_fallback=True))
+    engine = VideoUnderstandingEngine(ctx, WatchConfig(use_stt_fallback=True))
     media = VideoMedia(
         platform="bilibili",
         media_id="BV1Test0009A",
@@ -435,7 +416,7 @@ async def test_inaudible_rescue_skips_wasted_vlm_call_when_stt_empty(
 
     digest = await engine.understand(media, local_video_path=fake_mp4)
     # MUST NOT burn a second VLM call on Tier 3 when STT produced no transcript!
-    assert stream_calls["n"] == 1
+    assert gen_calls["n"] == 1
     assert digest.mode_used == "native_video_gemini"
 
 
@@ -456,20 +437,20 @@ async def test_inspect_video_segment_probes_actual_duration_before_prompt_and_re
 
     captured_prompts: list[str] = []
 
-    def _stream_factory(**kwargs: Any) -> _FakeAsyncStream:
+    async def _generate_fn(**kwargs: Any) -> _FakeGeminiChunk:
         contents = kwargs.get("contents") or []
         if contents:
             for part in getattr(contents[0], "parts", ()):
                 if isinstance(part, dict) and "text" in part:
                     captured_prompts.append(part["text"])
         reply = json.dumps({"finding": "not_observed", "evidence": "片段末尾未见目标", "moments": []}, ensure_ascii=False)
-        return _FakeAsyncStream([_FakeGeminiChunk(reply)])
+        return _FakeGeminiChunk(reply)
 
     monkeypatch.setattr(understand_mod, "probe_video", _fake_probe)
     monkeypatch.setattr(understand_mod, "extract_segment_for_inspection", _fake_slice)
 
-    prov = _FakeGeminiProvider("gem_clamp", _stream_factory)
-    engine = VideoUnderstandingEngine(_FakeContext([prov]), WatchConfig(stream_native_video=True))
+    prov = _FakeGeminiProvider("gem_clamp", _generate_fn)
+    engine = VideoUnderstandingEngine(_FakeContext([prov]), WatchConfig())
     media = VideoMedia(platform="bilibili", media_id="BV1Test0010A", title="45秒短视频", duration_ms=45_000)
 
     res = await engine.inspect_video_segment(

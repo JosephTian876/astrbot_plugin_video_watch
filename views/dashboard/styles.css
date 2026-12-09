@@ -1,6 +1,6 @@
 @charset "UTF-8";
 /* ==========================================================================
-   我会陪你刷视频 · AstrBot 视频陪伴可视化控制台 · v1.3.2
+   我会陪你刷视频 · AstrBot 视频陪伴可视化控制台 · v1.3.3
    完整对齐 private_companion 六套主题（庭院 / 晨雾 / 暮色 / 夜读 / 深林 / 高对比）
    100% 自包含零外链 CDN · 零内联脚本 · WCAG AA+ 对比度
    ========================================================================== */
@@ -2408,6 +2408,55 @@ button.kpi-card:hover {
 .sub-block-head h4 { font-size: 14.5px; font-weight: 700; color: var(--ink-strong); }
 
 .provider-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
+.provider-picker-shell { display: block; }
+.provider-picker-card {
+  display: grid;
+  grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);
+  gap: 16px;
+  align-items: center;
+  padding: 14px 16px;
+  border-radius: var(--r-md);
+  border: 1px solid var(--accent-border);
+  border-left: 3.5px solid var(--accent);
+  background: var(--surface-muted);
+  box-shadow: var(--shadow);
+}
+.provider-picker-summary {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  min-width: 0;
+}
+.provider-picker-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.provider-picker-explain {
+  margin: 0;
+  font-size: 12.2px;
+  color: var(--muted);
+  line-height: 1.5;
+}
+.provider-picker-control {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+.provider-count-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 8px;
+  border-radius: var(--r-pill);
+  font-size: 11px;
+  font-weight: 600;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  color: var(--muted);
+}
+.skeleton-compact { height: 74px; }
 .provider-card {
   text-align: left;
   border: 1px solid var(--line);
@@ -2939,6 +2988,205 @@ button.kpi-card:hover {
    ========================================================================== */
 
 .settings-layout { display: flex; flex-direction: column; gap: 14px; padding-bottom: 72px; }
+
+/* v1.3.3 6-Page Scoped Settings Navigation */
+.settings-subnav {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: var(--r-lg);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  box-shadow: var(--shadow);
+}
+.settings-subnav-group {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 9px 11px;
+  border-radius: var(--r-md);
+  background: var(--surface-muted);
+  border: 1px solid var(--line);
+  min-width: 0;
+}
+.settings-subnav-group-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  color: var(--accent-ink);
+}
+.settings-subnav-group-label::before {
+  content: "";
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--accent);
+  flex-shrink: 0;
+}
+.settings-subnav-group-label.is-bili { color: var(--bili-ink); }
+.settings-subnav-group-label.is-bili::before { background: var(--bili-primary); }
+.settings-subnav-group-label.is-douyin { color: var(--dy-ink); }
+.settings-subnav-group-label.is-douyin::before { background: var(--dy-primary); }
+
+.settings-subnav-pills {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+.settings-subtab {
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--ink);
+  border-radius: var(--r-sm);
+  padding: 7px 10px;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  text-align: center;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  transition: border-color 0.16s var(--ease-out), background 0.16s var(--ease-out), color 0.16s var(--ease-out), box-shadow 0.16s var(--ease-out);
+}
+.settings-subtab:hover {
+  border-color: var(--line-strong);
+  background: var(--surface-raised);
+  color: var(--ink-strong);
+}
+.settings-subtab.is-active {
+  border-color: var(--accent);
+  background: var(--accent-solid);
+  color: var(--on-solid);
+  font-weight: 700;
+  box-shadow: var(--shadow);
+}
+.settings-subtab[data-settings-page^="bili-"].is-active {
+  border-color: var(--bili-primary);
+  background: var(--bili-primary);
+  color: #ffffff;
+}
+.settings-subtab[data-settings-page^="douyin-"].is-active {
+  border-color: var(--dy-primary);
+  background: var(--dy-primary);
+  color: #ffffff;
+}
+
+.settings-page {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.settings-page[hidden] {
+  display: none !important;
+}
+
+.settings-scope-banner {
+  display: flex;
+  align-items: flex-start;
+  gap: 11px;
+  padding: 12px 15px;
+  border-radius: var(--r-md);
+  border: 1px solid var(--accent-border);
+  border-left: 3.5px solid var(--accent);
+  background: var(--accent-soft);
+  color: var(--ink);
+}
+.settings-scope-banner.is-bili {
+  border-color: var(--bili-border);
+  border-left-color: var(--bili-primary);
+  background: var(--bili-soft);
+}
+.settings-scope-banner.is-douyin {
+  border-color: var(--dy-border);
+  border-left-color: var(--dy-primary);
+  background: var(--dy-soft);
+}
+.settings-scope-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  margin-top: 5px;
+  background: var(--accent);
+  flex-shrink: 0;
+}
+.settings-scope-banner.is-bili .settings-scope-dot { background: var(--bili-primary); }
+.settings-scope-banner.is-douyin .settings-scope-dot { background: var(--dy-primary); }
+.settings-scope-banner strong {
+  display: block;
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--ink-strong);
+  margin-bottom: 2px;
+}
+.settings-scope-banner p {
+  margin: 0;
+  font-size: 12.2px;
+  line-height: 1.5;
+  color: var(--muted);
+}
+
+.settings-shortcut-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+  padding: 13px 15px;
+  border-radius: var(--r-md);
+  background: var(--surface-muted);
+  border: 1px dashed var(--line-strong);
+}
+.settings-shortcut-card strong {
+  display: block;
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--ink-strong);
+  margin-bottom: 2px;
+}
+.settings-shortcut-card p {
+  margin: 0;
+  font-size: 12.2px;
+  color: var(--muted);
+}
+
+.settings-info-list {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+.settings-info-item {
+  padding: 11px 13px;
+  border-radius: var(--r-sm);
+  background: var(--surface-muted);
+  border: 1px solid var(--line);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.settings-info-item strong {
+  font-size: 12.8px;
+  font-weight: 700;
+  color: var(--ink-strong);
+}
+.settings-info-item small {
+  font-size: 12px;
+  color: var(--muted);
+  line-height: 1.5;
+}
+
+.dm-config-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+#cfg-bili-zones-custom { margin-top: 2px; }
+
 .settings-section { display: flex; flex-direction: column; gap: 14px; }
 .settings-grid { display: flex; flex-direction: column; gap: 8px; }
 .toggle-row {
@@ -3574,12 +3822,13 @@ button.kpi-card:hover {
   .kpi-strip, .grid-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .grid-3, .provider-grid, .zone-score-grid, .wiz-theme-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .ci-bind-form, .wiz-live-facts { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .settings-subnav { grid-template-columns: minmax(0, 1fr); }
 }
 
 @media (max-width: 760px) {
   .topbar-inner, .main-container { width: min(100% - 24px, 760px); }
   .wizard-shell { padding: 16px; }
-  .kpi-strip, .grid-2, .grid-3, .grid-4, .provider-grid, .preset-grid, .history-grid, .result-sections, .selftest-checks, .rg-grid, .wiz-judge-row, .watchlist-add-row, .watchlist-list, .zone-score-grid, .skipped-up-list, .scored-watch-list, .ci-history-list, .ci-bind-form, .guide-toggle-grid, .wiz-verify-grid, .topic-grid, .audit-split, .archive-controls, .wiz-ci-quick-row, .wiz-ci-bind-row, .wiz-eco-grid, .wiz-theme-strip {
+  .kpi-strip, .grid-2, .grid-3, .grid-4, .provider-grid, .provider-picker-card, .preset-grid, .history-grid, .result-sections, .selftest-checks, .rg-grid, .wiz-judge-row, .watchlist-add-row, .watchlist-list, .zone-score-grid, .skipped-up-list, .scored-watch-list, .ci-history-list, .ci-bind-form, .guide-toggle-grid, .wiz-verify-grid, .topic-grid, .audit-split, .archive-controls, .wiz-ci-quick-row, .wiz-ci-bind-row, .wiz-eco-grid, .wiz-theme-strip, .settings-subnav, .settings-info-list {
     grid-template-columns: minmax(0, 1fr);
   }
   .wiz-live-facts { grid-template-columns: repeat(2, minmax(0, 1fr)); }

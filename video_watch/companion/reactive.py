@@ -192,6 +192,7 @@ class ReactiveConfig:
     recent_browse_memory_max_chars: int = 300
     keep_rejected_digests: bool = False
     enable_embedding_search: bool = False
+    embedding_provider_id: str = ""
     digest_refresh_ttl_hours: int | None = None
     taste_provider_id: str = ""
 
@@ -268,6 +269,7 @@ class ReactiveConfig:
             ),
             keep_rejected_digests=_b(mem, "keep_rejected_digests", False),
             enable_embedding_search=_b(mem, "enable_embedding_search", False),
+            embedding_provider_id=str(mem.get("embedding_provider_id") or "").strip(),
             digest_refresh_ttl_hours=refresh_ttl_hours,
             taste_provider_id=str(und.get("taste_provider_id") or "").strip(),
         )
@@ -822,6 +824,12 @@ class VideoWatchService:
             or getattr(self.reactive_config, "enable_embedding_search", False)
         )
 
+    def _embedding_provider_id(self) -> str:
+        return (
+            str(getattr(self.reactive_config, "embedding_provider_id", "") or "").strip()
+            or str(getattr(self.watch_config, "embedding_provider_id", "") or "").strip()
+        )
+
     def _digest_refresh_ttl_seconds(self) -> int:
         rc_hours = getattr(self.reactive_config, "digest_refresh_ttl_hours", None)
         if rc_hours is not None:
@@ -847,7 +855,11 @@ class VideoWatchService:
             text = build_digest_embedding_text(digest)
             if not text:
                 return False
-            vec = await embed_text_fail_open(self.context, text)
+            vec = await embed_text_fail_open(
+                self.context,
+                text,
+                provider_id=self._embedding_provider_id(),
+            )
             if not vec:
                 return False
             return bool(await save_fn(media_key, vec, platform=platform))

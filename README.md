@@ -9,7 +9,7 @@
   <p>
     <a href="https://github.com/AstrBotDevs/AstrBot"><img src="https://img.shields.io/badge/AstrBot-%3E%3D4.27.2-blue" alt="AstrBot"></a>
     <a href="https://www.python.org/"><img src="https://img.shields.io/badge/Python-3.10%2B-3776AB" alt="Python"></a>
-    <a href="./metadata.yaml"><img src="https://img.shields.io/badge/Version-1.3.2-f472b6" alt="Version"></a>
+    <a href="./metadata.yaml"><img src="https://img.shields.io/badge/Version-1.3.3-f472b6" alt="Version"></a>
     <a href="https://github.com/menglimi/astrbot_plugin_private_companion"><img src="https://img.shields.io/badge/Tailored%20for-private__companion-4a7c50" alt="Tailored for private_companion"></a>
     <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-green.svg" alt="License: MIT"></a>
   </p>
@@ -34,7 +34,9 @@
 4. **未安装 `private_companion` 亦可优雅独立运行**
    - 如果你尚未安装 `private_companion`，插件的所有被动看片注入、7 个对话工具（含全文记忆检索与片段回看）、可视化控制台以及独立兜底主动分享模式均可完整流畅运行，零报错、零强制依赖。
 
-### `v1.3.2` / `v1.3.1` 重点更新
+### `v1.3.3` / `v1.3.2` / `v1.3.1` 重点更新
+
+- **6 分区清晰配置页、向量语义检索模型可选配置与全非流式 LLM 请求（`v1.3.3`）**：控制台设置页重构为「通用配置 / 高级通用 / B 站配置 / 高级 B 站 / 抖音配置 / 高级抖音」6 个作用域清晰的子页（跨子页修改统一原子保存），在「高级通用」中支持直接下拉选择 AstrBot 宿主向量模型；全插件所有 LLM 请求统一走非流式并由 `understanding_timeout_s` 统一控制总超时。
 
 - **暖纸编辑风引导向导与 AstrBot 市场安全合规（`v1.3.2`）**：4 步引导配置向导全面精修（顶部身份与对话主模型卡、当前配置 4 格快照防误覆盖、第 3 步 B 站 `@` 白名单快捷绑定、第 4 步 6 套主题一键试色与 2×2 生态自检卡），全量代码严格对齐 AstrBot 插件市场安全规范（纯 `astrbot.api.logger` 与 `data/plugin_data/` 规范路径）。
 
@@ -58,8 +60,8 @@
 2. **抖音 + B 站双平台多模态视频理解与精准片段回看**
    - 自动识别聊天中的抖音短链/长链/分享口令/QQ 卡片/转发卡片，以及 B 站 `BV` / `av` / `b23.tv` / `bili2233.cn` / `/opus/` 图文动态与 QQ 小程序卡片。
    - **B 站 100% 纯 HTTP 栈（无需浏览器）**：自动维护设备指纹并获取低码率 MP4、官方 **AI / CC 字幕**、高信噪比 **提纯弹幕**、精选热评、首页推荐、分区热门与搜索；内置字幕商业广告段过滤与广告识别。
-   - **四级自适应多模态理解 + 流式双层超时防护**：
-     1. 流式原生 MP4 直传（默认开启 `stream_native_video`，配备 **15 秒块间空闲断流** + **45 秒总超时**双层防护）
+   - **四级自适应多模态理解（全非流式统一超时）**：
+     1. 非流式原生 MP4 直传（所有模型请求统一走非流式，由 `understanding_timeout_s` 统一控制单次理解总超时）
      2. 场景切换优先关键帧 + 音频联合理解 / STT 语音转写
      3. 纯关键帧 JPEG + AI 字幕 / 提纯弹幕 / 元信息 / 热评（内置 AstrBot 静默删图守卫）
      4. 字幕 / 弹幕 / 元信息 + 热评诚实兜底（绝不脑补）

@@ -1,4 +1,4 @@
-"""Unit tests for 4-tier VideoUnderstandingEngine (streaming timeouts, cascade, STT, Bilibili subtitles & danmaku)."""
+"""Unit tests for 4-tier VideoUnderstandingEngine (non-streaming timeouts, cascade, STT, Bilibili subtitles & danmaku)."""
 
 from __future__ import annotations
 
@@ -79,30 +79,24 @@ class _FakeGeminiChunk:
         )
 
 
-class _FakeAsyncStream:
-    def __init__(self, items: list[tuple[float, Any]]) -> None:
-        self._items = list(items)
-        self._idx = 0
-        self.closed = False
-
-    def __aiter__(self) -> _FakeAsyncStream:
-        return self
-
-    async def __anext__(self) -> Any:
-        if self._idx >= len(self._items):
-            raise StopAsyncIteration
-        delay, item = self._items[self._idx]
-        self._idx += 1
-        if delay > 0:
-            await asyncio.sleep(delay)
-        return item
-
-    async def aclose(self) -> None:
-        self.closed = True
+class _FakeGeminiResult:
+    def __init__(
+        self,
+        parts: list[tuple[str, bool]],
+        *,
+        tokens: int = 0,
+    ) -> None:
+        part_objs = [types.SimpleNamespace(text=txt, thought=is_th) for txt, is_th in parts]
+        content = types.SimpleNamespace(parts=part_objs)
+        cand = types.SimpleNamespace(content=content, finish_reason="STOP")
+        self.candidates = [cand]
+        self.usage_metadata = (
+            types.SimpleNamespace(total_token_count=tokens) if tokens else None
+        )
 
 
 class _FakeGeminiProvider:
-    def __init__(self, pid: str, stream_factory: Any) -> None:
+    def __init__(self, pid: str, generate_fn: Any) -> None:
         self._pid = pid
         self.provider_config = {
             "id": pid,
@@ -111,8 +105,8 @@ class _FakeGeminiProvider:
             "modalities": ["text", "image", "video", "audio"],
         }
         models = types.SimpleNamespace(
-            generate_content=self._non_stream,
-            generate_content_stream=stream_factory,
+            generate_content=generate_fn,
+            generate_content_stream=self._forbid_stream,
         )
         self.client = types.SimpleNamespace(models=models)
 
@@ -122,11 +116,8 @@ class _FakeGeminiProvider:
     def get_model(self) -> str:
         return "gemini-test-flash"
 
-    async def _non_stream(self, **_kwargs: Any) -> Any:
-        return _FakeGeminiChunk(
-            json.dumps({"summary": "非流式兜底", "visual_highlights": ["[画面] 非流式"]}),
-            tokens=120,
-        )
+    async def _forbid_stream(self, **_kwargs: Any) -> Any:
+        raise AssertionError("LLM streaming must NOT be used")
 
 
 class _FakeOpenAIProvider:
@@ -224,7 +215,7 @@ def test_bilibili_subtitles_and_danmaku_injected_in_prompt_and_metadata_fallback
 
 
 @pytest.mark.asyncio
-async def test_gemini_native_video_streaming_happy_path_and_bilibili_digest(
+async def test_gemini_native_video_non_streaming_happy_path_and_bilibili_digest(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _install_fake_google_genai(monkeypatch)
@@ -248,29 +239,34 @@ async def test_gemini_native_video_streaming_happy_path_and_bilibili_digest(
         },
         ensure_ascii=False,
     )
-    stream = _FakeAsyncStream(
-        [
-            (0.0, _FakeGeminiChunk("内部思考内容", thought=True)),
-            (0.01, _FakeGeminiChunk(json_text[:40])),
-            (0.01, _FakeGeminiChunk(json_text[40:], tokens=321)),
-        ]
-    )
-    prov = _FakeGeminiProvider("gemini_primary", lambda **_kw: stream)
+    gen_calls = {"n": 0}
+
+    async def _fake_generate(**_kw: Any) -> Any:
+        gen_calls["n"] += 1
+        return _FakeGeminiResult(
+            [
+                ("内部思考内容", True),
+                (json_text, False),
+            ],
+            tokens=321,
+        )
+
+    prov = _FakeGeminiProvider("gemini_primary", _fake_generate)
     ctx = _FakeContext([prov])
-    engine = VideoUnderstandingEngine(ctx, WatchConfig(stream_native_video=True))
+    engine = VideoUnderstandingEngine(ctx, WatchConfig())
 
     digest = await engine.understand(_make_bili_media(), local_video_path=fake_mp4)
+    assert gen_calls["n"] == 1
     assert digest.platform == "bilibili"
     assert digest.media_id == "BV1xx411c7mD"
     assert digest.media_key == "bilibili:BV1xx411c7mD"
     assert digest.mode_used == "native_video_gemini"
     assert digest.confidence == "high"
     assert digest.tokens_est == 321
-    assert stream.closed is True
 
 
 @pytest.mark.asyncio
-async def test_gemini_stream_chunk_idle_timeout_closes_and_cascades_to_tier3_with_stt(
+async def test_gemini_timeout_cascades_to_tier3_with_stt(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _install_fake_google_genai(monkeypatch)
@@ -295,14 +291,20 @@ async def test_gemini_stream_chunk_idle_timeout_closes_and_cascades_to_tier3_wit
     monkeypatch.setattr(understand_mod, "extract_hybrid_keyframes", _fake_keyframes)
     monkeypatch.setattr(understand_mod, "extract_audio_track", _fake_audio)
 
-    # First chunk arrives fast, second stalls > chunk_idle_timeout_s (0.12s)!
-    stalling_stream = _FakeAsyncStream(
-        [
-            (0.0, _FakeGeminiChunk('{"summary": "partial')),
-            (2.0, _FakeGeminiChunk(' never arrives"}')),
-        ]
-    )
-    prov = _FakeGeminiProvider("gemini_stall", lambda **_kw: stalling_stream)
+    # First call (Tier 1 native video) exceeds unified llm_timeout_s; Tier 2 audio unsupported;
+    # Tier 3 direct Gemini fails over to AstrBot llm_generate with STT!
+    gem_calls = {"n": 0}
+
+    async def _stalling_then_unsupported(**_kw: Any) -> Any:
+        gem_calls["n"] += 1
+        if gem_calls["n"] == 1:
+            await asyncio.sleep(2.0)
+            return _FakeGeminiChunk('{"summary": "too late"}')
+        if gem_calls["n"] == 2:
+            raise RuntimeError("Unsupported MIME type: audio/mp3")
+        raise RuntimeError("direct_gemini_unavailable")
+
+    prov = _FakeGeminiProvider("gemini_stall", _stalling_then_unsupported)
 
     stt_called: list[str] = []
 
@@ -330,15 +332,13 @@ async def test_gemini_stream_chunk_idle_timeout_closes_and_cascades_to_tier3_wit
 
     ctx = _FakeContext([prov], llm_fn=_fake_llm_generate, stt_providers={"my_stt": _FakeStt()})
     cfg = WatchConfig(
-        stream_native_video=True,
-        stream_chunk_idle_timeout_s=0.12,
-        llm_timeout_s=5.0,
+        llm_timeout_s=0.15,
         stt_provider_id="my_stt",
     )
     engine = VideoUnderstandingEngine(ctx, cfg)
     digest = await engine.understand(_make_bili_media(), local_video_path=fake_mp4)
 
-    assert stalling_stream.closed is True
+    assert gem_calls["n"] >= 1
     assert len(stt_called) == 1
     assert digest.mode_used == "keyframes_stt"
     assert digest.confidence == "high"
@@ -346,7 +346,7 @@ async def test_gemini_stream_chunk_idle_timeout_closes_and_cascades_to_tier3_wit
 
 
 @pytest.mark.asyncio
-async def test_openai_compat_stream_unsupported_falls_back_to_non_stream(
+async def test_openai_compat_native_video_uses_non_streaming_only(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     fake_mp4 = tmp_path / "oai.mp4"
@@ -361,17 +361,14 @@ async def test_openai_compat_stream_unsupported_falls_back_to_non_stream(
     stream_flags: list[bool] = []
 
     async def _create(**kwargs: Any) -> Any:
-        is_stream = bool(kwargs.get("stream"))
-        stream_flags.append(is_stream)
-        if is_stream:
-            raise RuntimeError("streaming is not supported for this model")
+        stream_flags.append(bool(kwargs.get("stream")))
         return types.SimpleNamespace(
             choices=[
                 types.SimpleNamespace(
                     message=types.SimpleNamespace(
                         content=json.dumps(
                             {
-                                "summary": "OpenAI 非流式兜底成功",
+                                "summary": "OpenAI 非流式直连成功",
                                 "visual_highlights": ["[画面] 演示成功"],
                             },
                             ensure_ascii=False,
@@ -384,11 +381,33 @@ async def test_openai_compat_stream_unsupported_falls_back_to_non_stream(
 
     prov = _FakeOpenAIProvider("oai_relay", _create)
     ctx = _FakeContext([prov])
-    engine = VideoUnderstandingEngine(ctx, WatchConfig(stream_native_video=True))
+    engine = VideoUnderstandingEngine(ctx, WatchConfig())
     digest = await engine.understand(_make_bili_media(), local_video_path=fake_mp4)
 
-    assert stream_flags == [True, False]
+    assert stream_flags == [False]
     assert digest.mode_used == "native_video_openai"
     assert digest.tokens_est == 200
     assert detect_vision_refusal("抱歉，我无法查看视频内容") is not None
     assert detect_vision_refusal("[Image] 看起来很不错", expect_visual=True) == "silent_image_strip_echo"
+
+
+def test_zero_llm_streaming_regression_guard() -> None:
+    """All LLM calls across video_watch/ must remain strictly non-streaming (v1.3.3)."""
+    pkg_root = Path(understand_mod.__file__).resolve().parent.parent
+    forbidden_llm_tokens = (
+        "streamGenerateContent",
+        "generate_content_stream",
+        "alt=sse",
+        "text_chat_stream",
+        "_consume_async_stream",
+        "_is_streaming_unsupported_error",
+    )
+    for py_file in pkg_root.rglob("*.py"):
+        src = py_file.read_text(encoding="utf-8")
+        for token in forbidden_llm_tokens:
+            assert token not in src, f"Forbidden LLM streaming token {token!r} found in {py_file}"
+
+    understand_src = Path(understand_mod.__file__).read_text(encoding="utf-8")
+    assert "stream=True" not in understand_src
+    assert "stream_native_video" not in understand_src
+    assert "stream_chunk_idle_timeout_s" not in understand_src

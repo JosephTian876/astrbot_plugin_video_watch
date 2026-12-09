@@ -1155,6 +1155,130 @@ class VideoWatchWebAPI:
             "providers": stt_items,
         }
 
+    async def _inspect_embedding_status(self, configured_embedding_id: str = "") -> dict[str, Any]:
+        """Probe AstrBot's configured embedding providers safely (fail-open across 4.27-4.30)."""
+        ctx = getattr(self.plugin, "context", None)
+        items: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
+        active_id = ""
+        active_model = ""
+
+        # Optional active/default embedding provider lookup if host exposes one
+        if ctx is not None:
+            for attr_name in ("get_using_embedding_provider_async", "get_using_embedding_provider"):
+                fn = getattr(ctx, attr_name, None)
+                if not callable(fn):
+                    continue
+                try:
+                    raw_active = fn()
+                    if inspect.isawaitable(raw_active):
+                        raw_active = await raw_active
+                    if raw_active is not None:
+                        meta = raw_active.meta() if callable(getattr(raw_active, "meta", None)) else None
+                        p_cfg = getattr(raw_active, "provider_config", None)
+                        p_cfg_map = p_cfg if isinstance(p_cfg, Mapping) else {}
+                        aid = str(
+                            getattr(meta, "id", "")
+                            or getattr(raw_active, "id", "")
+                            or p_cfg_map.get("id")
+                            or ""
+                        ).strip()
+                        if aid:
+                            active_id = aid
+                            active_model = str(
+                                getattr(raw_active, "model", "")
+                                or p_cfg_map.get("embedding_model")
+                                or p_cfg_map.get("model")
+                                or getattr(meta, "model", "")
+                                or aid
+                            ).strip()
+                            break
+                except Exception as exc:
+                    logger.debug("%s failed: %s", attr_name, exc)
+
+        raw_providers: list[Any] = []
+        if ctx is not None:
+            get_all_emb = getattr(ctx, "get_all_embedding_providers", None)
+            if callable(get_all_emb):
+                try:
+                    raw_providers = list(get_all_emb() or ())
+                except Exception as exc:
+                    logger.debug("get_all_embedding_providers failed: %s", exc)
+            if not raw_providers:
+                pm = getattr(ctx, "provider_manager", None)
+                pm_insts = getattr(pm, "embedding_provider_insts", None) if pm is not None else None
+                if isinstance(pm_insts, (list, tuple)):
+                    raw_providers = list(pm_insts)
+
+        for prov in raw_providers:
+            if prov is None:
+                continue
+            try:
+                meta = prov.meta() if callable(getattr(prov, "meta", None)) else None
+                p_cfg = getattr(prov, "provider_config", None)
+                p_cfg_map = p_cfg if isinstance(p_cfg, Mapping) else {}
+                pid = str(
+                    getattr(meta, "id", "")
+                    or getattr(prov, "id", "")
+                    or p_cfg_map.get("id")
+                    or ""
+                ).strip()
+                if not pid or pid in seen_ids:
+                    continue
+                seen_ids.add(pid)
+                model_name = str(
+                    getattr(prov, "model", "")
+                    or p_cfg_map.get("embedding_model")
+                    or p_cfg_map.get("model")
+                    or getattr(meta, "model", "")
+                    or ""
+                ).strip()
+                ptype = str(
+                    getattr(meta, "type", "")
+                    or p_cfg_map.get("type")
+                    or ""
+                ).strip()
+                dim = 0
+                get_dim = getattr(prov, "get_dim", None)
+                if callable(get_dim):
+                    try:
+                        dim = _safe_int(get_dim(), 0, lo=0)
+                    except Exception:
+                        dim = 0
+                items.append(
+                    {
+                        "id": pid,
+                        "model": model_name,
+                        "type": ptype,
+                        "dim": dim,
+                        "is_active": bool(active_id and pid == active_id),
+                    }
+                )
+            except Exception as exc:
+                logger.debug("Inspecting embedding provider skipped: %s", exc)
+
+        configured = str(configured_embedding_id or "").strip()
+        effective_id = configured or active_id or (items[0]["id"] if items else "")
+        effective_label = ""
+        if effective_id:
+            for item in items:
+                if item["id"] == effective_id:
+                    effective_label = item["model"] or item["id"]
+                    break
+            if not effective_label:
+                effective_label = active_model if effective_id == active_id else effective_id
+
+        available = bool(items or active_id)
+        return {
+            "items": items,
+            "available": available,
+            "configured_id": configured,
+            "active_id": active_id,
+            "effective_id": effective_id,
+            "effective_label": effective_label,
+            "count": len(items) if items else (1 if active_id else 0),
+        }
+
     def _captcha_cooldown_seconds(self) -> int:
         cfg = self._build_full_config_view()
         mins = _safe_int(cfg.get("policy", {}).get("captcha_cooldown_minutes", 120), 120, lo=1)
@@ -1461,6 +1585,9 @@ class VideoWatchWebAPI:
                 except Exception:
                     refresh_candidate_count = 0
 
+        configured_emb_id = str(mem_cfg.get("embedding_provider_id") or "").strip()
+        emb_info = await self._inspect_embedding_status(configured_embedding_id=configured_emb_id)
+
         memory_summary = {
             "fts5_enabled": bool(getattr(store, "_fts5_enabled", False)) if store is not None else False,
             "topic_count": topic_count,
@@ -1470,6 +1597,10 @@ class VideoWatchWebAPI:
             "refresh_candidate_count": refresh_candidate_count,
             "keep_rejected_digests": bool(mem_cfg.get("keep_rejected_digests", False)),
             "enable_embedding_search": bool(mem_cfg.get("enable_embedding_search", False)),
+            "embedding_available": emb_info["available"],
+            "embedding_provider_id": emb_info["configured_id"],
+            "effective_embedding_provider_id": emb_info["effective_id"],
+            "embedding_provider_label": emb_info["effective_label"],
             "enable_digest_refresh": bool(mem_cfg.get("enable_digest_refresh", False)),
             "enable_topic_digest": bool(mem_cfg.get("enable_topic_digest", False)),
             "enable_video_archive": bool(mem_cfg.get("enable_video_archive", False)),
@@ -1479,7 +1610,7 @@ class VideoWatchWebAPI:
 
         return _ok(
             {
-                "plugin_version": str(getattr(self.plugin, "PLUGIN_VERSION", "1.3.2")),
+                "plugin_version": str(getattr(self.plugin, "PLUGIN_VERSION", "1.3.3")),
                 "ui": {
                     "theme": ui_theme,
                 },
@@ -1520,8 +1651,6 @@ class VideoWatchWebAPI:
                 "model": {
                     "vision_provider_id": vision_provider_id,
                     "active_provider_id": active_provider_id,
-                    "stream_native_video": bool(und.get("stream_native_video", True)),
-                    "stream_chunk_idle_timeout_s": _safe_int(und.get("stream_chunk_idle_timeout_s", 15), 15, lo=1),
                     "understanding_timeout_s": _safe_int(und.get("understanding_timeout_s", 60), 60, lo=5),
                     "stt_available": stt_info["available"],
                     "stt_provider_id": stt_info["effective_id"],
@@ -1712,6 +1841,9 @@ class VideoWatchWebAPI:
 
         stt_info = self._inspect_stt_status()
         stt_providers = list(stt_info["providers"])
+        cfg = self._build_full_config_view()
+        configured_emb_id = str(cfg.get("memory", {}).get("embedding_provider_id") or "").strip()
+        emb_info = await self._inspect_embedding_status(configured_embedding_id=configured_emb_id)
         return _ok(
             {
                 "chat_providers": chat_providers,
@@ -1719,6 +1851,9 @@ class VideoWatchWebAPI:
                 "active_stt_provider_id": stt_info["active_id"],
                 "active_chat_provider_id": effective_chat_id,
                 "active_chat_provider_name": effective_chat_name,
+                "embedding_providers": list(emb_info["items"]),
+                "active_embedding_provider_id": emb_info["active_id"],
+                "effective_embedding_provider_id": emb_info["effective_id"],
             }
         )
 
@@ -2606,12 +2741,13 @@ class VideoWatchWebAPI:
         embed_fn: Any = None
         if use_embedding:
             ctx = getattr(self.plugin, "context", None)
+            emb_provider_id = str(mem_cfg.get("embedding_provider_id") or "").strip()
 
             async def _embed_query(text: str) -> list[float] | None:
                 try:
                     from ..media.embedding import embed_text_fail_open
 
-                    return await embed_text_fail_open(ctx, text)
+                    return await embed_text_fail_open(ctx, text, provider_id=emb_provider_id)
                 except Exception:
                     return None
 

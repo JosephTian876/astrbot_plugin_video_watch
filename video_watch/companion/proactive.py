@@ -207,6 +207,7 @@ class ProactiveConfig:
     watchlist_soft_demote_expired: bool = False
     keep_rejected_digests: bool = False
     enable_embedding_search: bool = False
+    embedding_provider_id: str = ""
     enable_topic_digest: bool = False
     enable_video_archive: bool = False
     archive_after_days: int = 180
@@ -379,6 +380,7 @@ class ProactiveConfig:
             watchlist_soft_demote_expired=_b(pro, "watchlist_soft_demote_expired", False),
             keep_rejected_digests=_b(mem, "keep_rejected_digests", False),
             enable_embedding_search=_b(mem, "enable_embedding_search", False),
+            embedding_provider_id=str(mem.get("embedding_provider_id") or "").strip(),
             enable_topic_digest=_b(mem, "enable_topic_digest", False),
             enable_video_archive=_b(mem, "enable_video_archive", False),
             archive_after_days=_i(mem, "archive_after_days", 180, lo=1),
@@ -667,6 +669,12 @@ class ProactiveBrowseOrchestrator:
         return bool(
             getattr(self.proactive_config, "enable_embedding_search", False)
             or getattr(self.watch_config, "enable_embedding_search", False)
+        )
+
+    def _embedding_provider_id(self) -> str:
+        return (
+            str(getattr(self.proactive_config, "embedding_provider_id", "") or "").strip()
+            or str(getattr(self.watch_config, "embedding_provider_id", "") or "").strip()
         )
 
     def _video_archive_enabled(self) -> bool:
@@ -2970,7 +2978,11 @@ class ProactiveBrowseOrchestrator:
             text = build_digest_embedding_text(digest)
             if not text:
                 return False
-            vec = await embed_text_fail_open(ctx, text)
+            vec = await embed_text_fail_open(
+                ctx,
+                text,
+                provider_id=self._embedding_provider_id(),
+            )
             if not vec:
                 return False
             return bool(await save_fn(mkey, vec, platform=digest.platform))

@@ -949,3 +949,134 @@ async def test_issue8_recent_browse_memory_ignores_old_pinned_and_opt_in_archive
         assert await proactive._maybe_run_opt_in_video_archive([]) is None
     finally:
         await store.close()
+
+
+# ---------------------------------------------------------------------------
+# v1.3.3: Configurable `memory.embedding_provider_id` forwarding
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_v1_3_3_embedding_provider_id_forwarding_reactive_and_proactive(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = WatchStore(tmp_path / "v133_emb.sqlite3")
+    await store.initialize()
+    try:
+        reactive_calls: list[tuple[str, str]] = []
+        proactive_calls: list[tuple[str, str]] = []
+
+        async def _fake_reactive_embed(
+            _ctx: Any,
+            text: str,
+            *,
+            provider_id: str = "",
+            **_kw: Any,
+        ) -> list[float] | None:
+            reactive_calls.append((text, provider_id))
+            return [0.5, 0.5, 0.0]
+
+        async def _fake_proactive_embed(
+            _ctx: Any,
+            text: str,
+            *,
+            provider_id: str = "",
+            **_kw: Any,
+        ) -> list[float] | None:
+            proactive_calls.append((text, provider_id))
+            return [0.3, 0.4, 0.5]
+
+        monkeypatch.setattr("video_watch.companion.reactive.embed_text_fail_open", _fake_reactive_embed)
+        monkeypatch.setattr("video_watch.companion.proactive.embed_text_fail_open", _fake_proactive_embed)
+
+        # 1. Config parsing via from_plugin_config
+        r_cfg = ReactiveConfig.from_plugin_config(
+            {
+                "memory": {
+                    "enable_embedding_search": True,
+                    "embedding_provider_id": "  emb-openai-3-small  ",
+                }
+            }
+        )
+        p_cfg = ProactiveConfig.from_plugin_config(
+            {
+                "memory": {
+                    "enable_embedding_search": True,
+                    "embedding_provider_id": "  emb-bge-m3  ",
+                }
+            }
+        )
+        assert r_cfg.embedding_provider_id == "emb-openai-3-small"
+        assert p_cfg.embedding_provider_id == "emb-bge-m3"
+
+        # 2. Reactive forwards ReactiveConfig.embedding_provider_id
+        d1 = _digest("BV1ab411c7mD", title="手冲咖啡豆烘焙度对比")
+        await store.mark_watched(d1.media_key, d1, source_channel="reactive")
+        svc = VideoWatchService(
+            context=object(),
+            http_transport=_FakeHttpTransport(),  # type: ignore[arg-type]
+            browser_transport=None,
+            understand_engine=_FakeUnderstandEngine(lambda m, _n: _digest(m.media_id)),  # type: ignore[arg-type]
+            store=store,
+            watch_config=WatchConfig(temp_dir=str(tmp_path / "tmp"), enable_embedding_search=True),
+            reactive_config=r_cfg,
+            thumb_cache_dir=tmp_path / "thumbs",
+        )
+        assert await svc._maybe_store_digest_embedding(d1.media_key, d1, platform="bilibili") is True
+        assert len(reactive_calls) == 1
+        assert reactive_calls[0][1] == "emb-openai-3-small"
+
+        # 3. Reactive falls back to watch_config.embedding_provider_id when reactive_config slot is empty
+        d2 = _digest("BV1GJ411x7h7", title="法压壶萃取出粉率")
+        await store.mark_watched(d2.media_key, d2, source_channel="reactive")
+        svc.reactive_config.embedding_provider_id = ""
+        svc.watch_config = types.SimpleNamespace(
+            enable_embedding_search=True,
+            embedding_provider_id="emb-from-watch-cfg",
+        )  # type: ignore[assignment]
+        assert await svc._maybe_store_digest_embedding(d2.media_key, d2, platform="bilibili") is True
+        assert len(reactive_calls) == 2
+        assert reactive_calls[1][1] == "emb-from-watch-cfg"
+
+        # 4. Proactive forwards ProactiveConfig.embedding_provider_id
+        d3 = _digest("BV17x411w7KC", title="冷萃咖啡黄金比例")
+        await store.mark_watched(d3.media_key, d3, source_channel="proactive_bilibili")
+        orch = ProactiveBrowseOrchestrator(
+            http_transport=_FakeHttpTransport(),  # type: ignore[arg-type]
+            browser_transport=None,
+            watch_service=svc,
+            bridge=CompanionBridge(object(), CompanionBridgeConfig()),
+            store=store,
+            watch_config=WatchConfig(temp_dir=str(tmp_path / "tmp"), enable_embedding_search=True),
+            proactive_config=p_cfg,
+        )
+        assert await orch._safe_store_digest_embedding(d3) is True
+        assert len(proactive_calls) == 1
+        assert proactive_calls[0][1] == "emb-bge-m3"
+        row3 = await store.get_video(d3.media_key)
+        assert row3 is not None and row3["digest_embedding"] is not None
+
+        # 5. Proactive falls back to watch_config.embedding_provider_id and handles empty slot ("")
+        d4 = _digest("BV1Q541167Qg", title="摩卡壶微压萃取指南")
+        await store.mark_watched(d4.media_key, d4, source_channel="proactive_bilibili")
+        orch.proactive_config.embedding_provider_id = ""
+        orch.watch_config = types.SimpleNamespace(
+            enable_embedding_search=True,
+            embedding_provider_id="emb-watch-fallback",
+        )  # type: ignore[assignment]
+        assert await orch._safe_store_digest_embedding(d4) is True
+        assert len(proactive_calls) == 2
+        assert proactive_calls[1][1] == "emb-watch-fallback"
+
+        d5 = _digest("BV1xx411c7mD", title="冰滴咖啡慢萃记录")
+        await store.mark_watched(d5.media_key, d5, source_channel="proactive_bilibili")
+        orch.watch_config = types.SimpleNamespace(
+            enable_embedding_search=True,
+            embedding_provider_id="",
+        )  # type: ignore[assignment]
+        assert await orch._safe_store_digest_embedding(d5) is True
+        assert len(proactive_calls) == 3
+        assert proactive_calls[2][1] == ""
+    finally:
+        await store.close()

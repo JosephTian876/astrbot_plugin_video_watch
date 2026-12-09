@@ -695,8 +695,8 @@ def test_conf_schema_metadata_i18n_and_zero_dead_keys() -> None:
     assert schema["understanding"]["items"]["vision_provider_id"]["_special"] == "select_provider"
     assert schema["understanding"]["items"]["fallback_provider_ids"]["_special"] == "select_providers"
     assert schema["understanding"]["items"]["stt_provider_id"]["_special"] == "select_provider_stt"
-    assert schema["understanding"]["items"]["stream_native_video"]["default"] is True
-    assert schema["understanding"]["items"]["stream_chunk_idle_timeout_s"]["default"] == 15
+    assert "stream_native_video" not in schema["understanding"]["items"]
+    assert "stream_chunk_idle_timeout_s" not in schema["understanding"]["items"]
     assert schema["proactive"]["items"]["qq_share_mode"]["default"] == "message_only"
     assert schema["proactive"]["items"]["bilibili_qq_share_mode"]["default"] == "smart_video_miniapp_link"
     assert schema["proactive"]["items"]["douyin_share_mode"]["default"] == "off"
@@ -704,6 +704,10 @@ def test_conf_schema_metadata_i18n_and_zero_dead_keys() -> None:
     assert schema["proactive"]["items"]["browse_platforms"]["default"] == ["douyin", "bilibili"]
     assert schema["role_gate"]["items"]["gate_mode"]["default"] == "auto"
     assert schema["role_gate"]["items"]["judge_provider_id"]["_special"] == "select_provider"
+    emb_schema = schema["memory"]["items"]["embedding_provider_id"]
+    assert emb_schema["type"] == "string"
+    assert emb_schema["default"] == ""
+    assert "_special" not in emb_schema
 
     # Verify i18n titles (metadata + views.* + pages.* for AstrBot sidebar + iframe context)
     zh_obj = json.loads(zh_i18n.read_text(encoding="utf-8"))
@@ -718,10 +722,10 @@ def test_conf_schema_metadata_i18n_and_zero_dead_keys() -> None:
     meta_text = meta_path.read_text(encoding="utf-8")
     assert "name: astrbot_plugin_video_watch" in meta_text
     assert "display_name: 我会陪你刷视频" in meta_text
-    assert "version: 1.3.2" in meta_text
+    assert "version: 1.3.3" in meta_text
     assert "category: media" in meta_text
     assert 'astrbot_version: ">=4.27.2"' in meta_text
-    assert 'PLUGIN_VERSION = "1.3.2"' in (PLUGIN_ROOT / "main.py").read_text(encoding="utf-8")
+    assert 'PLUGIN_VERSION = "1.3.3"' in (PLUGIN_ROOT / "main.py").read_text(encoding="utf-8")
 
     # Guarantee ZERO unreferenced leaf schema keys across non-test plugin Python code!
     source_blobs = [

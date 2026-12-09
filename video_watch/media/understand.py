@@ -5,11 +5,11 @@ Preserves all audited v0.2.1 resilience invariants while enriching Bilibili unde
   auto-skips providers returning `model_not_found`.
 - Enforces `max_output_tokens >= 2048` (default 4096) on Gemini / thinking models so
   thinking tokens never starve visible output (`FinishReason.MAX_TOKENS`).
-- Streaming native video (`stream_native_video=True` default) with dual-layer timeout
-  defense (15s chunk-idle + 45s total deadline) and mandatory `finally:` stream close.
+- All LLM requests run strictly non-streaming, bounded by a single unified
+  total timeout (`llm_timeout_s` / `understanding_timeout_s`).
 - Mandatory 4-tier auto-cascade for videos (plus Track 0 for photo-carousel notes / opus):
     Track 0: Note/Opus images (JPEG/PNG) -> Tier 4 metadata_only fallback.
-    Tier 1: Native MP4 (streaming Gemini `Part.from_bytes` or OpenAI-compat video relay)
+    Tier 1: Native MP4 (non-streaming Gemini `Part.from_bytes` or OpenAI-compat video relay)
             -> on `Unsupported MIME type` / `model_not_found` / timeout / refusal / empty ->
     Tier 2: Hybrid Keyframes (JPEG) + 16k mono MP3 via `context.llm_generate(image_urls, audio_urls)`
             -> on `Unsupported MIME type` / `input_audio` / `11101` / refusal / empty ->
@@ -449,122 +449,12 @@ def _extract_llm_response_text(resp: Any) -> tuple[str, int]:
     return text, tokens
 
 
-def _is_streaming_unsupported_error(err: Any) -> bool:
-    """Detect explicit upstream rejection of stream=True (not timeouts or MIME rejections)."""
-    text = str(err or "").lower()
-    if not text:
-        return False
-    return (
-        "stream" in text
-        and any(
-            k in text
-            for k in ("not support", "unsupported", "invalid", "disabled", "not allowed")
-        )
-    ) or "streaming is not supported" in text
-
-
-async def _close_async_stream(stream_obj: Any, iterator: Any = None) -> None:
-    """Best-effort close of an async stream/iterator so timed-out connections disconnect immediately."""
-    seen_ids: set[int] = set()
-    for target in (iterator, stream_obj):
-        if target is None or id(target) in seen_ids:
-            continue
-        seen_ids.add(id(target))
-        for attr in ("aclose", "close"):
-            closer = getattr(target, attr, None)
-            if not callable(closer):
-                continue
-            try:
-                res = closer()
-                if inspect.isawaitable(res):
-                    await asyncio.wait_for(res, timeout=2.0)
-            except Exception:
-                pass
-            break
-
-
-async def _consume_async_stream(
-    open_stream: Callable[[], Any],
-    *,
-    on_chunk: Callable[[Any], None],
-    total_timeout_s: float,
-    chunk_idle_timeout_s: float,
-    first_chunk_timeout_s: float | None = None,
-    label: str,
-) -> None:
-    """Consume an async stream with dual-layer timeout defense (TTFT + chunk-idle + total deadline).
-
-    Allows a longer first-chunk (TTFT) budget while multimodal inputs (video/frames/audio)
-    are being ingested and reasoned over, then enforces `chunk_idle_timeout_s` between
-    subsequent chunks. Always closes the underlying stream/iterator in `finally:`.
-    """
-    total_budget = max(0.05, float(total_timeout_s))
-    idle_budget = max(0.05, float(chunk_idle_timeout_s))
-    if first_chunk_timeout_s is not None:
-        ttft_budget = max(idle_budget, float(first_chunk_timeout_s))
-    else:
-        floor_ttft = 75.0 if idle_budget >= 2.0 else idle_budget * 3.0
-        ttft_budget = max(idle_budget * 4.0, floor_ttft)
-    ttft_budget = min(total_budget, ttft_budget)
-    deadline = time.monotonic() + total_budget
-
-    stream_obj: Any = None
-    iterator: Any = None
-    got_first_chunk = False
-    try:
-        raw_stream = open_stream()
-        if inspect.isawaitable(raw_stream):
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise TimeoutError(
-                    f"{label} total_timeout ({total_budget:.2f}s) before stream opened"
-                )
-            open_timeout = min(remaining, ttft_budget)
-            try:
-                stream_obj = await asyncio.wait_for(raw_stream, timeout=open_timeout)
-            except asyncio.TimeoutError as exc:
-                raise TimeoutError(
-                    f"{label} first_chunk_timeout ({open_timeout:.2f}s) waiting for stream open"
-                ) from exc
-        else:
-            stream_obj = raw_stream
-
-        iterator = aiter(stream_obj)
-        while True:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise TimeoutError(
-                    f"{label} total_timeout ({total_budget:.2f}s) exceeded"
-                )
-            active_idle = idle_budget if got_first_chunk else ttft_budget
-            used_total_cap = remaining <= active_idle
-            step_timeout = remaining if used_total_cap else active_idle
-            try:
-                chunk = await asyncio.wait_for(anext(iterator), timeout=step_timeout)
-            except StopAsyncIteration:
-                break
-            except asyncio.TimeoutError as exc:
-                if used_total_cap or time.monotonic() >= deadline:
-                    raise TimeoutError(
-                        f"{label} total_timeout ({total_budget:.2f}s) exceeded"
-                    ) from exc
-                timeout_kind = "chunk_idle_timeout" if got_first_chunk else "first_chunk_timeout"
-                raise TimeoutError(
-                    f"{label} {timeout_kind} ({active_idle:.2f}s) exceeded"
-                ) from exc
-
-            got_first_chunk = True
-            on_chunk(chunk)
-    finally:
-        await _close_async_stream(stream_obj, iterator)
-
-
 def _clamp_gemini_thinking_for_digest(config: Any) -> None:
     """Keep video digest latency bounded when provider_source defaults to HIGH thinking.
 
     Preserves provider safety settings (e.g. BLOCK_NONE) while lowering HIGH/MEDIUM
     thinking_level to LOW (or capping high thinking_budget to 1024) so structured JSON
-    video summarization does not spend 25-45s silently thinking before the first SSE byte.
+    video summarization completes cleanly within the unified non-streaming timeout.
     Never injects thinking_config when the provider did not configure one.
     """
     tc = getattr(config, "thinking_config", None)
@@ -596,33 +486,11 @@ def _clamp_gemini_thinking_for_digest(config: Any) -> None:
             pass
 
 
-def _extract_gemini_chunk_delta(chunk: Any) -> tuple[str, str, int]:
-    """Extract visible non-thought text delta, finish_reason, and usage tokens from one Gemini chunk."""
-    candidates = getattr(chunk, "candidates", None) or ()
-    finish_reason = ""
-    visible_text = ""
-    if candidates:
-        candidate = candidates[0]
-        finish_raw = getattr(candidate, "finish_reason", None)
-        if finish_raw:
-            finish_reason = str(getattr(finish_raw, "name", finish_raw) or "").upper()
-        content = getattr(candidate, "content", None)
-        parts = getattr(content, "parts", None) or ()
-        if parts:
-            visible_chunks = [
-                part.text
-                for part in parts
-                if isinstance(getattr(part, "text", None), str)
-                and not getattr(part, "thought", False)
-            ]
-            visible_text = "".join(visible_chunks)
-    else:
-        raw_t = getattr(chunk, "text", None)
-        if isinstance(raw_t, str):
-            visible_text = raw_t
-
+def _extract_gemini_result_text(result: Any) -> tuple[str, str, int]:
+    """Extract visible non-thought text, finish_reason, and total tokens from GenAI result."""
+    candidates = getattr(result, "candidates", None) or ()
+    usage = getattr(result, "usage_metadata", None)
     tokens = 0
-    usage = getattr(chunk, "usage_metadata", None)
     if usage is not None:
         total_tc = getattr(usage, "total_token_count", None)
         if isinstance(total_tc, int) and total_tc > 0:
@@ -630,17 +498,12 @@ def _extract_gemini_chunk_delta(chunk: Any) -> tuple[str, str, int]:
         else:
             pt = getattr(usage, "prompt_token_count", None) or 0
             ot = getattr(usage, "candidates_token_count", None) or 0
-            if isinstance(pt, int) and isinstance(ot, int) and (pt + ot) > 0:
-                tokens = pt + ot
-    return visible_text, finish_reason, tokens
+            if isinstance(pt, int) and isinstance(ot, int):
+                tokens = max(0, pt + ot)
 
-
-def _extract_gemini_result_text(result: Any) -> tuple[str, str, int]:
-    """Extract visible non-thought text, finish_reason, and total tokens from GenAI result."""
-    candidates = getattr(result, "candidates", None) or ()
     if not candidates:
         fallback_text = str(getattr(result, "text", "") or "").strip()
-        return fallback_text, "NO_CANDIDATES", 0
+        return fallback_text, "NO_CANDIDATES", tokens
     candidate = candidates[0]
     finish_raw = getattr(candidate, "finish_reason", None)
     finish_reason = str(getattr(finish_raw, "name", finish_raw) or "").upper()
@@ -653,13 +516,6 @@ def _extract_gemini_result_text(result: Any) -> tuple[str, str, int]:
         and not getattr(part, "thought", False)
     ]
     text = "".join(visible_chunks).strip()
-    usage = getattr(result, "usage_metadata", None)
-    tokens = 0
-    if usage is not None:
-        pt = getattr(usage, "prompt_token_count", None) or 0
-        ot = getattr(usage, "candidates_token_count", None) or 0
-        if isinstance(pt, int) and isinstance(ot, int):
-            tokens = max(0, pt + ot)
     return text, finish_reason, tokens
 
 
@@ -1876,38 +1732,6 @@ class VideoUnderstandingEngine:
             )
         ]
 
-        models_api = getattr(getattr(provider, "client", None), "models", None)
-        stream_fn = getattr(models_api, "generate_content_stream", None)
-        if self.config.stream_native_video and callable(stream_fn):
-            visible_parts: list[str] = []
-            latest_finish = ""
-            latest_tokens = 0
-
-            def _on_gemini_chunk(chunk: Any) -> None:
-                nonlocal latest_finish, latest_tokens
-                delta_text, fr, chunk_tokens = _extract_gemini_chunk_delta(chunk)
-                if delta_text:
-                    visible_parts.append(delta_text)
-                if fr:
-                    latest_finish = fr
-                if chunk_tokens > 0:
-                    latest_tokens = chunk_tokens
-
-            await _consume_async_stream(
-                lambda: stream_fn(model=model, contents=contents, config=config),
-                on_chunk=_on_gemini_chunk,
-                total_timeout_s=self.config.llm_timeout_s,
-                chunk_idle_timeout_s=self.config.stream_chunk_idle_timeout_s,
-                label="Gemini native video stream",
-            )
-            text = "".join(visible_parts).strip()
-            if not text:
-                raise ValueError(
-                    f"Gemini native video stream returned empty visible text "
-                    f"(finish_reason={latest_finish or 'UNKNOWN'})"
-                )
-            return text, latest_tokens
-
         result = await asyncio.wait_for(
             provider.client.models.generate_content(
                 model=model,
@@ -1947,53 +1771,6 @@ class VideoUnderstandingEngine:
             },
         ]
 
-        if self.config.stream_native_video:
-            visible_parts: list[str] = []
-            latest_tokens = 0
-
-            def _on_openai_chunk(chunk: Any) -> None:
-                nonlocal latest_tokens
-                choices = getattr(chunk, "choices", None) or ()
-                if choices:
-                    delta = getattr(choices[0], "delta", None)
-                    content = getattr(delta, "content", None)
-                    if isinstance(content, str) and content:
-                        visible_parts.append(content)
-                usage = getattr(chunk, "usage", None)
-                if usage is not None:
-                    tt = getattr(usage, "total_tokens", None)
-                    if isinstance(tt, int) and tt > 0:
-                        latest_tokens = tt
-
-            try:
-                await _consume_async_stream(
-                    lambda: provider.client.chat.completions.create(
-                        model=model,
-                        messages=messages,
-                        max_tokens=eff_max_tokens,
-                        temperature=0.4,
-                        stream=True,
-                    ),
-                    on_chunk=_on_openai_chunk,
-                    total_timeout_s=self.config.llm_timeout_s,
-                    chunk_idle_timeout_s=self.config.stream_chunk_idle_timeout_s,
-                    label="OpenAI-compat native video stream",
-                )
-            except TimeoutError:
-                raise
-            except Exception as exc:
-                if not _is_streaming_unsupported_error(exc):
-                    raise
-                logger.info(
-                    "OpenAI-compat video relay rejected stream=True (%s); falling back to stream=False.",
-                    exc,
-                )
-            else:
-                text = "".join(visible_parts).strip()
-                if not text:
-                    raise ValueError("OpenAI-compat video stream returned empty text")
-                return text, latest_tokens
-
         resp = await asyncio.wait_for(
             provider.client.chat.completions.create(
                 model=model,
@@ -2025,17 +1802,17 @@ class VideoUnderstandingEngine:
         max_output_tokens: int = 4096,
         system_prompt: str = _SYSTEM_PROMPT,
     ) -> tuple[str, int]:
-        """Stream JPEG/PNG keyframes (+ optional MP3 audio) directly via Gemini generate_content_stream.
+        """Send JPEG/PNG keyframes (+ optional MP3 audio) directly via non-streaming Gemini generate_content.
 
-        Avoids non-streaming reverse-proxy first-byte timeouts (e.g. 25s 504) and bypasses
-        chat-oriented request hooks (such as synthetic tool wrappers) on video understanding calls.
+        Bypasses chat-oriented request hooks (such as synthetic tool wrappers) on video
+        understanding calls while staying strictly non-streaming under `llm_timeout_s`.
         """
         from google.genai import types  # type: ignore[import-not-found]
 
         models_api = getattr(getattr(provider, "client", None), "models", None)
-        stream_fn = getattr(models_api, "generate_content_stream", None)
-        if not callable(stream_fn):
-            raise AttributeError("Gemini provider does not expose generate_content_stream")
+        gen_fn = getattr(models_api, "generate_content", None)
+        if not callable(gen_fn):
+            raise AttributeError("Gemini provider does not expose generate_content")
 
         parts: list[Any] = [types.Part.from_text(text=prompt)]
         for raw_p in image_paths:
@@ -2098,34 +1875,17 @@ class VideoUnderstandingEngine:
         _clamp_gemini_thinking_for_digest(config)
 
         contents = [types.UserContent(parts=parts)]
-        visible_parts: list[str] = []
-        latest_finish = ""
-        latest_tokens = 0
-
-        def _on_gemini_chunk(chunk: Any) -> None:
-            nonlocal latest_finish, latest_tokens
-            delta_text, fr, chunk_tokens = _extract_gemini_chunk_delta(chunk)
-            if delta_text:
-                visible_parts.append(delta_text)
-            if fr:
-                latest_finish = fr
-            if chunk_tokens > 0:
-                latest_tokens = chunk_tokens
-
-        await _consume_async_stream(
-            lambda: stream_fn(model=model, contents=contents, config=config),
-            on_chunk=_on_gemini_chunk,
-            total_timeout_s=self.config.llm_timeout_s,
-            chunk_idle_timeout_s=self.config.stream_chunk_idle_timeout_s,
-            label="Gemini frames/audio stream",
+        result = await asyncio.wait_for(
+            gen_fn(model=model, contents=contents, config=config),
+            timeout=self.config.llm_timeout_s,
         )
-        text = "".join(visible_parts).strip()
+        text, finish_reason, tokens = _extract_gemini_result_text(result)
         if not text:
             raise ValueError(
-                f"Gemini frames/audio stream returned empty visible text "
-                f"(finish_reason={latest_finish or 'UNKNOWN'})"
+                f"Gemini frames/audio returned empty visible text "
+                f"(finish_reason={finish_reason or 'UNKNOWN'})"
             )
-        return text, latest_tokens
+        return text, tokens
 
     async def _call_vlm_for_provider(
         self,
@@ -2138,16 +1898,12 @@ class VideoUnderstandingEngine:
         max_output_tokens: int = 4096,
         system_prompt: str = _SYSTEM_PROMPT,
     ) -> tuple[str, int]:
-        """Prefer direct Gemini SSE streaming for local keyframes/audio; fall back to AstrBot llm_generate."""
+        """Prefer direct non-streaming Gemini generate_content for local keyframes/audio; fall back to AstrBot llm_generate."""
         all_local_images = bool(image_urls) and all(
             not str(u).startswith(("http://", "https://")) and Path(u).is_file()
             for u in image_urls
         )
-        if (
-            self.config.stream_native_video
-            and all_local_images
-            and is_gemini_native_provider(prov)
-        ):
+        if all_local_images and is_gemini_native_provider(prov):
             try:
                 return await self._call_gemini_native_multimodal(
                     prov,
@@ -2163,7 +1919,7 @@ class VideoUnderstandingEngine:
                 if is_model_not_found_error(exc) or is_unsupported_media_error(exc):
                     raise
                 logger.info(
-                    "Direct Gemini multimodal stream failed on %s (%s); falling back to AstrBot llm_generate.",
+                    "Direct Gemini multimodal call failed on %s (%s); falling back to AstrBot llm_generate.",
                     pid,
                     exc,
                 )
@@ -2458,7 +2214,7 @@ class VideoUnderstandingEngine:
 
             rescued_fallback: VideoDigest | None = None
 
-            # Tier 1: Native MP4 Video (streaming by default)
+            # Tier 1: Native MP4 Video (non-streaming, bounded by llm_timeout_s)
             native_limit_s = min(
                 self.config.native_video_max_duration_s,
                 preset.native_video_max_duration_s,
@@ -2734,7 +2490,7 @@ class VideoUnderstandingEngine:
                     "provider_id": "",
                 }
 
-            # Route 1: Native streaming video (Gemini / OpenAI-compat)
+            # Route 1: Native non-streaming video (Gemini / OpenAI-compat)
             mp4_bytes = seg_path.read_bytes()
             if mp4_bytes and len(mp4_bytes) <= self.config.max_download_bytes:
                 for pid, prov, mode_name in self.select_native_video_providers():

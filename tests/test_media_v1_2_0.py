@@ -110,28 +110,8 @@ class _FakeGeminiChunk:
         )
 
 
-class _FakeAsyncStream:
-    def __init__(self, items: list[Any]) -> None:
-        self._items = list(items)
-        self._idx = 0
-        self.closed = False
-
-    def __aiter__(self) -> _FakeAsyncStream:
-        return self
-
-    async def __anext__(self) -> Any:
-        if self._idx >= len(self._items):
-            raise StopAsyncIteration
-        item = self._items[self._idx]
-        self._idx += 1
-        return item
-
-    async def aclose(self) -> None:
-        self.closed = True
-
-
 class _FakeGeminiProvider:
-    def __init__(self, pid: str, stream_factory: Any) -> None:
+    def __init__(self, pid: str, generate_fn: Any) -> None:
         self._pid = pid
         self.provider_config = {
             "id": pid,
@@ -140,8 +120,8 @@ class _FakeGeminiProvider:
             "modalities": ["text", "image", "video", "audio"],
         }
         models = types.SimpleNamespace(
-            generate_content=self._non_stream,
-            generate_content_stream=stream_factory,
+            generate_content=generate_fn,
+            generate_content_stream=self._forbid_stream,
         )
         self.client = types.SimpleNamespace(models=models)
 
@@ -151,8 +131,8 @@ class _FakeGeminiProvider:
     def get_model(self) -> str:
         return "test-vision-model"
 
-    async def _non_stream(self, **_kwargs: Any) -> Any:
-        return _FakeGeminiChunk(json.dumps({"summary": "non-stream"}), tokens=50)
+    async def _forbid_stream(self, **_kwargs: Any) -> Any:
+        raise AssertionError("LLM streaming must NOT be used")
 
 
 class _FakeVisionOnlyProvider:
@@ -998,31 +978,31 @@ async def test_inaudible_auto_rescue_falls_through_to_tier3_keyframes_stt(
         },
         ensure_ascii=False,
     )
-    stream_calls = {"n": 0}
+    gen_calls = {"n": 0}
 
-    def _stream_factory(**_kw: Any) -> _FakeAsyncStream:
-        stream_calls["n"] += 1
-        if stream_calls["n"] == 1:
-            return _FakeAsyncStream([_FakeGeminiChunk(tier1_json, tokens=110)])
-        return _FakeAsyncStream([_FakeGeminiChunk(tier3_json, tokens=160)])
+    async def _generate_fn(**_kw: Any) -> _FakeGeminiChunk:
+        gen_calls["n"] += 1
+        if gen_calls["n"] == 1:
+            return _FakeGeminiChunk(tier1_json, tokens=110)
+        return _FakeGeminiChunk(tier3_json, tokens=160)
 
     class _RescueStt:
         async def get_text(self, _path: str) -> str:
             return "关键参数是萃取水温必须控制在九十三度"
 
-    prov = _FakeGeminiProvider("gemini_test", _stream_factory)
+    prov = _FakeGeminiProvider("gemini_test", _generate_fn)
     ctx = _FakeContext([prov], default_stt=_RescueStt())
-    engine = VideoUnderstandingEngine(ctx, WatchConfig(stream_native_video=True, use_stt_fallback=True))
+    engine = VideoUnderstandingEngine(ctx, WatchConfig(use_stt_fallback=True))
 
     media = _make_sample_media(subtitles=[], duration_ms=60_000)
     digest = await engine.understand(media, local_video_path=fake_mp4)
     assert digest.mode_used == "keyframes_stt"
     assert "九十三度" in " ".join(digest.spoken_points)
-    assert stream_calls["n"] == 2
+    assert gen_calls["n"] == 2
 
 
 @pytest.mark.asyncio
-async def test_inspect_video_segment_gemini_streaming_and_frames_fallback(
+async def test_inspect_video_segment_gemini_non_streaming_and_frames_fallback(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _install_fake_google_genai(monkeypatch)
@@ -1044,7 +1024,7 @@ async def test_inspect_video_segment_gemini_streaming_and_frames_fallback(
         lambda *_a, **_kw: asyncio.sleep(0, result=[fake_frame]),
     )
 
-    # Path A: Gemini streaming succeeds
+    # Path A: Gemini non-streaming succeeds
     gem_reply = json.dumps(
         {
             "finding": "found",
@@ -1053,8 +1033,12 @@ async def test_inspect_video_segment_gemini_streaming_and_frames_fallback(
         },
         ensure_ascii=False,
     )
-    gem_prov = _FakeGeminiProvider("gem_1", lambda **_kw: _FakeAsyncStream([_FakeGeminiChunk(gem_reply)]))
-    engine_a = VideoUnderstandingEngine(_FakeContext([gem_prov]), WatchConfig(stream_native_video=True))
+
+    async def _gem_generate(**_kw: Any) -> _FakeGeminiChunk:
+        return _FakeGeminiChunk(gem_reply)
+
+    gem_prov = _FakeGeminiProvider("gem_1", _gem_generate)
+    engine_a = VideoUnderstandingEngine(_FakeContext([gem_prov]), WatchConfig())
     res_a = await engine_a.inspect_video_segment(
         fake_mp4,
         _make_sample_media(duration_ms=600_000),

@@ -931,8 +931,6 @@ class WatchConfig:
     use_stt_fallback: bool = True
     max_output_tokens: int = 4096
     llm_timeout_s: float = 60.0
-    stream_native_video: bool = True
-    stream_chunk_idle_timeout_s: float = 15.0
     digest_cache_ttl_s: int = 86_400
     url_debounce_ttl_s: float = 15.0
     daily_watch_soft_cap: int = 20
@@ -990,6 +988,7 @@ class WatchConfig:
     # v1.3.0 memory / search / refresh / topic digest / archive / soft gate / watchlist
     keep_rejected_digests: bool = False
     enable_embedding_search: bool = False
+    embedding_provider_id: str = ""
     enable_digest_refresh: bool = False
     digest_refresh_ttl_hours: int = 168
     refresh_candidate_min_age_days: int = 7
@@ -1079,8 +1078,6 @@ class WatchConfig:
             ("use_stt_fallback", "use_stt_fallback"),
             ("max_output_tokens", "max_output_tokens"),
             ("understanding_timeout_s", "llm_timeout_s"),
-            ("stream_native_video", "stream_native_video"),
-            ("stream_chunk_idle_timeout_s", "stream_chunk_idle_timeout_s"),
             ("enable_ad_filter", "enable_ad_filter"),
             ("enable_scene_keyframes", "enable_scene_keyframes"),
         ):
@@ -1145,6 +1142,7 @@ class WatchConfig:
         for key in (
             "keep_rejected_digests",
             "enable_embedding_search",
+            "embedding_provider_id",
             "enable_digest_refresh",
             "digest_refresh_ttl_hours",
             "refresh_candidate_min_age_days",
@@ -1342,16 +1340,6 @@ class WatchConfig:
                 300.0,
                 max(5.0, _safe_float(cfg.get("llm_timeout_s"), defaults.llm_timeout_s)),
             ),
-            stream_native_video=_safe_bool(
-                cfg.get("stream_native_video"), defaults.stream_native_video
-            ),
-            stream_chunk_idle_timeout_s=max(
-                2.0,
-                _safe_float(
-                    cfg.get("stream_chunk_idle_timeout_s"),
-                    defaults.stream_chunk_idle_timeout_s,
-                ),
-            ),
             digest_cache_ttl_s=_safe_int(
                 cfg.get("digest_cache_ttl_s"), defaults.digest_cache_ttl_s
             ),
@@ -1547,6 +1535,9 @@ class WatchConfig:
             enable_embedding_search=_safe_bool(
                 cfg.get("enable_embedding_search"), defaults.enable_embedding_search
             ),
+            embedding_provider_id=str(
+                cfg.get("embedding_provider_id", defaults.embedding_provider_id) or ""
+            ).strip(),
             enable_digest_refresh=_safe_bool(
                 cfg.get("enable_digest_refresh"), defaults.enable_digest_refresh
             ),

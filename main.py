@@ -186,7 +186,7 @@ _ = _douyin_adapter_module
 
 PLUGIN_NAME = "astrbot_plugin_video_watch"
 LEGACY_PLUGIN_NAME = "astrbot_plugin_douyin_watch"
-PLUGIN_VERSION = "1.3.2"
+PLUGIN_VERSION = "1.3.3"
 
 
 def build_watch_config(
@@ -275,8 +275,6 @@ def build_watch_config(
         "fallback_provider_ids": und.get("fallback_provider_ids") or [],
         "max_output_tokens": max(2048, _int(und, "max_output_tokens", 4096, lo=2048)),
         "llm_timeout_s": float(min(300, _int(und, "understanding_timeout_s", 60, lo=10))),
-        "stream_native_video": _bool(und, "stream_native_video", True),
-        "stream_chunk_idle_timeout_s": _float(und, "stream_chunk_idle_timeout_s", 15.0, lo=2.0),
         "digest_cache_ttl_s": cache_ttl_hours * 3600,
         "daily_watch_soft_cap": daily_watch_limit,
         "daily_watch_hard_cap": max(40, daily_watch_limit * 2),
@@ -321,6 +319,7 @@ def build_watch_config(
         # Long-term memory & knowledge management (v1.3.0, all opt-in defaults False)
         "keep_rejected_digests": _bool(mem, "keep_rejected_digests", False),
         "enable_embedding_search": _bool(mem, "enable_embedding_search", False),
+        "embedding_provider_id": str(mem.get("embedding_provider_id") or "").strip(),
         "enable_digest_refresh": _bool(mem, "enable_digest_refresh", False),
         "digest_refresh_ttl_hours": _int(mem, "digest_refresh_ttl_hours", 168, lo=1),
         "refresh_candidate_min_age_days": _int(mem, "refresh_candidate_min_age_days", 7, lo=0),
@@ -1347,8 +1346,17 @@ class VideoWatchPlugin(Star):
         use_embedding = bool(
             self.watch_config is not None and self.watch_config.enable_embedding_search
         )
+        emb_provider_id = (
+            str(self.watch_config.embedding_provider_id or "").strip()
+            if self.watch_config is not None
+            else ""
+        )
         embed_fn = (
-            (lambda text: embed_text_fail_open(self.context, text))
+            (
+                lambda text: embed_text_fail_open(
+                    self.context, text, provider_id=emb_provider_id
+                )
+            )
             if use_embedding
             else None
         )
@@ -1617,8 +1625,7 @@ class VideoWatchPlugin(Star):
         v_detail = (
             f"视觉可用={len(vision_provs)} {vision_ids or '[]'} | "
             f"原生视频候选={len(native_provs)} {native_ids or '[]'} | "
-            f"流式={'开' if self.watch_config.stream_native_video else '关'}"
-            f"(块间{self.watch_config.stream_chunk_idle_timeout_s:.0f}s/总计{self.watch_config.llm_timeout_s:.0f}s) | "
+            f"模式=非流式(总超时{self.watch_config.llm_timeout_s:.0f}s) | "
             f"STT={self.watch_config.stt_provider_id or '自动'}"
         )
         checks.append({"name": "多模态视频大脑", "ok": v_ok, "detail": v_detail, "latency_ms": 0.0})

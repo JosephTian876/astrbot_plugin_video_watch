@@ -134,7 +134,7 @@
   },
   "understanding": {
     "description": "多模态视频理解配置",
-    "hint": "采用「流式原生 MP4 → 关键帧+音频 → 关键帧+字幕/元信息/热评 → 纯元信息」四级自动降级。建议在「视频观看中心」直接点选模型卡片。",
+    "hint": "采用「非流式原生 MP4 → 关键帧+音频 → 关键帧+字幕/元信息/热评 → 纯元信息」四级自动降级，全部模型请求统一走非流式。建议在「我会陪你刷视频」面板直接点选模型卡片。",
     "type": "object",
     "items": {
       "vision_provider_id": {
@@ -194,21 +194,9 @@
       },
       "understanding_timeout_s": {
         "description": "单次理解调用超时（秒）",
-        "hint": "单次多模态理解请求的最大等待总秒数（10～300 秒，默认 60 秒）。",
+        "hint": "单次多模态理解请求的最大等待总秒数（10～300 秒，默认 60 秒；所有模型请求统一走非流式）。",
         "type": "int",
         "default": 60
-      },
-      "stream_native_video": {
-        "description": "原生视频流式接收",
-        "hint": "默认开启流式接收以第一时间拆掉中转首字节超时并兼容强制流式渠道。",
-        "type": "bool",
-        "default": true
-      },
-      "stream_chunk_idle_timeout_s": {
-        "description": "流式块间空闲超时（秒）",
-        "hint": "首字到达后若中途连续超过该秒数无新内容，立即断流并自动切换回退模型或降级抽帧。",
-        "type": "int",
-        "default": 15
       },
       "enable_ad_filter": {
         "description": "启用字幕/口播商业广告过滤",
@@ -720,6 +708,12 @@
         "hint": "默认关闭（使用本地中文全文检索）；开启后在已配置文本向量模型时自动叠加语义相似度排序，模型不可用时无感回退全文检索。",
         "type": "bool",
         "default": false
+      },
+      "embedding_provider_id": {
+        "description": "向量语义检索所用模型（留空自动选用宿主默认向量模型）",
+        "hint": "仅在开启「启用向量语义融合检索」后生效；推荐在本插件面板「设置 → 高级通用」中直接下拉选择已配置的向量模型，留空时自动使用 AstrBot 默认向量模型，不可用时无感回退本地中文全文检索。",
+        "type": "string",
+        "default": ""
       },
       "enable_digest_refresh": {
         "description": "启用历史低质视频摘要刷新能力",
