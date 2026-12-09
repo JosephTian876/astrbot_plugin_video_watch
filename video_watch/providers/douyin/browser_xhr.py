@@ -33,6 +33,12 @@ from ..base import (
 
 from astrbot.api import logger
 
+from .shared_browser import (
+    DEFAULT_BROWSER_ARGS,
+    _import_patchright_async as _shared_import_patchright_async,
+    launch_persistent_browser_context,
+)
+
 XHR_DETAIL_PATH = "/aweme/v1/web/aweme/detail/"
 XHR_FEED_PATH = "/aweme/v1/web/tab/feed/"
 XHR_SEARCH_PATH = "/aweme/v1/web/general/search/single/"
@@ -233,14 +239,7 @@ def extract_search_candidates_from_payloads(
 
 
 def _import_patchright_async() -> Callable[[], Any]:
-    try:
-        from patchright.async_api import async_playwright  # type: ignore[import-not-found]
-    except ImportError as exc:
-        raise BrowserUnavailableError(
-            "patchright is not installed. Install the Python wheel (`uv pip install patchright`) "
-            "and bind system Edge (`channel='msedge'`) without downloading bundled Chromium."
-        ) from exc
-    return async_playwright
+    return _shared_import_patchright_async()
 
 
 class BrowserXhrTransport:
@@ -263,6 +262,8 @@ class BrowserXhrTransport:
         self._run_count: int = 0
         self._idle_task: asyncio.Task[None] | None = None
         self._closed: bool = False
+        self.active_browser_channel: str = ""
+        self._effective_headless: bool | None = None
 
     def _resolve_user_data_dir(self) -> Path:
         configured = (self.config.browser_user_data_dir or "").strip()
@@ -323,6 +324,8 @@ class BrowserXhrTransport:
         self._pw_manager = None
         self._playwright = None
         self._run_count = 0
+        self.active_browser_channel = ""
+        self._effective_headless = None
 
         if ctx is not None:
             try:
@@ -351,19 +354,13 @@ class BrowserXhrTransport:
         pw_mgr = factory()
         try:
             pw = await pw_mgr.__aenter__()
-            ctx = await pw.chromium.launch_persistent_context(
-                user_data_dir=str(profile_dir),
-                channel=self.config.browser_channel or "msedge",
+            ctx, active_channel, effective_headless = await launch_persistent_browser_context(
+                pw,
+                profile_dir=profile_dir,
+                preferred_channel=self.config.browser_channel or "msedge",
                 headless=bool(self.config.browser_headless),
-                locale="zh-CN",
                 viewport={"width": 1280, "height": 800},
-                args=[
-                    "--disable-blink-features=AutomationControlled",
-                    "--no-first-run",
-                    "--no-default-browser-check",
-                    "--disable-infobars",
-                    "--mute-audio",
-                ],
+                base_args=DEFAULT_BROWSER_ARGS,
             )
         except Exception as exc:
             try:
@@ -372,13 +369,17 @@ class BrowserXhrTransport:
                 pass
             if isinstance(exc, BrowserUnavailableError):
                 raise
+            concise = " ".join(str(exc).split())[:140]
             raise BrowserUnavailableError(
-                f"Failed to launch Patchright ({self.config.browser_channel}): {exc}"
+                f"内置浏览器初始化失败（{self.config.browser_channel}）：{concise}。"
+                "请点击重试，或直接使用下方「应急导入」粘贴抖音网页登录凭证。"
             ) from exc
 
         self._pw_manager = pw_mgr
         self._playwright = pw
         self._context = ctx
+        self.active_browser_channel = active_channel
+        self._effective_headless = effective_headless
         self._run_count = 0
         self._closed = False
         return ctx
@@ -719,14 +720,22 @@ class BrowserXhrTransport:
                     await page.close()
                     self._schedule_idle_close()
             latency_ms = (time.perf_counter() - started) * 1000.0
+            active_ch = self.active_browser_channel or self.config.browser_channel
+            eff_hl = (
+                self._effective_headless
+                if self._effective_headless is not None
+                else self.config.browser_headless
+            )
             return HealthStatus(
                 ok=True,
                 component="douyin_browser_xhr",
-                message=f"OK (Patchright + {self.config.browser_channel}, headless={self.config.browser_headless})",
+                message=f"OK (Patchright + {active_ch}, headless={eff_hl})",
                 latency_ms=round(latency_ms, 1),
                 details={
                     "channel": self.config.browser_channel,
+                    "active_browser_channel": active_ch,
                     "headless": self.config.browser_headless,
+                    "effective_headless": eff_hl,
                     "user_data_dir": str(self._resolve_user_data_dir()),
                 },
             )

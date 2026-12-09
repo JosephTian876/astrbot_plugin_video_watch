@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import types
 from pathlib import Path
@@ -15,6 +16,7 @@ from video_watch.companion.reactive import WatchResult
 from video_watch.models import BiliAccountInfo, DmLoginResult, FriendContact, WatchConfig
 from video_watch.providers.base import CaptchaError
 from video_watch.store import WatchStore
+import video_watch.web.api as web_api_mod
 from video_watch.web.api import API_PREFIX, PRESET_DEFINITIONS, VideoWatchWebAPI
 
 
@@ -445,5 +447,57 @@ async def test_web_api_all_18_routes_auth_guard_secrets_and_unregister(tmp_path:
         assert removed == 35
         assert len(ctx.registered_web_apis) == 1
         assert ctx.registered_web_apis[0][0] == "/other_plugin/ping"
+    finally:
+        await store.close()
+
+
+@pytest.mark.asyncio
+async def test_douyin_qr_start_timeout_and_auto_browser_channel_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = WatchStore(tmp_path / "web_timeout.sqlite3")
+    await store.initialize()
+    ctx = _FakeAstrBotContext()
+
+    class _HangingDouyinBrowser(_FakeDouyinBrowserForWeb):
+        async def capture_login_qr_bytes(self) -> tuple[bytes | None, DmLoginResult]:
+            await asyncio.sleep(5.0)
+            return b"\x89PNG\r\n\x1a\nLATE", DmLoginResult(ok=True, platform="douyin")
+
+    class _MiniPlugin:
+        PLUGIN_VERSION = "1.3.3"
+
+        def __init__(self) -> None:
+            self.context = ctx
+            self.config = _FakeSaveableDict()
+            self.watch_config = WatchConfig()
+            self.store = store
+            self.shared_browser = _HangingDouyinBrowser()
+
+        async def apply_config_update(self) -> None:
+            return None
+
+    req_holder: dict[str, Any] = {"req": _FakeReq(username="admin", body={})}
+    api = VideoWatchWebAPI(_MiniPlugin(), request_getter=lambda: req_holder["req"])
+    monkeypatch.setattr(web_api_mod, "DOUYIN_QR_START_TIMEOUT_S", 0.05)
+
+    try:
+        assert len(api.route_specs()) == 35
+
+        # 1. Hanging Douyin QR capture returns clean timeout envelope with code=douyin_qr_timeout
+        res = await api.api_douyin_qr_start()
+        assert res["status"] == "error"
+        assert res["data"]["code"] == "douyin_qr_timeout"
+        assert "35 秒" in res["message"]
+        assert "应急导入" in res["message"]
+
+        # 2. Schema default remains "msedge", while "auto" is accepted by POST /config
+        cfg_view = await api.api_get_config()
+        assert cfg_view["data"]["browser"]["channel"] == "msedge"
+
+        req_holder["req"] = _FakeReq(username="admin", body={"browser": {"channel": "auto"}})
+        save_res = await api.api_save_config()
+        assert save_res["status"] == "ok"
+        assert save_res["data"]["config"]["browser"]["channel"] == "auto"
     finally:
         await store.close()

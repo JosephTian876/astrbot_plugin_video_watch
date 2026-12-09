@@ -10,6 +10,7 @@ AstrBot 4.29.4 PluginView iframe bridge (`window.AstrBotPluginView.apiGet/apiPos
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import copy
 import functools
@@ -31,6 +32,7 @@ API_PREFIX = f"/{PLUGIN_NAME}"
 
 QR_SESSION_TTL_S = 180.0
 MAX_QR_SESSIONS = 16
+DOUYIN_QR_START_TIMEOUT_S = 35.0
 
 _SCHEMA_PATH = Path(__file__).resolve().parent.parent.parent / "_conf_schema.json"
 
@@ -2032,7 +2034,10 @@ class VideoWatchWebAPI:
         try:
             cap_bytes = getattr(shared_browser, "capture_login_qr_bytes", None)
             if callable(cap_bytes):
-                qr_bytes, login_res = await cap_bytes()
+                qr_bytes, login_res = await asyncio.wait_for(
+                    cap_bytes(),
+                    timeout=DOUYIN_QR_START_TIMEOUT_S,
+                )
             else:
                 qr_base = (
                     getattr(self.plugin, "data_dir", None)
@@ -2041,11 +2046,19 @@ class VideoWatchWebAPI:
                 qr_base.mkdir(parents=True, exist_ok=True)
                 tmp_path = qr_base / f"vw_dy_qr_{uuid4().hex[:10]}.png"
                 try:
-                    login_res = await shared_browser.capture_login_qr(tmp_path)
+                    login_res = await asyncio.wait_for(
+                        shared_browser.capture_login_qr(tmp_path),
+                        timeout=DOUYIN_QR_START_TIMEOUT_S,
+                    )
                     if tmp_path.is_file():
                         qr_bytes = tmp_path.read_bytes()
                 finally:
                     tmp_path.unlink(missing_ok=True)
+        except asyncio.TimeoutError:
+            return _err(
+                "获取抖音登录二维码超时（已等待 35 秒），可能因网络缓慢或浏览器初始化受阻。请点击重试，或展开下方「应急导入」粘贴登录凭证。",
+                code="douyin_qr_timeout",
+            )
         except Exception as exc:
             err_name = type(exc).__name__.lower()
             if "captcha" in err_name or "captcha" in str(exc).lower():

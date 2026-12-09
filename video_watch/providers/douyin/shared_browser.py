@@ -9,13 +9,19 @@ Enhancements for `astrbot_plugin_video_watch`:
 from __future__ import annotations
 
 import asyncio
+import base64
+import io
 import json
+import ntpath
 import os
+import re
+import shutil
 import subprocess
 import sys
 import time
 from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -33,17 +39,39 @@ CAPTCHA_DOM_SELECTORS: tuple[str, ...] = (
     'iframe[src*="captcha"]',
     'iframe[src*="verifycenter"]',
     'div[class*="captcha"]',
-    'div[class*="verify"]',
     'div[id*="captcha"]',
+    'div[class*="captcha_verify"]',
+    'div[class*="verify-bar"]',
+    'div[class*="secsdk"]',
 )
 
 QR_CONTAINER_SELECTORS: tuple[str, ...] = (
+    'img[alt*="二维码"]',
+    'img[aria-label*="二维码"]',
+    '[class*="qrcode"] img',
+    '[class*="QrCode"] img',
+    '[class*="login"] img[src^="data:image"]',
+    '[id*="login"] img[src^="data:image"]',
     'img[src*="qrcode"]',
     'canvas[class*="qrcode"]',
+    '[class*="qrcode"] canvas',
+    '[class*="QrCode"] canvas',
     'div[class*="qrcode"]',
     'div[class*="QrCode"]',
     'div[class*="login-modal"]',
     'div[class*="web-login"]',
+    "#login-pannel",
+)
+
+_LOGIN_TRIGGER_SELECTORS: tuple[str, ...] = (
+    'button:has-text("登录")',
+    '[data-e2e="login-button"]',
+)
+
+_QR_TAB_SELECTORS: tuple[str, ...] = (
+    'text="扫码登录"',
+    '[class*="qrcode-tab"]',
+    '[class*="scan-login"]',
 )
 
 _CAPTCHA_URL_HINTS: tuple[str, ...] = (
@@ -53,6 +81,61 @@ _CAPTCHA_URL_HINTS: tuple[str, ...] = (
     "baxia",
     "ttwid_verify",
     "rmc.bytedance.com/verify",
+)
+
+_DATA_URI_IMAGE_RE = re.compile(
+    r"^data:image/(png|jpe?g|webp);base64,(.+)$",
+    re.IGNORECASE | re.DOTALL,
+)
+
+DEFAULT_BROWSER_ARGS: tuple[str, ...] = (
+    "--disable-blink-features=AutomationControlled",
+    "--no-first-run",
+    "--no-default-browser-check",
+    "--disable-infobars",
+    "--mute-audio",
+)
+
+FRIENDLY_BROWSER_NOT_FOUND_MSG = (
+    "未在本机找到可用的 Chromium 浏览器（已依次尝试 Edge / Chrome / 内置 Chromium）。"
+    "请安装 Microsoft Edge 或 Chrome，或运行 patchright install chromium 后重试；"
+    "也可直接使用下方「应急导入」粘贴抖音网页登录凭证。"
+)
+
+_MISSING_BROWSER_MARKERS: tuple[str, ...] = (
+    "is not found",
+    "doesn't exist",
+    "does not exist",
+    "not installed",
+    "failed to find",
+    "no such file",
+    "cannot find the file",
+    "chromium distribution",
+    "browser distribution",
+    "enoent",
+)
+
+_DISPLAY_ERROR_MARKERS: tuple[str, ...] = (
+    "missing x server",
+    "$display",
+    "cannot open display",
+    "unable to open x display",
+    "ozone",
+    "xvfb",
+    "no display",
+)
+
+_PROFILE_LOCK_MARKERS: tuple[str, ...] = (
+    "processsingleton",
+    "profile appears to be in use",
+    "singletonlock",
+    "profile in use",
+)
+
+_STALE_PROFILE_LOCK_FILES: tuple[str, ...] = (
+    "SingletonLock",
+    "SingletonSocket",
+    "SingletonCookie",
 )
 
 _SAMESITE_MAP: dict[str, str] = {
@@ -133,15 +216,617 @@ def parse_cookies(raw_cookie_str: str) -> list[dict[str, Any]]:
     return parsed_list
 
 
+@dataclass(frozen=True)
+class BrowserLaunchCandidate:
+    """Single ordered Chromium launch strategy (channel, OS executable, or bundled)."""
+
+    label: str
+    channel: str | None = None
+    executable_path: str | None = None
+
+
+def _env_get_ci(environ: Mapping[str, str], *names: str) -> str:
+    for name in names:
+        val = environ.get(name)
+        if val:
+            return str(val)
+    lower_map = {str(k).lower(): str(v) for k, v in environ.items() if v}
+    for name in names:
+        val = lower_map.get(name.lower())
+        if val:
+            return val
+    return ""
+
+
+def detect_browser_executables(
+    browser_kind: str,
+    *,
+    platform_name: str | None = None,
+    env: Mapping[str, str] | None = None,
+    exists_fn: Callable[[str], bool] | None = None,
+    which_fn: Callable[[str], str | None] | None = None,
+) -> list[str]:
+    """Detect installed Chromium-family executable paths for `msedge`, `chrome`, or `chromium`."""
+    kind = str(browser_kind or "").strip().lower()
+    plat = (platform_name or sys.platform).lower()
+    environ = env if env is not None else os.environ
+    is_file = exists_fn or os.path.isfile
+    which = which_fn or shutil.which
+
+    raw_paths: list[str] = []
+    if plat == "win32":
+        pf = _env_get_ci(environ, "ProgramFiles", "ProgramW6432") or r"C:\Program Files"
+        pf86 = _env_get_ci(environ, "ProgramFiles(x86)") or r"C:\Program Files (x86)"
+        local = _env_get_ci(environ, "LOCALAPPDATA")
+        if kind == "msedge":
+            raw_paths.extend(
+                [
+                    ntpath.join(pf86, "Microsoft", "Edge", "Application", "msedge.exe"),
+                    ntpath.join(pf, "Microsoft", "Edge", "Application", "msedge.exe"),
+                ]
+            )
+            if local:
+                raw_paths.append(
+                    ntpath.join(local, "Microsoft", "Edge", "Application", "msedge.exe")
+                )
+            for cmd in ("msedge", "msedge.exe"):
+                found = which(cmd)
+                if found:
+                    raw_paths.append(found)
+        elif kind == "chrome":
+            raw_paths.extend(
+                [
+                    ntpath.join(pf, "Google", "Chrome", "Application", "chrome.exe"),
+                    ntpath.join(pf86, "Google", "Chrome", "Application", "chrome.exe"),
+                ]
+            )
+            if local:
+                raw_paths.append(
+                    ntpath.join(local, "Google", "Chrome", "Application", "chrome.exe")
+                )
+            for cmd in ("chrome", "chrome.exe"):
+                found = which(cmd)
+                if found:
+                    raw_paths.append(found)
+        elif kind == "chromium":
+            if local:
+                raw_paths.append(
+                    ntpath.join(local, "Chromium", "Application", "chrome.exe")
+                )
+            raw_paths.append(ntpath.join(pf, "Chromium", "Application", "chrome.exe"))
+            for cmd in ("chromium", "chromium.exe"):
+                found = which(cmd)
+                if found:
+                    raw_paths.append(found)
+    elif plat == "darwin":
+        home = _env_get_ci(environ, "HOME") or os.path.expanduser("~")
+        if kind == "msedge":
+            raw_paths.extend(
+                [
+                    "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+                    f"{home}/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+                ]
+            )
+            for cmd in ("microsoft-edge", "msedge"):
+                found = which(cmd)
+                if found:
+                    raw_paths.append(found)
+        elif kind == "chrome":
+            raw_paths.extend(
+                [
+                    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+                    f"{home}/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+                ]
+            )
+            for cmd in ("google-chrome", "chrome"):
+                found = which(cmd)
+                if found:
+                    raw_paths.append(found)
+        elif kind == "chromium":
+            raw_paths.extend(
+                [
+                    "/Applications/Chromium.app/Contents/MacOS/Chromium",
+                    f"{home}/Applications/Chromium.app/Contents/MacOS/Chromium",
+                ]
+            )
+            for cmd in ("chromium", "chromium-browser"):
+                found = which(cmd)
+                if found:
+                    raw_paths.append(found)
+    else:
+        if kind == "msedge":
+            for cmd in ("microsoft-edge", "microsoft-edge-stable", "microsoft-edge-beta", "msedge"):
+                found = which(cmd)
+                if found:
+                    raw_paths.append(found)
+            raw_paths.extend(["/usr/bin/microsoft-edge", "/usr/bin/microsoft-edge-stable"])
+        elif kind == "chrome":
+            for cmd in ("google-chrome", "google-chrome-stable", "chrome"):
+                found = which(cmd)
+                if found:
+                    raw_paths.append(found)
+            raw_paths.extend(["/usr/bin/google-chrome", "/usr/bin/google-chrome-stable"])
+        elif kind == "chromium":
+            for cmd in ("chromium", "chromium-browser"):
+                found = which(cmd)
+                if found:
+                    raw_paths.append(found)
+            raw_paths.extend(
+                ["/usr/bin/chromium", "/usr/bin/chromium-browser", "/snap/bin/chromium"]
+            )
+
+    found_paths: list[str] = []
+    seen: set[str] = set()
+    for p in raw_paths:
+        cleaned = str(p or "").strip()
+        if not cleaned:
+            continue
+        norm_key = cleaned.lower() if plat == "win32" else cleaned
+        if norm_key in seen:
+            continue
+        try:
+            if is_file(cleaned):
+                seen.add(norm_key)
+                found_paths.append(cleaned)
+        except OSError:
+            continue
+    return found_paths
+
+
+def build_browser_launch_candidates(
+    preferred_channel: str = "msedge",
+    *,
+    platform_name: str | None = None,
+    env: Mapping[str, str] | None = None,
+    exists_fn: Callable[[str], bool] | None = None,
+    which_fn: Callable[[str], str | None] | None = None,
+) -> list[BrowserLaunchCandidate]:
+    """Build a deduplicated, ordered list of browser launch candidates with auto-fallback."""
+    pref = str(preferred_channel or "msedge").strip().lower() or "msedge"
+    plat = (platform_name or sys.platform).lower()
+
+    def _detect(kind: str) -> list[str]:
+        return detect_browser_executables(
+            kind,
+            platform_name=plat,
+            env=env,
+            exists_fn=exists_fn,
+            which_fn=which_fn,
+        )
+
+    raw_candidates: list[BrowserLaunchCandidate] = []
+
+    def _add_exe_candidates(kind: str) -> None:
+        for exe_path in _detect(kind):
+            raw_candidates.append(
+                BrowserLaunchCandidate(
+                    label=f"{kind}-exe",
+                    channel=None,
+                    executable_path=exe_path,
+                )
+            )
+
+    if pref == "chromium":
+        raw_candidates.append(
+            BrowserLaunchCandidate(label="chromium-bundled", channel=None, executable_path=None)
+        )
+        raw_candidates.append(BrowserLaunchCandidate(label="chromium", channel="chromium"))
+        _add_exe_candidates("chromium")
+        _add_exe_candidates("msedge")
+        _add_exe_candidates("chrome")
+        raw_candidates.append(BrowserLaunchCandidate(label="msedge", channel="msedge"))
+        raw_candidates.append(BrowserLaunchCandidate(label="chrome", channel="chrome"))
+    elif pref in ("msedge", "chrome"):
+        alt = "chrome" if pref == "msedge" else "msedge"
+        raw_candidates.append(BrowserLaunchCandidate(label=pref, channel=pref))
+        _add_exe_candidates(pref)
+        raw_candidates.append(BrowserLaunchCandidate(label=alt, channel=alt))
+        _add_exe_candidates(alt)
+        _add_exe_candidates("msedge")
+        _add_exe_candidates("chrome")
+        _add_exe_candidates("chromium")
+        raw_candidates.append(
+            BrowserLaunchCandidate(label="chromium-bundled", channel=None, executable_path=None)
+        )
+        raw_candidates.append(BrowserLaunchCandidate(label="chromium", channel="chromium"))
+    elif pref == "auto":
+        raw_candidates.append(BrowserLaunchCandidate(label="msedge", channel="msedge"))
+        _add_exe_candidates("msedge")
+        raw_candidates.append(BrowserLaunchCandidate(label="chrome", channel="chrome"))
+        _add_exe_candidates("chrome")
+        _add_exe_candidates("chromium")
+        raw_candidates.append(
+            BrowserLaunchCandidate(label="chromium-bundled", channel=None, executable_path=None)
+        )
+        raw_candidates.append(BrowserLaunchCandidate(label="chromium", channel="chromium"))
+    else:
+        raw_candidates.append(BrowserLaunchCandidate(label=pref, channel=pref))
+        raw_candidates.append(BrowserLaunchCandidate(label="msedge", channel="msedge"))
+        _add_exe_candidates("msedge")
+        raw_candidates.append(BrowserLaunchCandidate(label="chrome", channel="chrome"))
+        _add_exe_candidates("chrome")
+        _add_exe_candidates("chromium")
+        raw_candidates.append(
+            BrowserLaunchCandidate(label="chromium-bundled", channel=None, executable_path=None)
+        )
+        raw_candidates.append(BrowserLaunchCandidate(label="chromium", channel="chromium"))
+
+    deduped: list[BrowserLaunchCandidate] = []
+    seen_keys: set[tuple[str, str]] = set()
+    for cand in raw_candidates:
+        ch_key = (cand.channel or "").strip().lower()
+        exe_key = (
+            cand.executable_path.strip().lower()
+            if (cand.executable_path and plat == "win32")
+            else (cand.executable_path or "").strip()
+        )
+        key = (ch_key, exe_key)
+        if key in seen_keys:
+            continue
+        seen_keys.add(key)
+        deduped.append(cand)
+    return deduped
+
+
+def _is_missing_browser_error(exc: BaseException) -> bool:
+    if isinstance(exc, FileNotFoundError):
+        return True
+    msg = str(exc).lower()
+    return any(marker in msg for marker in _MISSING_BROWSER_MARKERS)
+
+
+def _is_display_launch_error(exc: BaseException) -> bool:
+    msg = str(exc).lower()
+    return any(marker in msg for marker in _DISPLAY_ERROR_MARKERS)
+
+
+def _is_profile_lock_error(exc: BaseException) -> bool:
+    msg = str(exc).lower()
+    return any(marker in msg for marker in _PROFILE_LOCK_MARKERS)
+
+
+def _is_timeout_error(exc: BaseException) -> bool:
+    if isinstance(exc, (asyncio.TimeoutError, TimeoutError)):
+        return True
+    name = type(exc).__name__.lower()
+    msg = str(exc).lower()
+    return "timeout" in name or "timeout" in msg
+
+
+def _should_force_headless(
+    requested_headless: bool,
+    *,
+    platform_name: str | None = None,
+    env: Mapping[str, str] | None = None,
+) -> bool:
+    if requested_headless:
+        return True
+    plat = (platform_name or sys.platform).lower()
+    if plat.startswith("linux"):
+        environ = env if env is not None else os.environ
+        if not (environ.get("DISPLAY") or environ.get("WAYLAND_DISPLAY")):
+            return True
+    return False
+
+
+def _extra_linux_launch_args(*, platform_name: str | None = None) -> list[str]:
+    plat = (platform_name or sys.platform).lower()
+    if not plat.startswith("linux"):
+        return []
+    is_docker = Path("/.dockerenv").exists()
+    is_root = False
+    geteuid = getattr(os, "geteuid", None)
+    if callable(geteuid):
+        try:
+            is_root = int(geteuid()) == 0
+        except Exception:
+            is_root = False
+    if is_docker or is_root:
+        return ["--no-sandbox", "--disable-dev-shm-usage"]
+    return []
+
+
+def _cleanup_stale_profile_locks(profile_dir: Path) -> list[str]:
+    """Remove stale Chromium Singleton lock files ONLY inside our isolated profile_dir."""
+    removed: list[str] = []
+    for fname in _STALE_PROFILE_LOCK_FILES:
+        target = profile_dir / fname
+        try:
+            if target.is_symlink() or target.exists():
+                target.unlink(missing_ok=True)
+                removed.append(fname)
+        except OSError:
+            continue
+    return removed
+
+
+async def _call_launch_persistent_context(
+    chromium_launcher: Any,
+    launch_kwargs: dict[str, Any],
+    *,
+    timeout_ms: int = 20_000,
+) -> Any:
+    kwargs_with_timeout = {**launch_kwargs, "timeout": int(timeout_ms)}
+    try:
+        return await chromium_launcher.launch_persistent_context(**kwargs_with_timeout)
+    except TypeError as exc:
+        err_s = str(exc).lower()
+        if "timeout" in err_s or "unexpected keyword" in err_s:
+            return await chromium_launcher.launch_persistent_context(**launch_kwargs)
+        raise
+
+
+async def launch_persistent_browser_context(
+    pw: Any,
+    *,
+    profile_dir: Path,
+    preferred_channel: str = "msedge",
+    headless: bool = False,
+    viewport: Mapping[str, int] | None = None,
+    base_args: list[str] | tuple[str, ...] | None = None,
+    platform_name: str | None = None,
+    env: Mapping[str, str] | None = None,
+    candidates: list[BrowserLaunchCandidate] | None = None,
+    launch_timeout_ms: int = 20_000,
+) -> tuple[Any, str, bool]:
+    """Launch Chromium persistent context with multi-channel, OS exe, headless & lock fallbacks."""
+    effective_headless = _should_force_headless(
+        bool(headless), platform_name=platform_name, env=env
+    )
+    if not headless and effective_headless:
+        logger.info(
+            "Linux environment has neither DISPLAY nor WAYLAND_DISPLAY; "
+            "auto-switching browser launch to headless=True."
+        )
+
+    args = list(base_args if base_args is not None else DEFAULT_BROWSER_ARGS)
+    for extra_arg in _extra_linux_launch_args(platform_name=platform_name):
+        if extra_arg not in args:
+            args.append(extra_arg)
+
+    vp = dict(viewport) if viewport is not None else {"width": 1440, "height": 900}
+    launch_candidates = (
+        list(candidates)
+        if candidates is not None
+        else build_browser_launch_candidates(
+            preferred_channel,
+            platform_name=platform_name,
+            env=env,
+        )
+    )
+
+    attempts: list[str] = []
+    cleaned_stale_lock = False
+
+    for cand in launch_candidates:
+        retried_headless = False
+        retried_lock = False
+        while True:
+            kwargs: dict[str, Any] = {
+                "user_data_dir": str(profile_dir),
+                "headless": effective_headless,
+                "locale": "zh-CN",
+                "viewport": dict(vp),
+                "args": list(args),
+            }
+            if cand.executable_path:
+                kwargs["executable_path"] = cand.executable_path
+            elif cand.channel:
+                kwargs["channel"] = cand.channel
+
+            try:
+                ctx = await _call_launch_persistent_context(
+                    pw.chromium,
+                    kwargs,
+                    timeout_ms=launch_timeout_ms,
+                )
+                if attempts:
+                    logger.info(
+                        "Browser launch succeeded via fallback '%s' (headless=%s) after %d failed attempt(s).",
+                        cand.label,
+                        effective_headless,
+                        len(attempts),
+                    )
+                return ctx, cand.label, effective_headless
+            except BrowserUnavailableError:
+                raise
+            except Exception as exc:
+                if (
+                    not effective_headless
+                    and not retried_headless
+                    and _is_display_launch_error(exc)
+                ):
+                    logger.info(
+                        "Browser launch (%s) hit display/XServer error; retrying with headless=True: %s",
+                        cand.label,
+                        str(exc)[:180],
+                    )
+                    effective_headless = True
+                    retried_headless = True
+                    continue
+                if (
+                    not cleaned_stale_lock
+                    and not retried_lock
+                    and _is_profile_lock_error(exc)
+                ):
+                    removed = _cleanup_stale_profile_locks(profile_dir)
+                    cleaned_stale_lock = True
+                    retried_lock = True
+                    if removed:
+                        logger.info(
+                            "Removed stale profile lock file(s) %s in %s; retrying %s.",
+                            removed,
+                            profile_dir,
+                            cand.label,
+                        )
+                        continue
+
+                attempts.append(f"{cand.label}: {type(exc).__name__}: {str(exc)[:160]}")
+                if _is_missing_browser_error(exc):
+                    break
+
+                logger.warning(
+                    "Browser launch failed on %s (non-missing error); attempts=%s",
+                    cand.label,
+                    " | ".join(attempts),
+                )
+                concise = " ".join(str(exc).split())[:140]
+                raise BrowserUnavailableError(
+                    f"内置浏览器启动失败（{cand.label}）：{concise}。"
+                    "请点击重试，或直接使用下方「应急导入」粘贴抖音网页登录凭证。"
+                ) from exc
+
+    logger.warning(
+        "All Chromium browser launch candidates failed (preferred=%s, headless=%s): %s",
+        preferred_channel,
+        effective_headless,
+        " | ".join(attempts),
+    )
+    raise BrowserUnavailableError(FRIENDLY_BROWSER_NOT_FOUND_MSG)
+
+
+def extract_data_uri_png(src: str, *, min_bytes: int = 500) -> bytes | None:
+    """Decode `data:image/(png|jpeg|webp);base64,...` to valid PNG bytes if larger than `min_bytes`."""
+    text = str(src or "").strip()
+    if not text:
+        return None
+    m = _DATA_URI_IMAGE_RE.match(text)
+    if not m:
+        return None
+    subtype = m.group(1).lower()
+    payload = m.group(2).strip()
+    if not payload:
+        return None
+    try:
+        raw = base64.b64decode(payload, validate=False)
+    except Exception:
+        return None
+    if len(raw) <= min_bytes:
+        return None
+    if subtype == "png" and raw.startswith(b"\x89PNG\r\n\x1a\n"):
+        return raw
+    try:
+        from PIL import Image
+
+        with Image.open(io.BytesIO(raw)) as img:
+            buf = io.BytesIO()
+            img.save(buf, format="PNG")
+            out = buf.getvalue()
+            if out and out.startswith(b"\x89PNG\r\n\x1a\n"):
+                return out
+    except Exception:
+        pass
+    if subtype == "png" and raw.startswith(b"\x89PNG"):
+        return raw
+    return None
+
+
+def _downscale_png_bytes(png_bytes: bytes, *, max_width: int = 640) -> bytes:
+    """Downscale oversized fallback full-page PNGs cleanly via Pillow (fail-open if unavailable)."""
+    try:
+        from PIL import Image
+    except ImportError:
+        return png_bytes
+    try:
+        with Image.open(io.BytesIO(png_bytes)) as img:
+            w, h = img.size
+            if w <= max_width or w <= 0 or h <= 0:
+                return png_bytes
+            new_h = max(1, int(round(h * (max_width / float(w)))))
+            resampling = getattr(getattr(Image, "Resampling", Image), "LANCZOS", Image.LANCZOS)
+            resized = img.resize((max_width, new_h), resampling)
+            buf = io.BytesIO()
+            resized.save(buf, format="PNG", optimize=True)
+            out = buf.getvalue()
+            return out if out else png_bytes
+    except Exception:
+        return png_bytes
+
+
+async def _safe_screenshot(
+    target: Any,
+    *,
+    out_png_path: Path | None = None,
+    timeout_ms: int = 8_000,
+) -> bytes | None:
+    """Call `target.screenshot()` with bounded timeout & disabled animations, mock-safe."""
+    kwargs: dict[str, Any] = {"timeout": int(timeout_ms), "animations": "disabled"}
+    if out_png_path is not None:
+        kwargs["path"] = str(out_png_path)
+    try:
+        raw = await target.screenshot(**kwargs)
+    except TypeError:
+        fallback_kwargs: dict[str, Any] = {}
+        if out_png_path is not None:
+            fallback_kwargs["path"] = str(out_png_path)
+        raw = await target.screenshot(**fallback_kwargs)
+    if out_png_path is not None and out_png_path.is_file() and out_png_path.stat().st_size > 0:
+        return out_png_path.read_bytes()
+    if isinstance(raw, (bytes, bytearray)) and len(raw) > 0:
+        return bytes(raw)
+    return None
+
+
+async def _try_get_attr(target: Any, attr: str, *, timeout_ms: int = 1_500) -> str:
+    getter = getattr(target, "get_attribute", None)
+    if not callable(getter):
+        return ""
+    try:
+        val = await getter(attr, timeout=int(timeout_ms))
+    except TypeError:
+        val = await getter(attr)
+    except Exception:
+        return ""
+    return str(val or "")
+
+
+async def _try_click_first_visible(
+    page: Any,
+    selectors: tuple[str, ...],
+    *,
+    timeout_ms: int = 1_200,
+) -> bool:
+    locator_fn = getattr(page, "locator", None)
+    if not callable(locator_fn):
+        return False
+    for sel in selectors:
+        try:
+            loc = locator_fn(sel)
+            if await loc.count() <= 0:
+                continue
+            target = loc.first if hasattr(loc, "first") else loc
+            is_vis = getattr(target, "is_visible", None)
+            if callable(is_vis) and not await is_vis():
+                continue
+            click_fn = getattr(target, "click", None)
+            if not callable(click_fn):
+                continue
+            try:
+                await click_fn(timeout=int(timeout_ms))
+            except TypeError:
+                await click_fn()
+            return True
+        except Exception:
+            continue
+    return False
+
+
 def _import_patchright_async() -> Callable[[], Any]:
     try:
         from patchright.async_api import async_playwright  # type: ignore[import-not-found]
+
+        return async_playwright
+    except ImportError:
+        pass
+    try:
+        from playwright.async_api import async_playwright  # type: ignore[import-not-found]
+
+        return async_playwright
     except ImportError as exc:
         raise BrowserUnavailableError(
-            "patchright is not installed. Install the Python wheel (`uv pip install patchright`) "
-            "and bind system Edge (`channel='msedge'`) without downloading bundled Chromium."
+            "未安装浏览器驱动依赖（patchright / playwright）。请在宿主 Python 环境中安装 patchright 后重启，"
+            "或直接使用下方「应急导入」粘贴抖音网页登录凭证。"
         ) from exc
-    return async_playwright
 
 
 def _has_valid_sessionid(cookies: Any) -> bool:
@@ -193,6 +878,13 @@ class SharedBrowserManager:
         self._dm_pinned: bool = False
         self._last_daily_recycle_date: str = ""
         self._browser_pid: int | None = None
+        self.active_browser_channel: str = ""
+        self._effective_headless: bool | None = None
+        self._qr_lock_timeout_s: float = 10.0
+        self._qr_capture_budget_s: float = 18.0
+        self._qr_poll_interval_s: float = 0.5
+        self._qr_login_trigger_delay_s: float = 2.5
+        self._qr_chat_fallback_delay_s: float = 7.0
 
     def is_closed(self) -> bool:
         if self.is_shutting_down or self.captcha_tripped:
@@ -343,6 +1035,8 @@ class SharedBrowserManager:
         self._pw_manager = None
         self._playwright = None
         self.runs_since_start = 0
+        self.active_browser_channel = ""
+        self._effective_headless = None
 
         for page in (login_page, chat_page):
             if page is not None:
@@ -418,21 +1112,14 @@ class SharedBrowserManager:
         pw_mgr = factory()
         try:
             pw = await pw_mgr.__aenter__()
-            launch_kwargs: dict[str, Any] = {
-                "user_data_dir": str(profile_dir),
-                "channel": self.config.browser_channel or "msedge",
-                "headless": bool(self.config.browser_headless),
-                "locale": "zh-CN",
-                "viewport": {"width": 1440, "height": 900},
-                "args": [
-                    "--disable-blink-features=AutomationControlled",
-                    "--no-first-run",
-                    "--no-default-browser-check",
-                    "--disable-infobars",
-                    "--mute-audio",
-                ],
-            }
-            ctx = await pw.chromium.launch_persistent_context(**launch_kwargs)
+            ctx, active_channel, effective_headless = await launch_persistent_browser_context(
+                pw,
+                profile_dir=profile_dir,
+                preferred_channel=self.config.browser_channel or "msedge",
+                headless=bool(self.config.browser_headless),
+                viewport={"width": 1440, "height": 900},
+                base_args=DEFAULT_BROWSER_ARGS,
+            )
         except BrowserUnavailableError:
             try:
                 await pw_mgr.__aexit__(None, None, None)
@@ -444,13 +1131,17 @@ class SharedBrowserManager:
                 await pw_mgr.__aexit__(None, None, None)
             except Exception:
                 pass
+            concise = " ".join(str(exc).split())[:140]
             raise BrowserUnavailableError(
-                f"Failed to launch shared Patchright ({self.config.browser_channel}): {exc}"
+                f"内置浏览器初始化失败（{self.config.browser_channel}）：{concise}。"
+                "请点击重试，或直接使用下方「应急导入」粘贴抖音网页登录凭证。"
             ) from exc
 
         self._pw_manager = pw_mgr
         self._playwright = pw
         self._context = ctx
+        self.active_browser_channel = active_channel
+        self._effective_headless = effective_headless
         self.runs_since_start = 0
         self.last_recycle_at = self._clock()
         self._last_daily_recycle_date = self._now_dt_fn().strftime("%Y-%m-%d")
@@ -656,87 +1347,206 @@ class SharedBrowserManager:
 
         page = await ctx.new_page()
         self._login_page = page
-        await page.goto(DOUYIN_HOME_URL, wait_until="commit", timeout=60_000)
-
-        deadline = time.monotonic() + 15.0
-        png_bytes: bytes | None = None
-
-        while time.monotonic() < deadline:
-            captcha_hit = await self._page_has_captcha(page)
-            if captcha_hit:
-                self.mark_captcha(captcha_hit)
-                raise CaptchaError(captcha_hit)
-
-            if await self._check_login_cookies_locked():
-                uid, nick = await self._read_self_user_info(page)
-                return None, DmLoginResult(
-                    ok=True,
-                    platform="douyin",
-                    self_uid=uid,
-                    self_nickname=nick,
-                    avatar=self.self_avatar,
-                    reason="already_logged_in",
+        try:
+            nav_timeout_ms = min(
+                20_000,
+                max(12_000, int(float(self.config.browser_nav_timeout_s) * 1000)),
+            )
+            try:
+                await page.goto(
+                    DOUYIN_HOME_URL,
+                    wait_until="domcontentloaded",
+                    timeout=nav_timeout_ms,
                 )
+            except Exception as exc:
+                if _is_timeout_error(exc):
+                    logger.debug(
+                        "Douyin QR page.goto timed out after %dms; inspecting DOM anyway: %s",
+                        nav_timeout_ms,
+                        exc,
+                    )
+                else:
+                    raise
 
-            locator_fn = getattr(page, "locator", None)
-            if callable(locator_fn):
-                for sel in QR_CONTAINER_SELECTORS:
-                    try:
-                        loc = locator_fn(sel)
-                        if await loc.count() > 0:
+            start_mono = time.monotonic()
+            deadline = start_mono + float(self._qr_capture_budget_s)
+            png_bytes: bytes | None = None
+            tried_login_trigger = False
+            tried_qr_tab = False
+            tried_chat_fallback = False
+
+            while time.monotonic() < deadline:
+                captcha_hit = await self._page_has_captcha(page)
+                if captcha_hit:
+                    self.mark_captcha(captcha_hit)
+                    raise CaptchaError(captcha_hit)
+
+                if await self._check_login_cookies_locked():
+                    uid, nick = await self._read_self_user_info(page)
+                    lp = self._login_page
+                    self._login_page = None
+                    if lp is not None:
+                        try:
+                            await lp.close()
+                        except Exception:
+                            pass
+                    return None, DmLoginResult(
+                        ok=True,
+                        platform="douyin",
+                        self_uid=uid,
+                        self_nickname=nick,
+                        avatar=self.self_avatar,
+                        reason="already_logged_in",
+                    )
+
+                locator_fn = getattr(page, "locator", None)
+                if callable(locator_fn):
+                    for sel in QR_CONTAINER_SELECTORS:
+                        try:
+                            loc = locator_fn(sel)
+                            if await loc.count() <= 0:
+                                continue
                             target = loc.first if hasattr(loc, "first") else loc
                             is_vis = getattr(target, "is_visible", None)
-                            if not callable(is_vis) or await is_vis():
-                                if out_png_path is not None:
-                                    await target.screenshot(path=str(out_png_path))
-                                    if out_png_path.is_file() and out_png_path.stat().st_size > 0:
-                                        png_bytes = out_png_path.read_bytes()
-                                else:
-                                    raw = await target.screenshot()
-                                    if isinstance(raw, (bytes, bytearray)) and len(raw) > 0:
-                                        png_bytes = bytes(raw)
-                                if png_bytes:
+                            if callable(is_vis) and not await is_vis():
+                                continue
+
+                            # Fast-path direct base64 data:image extraction (zero screenshot hang)
+                            src_attr = await _try_get_attr(target, "src", timeout_ms=1_500)
+                            if src_attr:
+                                fast_png = extract_data_uri_png(src_attr, min_bytes=500)
+                                if fast_png:
+                                    png_bytes = fast_png
+                                    if out_png_path is not None:
+                                        out_png_path.write_bytes(png_bytes)
                                     break
+
+                            shot = await _safe_screenshot(
+                                target,
+                                out_png_path=out_png_path,
+                                timeout_ms=8_000,
+                            )
+                            if shot:
+                                png_bytes = shot
+                                break
+                        except Exception:
+                            continue
+                if png_bytes:
+                    break
+
+                elapsed = time.monotonic() - start_mono
+                if elapsed >= float(self._qr_login_trigger_delay_s):
+                    if not tried_login_trigger:
+                        tried_login_trigger = True
+                        clicked_login = await _try_click_first_visible(
+                            page, _LOGIN_TRIGGER_SELECTORS, timeout_ms=1_200
+                        )
+                        if clicked_login:
+                            await asyncio.sleep(min(0.4, float(self._qr_poll_interval_s)))
+                    if not tried_qr_tab:
+                        tried_qr_tab = True
+                        await _try_click_first_visible(
+                            page, _QR_TAB_SELECTORS, timeout_ms=1_200
+                        )
+
+                if elapsed >= float(self._qr_chat_fallback_delay_s) and not tried_chat_fallback:
+                    tried_chat_fallback = True
+                    cur_url = str(getattr(page, "url", "") or "").lower()
+                    if "/chat" not in cur_url:
+                        rem_ms = max(
+                            4_000,
+                            min(10_000, int((deadline - time.monotonic()) * 1000)),
+                        )
+                        try:
+                            await page.goto(
+                                DOUYIN_CHAT_URL,
+                                wait_until="domcontentloaded",
+                                timeout=rem_ms,
+                            )
+                        except Exception as exc:
+                            if not _is_timeout_error(exc):
+                                logger.debug(
+                                    "Douyin QR fallback navigation to /chat failed: %s", exc
+                                )
+                        tried_qr_tab = False
+
+                await asyncio.sleep(max(0.02, float(self._qr_poll_interval_s)))
+
+            if not png_bytes:
+                try:
+                    png_bytes = await _safe_screenshot(
+                        page,
+                        out_png_path=out_png_path,
+                        timeout_ms=8_000,
+                    )
+                except Exception as exc:
+                    logger.debug("Douyin QR fallback full-page screenshot failed: %s", exc)
+                    png_bytes = None
+                if png_bytes and len(png_bytes) > 250 * 1024:
+                    downscaled = _downscale_png_bytes(png_bytes, max_width=640)
+                    if downscaled != png_bytes:
+                        png_bytes = downscaled
+                        if out_png_path is not None:
+                            out_png_path.write_bytes(png_bytes)
+
+            if not png_bytes:
+                lp = self._login_page
+                self._login_page = None
+                if lp is not None:
+                    try:
+                        await lp.close()
                     except Exception:
-                        continue
-            if png_bytes:
-                break
-            await asyncio.sleep(0.5)
+                        pass
+                return None, DmLoginResult(
+                    ok=False, platform="douyin", reason="qr_capture_failed"
+                )
 
-        if not png_bytes:
-            if out_png_path is not None:
-                await page.screenshot(path=str(out_png_path))
-                if out_png_path.is_file() and out_png_path.stat().st_size > 0:
-                    png_bytes = out_png_path.read_bytes()
-            else:
-                raw = await page.screenshot()
-                if isinstance(raw, (bytes, bytearray)) and len(raw) > 0:
-                    png_bytes = bytes(raw)
-
-        if not png_bytes:
-            return None, DmLoginResult(ok=False, platform="douyin", reason="qr_capture_failed")
-
-        return png_bytes, DmLoginResult(
-            ok=True,
-            platform="douyin",
-            reason="qr_captured",
-            qr_path=str(out_png_path) if out_png_path is not None else "",
-        )
+            return png_bytes, DmLoginResult(
+                ok=True,
+                platform="douyin",
+                reason="qr_captured",
+                qr_path=str(out_png_path) if out_png_path is not None else "",
+            )
+        except BaseException:
+            lp = self._login_page
+            self._login_page = None
+            if lp is not None:
+                try:
+                    await lp.close()
+                except Exception:
+                    pass
+            raise
 
     async def capture_login_qr_bytes(self) -> tuple[bytes | None, DmLoginResult]:
         """Capture Douyin login QR as in-memory PNG bytes for WebUI base64 rendering."""
-        async with self.lock:
+        try:
+            await asyncio.wait_for(
+                self.lock.acquire(), timeout=float(self._qr_lock_timeout_s)
+            )
+        except asyncio.TimeoutError as exc:
+            raise BrowserUnavailableError("内置浏览器当前正忙，请等待几秒后重试") from exc
+        try:
             self._cancel_idle_timer()
             return await self._capture_qr_core_locked(out_png_path=None)
+        finally:
+            self.lock.release()
 
     async def capture_login_qr(self, out_png_path: str | Path) -> DmLoginResult:
         """Capture Douyin login QR screenshot to `out_png_path`."""
         target_png = Path(out_png_path)
         target_png.parent.mkdir(parents=True, exist_ok=True)
-        async with self.lock:
+        try:
+            await asyncio.wait_for(
+                self.lock.acquire(), timeout=float(self._qr_lock_timeout_s)
+            )
+        except asyncio.TimeoutError as exc:
+            raise BrowserUnavailableError("内置浏览器当前正忙，请等待几秒后重试") from exc
+        try:
             self._cancel_idle_timer()
             _bytes, res = await self._capture_qr_core_locked(out_png_path=target_png)
             return res
+        finally:
+            self.lock.release()
 
     async def poll_login_once(self) -> DmLoginResult:
         """Single non-blocking login poll step (ideal for WebUI `GET auth/douyin/qr/poll`)."""
@@ -887,12 +1697,18 @@ class SharedBrowserManager:
             async with self.temp_tab() as page:
                 await page.goto("about:blank", timeout=5000)
             latency_ms = (time.perf_counter() - started) * 1000.0
+            active_ch = self.active_browser_channel or self.config.browser_channel
+            eff_hl = (
+                self._effective_headless
+                if self._effective_headless is not None
+                else self.config.browser_headless
+            )
             return HealthStatus(
                 ok=True,
                 component="shared_browser",
                 message=(
-                    f"OK (Patchright + {self.config.browser_channel}, "
-                    f"headless={self.config.browser_headless}, logged_in={self.is_logged_in})"
+                    f"OK (Patchright + {active_ch}, "
+                    f"headless={eff_hl}, logged_in={self.is_logged_in})"
                 ),
                 latency_ms=round(latency_ms, 1),
                 details=self.status_snapshot(),
@@ -909,7 +1725,13 @@ class SharedBrowserManager:
     def status_snapshot(self) -> dict[str, Any]:
         return {
             "channel": self.config.browser_channel,
+            "active_browser_channel": self.active_browser_channel,
             "headless": self.config.browser_headless,
+            "effective_headless": (
+                self._effective_headless
+                if self._effective_headless is not None
+                else self.config.browser_headless
+            ),
             "context_open": self._context is not None,
             "chat_tab_open": self._chat_page is not None,
             "dm_pinned": self._dm_pinned,

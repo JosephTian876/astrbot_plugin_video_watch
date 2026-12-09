@@ -225,9 +225,10 @@
       },
       "channel": {
         "description": "浏览器通道",
-        "hint": "推荐使用系统已安装的 msedge。",
+        "hint": "默认优先使用系统已安装的 msedge，也可选 auto（自动检测 Edge → Chrome → 内置 Chromium）、chrome 或 chromium；若首选浏览器未安装，启动时会自动依次回退尝试本机其他可用 Chromium 浏览器。",
         "type": "string",
         "options": [
+          "auto",
           "msedge",
           "chrome",
           "chromium"

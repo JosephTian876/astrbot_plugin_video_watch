@@ -1316,11 +1316,62 @@ def test_v1_3_3_settings_6_scoped_pages_compact_picker_and_non_streaming_contrac
         assert not re.search(forbidden, visible_html, re.IGNORECASE), f"Forbidden jargon in HTML: {forbidden}"
     assert not re.search(r"\son[a-z]+\s*=", html, re.IGNORECASE)
 
-    # 6. Settings navigation CSS & JS helpers present
-    for css_tok in (".settings-subnav", ".settings-subtab.is-active", ".settings-scope-banner.is-bili", ".settings-scope-banner.is-douyin"):
-        assert css_tok in css
-    for js_tok in ("switchSettingsPage", "populateEmbeddingProviderSelect", "updateEmbeddingAvailabilityHint", "formatProviderLabel"):
-        assert js_tok in js
+    # 6. Settings navigation, search, unit pills, structured hints & JS ergonomics helpers present
+    for css_tok in (
+        ".settings-subnav",
+        ".settings-subtab.is-active",
+        ".settings-scope-banner.is-bili",
+        ".settings-scope-banner.is-douyin",
+        ".settings-search-bar",
+        ".input-unit-wrap",
+        ".input-unit",
+        ".hint-line",
+        ".toggle-row.is-on",
+        ".subtab-dirty-badge",
+        ".modal-dialog.qr-dialog",
+        ".qr-status-bar.is-danger",
+        ".qr-status-bar.is-warning",
+        "overflow-wrap: anywhere",
+        "max-width: 100%",
+    ):
+        assert css_tok in css, f"Missing CSS selector/rule: {css_tok}"
+
+    for html_tok in (
+        'id="settings-search-bar"',
+        'id="settings-search"',
+        'id="btn-settings-search-clear"',
+        'id="settings-search-status"',
+        'id="settings-search-empty"',
+        'id="qr-loading-text"',
+        'id="qr-status-bar"',
+        '<option value="auto">自动检测（Edge → Chrome → 内置 Chromium）</option>',
+        'class="input-unit"',
+        'class="hint-line hint-on"',
+        'class="hint-line hint-off"',
+        'class="hint-line hint-role"',
+        'class="hint-line hint-def"',
+    ):
+        assert html_tok in html, f"Missing HTML ergonomics marker: {html_tok}"
+
+    # Verify zero <11.5px tiny font sizes remain in styles.css
+    assert re.findall(r"font-size:\s*(?:10(?:\.\d+)?|11(?:\.[0-4]\d*)?)px\b", css) == []
+
+    for js_tok in (
+        "switchSettingsPage",
+        "populateEmbeddingProviderSelect",
+        "updateEmbeddingAvailabilityHint",
+        "formatProviderLabel",
+        "syncSettingsToggleRows",
+        "computeSettingsDiff",
+        "recomputeSettingsDirty",
+        "applySettingsSearch",
+        "clearSettingsSearch",
+        "extractErrorMessage",
+        "setQrRefreshBusy",
+        "loadingInFlight",
+        "openDouyinEmergencyImportIfAvailable",
+    ):
+        assert js_tok in js, f"Missing JS helper: {js_tok}"
 
 
 @pytest.mark.asyncio

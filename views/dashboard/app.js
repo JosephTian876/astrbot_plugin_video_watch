@@ -158,8 +158,8 @@
   };
 
   const BILI_QQ_MODE_LABELS = {
-    smart_video_miniapp_link: "短MP4 → 小程序卡片 → 链接",
-    smart_video_or_link: "短MP4 或纯净链接",
+    smart_video_miniapp_link: "短视频直发 → 小程序卡片 → 链接",
+    smart_video_or_link: "短视频直发 或纯净链接",
     link_only: "纯净链接 + 角色消息",
     off: "已关闭自动发 QQ",
   };
@@ -355,10 +355,39 @@
     return Object.keys(val).every((k) => ENVELOPE_KEYS.has(k));
   }
 
+  function extractErrorMessage(err, fallback = "操作未完成，请稍后重试") {
+    if (err == null) return fallback;
+    if (typeof err === "string") {
+      const trimmed = err.trim();
+      return trimmed || fallback;
+    }
+    if (err instanceof Error) {
+      const msg = String(err.message || "").trim();
+      return msg || fallback;
+    }
+    if (typeof err === "object") {
+      for (const key of ["message", "error", "detail", "reason"]) {
+        const val = err[key];
+        if (typeof val === "string" && val.trim()) return val.trim();
+      }
+      if (err.data && typeof err.data === "object") {
+        const nested = extractErrorMessage(err.data, "");
+        if (nested) return nested;
+      }
+    }
+    try {
+      const str = String(err).trim();
+      if (str && str !== "[object Object]") return str;
+    } catch (_e) {
+      // ignore stringify errors
+    }
+    return fallback;
+  }
+
   function unwrapBridgeResponse(raw) {
     if (isResponseEnvelope(raw)) {
       if (raw.status === "error") {
-        throw new Error(raw.message || "操作未完成，请稍后重试");
+        throw new Error(extractErrorMessage(raw, "操作未完成，请稍后重试"));
       }
       return raw.data;
     }
@@ -1114,8 +1143,8 @@
         }
         if (clean === "preset") {
           const map = {
-            qq_watch_only: { qq: "off", biliQq: "off", dy: "off", auto: false, summary: "已切换为「QQ 轻体验」：聊天发抖音/B站链接自动看懂，不开启定时刷片与主动推送。" },
-            qq_smart_bili: { qq: "message_only", biliQq: "smart_video_miniapp_link", dy: "off", auto: false, summary: "已切换为「QQ 陪伴主力」：B 站短片直发 MP4 → QQ 小程序卡片 → 纯净链接，开启角色状态门禁。" },
+            qq_watch_only: { qq: "off", biliQq: "off", dy: "off", auto: false, summary: "已切换为「QQ 轻体验」：聊天发抖音/B站链接自动看懂，不开启定时刷视频与主动推送。" },
+            qq_smart_bili: { qq: "message_only", biliQq: "smart_video_miniapp_link", dy: "off", auto: false, summary: "已切换为「QQ 陪伴主力」：B 站短片直发短视频 → QQ 小程序卡片 → 纯净链接，开启角色状态门禁。" },
             card_dm_chat_qq: { qq: "message_only", biliQq: "smart_video_miniapp_link", dy: "card_only", auto: false, summary: "已切换为「跨端默契」：抖音私信发卡片，B 站直发 QQ，并在 QQ 自然聊感想。" },
             full_auto: { qq: "message_only", biliQq: "smart_video_miniapp_link", dy: "card_and_message", auto: true, summary: "已切换为「全自动角色节奏陪伴」：开启状态门禁动态巡航与 B 站 QQ 智能分享。" },
           };
@@ -1425,6 +1454,8 @@
       totalSeconds: 180,
       pollTimer: null,
       countdownTimer: null,
+      loadingTimer: null,
+      loadingInFlight: false,
       autoRefreshCount: 0,
       runToken: 0,
     },
@@ -1790,6 +1821,10 @@
       "douyin-advanced",
     ];
     if (!validPages.includes(pageId)) return;
+    const form = $("settings-form");
+    if (form && form.classList.contains("is-searching")) {
+      clearSettingsSearch(false);
+    }
     state.activeSettingsPage = pageId;
 
     const subnav = $("settings-subnav");
@@ -1801,7 +1836,6 @@
       });
     }
 
-    const form = $("settings-form");
     if (form) {
       form.querySelectorAll("[data-settings-pane]").forEach((pane) => {
         const active = pane.dataset.settingsPane === pageId;
@@ -2063,8 +2097,8 @@
           || "默认向量模型";
       }
       hint.textContent = picked
-        ? `已指定向量模型（${label}）；开启上方「启用向量语义融合检索」后将使用该模型。`
-        : `已检测到可用向量模型（${label}）；开启上方「启用向量语义融合检索」后自动使用。`;
+        ? `已指定向量模型（${label}）；在「高级通用」开启「启用向量语义融合检索」后将使用该模型。`
+        : `已检测到可用向量模型（${label}）；在「高级通用」开启「启用向量语义融合检索」后自动使用。`;
     } else {
       hint.textContent = "暂未检测到 AstrBot 向量模型；若在 AstrBot 控制台添加后可在此选择，未配置时自动回退关键词检索。";
     }
@@ -5214,11 +5248,295 @@
      11. Render & Save: Settings Form
      ======================================================================== */
 
-  function setSettingsDirty(dirty) {
-    state.settingsDirty = Boolean(dirty);
+  const SETTINGS_PAGE_LABELS = {
+    models: "模型配置",
+    "general-basic": "通用配置",
+    "general-advanced": "高级通用",
+    "bili-basic": "B 站配置",
+    "bili-advanced": "高级 B 站",
+    "douyin-basic": "抖音配置",
+    "douyin-advanced": "高级抖音",
+  };
+
+  function syncSettingsToggleRows() {
+    const form = $("settings-form");
+    if (!form) return;
+    form.querySelectorAll(".toggle-row").forEach((row) => {
+      const cb = row.querySelector('input[type="checkbox"]');
+      const sw = row.querySelector(".switch");
+      if (!cb || !sw) return;
+      let wrap = sw.parentElement;
+      if (!wrap || !wrap.classList.contains("toggle-control-wrap")) {
+        wrap = document.createElement("span");
+        wrap.className = "toggle-control-wrap";
+        const pill = document.createElement("span");
+        pill.className = "toggle-state-pill";
+        sw.parentNode.insertBefore(wrap, sw);
+        wrap.appendChild(pill);
+        wrap.appendChild(sw);
+      }
+      const pill = wrap.querySelector(".toggle-state-pill");
+      const isOn = Boolean(cb.checked);
+      row.classList.toggle("is-on", isOn);
+      if (pill) pill.textContent = isOn ? "已开启" : "已关闭";
+    });
+  }
+
+  function updateSettingsSubtabDirtyBadges(perPageCounts) {
+    const subnav = $("settings-subnav");
+    if (!subnav) return;
+    subnav.querySelectorAll("[data-settings-page]").forEach((btn) => {
+      const pid = btn.dataset.settingsPage || "";
+      const cnt = Number((perPageCounts && perPageCounts[pid]) || 0);
+      btn.classList.toggle("is-dirty", cnt > 0);
+      let badge = btn.querySelector(".subtab-dirty-badge");
+      if (cnt > 0) {
+        if (!badge) {
+          badge = document.createElement("span");
+          badge.className = "subtab-dirty-badge";
+          btn.appendChild(badge);
+        }
+        badge.textContent = String(cnt);
+      } else if (badge) {
+        badge.remove();
+      }
+    });
+  }
+
+  function computeSettingsDiff() {
+    const form = $("settings-form");
+    const snap = state.configSnapshot;
+    const perPage = {};
+    let total = 0;
+    if (!form || !snap) return { total: 0, perPage };
+
+    const mark = (pageId) => {
+      total += 1;
+      if (pageId) perPage[pageId] = (perPage[pageId] || 0) + 1;
+    };
+
+    const normList = (arr) => (Array.isArray(arr) ? arr.map((x) => String(x || "").trim()).filter(Boolean) : []);
+
+    form.querySelectorAll("[data-cfg]").forEach((el) => {
+      const path = el.dataset.cfg;
+      const snapVal = getNested(snap, path, undefined);
+      const pageId = el.closest("[data-settings-pane]")?.dataset.settingsPane || "";
+      let changed = false;
+      if (el.type === "checkbox") {
+        changed = Boolean(el.checked) !== Boolean(snapVal);
+      } else if (el.dataset.type === "int") {
+        const cur = parseInt(el.value, 10);
+        const orig = parseInt(snapVal, 10);
+        changed = Number.isFinite(cur) && Number.isFinite(orig)
+          ? cur !== orig
+          : String(el.value || "").trim() !== String(snapVal ?? "").trim();
+      } else if (el.dataset.type === "float") {
+        const cur = parseFloat(el.value);
+        const orig = parseFloat(snapVal);
+        changed = Number.isFinite(cur) && Number.isFinite(orig)
+          ? Math.abs(cur - orig) > 1e-6
+          : String(el.value || "").trim() !== String(snapVal ?? "").trim();
+      } else if (el.dataset.type === "list") {
+        changed = parseListText(el.value).join("\n") !== normList(snapVal).join("\n");
+      } else {
+        changed = String(el.value || "").trim() !== String(snapVal ?? "").trim();
+      }
+      if (changed) mark(pageId);
+    });
+
+    // 1. proactive.browse_platforms (general-basic)
+    const curPlats = [];
+    if ($("cfg-browse-bilibili")?.checked) curPlats.push("bilibili");
+    if ($("cfg-browse-douyin")?.checked) curPlats.push("douyin");
+    const effCurPlats = (curPlats.length > 0 ? curPlats : ["bilibili", "douyin"]).slice().sort().join(",");
+    const snapPlats = normList(getNested(snap, "proactive.browse_platforms", ["douyin", "bilibili"]));
+    const effSnapPlats = (snapPlats.length > 0 ? snapPlats : ["bilibili", "douyin"]).slice().sort().join(",");
+    if (effCurPlats !== effSnapPlats) mark("general-basic");
+
+    // 2. proactive.bili_zone_names (bili-basic)
+    const curZones = [];
+    const seenCurZ = new Set();
+    const zoneChipsWrap = $("bili-zone-chips");
+    if (zoneChipsWrap) {
+      zoneChipsWrap.querySelectorAll('input[type="checkbox"]').forEach((cb) => {
+        if (cb.checked && !seenCurZ.has(cb.value)) {
+          seenCurZ.add(cb.value);
+          curZones.push(cb.value);
+        }
+      });
+    }
+    const customZonesInput = $("cfg-bili-zones-custom");
+    if (customZonesInput) {
+      for (const z of parseListText(customZonesInput.value)) {
+        if (!seenCurZ.has(z)) {
+          seenCurZ.add(z);
+          curZones.push(z);
+        }
+      }
+    }
+    const snapZones = [...new Set(normList(getNested(snap, "proactive.bili_zone_names", [])))];
+    if (curZones.slice().sort().join("\n") !== snapZones.slice().sort().join("\n")) {
+      mark("bili-basic");
+    }
+
+    // 3. understanding.fallback_provider_ids (models)
+    const curFb = Array.isArray(state.settingsFallbackProviders) ? state.settingsFallbackProviders : [];
+    const snapFb = normList(getNested(snap, "understanding.fallback_provider_ids", []));
+    if (curFb.join("\n") !== snapFb.join("\n")) mark("models");
+
+    // 4. comment_interact.reply_provider_id (models)
+    const biliReplySel = $("cfg-bili-reply-provider");
+    if (biliReplySel) {
+      const curReply = String(biliReplySel.value || "").trim();
+      const snapReply = String(getNested(snap, "comment_interact.reply_provider_id", "") || "").trim();
+      if (curReply !== snapReply) mark("models");
+    }
+
+    return { total, perPage };
+  }
+
+  function applySettingsDirtyUI(totalCount, perPageCounts) {
+    const dirty = totalCount > 0;
+    state.settingsDirty = dirty;
     $("settings-dirty-dot").hidden = !dirty;
-    $("settings-dirty-text").textContent = dirty ? "有尚未保存的改动" : "所有设置已与插件同步";
+    $("settings-dirty-text").textContent = dirty
+      ? `有 ${totalCount} 项未保存改动（Ctrl+S 快速保存）`
+      : "所有设置已与插件同步";
     $("btn-settings-reset").disabled = !dirty;
+    updateSettingsSubtabDirtyBadges(perPageCounts || {});
+  }
+
+  function recomputeSettingsDirty() {
+    if (!state.configSnapshot) {
+      applySettingsDirtyUI(1, {});
+      return;
+    }
+    const { total, perPage } = computeSettingsDiff();
+    applySettingsDirtyUI(total, perPage);
+  }
+
+  function setSettingsDirty(dirty) {
+    if (!dirty) {
+      applySettingsDirtyUI(0, {});
+      return;
+    }
+    recomputeSettingsDirty();
+  }
+
+  function clearSettingsSearch(restoreActivePage = true) {
+    const input = $("settings-search");
+    if (input && input.value) input.value = "";
+    const form = $("settings-form");
+    if (form) {
+      form.classList.remove("is-searching");
+      form.querySelectorAll(".is-search-visible").forEach((el) => el.classList.remove("is-search-visible"));
+      form.querySelectorAll(".is-search-hidden").forEach((el) => el.classList.remove("is-search-hidden"));
+      form.querySelectorAll(".search-pane-badge").forEach((el) => el.remove());
+    }
+    const statusEl = $("settings-search-status");
+    const clearBtn = $("btn-settings-search-clear");
+    const emptyEl = $("settings-search-empty");
+    if (statusEl) statusEl.hidden = true;
+    if (clearBtn) clearBtn.hidden = true;
+    if (emptyEl) emptyEl.hidden = true;
+    if (restoreActivePage) switchSettingsPage(state.activeSettingsPage);
+  }
+
+  function applySettingsSearch(rawQuery) {
+    const q = String(rawQuery || "").trim().toLowerCase();
+    const tokens = q.split(/\s+/).filter(Boolean);
+    const form = $("settings-form");
+    const statusEl = $("settings-search-status");
+    const clearBtn = $("btn-settings-search-clear");
+    const emptyEl = $("settings-search-empty");
+    if (!form) return;
+
+    if (tokens.length === 0) {
+      clearSettingsSearch(true);
+      return;
+    }
+
+    form.classList.add("is-searching");
+    if (clearBtn) clearBtn.hidden = false;
+
+    const matchesTokens = (text) => {
+      const hay = String(text || "").toLowerCase();
+      return tokens.every((tok) => hay.includes(tok));
+    };
+
+    let matchedItems = 0;
+    const matchedPages = new Set();
+
+    form.querySelectorAll("[data-settings-pane]").forEach((pane) => {
+      const pageId = pane.dataset.settingsPane || "";
+      const pageLabel = SETTINGS_PAGE_LABELS[pageId] || pageId;
+      let paneHasMatch = false;
+
+      pane.querySelectorAll(":scope > .card").forEach((card) => {
+        card.querySelectorAll(".search-pane-badge").forEach((b) => b.remove());
+        const headEl = card.querySelector(".panel-heading");
+        const headText = `${pageLabel} ${headEl ? headEl.textContent : ""}`;
+        const headMatched = matchesTokens(headText);
+
+        if (card.classList.contains("settings-shortcut-card")) {
+          const hit = matchesTokens(`${pageLabel} ${card.textContent}`);
+          card.classList.toggle("is-search-hidden", !hit);
+          if (hit) {
+            paneHasMatch = true;
+            matchedItems += 1;
+            matchedPages.add(pageId);
+          }
+          return;
+        }
+
+        const itemSelector = ".toggle-row, .field, .browse-platforms-row, .settings-info-item";
+        const items = Array.from(card.querySelectorAll(itemSelector)).filter(
+          (el) => !el.parentElement?.closest(itemSelector)
+        );
+        let cardMatches = 0;
+        items.forEach((item) => {
+          const hit = headMatched || matchesTokens(`${pageLabel} ${headEl ? headEl.textContent : ""} ${item.textContent}`);
+          item.classList.toggle("is-search-hidden", !hit);
+          if (hit) cardMatches += 1;
+        });
+
+        card.querySelectorAll(".settings-fields-row, .settings-grid, .settings-info-list, .dm-config-box").forEach((grp) => {
+          const kids = Array.from(grp.querySelectorAll(itemSelector)).filter(
+            (el) => !el.parentElement?.closest(itemSelector)
+          );
+          if (kids.length > 0) {
+            const anyVis = kids.some((k) => !k.classList.contains("is-search-hidden"));
+            grp.classList.toggle("is-search-hidden", !anyVis);
+          }
+        });
+
+        const cardHit = cardMatches > 0;
+        card.classList.toggle("is-search-hidden", !cardHit);
+        if (cardHit) {
+          paneHasMatch = true;
+          matchedItems += cardMatches;
+          matchedPages.add(pageId);
+          if (headEl) {
+            const badge = document.createElement("button");
+            badge.type = "button";
+            badge.className = "search-pane-badge";
+            badge.dataset.jumpSettingsPage = pageId;
+            badge.textContent = `来自：${pageLabel} · 进入该页 →`;
+            headEl.appendChild(badge);
+          }
+        }
+      });
+
+      pane.classList.toggle("is-search-visible", paneHasMatch);
+    });
+
+    if (statusEl) {
+      statusEl.hidden = false;
+      statusEl.textContent = matchedItems > 0
+        ? `找到 ${matchedItems} 项设置（跨 ${matchedPages.size} 个分页）`
+        : "未找到匹配设置";
+    }
+    if (emptyEl) emptyEl.hidden = matchedItems > 0;
   }
 
   function populateSettingsForm(cfg) {
@@ -5269,6 +5587,7 @@
       customZonesInput.value = extraZones.join(", ");
     }
 
+    syncSettingsToggleRows();
     setSettingsDirty(false);
   }
 
@@ -5349,20 +5668,56 @@
       window.clearInterval(state.qr.countdownTimer);
       state.qr.countdownTimer = null;
     }
+    if (state.qr.loadingTimer) {
+      window.clearInterval(state.qr.loadingTimer);
+      state.qr.loadingTimer = null;
+    }
+  }
+
+  function setQrRefreshBusy(busy) {
+    state.qr.loadingInFlight = Boolean(busy);
+    const btn = $("btn-qr-refresh");
+    if (btn) {
+      btn.disabled = Boolean(busy);
+      btn.textContent = busy ? "生成中…" : "重新获取二维码";
+    }
+    const overlayBtn = $("btn-qr-refresh-overlay");
+    if (overlayBtn) {
+      overlayBtn.disabled = Boolean(busy);
+    }
+  }
+
+  function openDouyinEmergencyImportIfAvailable(platform) {
+    if (platform !== "douyin") return;
+    const emDetails = $("qr-emergency-details");
+    if (emDetails && !emDetails.hidden) {
+      emDetails.open = true;
+    }
   }
 
   function setQrStatus(text, dotState = "waiting") {
-    $("qr-status-text").textContent = text;
+    const statusText = $("qr-status-text");
+    if (statusText) statusText.textContent = text;
     const dot = $("qr-status-dot");
-    dot.className = "pulse-dot";
-    if (dotState === "success") dot.classList.add("is-success");
-    else if (dotState === "warning") dot.classList.add("is-warning");
-    else if (dotState === "danger") dot.classList.add("is-danger");
+    if (dot) {
+      dot.className = "pulse-dot";
+      if (dotState === "success") dot.classList.add("is-success");
+      else if (dotState === "warning") dot.classList.add("is-warning");
+      else if (dotState === "danger") dot.classList.add("is-danger");
+    }
+    const bar = $("qr-status-bar") || statusText?.closest(".qr-status-bar");
+    if (bar) {
+      bar.classList.remove("is-success", "is-warning", "is-danger");
+      if (dotState === "success") bar.classList.add("is-success");
+      else if (dotState === "warning") bar.classList.add("is-warning");
+      else if (dotState === "danger") bar.classList.add("is-danger");
+    }
   }
 
   function openQrModal(platform) {
     const isDy = platform === "douyin";
     clearQrTimers();
+    setQrRefreshBusy(false);
     state.qr.open = true;
     state.qr.platform = isDy ? "douyin" : "bilibili";
     state.qr.autoRefreshCount = 0;
@@ -5390,6 +5745,7 @@
     state.qr.open = false;
     state.qr.runToken += 1;
     clearQrTimers();
+    setQrRefreshBusy(false);
     $("qr-modal").hidden = true;
   }
 
@@ -5397,19 +5753,41 @@
     clearQrTimers();
     const token = ++state.qr.runToken;
     const platform = state.qr.platform;
+    const isDy = platform === "douyin";
 
+    setQrRefreshBusy(true);
     $("qr-loading").hidden = false;
     $("qr-image-frame").hidden = true;
     $("qr-overlay").hidden = true;
     $("qr-countdown-wrap").hidden = true;
-    setQrStatus(isAutoRefresh ? "二维码已过期，正在自动刷新…" : "正在生成二维码…", "waiting");
 
-    const startEp = platform === "douyin" ? "auth/douyin/qr/start" : "auth/bilibili/qr/start";
-    const startTimeout = platform === "douyin" ? 45000 : 20000;
+    const loadingTextEl = $("qr-loading-text");
+    if (isDy) {
+      let elapsedSec = 0;
+      const updateDyProgress = () => {
+        if (!state.qr.open || state.qr.runToken !== token) return;
+        const msg = `正在启动内置浏览器并加载抖音二维码（首次约需 10–25 秒，已等待 ${elapsedSec} 秒）…`;
+        if (loadingTextEl) loadingTextEl.textContent = msg;
+        setQrStatus(msg, "waiting");
+      };
+      updateDyProgress();
+      state.qr.loadingTimer = window.setInterval(() => {
+        elapsedSec += 1;
+        updateDyProgress();
+      }, 1000);
+    } else {
+      const initMsg = isAutoRefresh ? "二维码已过期，正在自动刷新…" : "正在生成二维码…";
+      if (loadingTextEl) loadingTextEl.textContent = initMsg;
+      setQrStatus(initMsg, "waiting");
+    }
+
+    const startEp = isDy ? "auth/douyin/qr/start" : "auth/bilibili/qr/start";
+    const startTimeout = isDy ? 55000 : 20000;
 
     try {
       const res = await apiPost(startEp, {}, startTimeout);
       if (!state.qr.open || state.qr.runToken !== token) return;
+      clearQrTimers();
 
       if (res?.status === "logged_in") {
         $("qr-loading").hidden = true;
@@ -5426,6 +5804,7 @@
       if (res?.status === "captcha") {
         $("qr-loading").hidden = true;
         setQrStatus(res.message || "触发了安全验证，建议稍后重试或展开下方应急导入", "warning");
+        openDouyinEmergencyImportIfAvailable(platform);
         return;
       }
 
@@ -5449,8 +5828,14 @@
       scheduleQrPoll(token);
     } catch (err) {
       if (!state.qr.open || state.qr.runToken !== token) return;
+      clearQrTimers();
       $("qr-loading").hidden = true;
-      setQrStatus(err.message || "生成二维码失败，请点击下方重试", "danger");
+      setQrStatus(extractErrorMessage(err, "生成二维码失败，请点击下方重试"), "danger");
+      openDouyinEmergencyImportIfAvailable(platform);
+    } finally {
+      if (state.qr.runToken === token || !state.qr.open) {
+        setQrRefreshBusy(false);
+      }
     }
   }
 
@@ -5525,12 +5910,14 @@
         $("qr-overlay-text").textContent = "触发安全验证";
         $("qr-overlay").hidden = false;
         setQrStatus(res?.message || "触发了平台安全验证，请稍后再试或使用下方应急导入", "warning");
+        openDouyinEmergencyImportIfAvailable(platform);
         return;
       }
 
       if (st === "error") {
         clearQrTimers();
         setQrStatus(res?.message || "扫码状态检查遇到错误，请刷新重试", "danger");
+        openDouyinEmergencyImportIfAvailable(platform);
         return;
       }
 
@@ -6449,12 +6836,47 @@
     $("btn-archive-preview").addEventListener("click", () => handleArchiveVideos(true));
     $("btn-archive-execute").addEventListener("click", () => handleArchiveVideos(false));
 
-    // Settings 6-page scoped sub-navigation & cross-tab shortcuts
+    // Settings 7-page scoped sub-navigation, live quick search & cross-tab shortcuts
+    const settingsSearchInput = $("settings-search");
+    if (settingsSearchInput) {
+      settingsSearchInput.addEventListener("input", () => {
+        applySettingsSearch(settingsSearchInput.value);
+      });
+    }
+    const settingsSearchClearBtn = $("btn-settings-search-clear");
+    if (settingsSearchClearBtn) {
+      settingsSearchClearBtn.addEventListener("click", () => {
+        clearSettingsSearch(true);
+        if (settingsSearchInput) settingsSearchInput.focus();
+      });
+    }
+    const panelSettingsEl = $("panel-settings");
+    if (panelSettingsEl) {
+      panelSettingsEl.addEventListener("click", (ev) => {
+        const chip = ev.target.closest("[data-settings-q]");
+        if (chip && settingsSearchInput) {
+          settingsSearchInput.value = chip.dataset.settingsQ || "";
+          applySettingsSearch(settingsSearchInput.value);
+          settingsSearchInput.focus();
+          return;
+        }
+        const jumpBadge = ev.target.closest("[data-jump-settings-page]");
+        if (jumpBadge) {
+          const targetPage = jumpBadge.dataset.jumpSettingsPage || "";
+          const targetCard = jumpBadge.closest(".card");
+          clearSettingsSearch(false);
+          switchSettingsPage(targetPage);
+          if (targetCard) targetCard.scrollIntoView({ behavior: "smooth", block: "start" });
+        }
+      });
+    }
+
     const settingsSubnav = $("settings-subnav");
     if (settingsSubnav) {
       settingsSubnav.addEventListener("click", (ev) => {
         const btn = ev.target.closest("[data-settings-page]");
         if (!btn) return;
+        if ($("settings-search")?.value) clearSettingsSearch(false);
         switchSettingsPage(btn.dataset.settingsPage || "");
       });
     }
@@ -6536,11 +6958,14 @@
     const settingsForm = $("settings-form");
     settingsForm.addEventListener("input", (ev) => {
       if (ev.target && ev.target.id === "cfg-fallback-provider-select") return;
-      setSettingsDirty(true);
+      recomputeSettingsDirty();
     });
     settingsForm.addEventListener("change", (ev) => {
       if (ev.target && ev.target.id === "cfg-fallback-provider-select") return;
-      setSettingsDirty(true);
+      if (ev.target && ev.target.type === "checkbox") {
+        syncSettingsToggleRows();
+      }
+      recomputeSettingsDirty();
     });
     settingsForm.addEventListener("submit", handleSaveSettings);
     $("btn-settings-reset").addEventListener("click", () => {
@@ -6553,10 +6978,12 @@
     // QR Modal controls
     $("btn-close-qr-modal").addEventListener("click", closeQrModal);
     $("btn-qr-refresh").addEventListener("click", () => {
+      if (state.qr.loadingInFlight) return;
       state.qr.autoRefreshCount = 0;
       startQrSession(false);
     });
     $("btn-qr-refresh-overlay").addEventListener("click", () => {
+      if (state.qr.loadingInFlight) return;
       state.qr.autoRefreshCount = 0;
       startQrSession(false);
     });
@@ -6575,12 +7002,30 @@
       if (ev.target === $("confirm-modal")) closeConfirm(false);
     });
 
-    // Escape closes active modal or theme popover
+    // Keyboard shortcuts: Ctrl/Cmd+S saves Settings; Escape closes popovers/modals or clears Settings search
     document.addEventListener("keydown", (ev) => {
+      if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "s") {
+        if (
+          state.activeTab === "settings"
+          && $("confirm-modal").hidden
+          && !state.qr.open
+        ) {
+          ev.preventDefault();
+          if (state.settingsDirty) {
+            handleSaveSettings(ev);
+          } else {
+            showToast("所有设置已与插件同步，无需重复保存", "info", 1600);
+          }
+        }
+        return;
+      }
       if (ev.key === "Escape") {
         if (state.themeMenuOpen) setThemePopoverOpen(false);
         else if (!$("confirm-modal").hidden) closeConfirm(false);
         else if (state.qr.open) closeQrModal();
+        else if (state.activeTab === "settings" && $("settings-search")?.value) {
+          clearSettingsSearch(true);
+        }
       }
     });
   }

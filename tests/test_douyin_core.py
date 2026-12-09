@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
+import builtins
+import io
 import json
 import os
+import sys
+import types
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -12,8 +17,11 @@ from typing import Any
 import httpx
 import pytest
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from PIL import Image
 
 from video_watch.models import MediaRef, WatchConfig
+from video_watch.providers.base import BrowserUnavailableError, CaptchaError
+from video_watch.providers.douyin.browser_xhr import BrowserXhrTransport
 from video_watch.providers.douyin.dm_client import (
     DouyinDmClient,
     clean_conversation_title,
@@ -30,7 +38,15 @@ from video_watch.providers.douyin.imapi_proto import (
     parse_conv_request_body,
     parse_dm_message,
 )
-from video_watch.providers.douyin.shared_browser import SharedBrowserManager
+from video_watch.providers.douyin.shared_browser import (
+    CAPTCHA_DOM_SELECTORS,
+    FRIENDLY_BROWSER_NOT_FOUND_MSG,
+    SharedBrowserManager,
+    _import_patchright_async,
+    build_browser_launch_candidates,
+    extract_data_uri_png,
+    launch_persistent_browser_context,
+)
 
 
 @pytest.mark.asyncio
@@ -173,7 +189,7 @@ class _FakePage:
         self.closed = True
 
     def locator(self, sel: str) -> _FakeLocator:
-        if "captcha" in sel or "verify" in sel:
+        if "captcha" in sel or "verify" in sel or "secsdk" in sel:
             loc = _FakeLocator(b"")
             loc.count = self._zero_count  # type: ignore[method-assign]
             return loc
@@ -318,3 +334,476 @@ async def test_douyin_dm_list_recent_conversations_and_empty_uid_fail_closed(tmp
 
     assert clean_conversation_title("小明\n昨天\n3+") == "小明"
     assert match_conversation_title(["大明", "小明\n10:00"], "小明") == 1
+
+
+# ---------------------------------------------------------------------------
+# Multi-channel browser fallback, auto-headless, lock cleanup & fast QR tests
+# ---------------------------------------------------------------------------
+
+
+def test_build_browser_launch_candidates_order_and_dedup() -> None:
+    win_env = {
+        "ProgramFiles": r"C:\Program Files",
+        "ProgramFiles(x86)": r"C:\Program Files (x86)",
+        "LOCALAPPDATA": r"C:\Users\tester\AppData\Local",
+    }
+    chrome_exe = r"C:\Program Files\Google\Chrome\Application\chrome.exe"
+    edge_exe = r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"
+    existing = {chrome_exe.lower(), edge_exe.lower()}
+
+    cands_edge = build_browser_launch_candidates(
+        "msedge",
+        platform_name="win32",
+        env=win_env,
+        exists_fn=lambda p: p.lower() in existing,
+        which_fn=lambda _cmd: None,
+    )
+    assert cands_edge[0].channel == "msedge" and cands_edge[0].executable_path is None
+    assert cands_edge[1].executable_path == edge_exe and cands_edge[1].channel is None
+    assert cands_edge[2].channel == "chrome" and cands_edge[2].executable_path is None
+    assert cands_edge[3].executable_path == chrome_exe and cands_edge[3].channel is None
+    assert cands_edge[4].label == "chromium-bundled"
+    assert cands_edge[4].channel is None and cands_edge[4].executable_path is None
+    assert cands_edge[5].channel == "chromium"
+    # Deduplicated: no duplicate (channel, executable_path)
+    keys = [(c.channel, (c.executable_path or "").lower()) for c in cands_edge]
+    assert len(keys) == len(set(keys))
+
+    # preferred == "chromium" MUST try omitting `channel` (bundled) FIRST, then channel="chromium"
+    cands_chr = build_browser_launch_candidates(
+        "chromium",
+        platform_name="win32",
+        env=win_env,
+        exists_fn=lambda _p: False,
+        which_fn=lambda _cmd: None,
+    )
+    assert cands_chr[0].label == "chromium-bundled"
+    assert cands_chr[0].channel is None and cands_chr[0].executable_path is None
+    assert cands_chr[1].channel == "chromium"
+
+    # Linux `which` + auto order
+    cands_linux = build_browser_launch_candidates(
+        "auto",
+        platform_name="linux",
+        env={},
+        exists_fn=lambda p: p == "/usr/bin/google-chrome-stable",
+        which_fn=lambda cmd: "/usr/bin/google-chrome-stable" if cmd == "google-chrome-stable" else None,
+    )
+    assert cands_linux[0].channel == "msedge"
+    assert cands_linux[1].channel == "chrome"
+    assert any(c.executable_path == "/usr/bin/google-chrome-stable" for c in cands_linux)
+    assert any(c.label == "chromium-bundled" and c.channel is None for c in cands_linux)
+
+
+def _make_fake_playwright_factory(launch_fn: Any) -> Any:
+    class _FakeChromium:
+        async def launch_persistent_context(self, **kwargs: Any) -> Any:
+            return await launch_fn(**kwargs)
+
+    class _FakePw:
+        chromium = _FakeChromium()
+
+    class _FakePwMgr:
+        async def __aenter__(self) -> _FakePw:
+            return _FakePw()
+
+        async def __aexit__(self, *_a: Any) -> None:
+            return None
+
+    return lambda: _FakePwMgr()
+
+
+@pytest.mark.asyncio
+async def test_shared_browser_fallback_chain_and_friendly_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[dict[str, Any]] = []
+    fake_ctx = _FakeContext(cookies=[])
+
+    async def _launch_msedge_missing_chrome_ok(**kwargs: Any) -> Any:
+        calls.append(dict(kwargs))
+        if kwargs.get("channel") == "msedge":
+            raise RuntimeError(
+                "BrowserType.launch_persistent_context: Chromium distribution 'msedge' is not found at "
+                r"C:\Users\Administrator\AppData\Local\Microsoft\Edge\Application\msedge.exe"
+            )
+        if kwargs.get("channel") == "chrome":
+            return fake_ctx
+        raise RuntimeError("Executable doesn't exist")
+
+    monkeypatch.setattr(
+        "video_watch.providers.douyin.shared_browser.detect_browser_executables",
+        lambda *_a, **_kw: [],
+    )
+    cfg = WatchConfig(
+        browser_user_data_dir=str(tmp_path / "profile"),
+        browser_channel="msedge",
+        browser_headless=True,
+    )
+    mgr = SharedBrowserManager(
+        cfg, playwright_factory=_make_fake_playwright_factory(_launch_msedge_missing_chrome_ok)
+    )
+    status = await mgr.health_check()
+    assert status.ok is True
+    assert mgr.active_browser_channel == "chrome"
+    assert status.details["active_browser_channel"] == "chrome"
+    assert calls[0]["channel"] == "msedge" and calls[0]["timeout"] == 20_000
+    assert calls[1]["channel"] == "chrome"
+    await mgr.close()
+
+    # Now fail ALL candidates with missing errors -> concise friendly Chinese error, no path dump!
+    async def _launch_all_missing(**kwargs: Any) -> Any:
+        raise RuntimeError(
+            "BrowserType.launch_persistent_context: Chromium distribution 'msedge' is not found at "
+            r"C:\Users\Administrator\AppData\Local\Microsoft\Edge\Application\msedge.exe"
+        )
+
+    mgr2 = SharedBrowserManager(
+        cfg, playwright_factory=_make_fake_playwright_factory(_launch_all_missing)
+    )
+    with pytest.raises(BrowserUnavailableError) as exc_info:
+        async with mgr2.temp_tab():
+            pass
+    msg = str(exc_info.value)
+    assert msg == FRIENDLY_BROWSER_NOT_FOUND_MSG
+    assert "应急导入" in msg
+    assert "Administrator" not in msg
+
+
+@pytest.mark.asyncio
+async def test_browser_xhr_chromium_omitted_channel_and_timeout_kwarg_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[dict[str, Any]] = []
+    fake_ctx = _FakeContext(cookies=[])
+
+    # Explicit signature without `timeout` to verify TypeError fallback for fake/mock tests
+    class _StrictChromium:
+        async def launch_persistent_context(
+            self,
+            *,
+            user_data_dir: str,
+            headless: bool = False,
+            locale: str = "zh-CN",
+            viewport: dict[str, int] | None = None,
+            args: list[str] | None = None,
+            channel: str | None = None,
+            executable_path: str | None = None,
+        ) -> Any:
+            calls.append(
+                {
+                    "user_data_dir": user_data_dir,
+                    "headless": headless,
+                    "channel": channel,
+                    "executable_path": executable_path,
+                }
+            )
+            return fake_ctx
+
+    class _StrictPwMgr:
+        async def __aenter__(self) -> Any:
+            return types.SimpleNamespace(chromium=_StrictChromium())
+
+        async def __aexit__(self, *_a: Any) -> None:
+            return None
+
+    monkeypatch.setattr(
+        "video_watch.providers.douyin.shared_browser.detect_browser_executables",
+        lambda *_a, **_kw: [],
+    )
+    cfg = WatchConfig(
+        browser_user_data_dir=str(tmp_path / "profile_xhr"),
+        browser_channel="chromium",
+        browser_headless=True,
+    )
+    tr = BrowserXhrTransport(cfg, playwright_factory=lambda: _StrictPwMgr())
+    health = await tr.health_check()
+    assert health.ok is True
+    assert tr.active_browser_channel == "chromium-bundled"
+    assert health.details["active_browser_channel"] == "chromium-bundled"
+    # First attempt omitted `channel` completely!
+    assert calls[0]["channel"] is None and calls[0]["executable_path"] is None
+    await tr.close()
+
+
+@pytest.mark.asyncio
+async def test_browser_auto_headless_and_stale_profile_lock_recovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    profile_dir = tmp_path / "isolated_profile"
+    profile_dir.mkdir(parents=True, exist_ok=True)
+    for fname in ("SingletonLock", "SingletonSocket", "SingletonCookie"):
+        (profile_dir / fname).write_text("stale", encoding="utf-8")
+
+    fake_ctx = _FakeContext(cookies=[])
+    seen_calls: list[dict[str, Any]] = []
+
+    async def _launch_with_display_then_lock(**kwargs: Any) -> Any:
+        seen_calls.append(dict(kwargs))
+        if len(seen_calls) == 1:
+            assert kwargs["headless"] is False
+            raise RuntimeError("Missing X server or $DISPLAY (ozone platform failed)")
+        if len(seen_calls) == 2:
+            assert kwargs["headless"] is True
+            raise RuntimeError("ProcessSingleton: Profile appears to be in use by another Chromium process")
+        return fake_ctx
+
+    pw = types.SimpleNamespace(
+        chromium=types.SimpleNamespace(launch_persistent_context=_launch_with_display_then_lock)
+    )
+    monkeypatch.setattr(
+        "video_watch.providers.douyin.shared_browser.detect_browser_executables",
+        lambda *_a, **_kw: [],
+    )
+
+    ctx, active_ch, eff_headless = await launch_persistent_browser_context(
+        pw,
+        profile_dir=profile_dir,
+        preferred_channel="msedge",
+        headless=False,
+        platform_name="linux",
+        env={"DISPLAY": ":99"},
+    )
+    assert ctx is fake_ctx
+    assert active_ch == "msedge"
+    assert eff_headless is True
+    assert len(seen_calls) == 3
+    for fname in ("SingletonLock", "SingletonSocket", "SingletonCookie"):
+        assert not (profile_dir / fname).exists()
+
+    # Linux with NO DISPLAY and NO WAYLAND_DISPLAY switches headless=True BEFORE first launch!
+    pre_headless_calls: list[bool] = []
+
+    async def _launch_check_pre_headless(**kwargs: Any) -> Any:
+        pre_headless_calls.append(bool(kwargs["headless"]))
+        return fake_ctx
+
+    pw2 = types.SimpleNamespace(
+        chromium=types.SimpleNamespace(launch_persistent_context=_launch_check_pre_headless)
+    )
+    _ctx2, _ch2, eff2 = await launch_persistent_browser_context(
+        pw2,
+        profile_dir=profile_dir,
+        preferred_channel="msedge",
+        headless=False,
+        platform_name="linux",
+        env={},
+    )
+    assert pre_headless_calls == [True]
+    assert eff2 is True
+
+
+@pytest.mark.asyncio
+async def test_douyin_qr_direct_base64_fastpath_and_captcha_selector_tightening(
+    tmp_path: Path,
+) -> None:
+    # 1. Verify SMS verify-code selector is NOT in CAPTCHA_DOM_SELECTORS
+    assert 'div[class*="verify"]' not in CAPTCHA_DOM_SELECTORS
+    assert 'div[class*="secsdk"]' in CAPTCHA_DOM_SELECTORS
+
+    # 2. Build a real >500B JPEG data URI and verify instant Pillow conversion to PNG
+    img = Image.new("RGB", (240, 240), (250, 250, 250))
+    for x in range(0, 240, 6):
+        for y in range(0, 240, 6):
+            if (x * 7 + y * 13) % 11 < 5:
+                img.putpixel((x, y), (15, 15, 15))
+    jpg_buf = io.BytesIO()
+    img.save(jpg_buf, format="JPEG", quality=90)
+    jpg_bytes = jpg_buf.getvalue()
+    assert len(jpg_bytes) > 500
+    jpg_data_uri = "data:image/jpeg;base64," + base64.b64encode(jpg_bytes).decode("ascii")
+
+    converted = extract_data_uri_png(jpg_data_uri)
+    assert converted is not None and converted.startswith(b"\x89PNG\r\n\x1a\n")
+    # Tiny <=500B data URI must be rejected by fast-path
+    tiny_uri = "data:image/png;base64," + base64.b64encode(b"\x89PNG\r\n\x1a\ntiny").decode("ascii")
+    assert extract_data_uri_png(tiny_uri) is None
+
+    # 3. End-to-end _capture_qr_core_locked fast-path: MUST NOT call target.screenshot()
+    screenshot_called = {"count": 0}
+
+    class _DataUriImgLocator:
+        def __init__(self, src: str) -> None:
+            self._src = src
+            self.first = self
+
+        async def count(self) -> int:
+            return 1
+
+        async def is_visible(self) -> bool:
+            return True
+
+        async def get_attribute(self, name: str, timeout: int = 1500) -> str | None:
+            return self._src if name == "src" else None
+
+        async def screenshot(self, **_kw: Any) -> bytes:
+            screenshot_called["count"] += 1
+            return b"\x89PNG\r\n\x1a\nfallback"
+
+    class _EmptyLoc:
+        first: Any
+
+        def __init__(self) -> None:
+            self.first = self
+
+        async def count(self) -> int:
+            return 0
+
+        async def is_visible(self) -> bool:
+            return False
+
+    class _FastQrPage(_FakePage):
+        def locator(self, sel: str) -> Any:
+            if sel == 'img[alt*="二维码"]':
+                return _DataUriImgLocator(jpg_data_uri)
+            return _EmptyLoc()
+
+    class _FastQrCtx(_FakeContext):
+        async def new_page(self) -> Any:
+            p = _FastQrPage(url="https://www.douyin.com/")
+            self.pages.append(p)
+            return p
+
+    cfg = WatchConfig(browser_user_data_dir=str(tmp_path / "profile_qr"), browser_enabled=True)
+    mgr = SharedBrowserManager(cfg)
+    mgr._context = _FastQrCtx(cookies=[])  # type: ignore[assignment]
+
+    png_bytes, res = await mgr.capture_login_qr_bytes()
+    assert res.ok and res.reason == "qr_captured"
+    assert png_bytes is not None and png_bytes.startswith(b"\x89PNG\r\n\x1a\n")
+    assert screenshot_called["count"] == 0
+
+
+@pytest.mark.asyncio
+async def test_douyin_qr_lock_busy_timeout_and_tab_cleanup_on_error(tmp_path: Path) -> None:
+    cfg = WatchConfig(browser_user_data_dir=str(tmp_path / "profile_busy"), browser_enabled=True)
+    mgr = SharedBrowserManager(cfg)
+    mgr._qr_lock_timeout_s = 0.05
+
+    # 1. Busy lock raises concise Chinese BrowserUnavailableError immediately after timeout
+    await mgr.lock.acquire()
+    try:
+        with pytest.raises(BrowserUnavailableError) as exc_info:
+            await mgr.capture_login_qr_bytes()
+        assert "正忙" in str(exc_info.value)
+    finally:
+        mgr.lock.release()
+
+    # 2. Captcha/error inside _capture_qr_core_locked MUST close leaked _login_page
+    created_pages: list[Any] = []
+
+    class _CaptchaQrPage(_FakePage):
+        def locator(self, sel: str) -> Any:
+            if "secsdk" in sel:
+                return _FakeLocator(b"")
+            loc = _FakeLocator(b"")
+            loc.count = self._zero_count  # type: ignore[method-assign]
+            return loc
+
+    class _CaptchaCtx(_FakeContext):
+        async def new_page(self) -> Any:
+            p = _CaptchaQrPage(url="https://www.douyin.com/")
+            created_pages.append(p)
+            return p
+
+    mgr._context = _CaptchaCtx(cookies=[])  # type: ignore[assignment]
+    with pytest.raises(CaptchaError):
+        await mgr.capture_login_qr_bytes()
+    assert len(created_pages) == 1
+    assert created_pages[0].closed is True
+    assert mgr._login_page is None
+
+
+@pytest.mark.asyncio
+async def test_douyin_qr_proactive_click_chat_fallback_and_oversized_downscale(
+    tmp_path: Path,
+) -> None:
+    # Build an oversized (>250KB) noisy 1280x800 PNG to trigger full-page downscale to max_width=640
+    noisy = Image.frombytes("RGB", (1280, 800), os.urandom(1280 * 800 * 3))
+    big_buf = io.BytesIO()
+    noisy.save(big_buf, format="PNG")
+    big_png = big_buf.getvalue()
+    assert len(big_png) > 250 * 1024
+
+    visited_urls: list[str] = []
+    clicked_selectors: list[str] = []
+
+    class _ClickLoc:
+        def __init__(self, sel: str, visible: bool) -> None:
+            self._sel = sel
+            self._visible = visible
+            self.first = self
+
+        async def count(self) -> int:
+            return 1 if self._visible else 0
+
+        async def is_visible(self) -> bool:
+            return self._visible
+
+        async def click(self, timeout: int = 1200) -> None:
+            clicked_selectors.append(self._sel)
+
+    class _FallbackQrPage(_FakePage):
+        async def goto(self, url: str, **_kwargs: Any) -> None:
+            self.url = url
+            visited_urls.append(url)
+
+        def locator(self, sel: str) -> Any:
+            if sel in ('button:has-text("登录")', 'text="扫码登录"'):
+                return _ClickLoc(sel, visible=True)
+            return _ClickLoc(sel, visible=False)
+
+        async def screenshot(self, path: str | None = None, **_kwargs: Any) -> bytes:
+            if path:
+                Path(path).write_bytes(big_png)
+            return big_png
+
+    class _FallbackCtx(_FakeContext):
+        async def new_page(self) -> Any:
+            p = _FallbackQrPage(url="https://www.douyin.com/")
+            self.pages.append(p)
+            return p
+
+    cfg = WatchConfig(browser_user_data_dir=str(tmp_path / "profile_fb"), browser_enabled=True)
+    mgr = SharedBrowserManager(cfg)
+    mgr._context = _FallbackCtx(cookies=[])  # type: ignore[assignment]
+    mgr._qr_login_trigger_delay_s = 0.02
+    mgr._qr_chat_fallback_delay_s = 0.05
+    mgr._qr_capture_budget_s = 0.12
+    mgr._qr_poll_interval_s = 0.02
+
+    png_bytes, res = await mgr.capture_login_qr_bytes()
+    assert res.ok and res.reason == "qr_captured"
+    assert png_bytes is not None and png_bytes.startswith(b"\x89PNG\r\n\x1a\n")
+    assert 'button:has-text("登录")' in clicked_selectors
+    assert 'text="扫码登录"' in clicked_selectors
+    assert "https://www.douyin.com/" in visited_urls
+    assert "https://www.douyin.com/chat" in visited_urls
+    with Image.open(io.BytesIO(png_bytes)) as out_img:
+        assert out_img.width == 640
+
+
+def test_import_patchright_async_playwright_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    sentinel = object()
+    real_import = builtins.__import__
+
+    def _fake_import_pw_fallback(name: str, *args: Any, **kwargs: Any) -> Any:
+        if name.startswith("patchright"):
+            raise ImportError("no patchright")
+        if name == "playwright.async_api":
+            return types.SimpleNamespace(async_playwright=sentinel)
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", _fake_import_pw_fallback)
+    assert _import_patchright_async() is sentinel
+
+    def _fake_import_none(name: str, *args: Any, **kwargs: Any) -> Any:
+        if name.startswith("patchright") or name.startswith("playwright"):
+            raise ImportError("missing both")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", _fake_import_none)
+    with pytest.raises(BrowserUnavailableError) as exc_info:
+        _import_patchright_async()
+    assert "应急导入" in str(exc_info.value)
+    assert sys.modules is not None

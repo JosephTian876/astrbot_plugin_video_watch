@@ -148,7 +148,7 @@
           </div>
 
           <div class="kpi-card">
-            <span class="kpi-label">今日看片 / 主动分享</span>
+            <span class="kpi-label">今日看视频 / 主动分享</span>
             <span id="kpi-usage-val" class="kpi-value tabular">0 / 20 · 0 / 5</span>
             <span id="kpi-usage-sub" class="kpi-sub">今日统计</span>
           </div>
@@ -205,7 +205,7 @@
                   <span id="rg-silent-pill" class="mini-badge">允许静默自刷</span>
                   <span id="rg-writeback-pill" class="mini-badge">记忆+日常写回</span>
                 </div>
-                <p class="panel-sub">只读读取陪伴角色此刻的作息、睡眠、忙碌度、近期日程与聊天氛围，由轻量大脑判断此刻是否适合刷片及自然分享几条</p>
+                <p class="panel-sub">只读读取陪伴角色此刻的作息、睡眠、忙碌度、近期日程与聊天氛围，由轻量大脑判断此刻是否适合刷视频及自然分享几条</p>
               </div>
             </div>
             <div class="role-gate-actions">
@@ -219,7 +219,7 @@
             <span class="spinner" aria-hidden="true"></span>
             <div>
               <strong>正在读取角色此刻状态并请轻量裁判判断…</strong>
-              <p class="muted-text text-sm">纯只读预演，不会触发真实刷片，也不会发送任何聊天消息</p>
+              <p class="muted-text text-sm">纯只读预演，不会触发真实刷视频，也不会发送任何聊天消息</p>
             </div>
           </div>
 
@@ -267,14 +267,14 @@
                   <span class="account-name" id="bili-nickname">尚未登录 B 站账号</span>
                   <span class="level-badge" id="bili-level" hidden></span>
                 </div>
-                <div class="account-status-text" id="bili-status-text">扫码可解锁高清视频、AI 字幕与热门刷片防风控，收看与分享全部在 QQ 内完成</div>
+                <div class="account-status-text" id="bili-status-text">扫码可解锁高清视频、AI 字幕与热门刷视频防风控，收看与分享全部在 QQ 内完成</div>
               </div>
             </div>
 
             <div class="dm-strip">
               <div class="dm-strip-info">
                 <span class="dm-strip-title">QQ 智能分享</span>
-                <span id="bili-qq-mode-badge" class="mini-badge is-running">短MP4 → 小程序卡片 → 链接</span>
+                <span id="bili-qq-mode-badge" class="mini-badge is-running">短视频直发 → 小程序卡片 → 链接</span>
               </div>
               <button id="btn-goto-bili-qq-settings" type="button" class="btn btn-ghost btn-xs">调整策略</button>
             </div>
@@ -328,7 +328,7 @@
         <div class="overview-group-head">
           <span class="section-index">03</span>
           <h3 class="overview-group-title">运行生态与今日用量</h3>
-          <span class="overview-group-sub">陪伴联动、视频大脑与每日看片/分享额度</span>
+          <span class="overview-group-sub">陪伴联动、视频大脑与每日看视频/分享额度</span>
         </div>
         <div class="grid-3">
           <article class="card info-card">
@@ -386,7 +386,7 @@
             </div>
             <div class="usage-bars">
               <div class="meter-row">
-                <div class="meter-head"><span>今日看片</span><strong id="usage-watches-text" class="tabular">0 / 20</strong></div>
+                <div class="meter-head"><span>今日看视频</span><strong id="usage-watches-text" class="tabular">0 / 20</strong></div>
                 <div class="meter-track"><div id="usage-watches-bar" class="meter-fill meter-primary" style="width: 0%"></div></div>
               </div>
               <div class="meter-row">
@@ -846,7 +846,7 @@
                 <h4>QQ 陪伴主力：B站智能直发 + 状态门禁</h4>
                 <p>在 QQ 里用最自然的形态发 B 站视频，状态门禁全程把关作息。</p>
                 <ul class="preset-points">
-                  <li>短片直发 MP4 → 长片小程序卡片 → 纯净链接</li>
+                  <li>短视频直发 → 长视频小程序卡片 → 纯净链接</li>
                   <li>自动联动陪伴插件作息与免打扰时段</li>
                   <li>不开启独立抖音私信，所有分享集中 QQ</li>
                 </ul>
@@ -955,8 +955,8 @@
                   <label class="field">
                     <span class="field-label">B 站视频发到 QQ 策略</span>
                     <select id="wiz-mode-bili-qq" class="select">
-                      <option value="smart_video_miniapp_link">智能三级：短MP4 → 小程序卡片 → 链接（推荐）</option>
-                      <option value="smart_video_or_link">短MP4 或纯净链接（跳过小程序卡片）</option>
+                      <option value="smart_video_miniapp_link">智能三级：短视频直发 → 小程序卡片 → 链接（推荐）</option>
+                      <option value="smart_video_or_link">短视频直发或纯净链接（跳过小程序卡片）</option>
                       <option value="link_only">始终发纯净链接 + 角色消息</option>
                       <option value="off">关闭 B 站自动发 QQ</option>
                     </select>
@@ -984,7 +984,7 @@
                 <div class="qq-flow-steps">
                   <div class="qq-flow-item">
                     <span class="flow-step-badge">01</span>
-                    <div><strong>短小视频直发 MP4 + 角色消息</strong><small>≤3 分钟且体积适中的流畅视频直接发出，无生硬链接</small></div>
+                    <div><strong>短视频直发 + 角色消息</strong><small>≤3 分钟且体积适中的流畅视频直接发出，告别生硬链接</small></div>
                   </div>
                   <div class="qq-flow-item">
                     <span class="flow-step-badge">02</span>
@@ -1239,7 +1239,7 @@
           </div>
 
           <div id="skipped-up-list" class="skipped-up-list">
-            <div class="empty-state">目前没有被自动暂避的创作者</div>
+            <div class="empty-state">目前还没有被自动暂避的创作者——当某位 UP 主连续多条不合胃口时，她会自动暂避 30 天。</div>
           </div>
         </article>
 
@@ -1494,7 +1494,7 @@
               <button id="btn-refresh-candidates" type="button" class="btn btn-secondary btn-sm">扫描低质记忆</button>
             </div>
             <div id="refresh-candidates-list" class="mem-row-list">
-              <div class="empty-state">暂无待刷新的低质历史记忆</div>
+              <div class="empty-state">太棒了！目前没有需要重算的低质历史记忆，看过的视频摘要都很完整。</div>
             </div>
           </div>
 
@@ -1509,13 +1509,13 @@
               <div>
                 <div class="panel-sub" style="font-weight: 650; color: var(--ink-strong); margin-bottom: 8px;">可恢复的被拦截视频</div>
                 <div id="rejected-videos-list" class="mem-row-list">
-                  <div class="empty-state">当前没有留存的被拦截视频记录</div>
+                  <div class="empty-state">目前没有留存的被拦截视频——如需人工复核并恢复被过滤内容，可在「高级通用」开启留档开关。</div>
                 </div>
               </div>
               <div>
                 <div class="panel-sub" style="font-weight: 650; color: var(--ink-strong); margin-bottom: 8px;">近期门禁审计流水</div>
                 <div id="gate-audit-list" class="mem-row-list">
-                  <div class="empty-state">暂无门禁审计记录</div>
+                  <div class="empty-state">还没有门禁拦截记录——当广告过滤或低质拦截触发时，这里会记下具体原因供你核对。</div>
                 </div>
               </div>
             </div>
@@ -1545,6 +1545,42 @@
 
       <!-- ==================== TAB 05: 分享与详细设置（7 分区作用域子页，v1.3.3） ==================== -->
       <section id="panel-settings" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-settings" hidden>
+        <!-- 跨 7 分页实时设置搜索栏（位于 #settings-form 外部，不克隆表单控件） -->
+        <div id="settings-search-bar" class="settings-search-bar">
+          <div class="settings-search-row">
+            <div class="settings-search-input-wrap">
+              <svg class="settings-search-ico" viewBox="0 0 20 20" width="16" height="16" fill="none" aria-hidden="true">
+                <circle cx="9" cy="9" r="5.8" stroke="currentColor" stroke-width="1.7"/>
+                <path d="M13.5 13.5L17 17" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>
+              </svg>
+              <input id="settings-search" type="search" class="input settings-search-input" placeholder="快速搜索全部 7 个分页的设置项（如：睡眠、字幕、模型、超时、浏览器、归档…）" autocomplete="off" aria-label="快速搜索详细设置">
+            </div>
+            <span id="settings-search-status" class="settings-search-status" hidden></span>
+            <button id="btn-settings-search-clear" type="button" class="btn btn-ghost btn-xs" hidden>清空</button>
+          </div>
+          <div class="settings-search-chips">
+            <span class="settings-search-chips-label">常用直达：</span>
+            <button type="button" class="search-quick-chip" data-settings-q="睡眠">睡眠门禁</button>
+            <button type="button" class="search-quick-chip" data-settings-q="字幕">字幕与弹幕</button>
+            <button type="button" class="search-quick-chip" data-settings-q="模型">模型分工</button>
+            <button type="button" class="search-quick-chip" data-settings-q="超时">超时保护</button>
+            <button type="button" class="search-quick-chip" data-settings-q="浏览器">抖音浏览器</button>
+            <button type="button" class="search-quick-chip" data-settings-q="归档">记忆归档</button>
+          </div>
+        </div>
+        <div id="settings-search-empty" class="settings-search-empty" hidden>
+          <strong>没有找到匹配的设置项</strong>
+          <p>试试换个更短的关键词，或直接点下面常用词快速定位：</p>
+          <div class="settings-search-chips">
+            <button type="button" class="search-quick-chip" data-settings-q="睡眠">睡眠</button>
+            <button type="button" class="search-quick-chip" data-settings-q="字幕">字幕</button>
+            <button type="button" class="search-quick-chip" data-settings-q="模型">模型</button>
+            <button type="button" class="search-quick-chip" data-settings-q="超时">超时</button>
+            <button type="button" class="search-quick-chip" data-settings-q="浏览器">浏览器</button>
+            <button type="button" class="search-quick-chip" data-settings-q="归档">归档</button>
+          </div>
+        </div>
+
         <form id="settings-form" class="settings-layout" novalidate>
           <!-- 顶部 4 组 7 分区配置子导航（模型 / 双平台通用 / 哔哩哔哩 / 抖音，跨子页修改统一保存） -->
           <div id="settings-subnav" class="settings-subnav" role="tablist" aria-label="详细设置分区">
@@ -1627,7 +1663,10 @@
                   <select id="cfg-rg-judge-provider" class="select" data-cfg="role_gate.judge_provider_id">
                     <option value="">自动复用陪伴轻量模型</option>
                   </select>
-                  <small class="field-hint"><strong>负责什么：</strong>刷视频或回评论前判断此刻是否睡觉/忙碌。<strong>留空默认：</strong>自动复用陪伴插件的轻量模型。</small>
+                  <small class="field-hint">
+                    <span class="hint-line hint-role"><em>作用</em>刷视频或回评论前，判断她此刻是否正在睡觉、上课或忙碌</span>
+                    <span class="hint-line hint-def"><em>默认</em>留空最省心，自动借用陪伴插件的轻量模型</span>
+                  </small>
                 </label>
 
                 <label class="field llm-slot-card">
@@ -1667,7 +1706,10 @@
                     <option value="">随看视频模型同轮评价（默认，0 额外调用）</option>
                     <option value="__chat__">跟随 AstrBot 当前对话模型二次精评</option>
                   </select>
-                  <small class="field-hint"><strong>负责什么：</strong>结合角色人格判断「超爱 / 喜欢 / 一般 / 不感冒」与喜欢理由。<strong>留空默认：</strong>随视频大脑一次完成（零额外调用）；希望更贴合日常对话性格时可选「二次精评」或指定模型。</small>
+                  <small class="field-hint">
+                    <span class="hint-line hint-role"><em>作用</em>结合角色人格判断「超爱 / 喜欢 / 一般 / 不感冒」与喜欢理由</span>
+                    <span class="hint-line hint-def"><em>默认</em>随视频大脑一次完成（零额外调用）；想更贴合日常性格可选二次精评</span>
+                  </small>
                 </label>
 
                 <label class="field llm-slot-card">
@@ -1676,7 +1718,10 @@
                     <option value="">关闭（仅规则初筛，默认 0 额外开销）</option>
                     <option value="__chat__">跟随 AstrBot 当前对话模型按人格挑片</option>
                   </select>
-                  <small class="field-hint"><strong>负责什么：</strong>后台刷视频前从一批候选标题里挑最合她胃口的那条。<strong>留空默认：</strong>纯规则与分区初筛零开销；选一款轻量便宜模型即可明显提升挑片品味。</small>
+                  <small class="field-hint">
+                    <span class="hint-line hint-role"><em>作用</em>后台刷视频前从一批候选标题里挑出最合她胃口的那条</span>
+                    <span class="hint-line hint-def"><em>默认</em>仅靠规则与分区初筛零开销；选一款轻量模型即可明显提升品味</span>
+                  </small>
                 </label>
 
                 <label class="field llm-slot-card">
@@ -1684,7 +1729,10 @@
                   <select id="cfg-share-copy-provider" class="select" data-cfg="proactive.share_copy_provider_id">
                     <option value="">自动跟随 AstrBot 当前对话模型（推荐）</option>
                   </select>
-                  <small class="field-hint"><strong>负责什么：</strong>独立或兜底发 QQ 分享视频时，用自然口吻写安利开场白。<strong>留空默认：</strong>跟随 AstrBot 当前对话模型，告别识图模型干巴巴的汇报感。</small>
+                  <small class="field-hint">
+                    <span class="hint-line hint-role"><em>作用</em>主动发 QQ 分享视频时，用自然口吻写安利开场白</span>
+                    <span class="hint-line hint-def"><em>默认</em>自动跟随 AstrBot 当前对话模型，告别识图模型生硬汇报感</span>
+                  </small>
                 </label>
 
                 <label class="field llm-slot-card">
@@ -1692,7 +1740,10 @@
                   <select id="cfg-topic-provider" class="select" data-cfg="memory.topic_digest_provider_id">
                     <option value="">自动跟随 AstrBot 默认对话模型（推荐）</option>
                   </select>
-                  <small class="field-hint"><strong>负责什么：</strong>把多条同主题看过的视频提炼成一张跨视频知识汇总卡。<strong>留空默认：</strong>沿用默认对话模型；开启主题汇总时建议挑一款高性价比纯文本模型。</small>
+                  <small class="field-hint">
+                    <span class="hint-line hint-role"><em>作用</em>把多条同主题看过的视频提炼成一张跨视频知识汇总卡</span>
+                    <span class="hint-line hint-def"><em>默认</em>沿用默认对话模型；开启主题汇总时建议挑高性价比纯文本模型</span>
+                  </small>
                 </label>
               </div>
 
@@ -1707,7 +1758,10 @@
                 <div id="cfg-fallback-providers-pills" class="fallback-pills-wrap" aria-live="polite">
                   <span class="fallback-empty-hint">未设置备选降级模型（当前仅使用主大脑）</span>
                 </div>
-                <small class="field-hint"><strong>负责什么：</strong>看视频主大脑超时或不支持某类视频格式时，按先后顺序自动尝试这里的备用模型（最多 5 个）。<strong>留空默认：</strong>仅使用看视频主大脑。</small>
+                <small class="field-hint">
+                  <span class="hint-line hint-role"><em>作用</em>主大脑超时或不支持某类视频格式时，按序号依次自动切到备用模型（最多 5 个）</span>
+                  <span class="hint-line hint-def"><em>默认</em>留空仅使用看视频主大脑</span>
+                </small>
               </div>
             </article>
           </div>
@@ -1735,39 +1789,93 @@
               </div>
               <div class="settings-grid">
                 <label class="toggle-row">
-                  <span class="toggle-copy"><strong>自动识别聊天中的视频链接</strong><small>打开后：你在 QQ 或抖音发视频链接、分享口令或小程序卡片时，她会自动点开看；关闭后：聊天里的链接不会被自动解析。</small></span>
+                  <span class="toggle-copy">
+                    <strong>自动识别聊天中的视频链接</strong>
+                    <small>
+                      <span class="hint-line hint-on"><em>打开后：</em>你在 QQ 或抖音发视频链接、分享口令或小程序卡片时自动点开看</span>
+                      <span class="hint-line hint-off"><em>关闭后：</em>聊天里发的链接不会被自动解析</span>
+                    </small>
+                  </span>
                   <span class="switch"><input type="checkbox" data-cfg="reactive.enable"><span class="switch-track"><span class="switch-thumb"></span></span></span>
                 </label>
                 <label class="toggle-row">
-                  <span class="toggle-copy"><strong>看懂后自动告诉聊天大脑</strong><small>打开后：看懂的画面、时间线和热评会自动塞进这一轮对话，告别「我打不开链接」；关闭后：看完只留记录，不会告诉当前对话。</small></span>
+                  <span class="toggle-copy">
+                    <strong>看懂后自动告诉聊天大脑</strong>
+                    <small>
+                      <span class="hint-line hint-on"><em>打开后：</em>画面、时间线和热评自动塞进本轮对话，告别「我打不开链接」</span>
+                      <span class="hint-line hint-off"><em>关闭后：</em>看完仅留本地记录，不向当前对话补充内容</span>
+                    </small>
+                  </span>
                   <span class="switch"><input type="checkbox" data-cfg="reactive.auto_inject_on_link"><span class="switch-track"><span class="switch-thumb"></span></span></span>
                 </label>
                 <label class="toggle-row">
-                  <span class="toggle-copy"><strong>附带代表性截图给聊天大脑</strong><small>打开后：把几张清晰关键画面一起递给聊天大脑，回复更能接住画面细节；关闭后：只递文字摘要，更省图片额度。</small></span>
+                  <span class="toggle-copy">
+                    <strong>附带代表性截图给聊天大脑</strong>
+                    <small>
+                      <span class="hint-line hint-on"><em>打开后：</em>把清晰关键画面一起递给聊天大脑，回复更能接住画面细节</span>
+                      <span class="hint-line hint-off"><em>关闭后：</em>只递文字摘要，更省图片额度</span>
+                    </small>
+                  </span>
                   <span class="switch"><input type="checkbox" data-cfg="reactive.inject_keyframes_to_chat"><span class="switch-track"><span class="switch-thumb"></span></span></span>
                 </label>
                 <label class="toggle-row">
-                  <span class="toggle-copy"><strong>私聊记住近期自刷的视频</strong><small>打开后：刚刷完半小时内的视频会自动记在脑子里，更早看过的只在聊到相关话题时想起来；关闭后：私聊不会想起她自己刷过的视频。</small></span>
+                  <span class="toggle-copy">
+                    <strong>私聊记住近期自刷的视频</strong>
+                    <small>
+                      <span class="hint-line hint-on"><em>打开后：</em>刚刷完半小时内的视频自动记在脑子里，更早看过的聊到再想起</span>
+                      <span class="hint-line hint-off"><em>关闭后：</em>私聊不会提起她自己刷过的视频</span>
+                    </small>
+                  </span>
                   <span class="switch"><input type="checkbox" data-cfg="reactive.inject_recent_browse_memory"><span class="switch-track"><span class="switch-thumb"></span></span></span>
                 </label>
                 <label class="toggle-row">
-                  <span class="toggle-copy"><strong>恰饭广告过滤（自动跳过纯广告）</strong><small>打开后：自动剔除字幕和口播里的恰饭推销段，遇到整条纯广告直接跳过，不分享也不污染口味；关闭后：推广软广也会当普通视频看完。</small></span>
+                  <span class="toggle-copy">
+                    <strong>恰饭广告过滤（自动跳过纯广告）</strong>
+                    <small>
+                      <span class="hint-line hint-on"><em>打开后：</em>自动剔除字幕和口播里的恰饭推销段，整条纯广告直接跳过</span>
+                      <span class="hint-line hint-off"><em>关闭后：</em>推广软广也会当普通视频看完</span>
+                    </small>
+                  </span>
                   <span class="switch"><input type="checkbox" data-cfg="understanding.enable_ad_filter"><span class="switch-track"><span class="switch-thumb"></span></span></span>
                 </label>
                 <label class="toggle-row">
-                  <span class="toggle-copy"><strong>场景变化抽帧（看画面更抓重点）</strong><small>打开后：抽帧时专门挑镜头切换的瞬间并剔除黑屏重复帧，细节更准；关闭后：只按固定时间机械平均截几张图。</small></span>
+                  <span class="toggle-copy">
+                    <strong>场景变化抽帧（看画面更抓重点）</strong>
+                    <small>
+                      <span class="hint-line hint-on"><em>打开后：</em>专挑镜头切换瞬间并剔除黑屏重复帧，画面细节更准</span>
+                      <span class="hint-line hint-off"><em>关闭后：</em>按固定时间机械平均截几张图</span>
+                    </small>
+                  </span>
                   <span class="switch"><input type="checkbox" data-cfg="understanding.enable_scene_keyframes"><span class="switch-track"><span class="switch-thumb"></span></span></span>
                 </label>
                 <label class="toggle-row">
-                  <span class="toggle-copy"><strong>语音转写兜底（无字幕也能听口播）</strong><small>打开后：视觉模型不支持原生视频/音频、且视频无内置字幕时，自动调用 STT 转写音频口播，不对着画面瞎猜；关闭后：没字幕时只能靠截图与简介猜。</small></span>
+                  <span class="toggle-copy">
+                    <strong>语音转写兜底（无字幕也能听口播）</strong>
+                    <small>
+                      <span class="hint-line hint-on"><em>打开后：</em>视觉模型不支持原生视频/音频、且视频无内置字幕时，自动调用 STT 转写音频口播，不对着画面瞎猜</span>
+                      <span class="hint-line hint-off"><em>关闭后：</em>没字幕时只能靠截图与简介理解</span>
+                    </small>
+                  </span>
                   <span class="switch"><input type="checkbox" data-cfg="understanding.use_stt_fallback"><span class="switch-track"><span class="switch-thumb"></span></span></span>
                 </label>
                 <label class="toggle-row">
-                  <span class="toggle-copy"><strong>忽略群聊里的视频链接</strong><small>打开后：只在私聊里自动看视频，避免群里刷屏耗费额度；关闭后：群聊里发视频链接她也会跟着看。</small></span>
+                  <span class="toggle-copy">
+                    <strong>忽略群聊里的视频链接</strong>
+                    <small>
+                      <span class="hint-line hint-on"><em>打开后：</em>只在私聊里自动看视频，避免群里刷屏耗费额度</span>
+                      <span class="hint-line hint-off"><em>关闭后：</em>群聊里发视频链接她也会跟着看</span>
+                    </small>
+                  </span>
                   <span class="switch"><input type="checkbox" data-cfg="reactive.ignore_groups"><span class="switch-track"><span class="switch-thumb"></span></span></span>
                 </label>
                 <label class="toggle-row">
-                  <span class="toggle-copy"><strong>顺便翻看热门评论</strong><small>打开后：同步瞄一眼高赞评论，能接住视频里的热梗和吐槽；关闭后：只看视频本身，不读评论区。</small></span>
+                  <span class="toggle-copy">
+                    <strong>顺便翻看热门评论</strong>
+                    <small>
+                      <span class="hint-line hint-on"><em>打开后：</em>同步瞄一眼高赞评论，能接住视频里的热梗和吐槽</span>
+                      <span class="hint-line hint-off"><em>关闭后：</em>只看视频本身，不读评论区</span>
+                    </small>
+                  </span>
                   <span class="switch"><input type="checkbox" data-cfg="extract.fetch_comments"><span class="switch-track"><span class="switch-thumb"></span></span></span>
                 </label>
               </div>
@@ -1799,15 +1907,33 @@
 
               <div class="settings-grid">
                 <label class="toggle-row">
-                  <span class="toggle-copy"><strong>启用后台定时自主刷视频</strong><small>打开后：有空时她会自己去刷视频并按真人节奏分享；关闭后（安全默认）：只在你发链接时看视频。</small></span>
+                  <span class="toggle-copy">
+                    <strong>启用后台定时自主刷视频</strong>
+                    <small>
+                      <span class="hint-line hint-on"><em>打开后：</em>有空时她会自己去刷视频，并按自然节奏挑好内容分享</span>
+                      <span class="hint-line hint-off"><em>关闭后：</em>安全默认：只在你发链接时看视频</span>
+                    </small>
+                  </span>
                   <span class="switch"><input type="checkbox" data-cfg="proactive.auto_browse_enabled"><span class="switch-track"><span class="switch-thumb"></span></span></span>
                 </label>
                 <label class="toggle-row">
-                  <span class="toggle-copy"><strong>演练模式（只看不发消息）</strong><small>打开后：她照常挑视频并写观后感，但绝不会真的发消息打扰你（适合刚配好时试运行）；关闭后：正常分享给你。</small></span>
+                  <span class="toggle-copy">
+                    <strong>演练模式（只看不发消息）</strong>
+                    <small>
+                      <span class="hint-line hint-on"><em>打开后：</em>照常挑视频并写观后感，绝不会真的发消息打扰你（适合刚配好试跑）</span>
+                      <span class="hint-line hint-off"><em>关闭后：</em>按正常节奏分享给你</span>
+                    </small>
+                  </span>
                   <span class="switch"><input type="checkbox" data-cfg="proactive.dry_run"><span class="switch-track"><span class="switch-thumb"></span></span></span>
                 </label>
                 <label class="toggle-row">
-                  <span class="toggle-copy"><strong>待看条目到期后改为降权保留</strong><small>打开后：超过有效期的待看推荐不会直接隐藏，而是降权排在正常待看之后供空闲回看；关闭后（默认）：到期自动标记为过期不再主动点开。</small></span>
+                  <span class="toggle-copy">
+                    <strong>待看条目到期后改为降权保留</strong>
+                    <small>
+                      <span class="hint-line hint-on"><em>打开后：</em>超期推荐不会直接隐藏，降权排在正常待看之后供空闲回看</span>
+                      <span class="hint-line hint-off"><em>关闭后：</em>默认：到期自动标过期，不再主动点开</span>
+                    </small>
+                  </span>
                   <span class="switch"><input type="checkbox" data-cfg="proactive.watchlist_soft_demote_expired"><span class="switch-track"><span class="switch-thumb"></span></span></span>
                 </label>
               </div>
@@ -1823,42 +1949,70 @@
               <div class="grid-4 settings-fields-row">
                 <label class="field">
                   <span class="field-label">主动分享最低自评分（1~10）</span>
-                  <input type="number" class="input" step="0.5" min="1" max="10" data-cfg="proactive.share_min_score" data-type="float">
-                  <small class="field-hint">默认 7 分：自刷看完低于该分就默默消化，不拿水视频打扰你。</small>
+                  <div class="input-unit-wrap">
+                    <input type="number" class="input" step="0.5" min="1" max="10" data-cfg="proactive.share_min_score" data-type="float">
+                    <span class="input-unit">分</span>
+                  </div>
+                  <small class="field-hint">默认 7 分：低于该分就默默消化，不拿水视频打扰你。</small>
                 </label>
                 <label class="field">
-                  <span class="field-label">每日看视频上限（条）</span>
-                  <input type="number" class="input" min="1" max="200" data-cfg="proactive.daily_watch_limit" data-type="int">
+                  <span class="field-label">每日看视频上限</span>
+                  <div class="input-unit-wrap">
+                    <input type="number" class="input" min="1" max="200" data-cfg="proactive.daily_watch_limit" data-type="int">
+                    <span class="input-unit">条</span>
+                  </div>
                   <small class="field-hint">防止后台一天看太多视频把模型额度用完。</small>
                 </label>
                 <label class="field">
-                  <span class="field-label">每日主动分享上限（条）</span>
-                  <input type="number" class="input" min="0" max="50" data-cfg="proactive.daily_share_limit" data-type="int">
-                  <small class="field-hint">设为 0 则只自己静默看视频不主动发消息。</small>
+                  <span class="field-label">每日主动分享上限</span>
+                  <div class="input-unit-wrap">
+                    <input type="number" class="input" min="0" max="50" data-cfg="proactive.daily_share_limit" data-type="int">
+                    <span class="input-unit">条</span>
+                  </div>
+                  <small class="field-hint">设为 0 = 仅静默自刷，绝不主动发消息。</small>
                 </label>
                 <label class="field">
-                  <span class="field-label">单轮最多动态连续分享（1~3）</span>
-                  <input type="number" class="input" min="1" max="3" data-cfg="proactive.max_shares_per_session" data-type="int">
+                  <span class="field-label">单轮最多连续分享（1~3）</span>
+                  <div class="input-unit-wrap">
+                    <input type="number" class="input" min="1" max="3" data-cfg="proactive.max_shares_per_session" data-type="int">
+                    <span class="input-unit">条</span>
+                  </div>
                   <small class="field-hint">每轮空闲刷视频最多顺手分享几条。</small>
                 </label>
               </div>
 
               <div class="grid-4 settings-fields-row">
                 <label class="field">
-                  <span class="field-label">刷视频基准间隔（分钟）</span>
-                  <input type="number" class="input" min="15" max="1440" data-cfg="proactive.interval_minutes" data-type="int">
+                  <span class="field-label">刷视频基准间隔</span>
+                  <div class="input-unit-wrap">
+                    <input type="number" class="input" min="15" max="1440" data-cfg="proactive.interval_minutes" data-type="int">
+                    <span class="input-unit">分钟</span>
+                  </div>
+                  <small class="field-hint">默认 180 分钟 = 每 3 小时逛一次。</small>
                 </label>
                 <label class="field">
-                  <span class="field-label">随机浮动（分钟）</span>
-                  <input type="number" class="input" min="0" max="240" data-cfg="proactive.jitter_minutes" data-type="int">
+                  <span class="field-label">间隔随机浮动</span>
+                  <div class="input-unit-wrap">
+                    <input type="number" class="input" min="0" max="240" data-cfg="proactive.jitter_minutes" data-type="int">
+                    <span class="input-unit">分钟</span>
+                  </div>
+                  <small class="field-hint">默认 ±25 分钟，避免像机器人一样整点打卡。</small>
                 </label>
                 <label class="field">
-                  <span class="field-label">待看有效时长（小时，0=永久）</span>
-                  <input type="number" class="input" min="0" max="8760" data-cfg="proactive.watchlist_ttl_hours" data-type="int">
+                  <span class="field-label">待看有效时长</span>
+                  <div class="input-unit-wrap">
+                    <input type="number" class="input" min="0" max="8760" data-cfg="proactive.watchlist_ttl_hours" data-type="int">
+                    <span class="input-unit">小时</span>
+                  </div>
+                  <small class="field-hint">默认 72 小时 = 3 天；填 0 = 永不过期。</small>
                 </label>
                 <label class="field">
-                  <span class="field-label">待看到期提醒窗口（小时，0=关）</span>
-                  <input type="number" class="input" min="0" max="720" data-cfg="proactive.watchlist_nudge_lead_hours" data-type="int">
+                  <span class="field-label">待看到期提醒窗口</span>
+                  <div class="input-unit-wrap">
+                    <input type="number" class="input" min="0" max="720" data-cfg="proactive.watchlist_nudge_lead_hours" data-type="int">
+                    <span class="input-unit">小时</span>
+                  </div>
+                  <small class="field-hint">默认 24 小时 = 提前 1 天提醒；填 0 = 关闭。</small>
                 </label>
               </div>
 
@@ -1891,40 +2045,82 @@
                   <small class="field-hint">睡觉、上课或忙碌时自动忍住不刷视频（裁判模型可在「模型配置」中指定）。</small>
                 </label>
                 <label class="field">
-                  <span class="field-label">每日写入角色日程上限（条）</span>
-                  <input type="number" class="input" min="0" max="6" data-cfg="role_gate.daily_activity_cap" data-type="int">
+                  <span class="field-label">每日写入角色日程上限</span>
+                  <div class="input-unit-wrap">
+                    <input type="number" class="input" min="0" max="6" data-cfg="role_gate.daily_activity_cap" data-type="int">
+                    <span class="input-unit">条</span>
+                  </div>
                   <small class="field-hint">默认每天最多写 2 条进角色日记。</small>
                 </label>
                 <label class="field">
                   <span class="field-label">写回角色记忆最低自评分（1~10）</span>
-                  <input type="number" class="input" step="0.5" min="1" max="10" data-cfg="role_gate.min_promote_score" data-type="float">
+                  <div class="input-unit-wrap">
+                    <input type="number" class="input" step="0.5" min="1" max="10" data-cfg="role_gate.min_promote_score" data-type="float">
+                    <span class="input-unit">分</span>
+                  </div>
                   <small class="field-hint">默认 6.5 分，水视频会被挡掉。</small>
                 </label>
               </div>
 
               <div class="settings-grid">
                 <label class="toggle-row">
-                  <span class="toggle-copy"><strong>优先配合陪伴插件发送</strong><small>打开后：主动分享会遵守陪伴插件的免打扰时段、每日打扰次数和角色人设；关闭后：绕过陪伴插件直接按本插件发消息。</small></span>
+                  <span class="toggle-copy">
+                    <strong>优先配合陪伴插件发送</strong>
+                    <small>
+                      <span class="hint-line hint-on"><em>打开后：</em>主动分享会遵守陪伴插件的免打扰时段、每日打扰次数和角色人设</span>
+                      <span class="hint-line hint-off"><em>关闭后：</em>绕过陪伴插件，直接按本插件配置发消息</span>
+                    </small>
+                  </span>
                   <span class="switch"><input type="checkbox" data-cfg="companion.prefer_private_companion"><span class="switch-track"><span class="switch-thumb"></span></span></span>
                 </label>
                 <label class="toggle-row">
-                  <span class="toggle-copy"><strong>允许静默自刷（只看不打扰）</strong><small>打开后：你在忙或免打扰时她也能自己默默刷 1 条，不发消息打扰你但会记在脑子里；关闭后：不能发消息时就不刷视频。</small></span>
+                  <span class="toggle-copy">
+                    <strong>允许静默自刷（只看不打扰）</strong>
+                    <small>
+                      <span class="hint-line hint-on"><em>打开后：</em>你在忙或免打扰时也能默默刷 1 条，不发消息打扰但会记在脑子里</span>
+                      <span class="hint-line hint-off"><em>关闭后：</em>不能发消息的时段就不刷视频</span>
+                    </small>
+                  </span>
                   <span class="switch"><input type="checkbox" data-cfg="role_gate.allow_silent_browse"><span class="switch-track"><span class="switch-thumb"></span></span></span>
                 </label>
                 <label class="toggle-row">
-                  <span class="toggle-copy"><strong>仅在可分享时才刷视频</strong><small>打开后：会关闭静默自刷，只有在能给你发消息的时段才打开视频（更省额度）；关闭后：允许她自己闲逛看视频。</small></span>
+                  <span class="toggle-copy">
+                    <strong>仅在可分享时才刷视频</strong>
+                    <small>
+                      <span class="hint-line hint-on"><em>打开后：</em>关闭静默自刷，只在能立刻分享的时段打开视频（更省额度）</span>
+                      <span class="hint-line hint-off"><em>关闭后：</em>允许她闲暇时自己默默逛视频</span>
+                    </small>
+                  </span>
                   <span class="switch"><input type="checkbox" data-cfg="role_gate.browse_only_when_shareable"><span class="switch-track"><span class="switch-thumb"></span></span></span>
                 </label>
                 <label class="toggle-row">
-                  <span class="toggle-copy"><strong>角色睡眠期绝对禁止刷视频</strong><small>打开后：检测到她正处于睡眠日程时直接拦住，绝不会半夜三更爬起来刷视频；关闭后：睡眠期也可能照常刷视频。</small></span>
+                  <span class="toggle-copy">
+                    <strong>角色睡眠期绝对禁止刷视频</strong>
+                    <small>
+                      <span class="hint-line hint-on"><em>打开后：</em>检测到她正在睡觉时直接拦住，绝不会半夜爬起来刷视频</span>
+                      <span class="hint-line hint-off"><em>关闭后：</em>睡眠时段也可能照常刷视频</span>
+                    </small>
+                  </span>
                   <span class="switch"><input type="checkbox" data-cfg="role_gate.hard_block_on_sleep_execution"><span class="switch-track"><span class="switch-thumb"></span></span></span>
                 </label>
                 <label class="toggle-row">
-                  <span class="toggle-copy"><strong>前台正在回复消息时暂缓刷视频</strong><small>打开后：正在跟你聊天时自动等一会再看视频，不打断聊天节奏；关闭后：聊天同时后台也可能刷视频。</small></span>
+                  <span class="toggle-copy">
+                    <strong>前台正在回复消息时暂缓刷视频</strong>
+                    <small>
+                      <span class="hint-line hint-on"><em>打开后：</em>正在跟你聊天时自动等一会再看视频，不打断聊天节奏</span>
+                      <span class="hint-line hint-off"><em>关闭后：</em>聊天同时后台也可能刷视频</span>
+                    </small>
+                  </span>
                   <span class="switch"><input type="checkbox" data-cfg="role_gate.hard_block_on_foreground_busy"><span class="switch-track"><span class="switch-thumb"></span></span></span>
                 </label>
                 <label class="toggle-row">
-                  <span class="toggle-copy"><strong>写入陪伴日常活动与日记</strong><small>打开后：高分视频会记进陪伴插件的日常活动与日记（每天最多 2 条），水视频和广告会自动挡掉；关闭后：只留在本插件历史里，不进角色日记。</small></span>
+                  <span class="toggle-copy">
+                    <strong>写入陪伴日常活动与日记</strong>
+                    <small>
+                      <span class="hint-line hint-on"><em>打开后：</em>高分视频会记进陪伴插件的日常活动与日记（水视频与广告自动挡掉）</span>
+                      <span class="hint-line hint-off"><em>关闭后：</em>只留在本插件历史里，不写入角色日记</span>
+                    </small>
+                  </span>
                   <span class="switch"><input type="checkbox" data-cfg="role_gate.record_watch_to_companion"><span class="switch-track"><span class="switch-thumb"></span></span></span>
                 </label>
               </div>
@@ -1956,55 +2152,100 @@
 
               <div class="settings-grid">
                 <label class="toggle-row">
-                  <span class="toggle-copy"><strong>保留被拦截的视频摘要以便恢复</strong><small>打开后：被质量或广告门禁拦下的记录会以跳过状态留档，可在「记忆治理」里人工复核并一键恢复；关闭后（默认）：被拦截的内容直接丢弃不留档。</small></span>
+                  <span class="toggle-copy">
+                    <strong>保留被拦截的视频摘要以便恢复</strong>
+                    <small>
+                      <span class="hint-line hint-on"><em>打开后：</em>被质量或广告门禁拦下的记录留档，可在「记忆治理」里人工复核恢复</span>
+                      <span class="hint-line hint-off"><em>关闭后：</em>默认：被拦截内容直接丢弃不留档</span>
+                    </small>
+                  </span>
                   <span class="switch"><input type="checkbox" data-cfg="memory.keep_rejected_digests"><span class="switch-track"><span class="switch-thumb"></span></span></span>
                 </label>
                 <label class="toggle-row">
-                  <span class="toggle-copy"><strong>启用向量语义融合检索（可选）</strong><small>打开后：当宿主配置了文本向量模型时，搜索看过视频会自动叠加语义相似度排序（不可用时无感回退本地中文全文检索）；关闭后（默认）：纯本地零开销全文检索。</small></span>
+                  <span class="toggle-copy">
+                    <strong>启用向量语义融合检索（可选）</strong>
+                    <small>
+                      <span class="hint-line hint-on"><em>打开后：</em>搜索看过视频时叠加语义相似度排序（向量模型不可用时自动回退全文检索）</span>
+                      <span class="hint-line hint-off"><em>关闭后：</em>默认：纯本地零开销中文全文检索</span>
+                    </small>
+                  </span>
                   <span class="switch"><input type="checkbox" data-cfg="memory.enable_embedding_search"><span class="switch-track"><span class="switch-thumb"></span></span></span>
                 </label>
                 <label class="toggle-row">
-                  <span class="toggle-copy"><strong>启用早期低质视频摘要刷新</strong><small>打开后：允许对早期仅靠简介或低可信度看过的视频重新分析并升级记忆版本（失败自动保留旧版）；关闭后（默认）：不重算历史记录。</small></span>
+                  <span class="toggle-copy">
+                    <strong>启用早期低质视频摘要刷新</strong>
+                    <small>
+                      <span class="hint-line hint-on"><em>打开后：</em>允许对早期仅靠简介或低可信度看过的视频重算升级（失败保留旧版）</span>
+                      <span class="hint-line hint-off"><em>关闭后：</em>默认：不重算历史记录</span>
+                    </small>
+                  </span>
                   <span class="switch"><input type="checkbox" data-cfg="memory.enable_digest_refresh"><span class="switch-track"><span class="switch-thumb"></span></span></span>
                 </label>
                 <label class="toggle-row">
-                  <span class="toggle-copy"><strong>启用跨视频主题知识汇总</strong><small>打开后：每累积一定数量的新观看记录，自动把同分区/同主题的多条视频提炼成一张知识汇总卡；关闭后（默认）：不触发额外主题归纳调用。</small></span>
+                  <span class="toggle-copy">
+                    <strong>启用跨视频主题知识汇总</strong>
+                    <small>
+                      <span class="hint-line hint-on"><em>打开后：</em>每累积一定数量新记录，自动把同主题多条视频提炼成知识汇总卡</span>
+                      <span class="hint-line hint-off"><em>关闭后：</em>默认：不触发额外主题归纳调用</span>
+                    </small>
+                  </span>
                   <span class="switch"><input type="checkbox" data-cfg="memory.enable_topic_digest"><span class="switch-track"><span class="switch-thumb"></span></span></span>
                 </label>
                 <label class="toggle-row">
-                  <span class="toggle-copy"><strong>启用长期冷记录自动归档</strong><small>打开后：将长期未访问、未置顶且重要度偏低的旧记录移入归档表保持主表轻快；关闭后（默认）：所有观看历史永久保留在主表。</small></span>
+                  <span class="toggle-copy">
+                    <strong>启用长期冷记录自动归档</strong>
+                    <small>
+                      <span class="hint-line hint-on"><em>打开后：</em>将长期未访问、未置顶且重要度偏低的旧记录移入归档表保持轻快</span>
+                      <span class="hint-line hint-off"><em>关闭后：</em>默认：所有观看历史永久保留在主表</span>
+                    </small>
+                  </span>
                   <span class="switch"><input type="checkbox" data-cfg="memory.enable_video_archive"><span class="switch-track"><span class="switch-thumb"></span></span></span>
                 </label>
               </div>
 
               <div class="grid-3 settings-fields-row">
                 <label class="field">
-                  <span class="field-label">同视频刷新最短冷却（小时）</span>
-                  <input type="number" class="input" min="1" max="8760" data-cfg="memory.digest_refresh_ttl_hours" data-type="int">
-                  <small class="field-hint">默认 168 小时（7 天），防止重复刷新消耗额度。</small>
+                  <span class="field-label">同视频刷新最短冷却</span>
+                  <div class="input-unit-wrap">
+                    <input type="number" class="input" min="1" max="8760" data-cfg="memory.digest_refresh_ttl_hours" data-type="int">
+                    <span class="input-unit">小时</span>
+                  </div>
+                  <small class="field-hint">默认 168 小时 = 7 天，防止重复刷新消耗额度。</small>
                 </label>
                 <label class="field">
-                  <span class="field-label">待刷新候选最小天数（天）</span>
-                  <input type="number" class="input" min="0" max="3650" data-cfg="memory.refresh_candidate_min_age_days" data-type="int">
+                  <span class="field-label">待刷新候选最小天数</span>
+                  <div class="input-unit-wrap">
+                    <input type="number" class="input" min="0" max="3650" data-cfg="memory.refresh_candidate_min_age_days" data-type="int">
+                    <span class="input-unit">天</span>
+                  </div>
                   <small class="field-hint">默认 7 天：入库满该天数的低质记录才会进入待刷新池。</small>
                 </label>
                 <label class="field">
-                  <span class="field-label">主题汇总触发间隔（新看条数）</span>
-                  <input type="number" class="input" min="1" max="500" data-cfg="memory.topic_digest_every_n" data-type="int">
+                  <span class="field-label">主题汇总触发间隔</span>
+                  <div class="input-unit-wrap">
+                    <input type="number" class="input" min="1" max="500" data-cfg="memory.topic_digest_every_n" data-type="int">
+                    <span class="input-unit">条</span>
+                  </div>
                   <small class="field-hint">默认每新看 20 条视频自动触发一次轻量主题汇总。</small>
                 </label>
               </div>
 
               <div class="grid-2 settings-fields-row">
                 <label class="field">
-                  <span class="field-label">冷数据归档年限（天）</span>
-                  <input type="number" class="input" min="1" max="3650" data-cfg="memory.archive_after_days" data-type="int">
-                  <small class="field-hint">默认 180 天未访问且未置顶的普通记录才归档。</small>
+                  <span class="field-label">冷数据归档年限</span>
+                  <div class="input-unit-wrap">
+                    <input type="number" class="input" min="1" max="3650" data-cfg="memory.archive_after_days" data-type="int">
+                    <span class="input-unit">天</span>
+                  </div>
+                  <small class="field-hint">默认 180 天 ≈ 半年，未访问且未置顶的普通记录才归档。</small>
                 </label>
                 <label class="field">
                   <span class="field-label">归档重要度阈值上限（0 ~ 2）</span>
-                  <input type="number" class="input" step="0.05" min="0" max="2" data-cfg="memory.archive_max_importance" data-type="float">
-                  <small class="field-hint">默认 0.6：仅当记录重要度严格低于该值时才归档，高评分、置顶或常分享视频不受影响。</small>
+                  <div class="input-unit-wrap">
+                    <input type="number" class="input" step="0.05" min="0" max="2" data-cfg="memory.archive_max_importance" data-type="float">
+                    <span class="input-unit">权重</span>
+                  </div>
+                  <small class="field-hint">默认 0.6：严格低于该值才归档，高评分、置顶或常分享视频不受影响。</small>
                 </label>
               </div>
             </article>
@@ -2023,41 +2264,103 @@
 
               <div class="settings-grid">
                 <label class="toggle-row">
-                  <span class="toggle-copy"><strong>优先尝试完整视频直看</strong><small>打开后：先尝试把短视频整段发给支持看视频的模型，不支持时自动降级为抽帧；关闭后：始终直接抽帧看。</small></span>
+                  <span class="toggle-copy">
+                    <strong>优先尝试完整视频直看</strong>
+                    <small>
+                      <span class="hint-line hint-on"><em>打开后：</em>优先把短视频整段发给支持看视频的模型，不支持时自动降级抽帧</span>
+                      <span class="hint-line hint-off"><em>关闭后：</em>始终直接抽帧看视频</span>
+                    </small>
+                  </span>
                   <span class="switch"><input type="checkbox" data-cfg="understanding.try_native_video"><span class="switch-track"><span class="switch-thumb"></span></span></span>
                 </label>
                 <label class="toggle-row">
-                  <span class="toggle-copy"><strong>关键帧模式附带音频理解</strong><small>打开后：抽帧时顺便把音轨一起传给支持听声音的模型；关闭后：只传截图、字幕和语音转写文本。</small></span>
+                  <span class="toggle-copy">
+                    <strong>关键帧模式附带音频理解</strong>
+                    <small>
+                      <span class="hint-line hint-on"><em>打开后：</em>抽帧时顺便把音轨一起传给支持听声音的模型</span>
+                      <span class="hint-line hint-off"><em>关闭后：</em>只传截图、字幕和语音转文字内容</span>
+                    </small>
+                  </span>
                   <span class="switch"><input type="checkbox" data-cfg="understanding.try_native_audio"><span class="switch-track"><span class="switch-thumb"></span></span></span>
                 </label>
               </div>
 
               <div class="grid-3 settings-fields-row">
                 <label class="field">
-                  <span class="field-label">单次视频理解总超时（秒）</span>
-                  <input type="number" class="input" min="10" max="300" data-cfg="understanding.understanding_timeout_s" data-type="int">
-                  <small class="field-hint">所有模型请求统一走非流式，由该项控制单次视频理解总超时。</small>
+                  <span class="field-label">单次视频理解总超时</span>
+                  <div class="input-unit-wrap">
+                    <input type="number" class="input" min="10" max="300" data-cfg="understanding.understanding_timeout_s" data-type="int">
+                    <span class="input-unit">秒</span>
+                  </div>
+                  <small class="field-hint">全部模型请求统一走非流式，由该项控制单次看视频总超时。</small>
                 </label>
                 <label class="field">
-                  <span class="field-label">对话内看视频超时（秒）</span>
-                  <input type="number" class="input" min="10" max="180" data-cfg="reactive.request_timeout_s" data-type="int">
+                  <span class="field-label">对话内看视频超时</span>
+                  <div class="input-unit-wrap">
+                    <input type="number" class="input" min="10" max="180" data-cfg="reactive.request_timeout_s" data-type="int">
+                    <span class="input-unit">秒</span>
+                  </div>
+                  <small class="field-hint">你发链接后等待解析的最长时间，避免对话卡死。</small>
                 </label>
                 <label class="field">
-                  <span class="field-label">作品缓存有效期（小时）</span>
-                  <input type="number" class="input" min="1" max="168" data-cfg="reactive.cache_ttl_hours" data-type="int">
+                  <span class="field-label">作品缓存有效期</span>
+                  <div class="input-unit-wrap">
+                    <input type="number" class="input" min="1" max="168" data-cfg="reactive.cache_ttl_hours" data-type="int">
+                    <span class="input-unit">小时</span>
+                  </div>
+                  <small class="field-hint">默认 24 小时 = 1 天内重复发同一条链接直接秒回。</small>
                 </label>
               </div>
 
               <div class="grid-4 settings-fields-row">
-                <label class="field"><span class="field-label">对话最多附带截图张数</span><input type="number" class="input" min="0" max="6" data-cfg="reactive.max_chat_keyframes" data-type="int"></label>
-                <label class="field"><span class="field-label">读取热门评论条数</span><input type="number" class="input" min="0" max="20" data-cfg="extract.comments_count" data-type="int"></label>
-                <label class="field"><span class="field-label">抽帧张数（0=自动）</span><input type="number" class="input" min="0" max="24" data-cfg="extract.frames_target" data-type="int"></label>
-                <label class="field"><span class="field-label">截图最大边长（0=自动）</span><input type="number" class="input" min="0" max="1600" data-cfg="extract.frame_max_edge" data-type="int"></label>
+                <label class="field">
+                  <span class="field-label">对话最多附带截图</span>
+                  <div class="input-unit-wrap">
+                    <input type="number" class="input" min="0" max="6" data-cfg="reactive.max_chat_keyframes" data-type="int">
+                    <span class="input-unit">张</span>
+                  </div>
+                </label>
+                <label class="field">
+                  <span class="field-label">读取热门评论条数</span>
+                  <div class="input-unit-wrap">
+                    <input type="number" class="input" min="0" max="20" data-cfg="extract.comments_count" data-type="int">
+                    <span class="input-unit">条</span>
+                  </div>
+                </label>
+                <label class="field">
+                  <span class="field-label">抽帧张数</span>
+                  <div class="input-unit-wrap">
+                    <input type="number" class="input" min="0" max="24" data-cfg="extract.frames_target" data-type="int">
+                    <span class="input-unit">张</span>
+                  </div>
+                  <small class="field-hint">0 = 按观看细致度自动匹配。</small>
+                </label>
+                <label class="field">
+                  <span class="field-label">截图最大边长</span>
+                  <div class="input-unit-wrap">
+                    <input type="number" class="input" min="0" max="1600" data-cfg="extract.frame_max_edge" data-type="int">
+                    <span class="input-unit">像素</span>
+                  </div>
+                  <small class="field-hint">0 = 按观看细致度自动匹配。</small>
+                </label>
               </div>
 
               <div class="grid-2 settings-fields-row">
-                <label class="field"><span class="field-label">单视频体积上限（MB）</span><input type="number" class="input" min="5" max="200" data-cfg="extract.max_video_bytes_mb" data-type="int"></label>
-                <label class="field"><span class="field-label">单视频时长上限（秒）</span><input type="number" class="input" min="15" max="900" data-cfg="extract.max_duration_s" data-type="int"></label>
+                <label class="field">
+                  <span class="field-label">单视频体积上限</span>
+                  <div class="input-unit-wrap">
+                    <input type="number" class="input" min="5" max="200" data-cfg="extract.max_video_bytes_mb" data-type="int">
+                    <span class="input-unit">MB</span>
+                  </div>
+                </label>
+                <label class="field">
+                  <span class="field-label">单视频时长上限</span>
+                  <div class="input-unit-wrap">
+                    <input type="number" class="input" min="15" max="900" data-cfg="extract.max_duration_s" data-type="int">
+                    <span class="input-unit">秒</span>
+                  </div>
+                  <small class="field-hint">默认 120 秒 = 2 分钟；更长视频自动走字幕+关键帧。</small>
+                </label>
               </div>
             </article>
 
@@ -2075,38 +2378,114 @@
 
               <div class="settings-grid">
                 <label class="toggle-row">
-                  <span class="toggle-copy"><strong>启用陪伴记忆写回软门槛（接近分数降权保留）</strong><small>打开后：遇到略低于最低自评分、但并非水视频的好作品时，以较低权重轻记一笔不直接丢弃；关闭后（默认）：严格低于最低自评分就不写回陪伴记忆。</small></span>
+                  <span class="toggle-copy">
+                    <strong>启用陪伴记忆写回软门槛（接近分数降权保留）</strong>
+                    <small>
+                      <span class="hint-line hint-on"><em>打开后：</em>略低于最低自评分但非水视频的作品，以较低权重轻记一笔不丢弃</span>
+                      <span class="hint-line hint-off"><em>关闭后：</em>默认：严格低于最低自评分就不写回陪伴记忆</span>
+                    </small>
+                  </span>
                   <span class="switch"><input type="checkbox" data-cfg="role_gate.promote_score_soft_mode"><span class="switch-track"><span class="switch-thumb"></span></span></span>
                 </label>
                 <label class="toggle-row">
-                  <span class="toggle-copy"><strong>陪伴状态判断异常时保守暂停</strong><small>打开后：连着陪伴插件但门禁裁判临时报错时，宁可跳过本轮也不冒险乱刷；关闭后：异常时会直接放行。</small></span>
+                  <span class="toggle-copy">
+                    <strong>陪伴状态判断异常时保守暂停</strong>
+                    <small>
+                      <span class="hint-line hint-on"><em>打开后：</em>连着陪伴插件但裁判模型临时报错时，跳过本轮不冒险乱刷</span>
+                      <span class="hint-line hint-off"><em>关闭后：</em>裁判异常时会直接放行</span>
+                    </small>
+                  </span>
                   <span class="switch"><input type="checkbox" data-cfg="role_gate.fail_closed_when_companion_connected"><span class="switch-track"><span class="switch-thumb"></span></span></span>
                 </label>
                 <label class="toggle-row">
-                  <span class="toggle-copy"><strong>按世界观严格限制现代设备使用</strong><small>打开后：古风/奇幻等没有手机的人设会被门禁拦住不刷视频；关闭后（推荐默认）：所有人设都能轻松一起看视频。</small></span>
+                  <span class="toggle-copy">
+                    <strong>按世界观严格限制现代设备使用</strong>
+                    <small>
+                      <span class="hint-line hint-on"><em>打开后：</em>古风/奇幻等没有手机的人设会被门禁拦住不刷视频</span>
+                      <span class="hint-line hint-off"><em>关闭后：</em>推荐默认：所有人设都能轻松一起看视频</span>
+                    </small>
+                  </span>
                   <span class="switch"><input type="checkbox" data-cfg="role_gate.worldview_device_gate"><span class="switch-track"><span class="switch-thumb"></span></span></span>
                 </label>
                 <label class="toggle-row">
-                  <span class="toggle-copy"><strong>跨端默契衔接提示</strong><small>打开后：在抖音私信发完卡片后回 QQ 聊天，她自然记得「刚在那边转给你了」；关闭后：两边聊天各聊各的。</small></span>
+                  <span class="toggle-copy">
+                    <strong>跨端默契衔接提示</strong>
+                    <small>
+                      <span class="hint-line hint-on"><em>打开后：</em>在抖音私信发完卡片回 QQ 聊天时，自然记得「刚在那边转给你了」</span>
+                      <span class="hint-line hint-off"><em>关闭后：</em>两边聊天各自独立不互相提及</span>
+                    </small>
+                  </span>
                   <span class="switch"><input type="checkbox" data-cfg="proactive.cross_channel_context_hint"><span class="switch-track"><span class="switch-thumb"></span></span></span>
                 </label>
               </div>
 
               <div class="grid-3 settings-fields-row">
-                <label class="field"><span class="field-label">同状态判断缓存时长（分钟）</span><input type="number" class="input" min="0" max="240" data-cfg="role_gate.cache_ttl_minutes" data-type="int"></label>
-                <label class="field"><span class="field-label">最短动态复检间隔（分钟）</span><input type="number" class="input" min="5" max="180" data-cfg="role_gate.min_recheck_minutes" data-type="int"></label>
-                <label class="field"><span class="field-label">最长动态复检间隔（分钟）</span><input type="number" class="input" min="30" max="720" data-cfg="role_gate.max_recheck_minutes" data-type="int"></label>
+                <label class="field">
+                  <span class="field-label">同状态判断缓存时长</span>
+                  <div class="input-unit-wrap">
+                    <input type="number" class="input" min="0" max="240" data-cfg="role_gate.cache_ttl_minutes" data-type="int">
+                    <span class="input-unit">分钟</span>
+                  </div>
+                </label>
+                <label class="field">
+                  <span class="field-label">最短动态复检间隔</span>
+                  <div class="input-unit-wrap">
+                    <input type="number" class="input" min="5" max="180" data-cfg="role_gate.min_recheck_minutes" data-type="int">
+                    <span class="input-unit">分钟</span>
+                  </div>
+                </label>
+                <label class="field">
+                  <span class="field-label">最长动态复检间隔</span>
+                  <div class="input-unit-wrap">
+                    <input type="number" class="input" min="30" max="720" data-cfg="role_gate.max_recheck_minutes" data-type="int">
+                    <span class="input-unit">分钟</span>
+                  </div>
+                </label>
               </div>
 
               <div class="grid-3 settings-fields-row">
-                <label class="field"><span class="field-label">连续分享最短停顿（秒）</span><input type="number" class="input" min="15" max="1800" data-cfg="proactive.multi_share_gap_min_s" data-type="int"></label>
-                <label class="field"><span class="field-label">连续分享最长停顿（秒）</span><input type="number" class="input" min="30" max="3600" data-cfg="proactive.multi_share_gap_max_s" data-type="int"></label>
-                <label class="field"><span class="field-label">最小请求间隔（秒）</span><input type="number" class="input" min="5" max="600" data-cfg="policy.min_gap_seconds" data-type="int"></label>
+                <label class="field">
+                  <span class="field-label">连续分享最短停顿</span>
+                  <div class="input-unit-wrap">
+                    <input type="number" class="input" min="15" max="1800" data-cfg="proactive.multi_share_gap_min_s" data-type="int">
+                    <span class="input-unit">秒</span>
+                  </div>
+                  <small class="field-hint">默认 90 秒 = 1.5 分钟，更像真人聊天节奏。</small>
+                </label>
+                <label class="field">
+                  <span class="field-label">连续分享最长停顿</span>
+                  <div class="input-unit-wrap">
+                    <input type="number" class="input" min="30" max="3600" data-cfg="proactive.multi_share_gap_max_s" data-type="int">
+                    <span class="input-unit">秒</span>
+                  </div>
+                  <small class="field-hint">默认 360 秒 = 6 分钟，避免一口气连刷多条。</small>
+                </label>
+                <label class="field">
+                  <span class="field-label">最小请求间隔</span>
+                  <div class="input-unit-wrap">
+                    <input type="number" class="input" min="5" max="600" data-cfg="policy.min_gap_seconds" data-type="int">
+                    <span class="input-unit">秒</span>
+                  </div>
+                </label>
               </div>
 
               <div class="grid-2 settings-fields-row">
-                <label class="field"><span class="field-label">安全验证冷却（分钟）</span><input type="number" class="input" min="5" max="720" data-cfg="policy.captcha_cooldown_minutes" data-type="int"></label>
-                <label class="field"><span class="field-label">登录失效冷却（分钟）</span><input type="number" class="input" min="5" max="720" data-cfg="policy.login_wall_cooldown_minutes" data-type="int"></label>
+                <label class="field">
+                  <span class="field-label">安全验证冷却时长</span>
+                  <div class="input-unit-wrap">
+                    <input type="number" class="input" min="5" max="720" data-cfg="policy.captcha_cooldown_minutes" data-type="int">
+                    <span class="input-unit">分钟</span>
+                  </div>
+                  <small class="field-hint">默认 120 分钟 = 2 小时，触发验证后自动静默防风控。</small>
+                </label>
+                <label class="field">
+                  <span class="field-label">登录失效冷却时长</span>
+                  <div class="input-unit-wrap">
+                    <input type="number" class="input" min="5" max="720" data-cfg="policy.login_wall_cooldown_minutes" data-type="int">
+                    <span class="input-unit">分钟</span>
+                  </div>
+                  <small class="field-hint">默认 60 分钟 = 1 小时，重新扫码后会立刻解除。</small>
+                </label>
               </div>
             </article>
           </div>
@@ -2128,7 +2507,7 @@
                   <span class="section-index">01</span>
                   <div>
                     <h3>B 站视频发到 QQ 智能策略</h3>
-                    <p class="panel-sub">短片直发流畅 MP4 → 长片发送官方 QQ 小程序卡片 → 兜底纯净链接，告别生硬重复发链接</p>
+                    <p class="panel-sub">短视频直发流畅视频文件 → 长视频发送官方 QQ 小程序卡片 → 兜底纯净链接，告别生硬重复发链接</p>
                   </div>
                 </div>
               </div>
@@ -2137,33 +2516,57 @@
                 <label class="field">
                   <span class="field-label">B 站视频发到 QQ 策略</span>
                   <select class="select" data-cfg="proactive.bilibili_qq_share_mode">
-                    <option value="smart_video_miniapp_link">智能三级：短MP4 → 小程序卡片 → 链接（推荐）</option>
-                    <option value="smart_video_or_link">短MP4 或纯净链接（跳过小程序卡片）</option>
+                    <option value="smart_video_miniapp_link">智能三级：短视频直发 → 小程序卡片 → 链接（推荐）</option>
+                    <option value="smart_video_or_link">短视频直发或纯净链接（跳过小程序卡片）</option>
                     <option value="link_only">始终发纯净链接 + 角色消息</option>
                     <option value="off">关闭 B 站自动发 QQ</option>
                   </select>
                 </label>
                 <label class="field">
-                  <span class="field-label">QQ 直发视频时长上限（秒）</span>
-                  <input type="number" class="input" min="15" max="600" data-cfg="proactive.qq_video_max_duration_s" data-type="int">
+                  <span class="field-label">QQ 直发视频时长上限</span>
+                  <div class="input-unit-wrap">
+                    <input type="number" class="input" min="15" max="600" data-cfg="proactive.qq_video_max_duration_s" data-type="int">
+                    <span class="input-unit">秒</span>
+                  </div>
+                  <small class="field-hint">默认 180 秒 = 3 分钟，超出自动切小程序卡片。</small>
                 </label>
                 <label class="field">
-                  <span class="field-label">QQ 直发视频体积上限（MB）</span>
-                  <input type="number" class="input" min="5" max="150" data-cfg="proactive.qq_video_max_mb" data-type="int">
+                  <span class="field-label">QQ 直发视频体积上限</span>
+                  <div class="input-unit-wrap">
+                    <input type="number" class="input" min="5" max="150" data-cfg="proactive.qq_video_max_mb" data-type="int">
+                    <span class="input-unit">MB</span>
+                  </div>
+                  <small class="field-hint">默认 40 MB，过大文件自动改发卡片更省流量。</small>
                 </label>
                 <label class="field">
-                  <span class="field-label">B 站自主观看时长上限（秒）</span>
-                  <input type="number" class="input" min="60" max="3600" data-cfg="proactive.max_bili_watch_duration_s" data-type="int">
+                  <span class="field-label">B 站自主观看时长上限</span>
+                  <div class="input-unit-wrap">
+                    <input type="number" class="input" min="60" max="3600" data-cfg="proactive.max_bili_watch_duration_s" data-type="int">
+                    <span class="input-unit">秒</span>
+                  </div>
+                  <small class="field-hint">默认 1200 秒 = 20 分钟，太长的合集自动跳过。</small>
                 </label>
               </div>
 
               <div class="settings-grid">
                 <label class="toggle-row">
-                  <span class="toggle-copy"><strong>启用 B 站 QQ 小程序卡片（长视频智能卡片）</strong><small>打开后：视频太长发不了 MP4 时，自动发一张 B 站官方小程序卡片（不支持时自动改发链接）；关闭后：直接发纯净链接。</small></span>
+                  <span class="toggle-copy">
+                    <strong>启用 B 站 QQ 小程序卡片（长视频智能卡片）</strong>
+                    <small>
+                      <span class="hint-line hint-on"><em>打开后：</em>视频太长无法直发视频文件时，自动发 B 站官方小程序卡片（不支持时改发链接）</span>
+                      <span class="hint-line hint-off"><em>关闭后：</em>直接发纯净链接</span>
+                    </small>
+                  </span>
                   <span class="switch"><input type="checkbox" data-cfg="proactive.enable_qq_miniapp_card"><span class="switch-track"><span class="switch-thumb"></span></span></span>
                 </label>
                 <label class="toggle-row">
-                  <span class="toggle-copy"><strong>QQ 感想附带原视频链接</strong><small>打开后：发纯文字感想时会附上原链接方便你点开（发 MP4 或小程序卡片时会自动隐藏不重复）；关闭后：只聊感想不贴链接。</small></span>
+                  <span class="toggle-copy">
+                    <strong>QQ 感想附带原视频链接</strong>
+                    <small>
+                      <span class="hint-line hint-on"><em>打开后：</em>发纯文字感想时附上原链接方便点开（已发视频文件或卡片时自动隐藏不重复）</span>
+                      <span class="hint-line hint-off"><em>关闭后：</em>只聊感想不贴链接</span>
+                    </small>
+                  </span>
                   <span class="switch"><input type="checkbox" data-cfg="proactive.qq_message_include_url"><span class="switch-track"><span class="switch-thumb"></span></span></span>
                 </label>
               </div>
@@ -2183,19 +2586,43 @@
 
               <div class="settings-grid">
                 <label class="toggle-row">
-                  <span class="toggle-copy"><strong>读取 B 站官方 AI 字幕</strong><small>打开后：看 B 站长视频、科普或口播时直接读官方字幕，又快又准；关闭后：不拉取 B 站字幕轨。</small></span>
+                  <span class="toggle-copy">
+                    <strong>读取 B 站官方 AI 字幕</strong>
+                    <small>
+                      <span class="hint-line hint-on"><em>打开后：</em>看 B 站长视频、科普或口播时直接读官方字幕，又快又准</span>
+                      <span class="hint-line hint-off"><em>关闭后：</em>不拉取 B 站字幕轨</span>
+                    </small>
+                  </span>
                   <span class="switch"><input type="checkbox" data-cfg="extract.fetch_bilibili_subtitles"><span class="switch-track"><span class="switch-thumb"></span></span></span>
                 </label>
                 <label class="toggle-row">
-                  <span class="toggle-copy"><strong>读取 B 站精选弹幕氛围</strong><small>打开后：自动挑出高能时刻的代表弹幕（自动去噪折叠「哈哈哈」），懂观众笑点；关闭后：不读取弹幕内容。</small></span>
+                  <span class="toggle-copy">
+                    <strong>读取 B 站精选弹幕氛围</strong>
+                    <small>
+                      <span class="hint-line hint-on"><em>打开后：</em>自动挑出高能时刻的代表弹幕（去噪折叠「哈哈哈」），懂观众笑点</span>
+                      <span class="hint-line hint-off"><em>关闭后：</em>不读取弹幕内容</span>
+                    </small>
+                  </span>
                   <span class="switch"><input type="checkbox" data-cfg="extract.fetch_bilibili_danmaku"><span class="switch-track"><span class="switch-thumb"></span></span></span>
                 </label>
                 <label class="toggle-row">
-                  <span class="toggle-copy"><strong>逛 B 站首页个性化推荐</strong><small>打开后：自主刷视频时会像真人一样刷 B 站首页「为你推荐」（自动过滤广告卡片）；关闭后：只从热门榜、分区和关键词里挑视频。</small></span>
+                  <span class="toggle-copy">
+                    <strong>逛 B 站首页个性化推荐</strong>
+                    <small>
+                      <span class="hint-line hint-on"><em>打开后：</em>自主刷视频时像真人一样刷 B 站首页「为你推荐」（自动过滤广告卡片）</span>
+                      <span class="hint-line hint-off"><em>关闭后：</em>只从热门榜、分区和关键词里挑视频</span>
+                    </small>
+                  </span>
                   <span class="switch"><input type="checkbox" data-cfg="proactive.enable_bili_rcmd"><span class="switch-track"><span class="switch-thumb"></span></span></span>
                 </label>
                 <label class="toggle-row">
-                  <span class="toggle-copy"><strong>追更常看 UP 主近 3 天新作</strong><small>打开后：会去看看她最近常看且评价不错的创作者近 3 天有没有发新视频；关闭后：不会专门去追更某位 UP 主。</small></span>
+                  <span class="toggle-copy">
+                    <strong>追更常看 UP 主近 3 天新作</strong>
+                    <small>
+                      <span class="hint-line hint-on"><em>打开后：</em>会去看看她最近常看且评价不错的创作者近 3 天有没有发新视频</span>
+                      <span class="hint-line hint-off"><em>关闭后：</em>不会专门去追更某位 UP 主</span>
+                    </small>
+                  </span>
                   <span class="switch"><input type="checkbox" data-cfg="proactive.enable_frequent_up_follow"><span class="switch-track"><span class="switch-thumb"></span></span></span>
                 </label>
               </div>
@@ -2221,9 +2648,12 @@
 
               <div class="grid-2 settings-fields-row">
                 <label class="field">
-                  <span class="field-label">新鲜探索比例（0~1，默认 0.2）</span>
-                  <input type="number" class="input" step="0.05" min="0" max="1" data-cfg="proactive.explore_rate" data-type="float">
-                  <small class="field-hint">0.2 代表每刷 5 次约挑 1 条陌生分区或新 UP 的好视频，避免越刷越窄；调成 0 则只看熟悉口味。</small>
+                  <span class="field-label">新鲜探索比例（0 ~ 1）</span>
+                  <div class="input-unit-wrap">
+                    <input type="number" class="input" step="0.05" min="0" max="1" data-cfg="proactive.explore_rate" data-type="float">
+                    <span class="input-unit">比例</span>
+                  </div>
+                  <small class="field-hint">默认 0.2 = 约 20% 探索新分区或新 UP 主，避免越刷越窄；填 0 则只看熟悉口味。</small>
                 </label>
               </div>
             </article>
@@ -2262,15 +2692,24 @@
 
               <div class="grid-2 settings-fields-row">
                 <label class="field">
-                  <span class="field-label">单轮 B 站接口预算上限（次）</span>
-                  <input type="number" class="input" min="4" max="30" data-cfg="proactive.max_bili_gets_per_run" data-type="int">
-                  <small class="field-hint">默认 12 次：严格限制单轮拉取首页、分区、详情与字幕的总请求数，保持低打扰防风控。</small>
+                  <span class="field-label">单轮 B 站接口预算上限</span>
+                  <div class="input-unit-wrap">
+                    <input type="number" class="input" min="4" max="30" data-cfg="proactive.max_bili_gets_per_run" data-type="int">
+                    <span class="input-unit">次</span>
+                  </div>
+                  <small class="field-hint">默认 12 次：严格限制单轮拉取首页、分区、详情与字幕的总请求数，低打扰防风控。</small>
                 </label>
               </div>
 
               <div class="settings-grid">
                 <label class="toggle-row">
-                  <span class="toggle-copy"><strong>回传 B 站观看进度心跳（驯化小号推荐）</strong><small>打开后：看完 B 站视频后会向小号轻报一次已看完（多 1 次请求），让 B 站首页慢慢学会她的口味；关闭后（推荐默认）：纯本地观看，不改小号浏览记录。</small></span>
+                  <span class="toggle-copy">
+                    <strong>回传 B 站观看进度心跳（驯化小号推荐）</strong>
+                    <small>
+                      <span class="hint-line hint-on"><em>打开后：</em>看完后会向小号轻报一次已看完（多 1 次请求），让首页慢慢学会她的口味</span>
+                      <span class="hint-line hint-off"><em>关闭后：</em>推荐默认：纯本地观看，不改小号浏览记录</span>
+                    </small>
+                  </span>
                   <span class="switch"><input type="checkbox" data-cfg="proactive.enable_watch_heartbeat"><span class="switch-track"><span class="switch-thumb"></span></span></span>
                 </label>
               </div>
@@ -2291,8 +2730,8 @@
 
               <div class="settings-info-list">
                 <div class="settings-info-item">
-                  <strong>纯 HTTP 轻量直连（零浏览器占用）</strong>
-                  <p class="muted-text text-xs">B 站解析、字幕、弹幕、推荐流与评论区 @ 互动全部走纯 HTTP 轻量协议，绝不启动浏览器进程；若遇临时频控会自动进入独立冷却，不影响抖音通道。</p>
+                  <strong>轻量直连协议（零浏览器占用）</strong>
+                  <p class="muted-text text-xs">B 站解析、字幕、弹幕、推荐流与评论区 @ 互动全部走轻量直连协议，绝不启动浏览器进程；若遇临时频控会自动进入独立冷却，不影响抖音通道。</p>
                 </div>
                 <div class="settings-info-item">
                   <strong>连续不合胃口创作者 30 天自动暂避</strong>
@@ -2351,7 +2790,13 @@
 
               <div class="settings-grid">
                 <label class="toggle-row">
-                  <span class="toggle-copy"><strong>抖音卡片发不出时自动改发链接</strong><small>打开后：遇到不支持转发卡片的页面时自动改发链接防止丢消息；关闭后：卡片失败就直接跳过。</small></span>
+                  <span class="toggle-copy">
+                    <strong>抖音卡片发不出时自动改发链接</strong>
+                    <small>
+                      <span class="hint-line hint-on"><em>打开后：</em>遇到不支持转发卡片的页面时自动改发链接，防止丢消息</span>
+                      <span class="hint-line hint-off"><em>关闭后：</em>卡片发送失败就直接跳过</span>
+                    </small>
+                  </span>
                   <span class="switch"><input type="checkbox" data-cfg="proactive.douyin_card_fallback_to_link"><span class="switch-track"><span class="switch-thumb"></span></span></span>
                 </label>
               </div>
@@ -2404,11 +2849,23 @@
 
               <div class="settings-grid">
                 <label class="toggle-row">
-                  <span class="toggle-copy"><strong>允许抖音按需启用内置浏览器</strong><small>打开后：抖音私信、刷推荐流和发原生卡片可按需拉起浏览器（遇验证自动冷却）；关闭后：抖音只靠轻量接口看链接。</small></span>
+                  <span class="toggle-copy">
+                    <strong>允许抖音按需启用内置浏览器</strong>
+                    <small>
+                      <span class="hint-line hint-on"><em>打开后：</em>抖音私信、刷推荐流和发原生卡片可按需启动浏览器（遇验证自动冷却）</span>
+                      <span class="hint-line hint-off"><em>关闭后：</em>抖音只靠轻量直连接口看链接</span>
+                    </small>
+                  </span>
                   <span class="switch"><input type="checkbox" data-cfg="browser.enable_browser_fallback"><span class="switch-track"><span class="switch-thumb"></span></span></span>
                 </label>
                 <label class="toggle-row">
-                  <span class="toggle-copy"><strong>无头模式运行内置浏览器</strong><small>打开后：浏览器完全在后台静默运行不弹窗口；关闭后（Windows 推荐默认）：带界面运行更能降低平台风控识别。</small></span>
+                  <span class="toggle-copy">
+                    <strong>无头模式运行内置浏览器</strong>
+                    <small>
+                      <span class="hint-line hint-on"><em>打开后：</em>浏览器完全在后台静默运行，不弹任何窗口</span>
+                      <span class="hint-line hint-off"><em>关闭后：</em>Windows 推荐默认：带界面运行更能降低平台风控识别</span>
+                    </small>
+                  </span>
                   <span class="switch"><input type="checkbox" data-cfg="browser.headless"><span class="switch-track"><span class="switch-thumb"></span></span></span>
                 </label>
               </div>
@@ -2417,22 +2874,34 @@
                 <label class="field">
                   <span class="field-label">浏览器内核通道</span>
                   <select class="select" data-cfg="browser.channel">
-                    <option value="msedge">Microsoft Edge（推荐）</option>
+                    <option value="auto">自动检测（Edge → Chrome → 内置 Chromium）</option>
+                    <option value="msedge">Microsoft Edge（推荐，系统自带）</option>
                     <option value="chrome">Google Chrome</option>
                     <option value="chromium">内置 Chromium</option>
                   </select>
+                  <small class="field-hint">首选浏览器未安装时，会自动回退尝试本机其他 Chromium 浏览器。</small>
                 </label>
                 <label class="field">
-                  <span class="field-label">浏览器闲置关闭（秒）</span>
-                  <input type="number" class="input" min="30" max="3600" data-cfg="browser.idle_close_seconds" data-type="int">
+                  <span class="field-label">浏览器闲置关闭</span>
+                  <div class="input-unit-wrap">
+                    <input type="number" class="input" min="30" max="3600" data-cfg="browser.idle_close_seconds" data-type="int">
+                    <span class="input-unit">秒</span>
+                  </div>
+                  <small class="field-hint">默认 180 秒 = 3 分钟无操作自动释放内存。</small>
                 </label>
                 <label class="field">
                   <span class="field-label">单实例最大执行次数</span>
-                  <input type="number" class="input" min="1" max="500" data-cfg="browser.max_runs_before_recycle" data-type="int">
+                  <div class="input-unit-wrap">
+                    <input type="number" class="input" min="1" max="500" data-cfg="browser.max_runs_before_recycle" data-type="int">
+                    <span class="input-unit">次</span>
+                  </div>
                 </label>
                 <label class="field">
-                  <span class="field-label">页面加载超时（秒）</span>
-                  <input type="number" class="input" min="5" max="120" data-cfg="browser.page_timeout_s" data-type="int">
+                  <span class="field-label">页面加载超时</span>
+                  <div class="input-unit-wrap">
+                    <input type="number" class="input" min="5" max="120" data-cfg="browser.page_timeout_s" data-type="int">
+                    <span class="input-unit">秒</span>
+                  </div>
                 </label>
               </div>
             </article>
@@ -2450,15 +2919,53 @@
               </div>
 
               <div class="grid-3 settings-fields-row">
-                <label class="field"><span class="field-label">聊天中检查间隔（秒）</span><input type="number" class="input" min="2" max="60" data-cfg="douyin_dm.active_poll_seconds" data-type="int"></label>
-                <label class="field"><span class="field-label">空闲检查间隔（秒）</span><input type="number" class="input" min="5" max="120" data-cfg="douyin_dm.idle_poll_seconds" data-type="int"></label>
-                <label class="field"><span class="field-label">每日静默重启小时（0~23）</span><input type="number" class="input" min="0" max="23" data-cfg="douyin_dm.daily_recycle_hour" data-type="int"></label>
+                <label class="field">
+                  <span class="field-label">聊天中检查间隔</span>
+                  <div class="input-unit-wrap">
+                    <input type="number" class="input" min="2" max="60" data-cfg="douyin_dm.active_poll_seconds" data-type="int">
+                    <span class="input-unit">秒</span>
+                  </div>
+                </label>
+                <label class="field">
+                  <span class="field-label">空闲检查间隔</span>
+                  <div class="input-unit-wrap">
+                    <input type="number" class="input" min="5" max="120" data-cfg="douyin_dm.idle_poll_seconds" data-type="int">
+                    <span class="input-unit">秒</span>
+                  </div>
+                </label>
+                <label class="field">
+                  <span class="field-label">每日静默重启时刻（0~23）</span>
+                  <div class="input-unit-wrap">
+                    <input type="number" class="input" min="0" max="23" data-cfg="douyin_dm.daily_recycle_hour" data-type="int">
+                    <span class="input-unit">点</span>
+                  </div>
+                  <small class="field-hint">默认 4 = 凌晨 4 点静默重启释放内存。</small>
+                </label>
               </div>
 
               <div class="grid-3 settings-fields-row">
-                <label class="field"><span class="field-label">连发停顿最短（秒）</span><input type="number" class="input" step="0.1" min="0.2" max="10" data-cfg="douyin_dm.inter_bubble_delay_min_s" data-type="float"></label>
-                <label class="field"><span class="field-label">连发停顿最长（秒）</span><input type="number" class="input" step="0.1" min="0.5" max="15" data-cfg="douyin_dm.inter_bubble_delay_max_s" data-type="float"></label>
-                <label class="field"><span class="field-label">扫码登录等待超时（秒）</span><input type="number" class="input" min="30" max="600" data-cfg="douyin_dm.login_timeout_s" data-type="int"></label>
+                <label class="field">
+                  <span class="field-label">连发停顿最短</span>
+                  <div class="input-unit-wrap">
+                    <input type="number" class="input" step="0.1" min="0.2" max="10" data-cfg="douyin_dm.inter_bubble_delay_min_s" data-type="float">
+                    <span class="input-unit">秒</span>
+                  </div>
+                </label>
+                <label class="field">
+                  <span class="field-label">连发停顿最长</span>
+                  <div class="input-unit-wrap">
+                    <input type="number" class="input" step="0.1" min="0.5" max="15" data-cfg="douyin_dm.inter_bubble_delay_max_s" data-type="float">
+                    <span class="input-unit">秒</span>
+                  </div>
+                </label>
+                <label class="field">
+                  <span class="field-label">扫码登录等待超时</span>
+                  <div class="input-unit-wrap">
+                    <input type="number" class="input" min="30" max="600" data-cfg="douyin_dm.login_timeout_s" data-type="int">
+                    <span class="input-unit">秒</span>
+                  </div>
+                  <small class="field-hint">默认 180 秒 = 3 分钟内未扫码自动结束会话。</small>
+                </label>
               </div>
             </article>
           </div>
@@ -2495,7 +3002,7 @@
           <div class="qr-stage">
             <div id="qr-loading" class="qr-placeholder">
               <span class="spinner" aria-hidden="true"></span>
-              <span>正在生成二维码…</span>
+              <span id="qr-loading-text">正在生成二维码…</span>
             </div>
             <div id="qr-image-frame" class="qr-image-frame" hidden>
               <img id="qr-image" alt="登录二维码" width="212" height="212">
@@ -2506,7 +3013,7 @@
             </div>
           </div>
 
-          <div class="qr-status-bar">
+          <div id="qr-status-bar" class="qr-status-bar">
             <span id="qr-status-dot" class="pulse-dot"></span>
             <span id="qr-status-text">等待生成二维码…</span>
           </div>
