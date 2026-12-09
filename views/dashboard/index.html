@@ -1631,14 +1631,13 @@
                 </label>
               </div>
 
-              <div class="grid-2 settings-fields-row">
+              <div class="grid-3 settings-fields-row">
                 <label class="field">
-                  <span class="field-label">默认观看细致度</span>
-                  <select class="select" data-cfg="extract.analysis_depth">
-                    <option value="lean">极速省流（更快更省额度）</option>
-                    <option value="standard">均衡推荐</option>
-                    <option value="deep">深度细看（细节更丰富）</option>
+                  <span class="field-label">看视频主大脑</span>
+                  <select id="cfg-vision-provider" class="select" data-cfg="understanding.vision_provider_id">
+                    <option value="">自动跟随当前聊天大脑（默认推荐）</option>
                   </select>
+                  <small id="vision-availability-hint" class="muted-text text-xs">正在检测当前可用看视频模型…</small>
                 </label>
                 <label class="field">
                   <span class="field-label">语音转写模型（STT）</span>
@@ -1646,6 +1645,14 @@
                     <option value="">自动使用 AstrBot 默认 STT</option>
                   </select>
                   <small id="stt-availability-hint" class="muted-text text-xs">正在检测 AstrBot 已配置的 STT 服务…</small>
+                </label>
+                <label class="field">
+                  <span class="field-label">默认观看细致度</span>
+                  <select class="select" data-cfg="extract.analysis_depth">
+                    <option value="lean">极速省流（更快更省额度）</option>
+                    <option value="standard">均衡推荐</option>
+                    <option value="deep">深度细看（细节更丰富）</option>
+                  </select>
                 </label>
               </div>
             </article>
@@ -1820,7 +1827,7 @@
                   <span class="section-index">01</span>
                   <div>
                     <h3>智能模型分工</h3>
-                    <p class="panel-sub">把不同环节交给最擅长的模型：留空即可省心自动跟随默认模型，按需单独指定可兼顾表达自然度与额度消耗（评论区回复模型在「03 口味与 @ 互动」中配置）</p>
+                    <p class="panel-sub">把不同环节交给最擅长的模型：留空即可省心自动跟随默认模型。看视频主大脑 / 语音转文字 / 门禁裁判在「通用配置」，向量检索模型在下方「02 记忆检索」，B 站评论回复模型在「B 站配置」。</p>
                   </div>
                 </div>
                 <span id="llm-slots-active-pill" class="mini-badge">当前对话模型：读取中…</span>
@@ -1860,6 +1867,20 @@
                   </select>
                   <small class="field-hint"><strong>负责什么：</strong>把多条同主题看过的视频提炼成一张跨视频知识汇总卡。<strong>留空默认：</strong>沿用默认对话模型；开启主题汇总时建议挑一款高性价比纯文本模型。</small>
                 </label>
+              </div>
+
+              <div class="field llm-slot-card fallback-slot-card">
+                <span class="field-label">⑤ 看视频备选降级模型（按顺序接棒，可选）</span>
+                <div class="fallback-picker-row">
+                  <select id="cfg-fallback-provider-select" class="select" aria-label="选择备选降级模型">
+                    <option value="">选择一个备选看视频模型…</option>
+                  </select>
+                  <button id="btn-cfg-fallback-add" type="button" class="btn btn-secondary btn-sm">添加备选</button>
+                </div>
+                <div id="cfg-fallback-providers-pills" class="fallback-pills-wrap" aria-live="polite">
+                  <span class="fallback-empty-hint">未设置备选降级模型（当前仅使用主大脑）</span>
+                </div>
+                <small class="field-hint"><strong>负责什么：</strong>看视频主大脑超时或不支持某类视频格式时，按先后顺序自动尝试这里的备用模型（最多 5 个）。<strong>留空默认：</strong>仅使用看视频主大脑。</small>
               </div>
             </article>
 
@@ -2156,13 +2177,26 @@
               </div>
             </article>
 
-            <!-- 03. B 站评论区 @ 互动快捷入口 -->
-            <article class="card settings-shortcut-card">
-              <div>
-                <strong>B 站评论区 @ 互动与陪伴白名单绑定</strong>
-                <p class="muted-text text-xs">管理 B 站 @ 互动开关、回复所用对话模型、熟人 UID 绑定及近期互动记录，均集中在「03 口味、待看与 @ 互动」页面。</p>
+            <!-- 03. B 站评论区 @ 回复模型与互动快捷入口 -->
+            <article class="card settings-section">
+              <div class="panel-heading">
+                <div class="section-title-wrap">
+                  <span class="section-index">03</span>
+                  <div>
+                    <h3>B 站评论区 @ 回复模型与互动管理</h3>
+                    <p class="panel-sub">在这里直接挑选评论区 @ 回复所用对话模型；互动开关、熟人白名单与记录集中在「03 口味、待看与 @ 互动」</p>
+                  </div>
+                </div>
+                <button id="btn-settings-goto-bili-ci" type="button" class="btn btn-secondary btn-sm">前往 B 站 @ 互动管理 →</button>
               </div>
-              <button id="btn-settings-goto-bili-ci" type="button" class="btn btn-secondary btn-sm">前往 B 站 @ 互动管理 →</button>
+
+              <label class="field llm-slot-card">
+                <span class="field-label">B 站评论区 @ 回复模型</span>
+                <select id="cfg-bili-reply-provider" class="select">
+                  <option value="">自动跟随对应私聊的 AstrBot 对话模型</option>
+                </select>
+                <small id="cfg-bili-reply-provider-hint" class="field-hint">留空最省心：已绑定熟人自动沿用对应私聊的 AstrBot 对话模型，未绑定网友使用默认对话模型；与「03 口味、待看与 @ 互动」双向同步。</small>
+              </label>
             </article>
           </div>
 

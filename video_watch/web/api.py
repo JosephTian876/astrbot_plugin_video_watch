@@ -160,6 +160,21 @@ _VISION_HINT_TOKENS: tuple[str, ...] = (
 )
 
 
+def _format_provider_label(pid: Any, model: Any = "", *, include_plain_source: bool = False) -> str:
+    """Format a provider label following AstrBot's `<channel>/<model>` convention."""
+    pid_s = str(pid or "").strip()
+    model_s = str(model or "").strip()
+    if "/" in pid_s:
+        if model_s and model_s.lower() not in pid_s.lower():
+            return f"{pid_s} ({model_s})"
+        return pid_s
+    if pid_s and model_s and pid_s.lower() != model_s.lower():
+        if include_plain_source or "/" in model_s:
+            return f"{pid_s}/{model_s}"
+        return model_s
+    return pid_s or model_s
+
+
 def _safe_int(
     value: Any,
     default: int = 0,
@@ -525,15 +540,22 @@ def _validate_config_value(
     if vtype == "list":
         if not isinstance(value, (list, tuple)):
             raise ValueError(f"配置项 {full_key} 必须为列表")
+        is_provider_list = key.endswith("_provider_ids")
         out: list[str] = []
+        seen_items: set[str] = set()
         for item in value:
             if item is None:
                 continue
-            if isinstance(item, (dict, list, tuple)):
+            if isinstance(item, (dict, list, tuple)) or (is_provider_list and isinstance(item, (bool, int, float))):
                 raise ValueError(f"配置项 {full_key} 列表项必须为文本")
             s = str(item).strip()
-            if s:
-                out.append(s)
+            if not s:
+                continue
+            if is_provider_list:
+                if s in seen_items:
+                    continue
+                seen_items.add(s)
+            out.append(s)
         return out
 
     if vtype == "string":
@@ -1139,10 +1161,14 @@ class VideoWatchWebAPI:
         if effective_id:
             for item in stt_items:
                 if item["id"] == effective_id:
-                    effective_label = item["model"] or item["id"]
+                    effective_label = _format_provider_label(item["id"], item["model"])
                     break
             if not effective_label:
-                effective_label = active_stt_model if effective_id == active_stt_id else effective_id
+                effective_label = (
+                    _format_provider_label(effective_id, active_stt_model)
+                    if effective_id == active_stt_id
+                    else effective_id
+                )
 
         available = bool(stt_items or active_stt_id)
         return {
@@ -1263,10 +1289,14 @@ class VideoWatchWebAPI:
         if effective_id:
             for item in items:
                 if item["id"] == effective_id:
-                    effective_label = item["model"] or item["id"]
+                    effective_label = _format_provider_label(item["id"], item["model"])
                     break
             if not effective_label:
-                effective_label = active_model if effective_id == active_id else effective_id
+                effective_label = (
+                    _format_provider_label(effective_id, active_model)
+                    if effective_id == active_id
+                    else effective_id
+                )
 
         available = bool(items or active_id)
         return {
@@ -1701,7 +1731,7 @@ class VideoWatchWebAPI:
         plist = providers if providers is not None else self._list_chat_providers_raw()
         for p in plist:
             if str(p.get("id") or "").strip() == pid:
-                return str(p.get("model") or p.get("id") or pid)
+                return _format_provider_label(p.get("id") or pid, p.get("model") or "")
         ctx = getattr(self.plugin, "context", None)
         getter = getattr(ctx, "get_using_provider", None) if ctx is not None else None
         if callable(getter):
@@ -1710,7 +1740,7 @@ class VideoWatchWebAPI:
                 if prov is not None:
                     info = _extract_provider_info(prov)
                     if info.get("id") == pid:
-                        return str(info.get("model") or pid)
+                        return _format_provider_label(info.get("id") or pid, info.get("model") or "")
             except Exception:
                 pass
         return pid

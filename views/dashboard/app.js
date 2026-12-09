@@ -1378,6 +1378,8 @@
     config: null,
     configSnapshot: null,
     settingsDirty: false,
+    settingsFallbackProviders: [],
+    fallbackHydrated: false,
     friends: { douyin: [], bilibili: [], companion_targets: [] },
     friendsLoaded: false,
     history: [],
@@ -1878,9 +1880,11 @@
         };
       }
       populateJudgeProviderSelects();
+      populateVisionProviderSelect();
       populateSttProviderSelect();
       populateEmbeddingProviderSelect();
       populateSmartLlmSlotSelects();
+      populateFallbackProviderPicker();
       if (configData && !state.settingsDirty) {
         state.configSnapshot = deepClone(state.config);
         populateSettingsForm(state.config);
@@ -1929,6 +1933,22 @@
     state.selectedDyFriend = String(dyTarget || "").trim();
   }
 
+  function formatProviderLabel(p) {
+    if (typeof p === "string") return p.trim();
+    const id = String(p?.id || "").trim();
+    const model = String(p?.model || "").trim();
+    if (id.includes("/")) {
+      if (model && !id.toLowerCase().includes(model.toLowerCase())) {
+        return `${id} (${model})`;
+      }
+      return id;
+    }
+    if (id && model && id.toLowerCase() !== model.toLowerCase()) {
+      return `${id}/${model}`;
+    }
+    return id || model;
+  }
+
   function populateJudgeProviderSelects(forceFromConfig = false) {
     const providers = state.providers.chat_providers || [];
     const cfgVal = String(
@@ -1949,8 +1969,8 @@
       for (const p of providers) {
         const opt = document.createElement("option");
         opt.value = p.id;
-        const label = p.model ? `${p.model}${p.is_active ? "（当前对话）" : ""}` : p.id;
-        opt.textContent = label;
+        const base = formatProviderLabel(p) || "未命名模型";
+        opt.textContent = p.is_active ? `${base} · 当前对话` : base;
         sel.appendChild(opt);
       }
       if (currentVal && ![...sel.options].some((o) => o.value === currentVal)) {
@@ -1983,7 +2003,7 @@
       for (const p of sttList) {
         const opt = document.createElement("option");
         opt.value = p.id;
-        const base = p.model ? `${p.model}${p.type ? ` (${p.type})` : ""}` : p.id;
+        const base = formatProviderLabel(p) || "未命名 STT";
         opt.textContent = p.is_active ? `${base} · 默认` : base;
         sel.appendChild(opt);
       }
@@ -1999,10 +2019,14 @@
 
     if (hint) {
       if (sttAvailable) {
-        const activeLabel = mdl.stt_provider_label
-          || (sttList.find((p) => p.is_active)?.model)
-          || (sttList[0]?.model)
-          || mdl.stt_provider_id
+        const effSttId = String(mdl.stt_provider_id || state.status?.stt_provider_id || "").trim();
+        const sttHit = (effSttId && sttList.find((p) => p.id === effSttId))
+          || sttList.find((p) => p.is_active)
+          || sttList[0]
+          || null;
+        const activeLabel = (sttHit ? formatProviderLabel(sttHit) : "")
+          || mdl.stt_provider_label
+          || effSttId
           || "已配置";
         hint.textContent = `已检测到可用 STT 服务（${activeLabel}），无字幕时可自动转写口播`;
       } else {
@@ -2023,13 +2047,18 @@
       let label = "";
       if (picked) {
         const hit = embList.find((p) => p.id === picked);
-        label = hit ? (hit.model || hit.id) : picked;
+        label = hit ? formatProviderLabel(hit) : picked;
       } else {
-        label = mem.embedding_provider_label
-          || (embList.find((p) => p.is_active)?.model)
-          || (embList[0]?.model)
-          || state.providers.effective_embedding_provider_id
-          || mem.effective_embedding_provider_id
+        const effId = String(
+          state.providers.effective_embedding_provider_id || mem.effective_embedding_provider_id || ""
+        ).trim();
+        const hit = (effId && embList.find((p) => p.id === effId))
+          || embList.find((p) => p.is_active)
+          || embList[0]
+          || null;
+        label = (hit ? formatProviderLabel(hit) : "")
+          || mem.embedding_provider_label
+          || effId
           || "默认向量模型";
       }
       hint.textContent = picked
@@ -2057,10 +2086,9 @@
       for (const p of embList) {
         const opt = document.createElement("option");
         opt.value = p.id;
-        const modelName = p.model || p.id;
+        const base = formatProviderLabel(p) || "未命名向量模型";
         const dimText = p.dim ? ` (${p.dim}维)` : "";
-        const typeText = p.type ? ` · ${p.type}` : "";
-        opt.textContent = `${modelName}${dimText}${typeText}${p.is_active ? " · 默认" : ""}`;
+        opt.textContent = `${base}${dimText}${p.is_active ? " · 默认" : ""}`;
         sel.appendChild(opt);
       }
       if (currentVal && ![...sel.options].some((o) => o.value === currentVal)) {
@@ -2076,17 +2104,177 @@
     updateEmbeddingAvailabilityHint(currentVal);
   }
 
+  function buildGroupedVisionOptionsHtml(currentVal, defaultLabel, includeCurrentFallback = true) {
+    const providers = Array.isArray(state.providers.chat_providers) ? state.providers.chat_providers : [];
+    const recommendedList = providers.filter((p) => Boolean(p.recommended));
+    const otherList = providers.filter((p) => !p.recommended);
+    const formatOptionLabel = (p) => {
+      const base = formatProviderLabel(p) || "未命名模型";
+      return p.is_active ? `${base} · 当前对话` : base;
+    };
+
+    const optHtml = [`<option value="">${escapeHtml(defaultLabel)}</option>`];
+    if (recommendedList.length > 0) {
+      optHtml.push(
+        `<optgroup label="推荐看视频模型">`
+        + recommendedList
+          .map((p) => `<option value="${escapeHtml(p.id)}">${escapeHtml(formatOptionLabel(p))}</option>`)
+          .join("")
+        + `</optgroup>`
+      );
+    }
+    if (otherList.length > 0) {
+      optHtml.push(
+        `<optgroup label="其他模型">`
+        + otherList
+          .map((p) => `<option value="${escapeHtml(p.id)}">${escapeHtml(formatOptionLabel(p))}</option>`)
+          .join("")
+        + `</optgroup>`
+      );
+    }
+    if (includeCurrentFallback && currentVal && !providers.some((p) => p.id === currentVal)) {
+      optHtml.push(`<option value="${escapeHtml(currentVal)}">${escapeHtml(currentVal)}（当前已保存）</option>`);
+    }
+    return optHtml.join("");
+  }
+
+  function updateVisionAvailabilityHint(selectedId) {
+    const hint = $("vision-availability-hint");
+    if (!hint) return;
+    const providers = Array.isArray(state.providers.chat_providers) ? state.providers.chat_providers : [];
+    const picked = String(selectedId || "").trim();
+    const activeId = String(state.providers.active_chat_provider_id || state.status?.model?.active_provider_id || "").trim();
+    const targetObj = picked
+      ? providers.find((p) => p.id === picked) || null
+      : providers.find((p) => p.id === activeId || p.is_active) || null;
+    const mods = (Array.isArray(targetObj?.modalities) ? targetObj.modalities : [])
+      .map(labelModality)
+      .filter(Boolean);
+    const uniqueMods = [...new Set(mods)];
+    const capText = uniqueMods.length > 0 ? `（${uniqueMods.join(" · ")}）` : "";
+
+    if (!picked) {
+      const activeLabel = resolveProviderDisplayName(activeId) || getActiveChatProviderLabel() || "默认对话模型";
+      hint.textContent = `当前将自动跟随对话大脑「${activeLabel}」${capText}，与向导第 1 步实时同步。`;
+    } else if (targetObj) {
+      const recTag = targetObj.recommended ? "推荐看视频 · " : "";
+      hint.textContent = `已指定「${formatProviderLabel(targetObj)}」（${recTag}${uniqueMods.join(" · ") || "通用模型"}），与向导第 1 步实时同步。`;
+    } else {
+      hint.textContent = `已指定自定义模型「${picked}」，保存后与向导第 1 步同步生效。`;
+    }
+  }
+
+  function populateVisionProviderSelect(forceFromConfig = false) {
+    const sel = $("cfg-vision-provider");
+    if (!sel) return;
+    const cfgVal = String(
+      getNested(state.config, "understanding.vision_provider_id", state.status?.model?.vision_provider_id || "")
+    ).trim();
+    const preserveCurrent = !forceFromConfig && state.settingsDirty && sel.dataset.hydrated === "1";
+    const currentVal = preserveCurrent ? String(sel.value || "").trim() : cfgVal;
+
+    sel.innerHTML = buildGroupedVisionOptionsHtml(currentVal, "自动跟随当前聊天大脑（默认推荐）", true);
+    sel.value = currentVal;
+    sel.dataset.hydrated = "1";
+    updateVisionAvailabilityHint(currentVal);
+  }
+
+  function renderFallbackProviderPills() {
+    const wrap = $("cfg-fallback-providers-pills");
+    if (!wrap) return;
+    const list = Array.isArray(state.settingsFallbackProviders) ? state.settingsFallbackProviders : [];
+    if (list.length === 0) {
+      wrap.innerHTML = `<span class="fallback-empty-hint">未设置备选降级模型（当前仅使用主大脑）</span>`;
+      return;
+    }
+    wrap.innerHTML = list
+      .map((pid, idx) => {
+        const label = resolveProviderDisplayName(pid) || pid;
+        return `<span class="fallback-pill"><span class="fallback-pill-order">${idx + 1}</span><span>${escapeHtml(label)}</span><button type="button" class="fallback-pill-x" data-remove-fallback-idx="${idx}" aria-label="移除备选模型">×</button></span>`;
+      })
+      .join("");
+  }
+
+  function populateFallbackProviderPicker(forceFromConfig = false) {
+    const sel = $("cfg-fallback-provider-select");
+    if (sel) {
+      const prev = String(sel.value || "").trim();
+      sel.innerHTML = buildGroupedVisionOptionsHtml("", "选择一个备选看视频模型…", false);
+      if (prev && [...sel.options].some((o) => o.value === prev)) {
+        sel.value = prev;
+      } else {
+        sel.value = "";
+      }
+    }
+    if (forceFromConfig || !state.settingsDirty || !state.fallbackHydrated) {
+      const raw = getNested(state.config, "understanding.fallback_provider_ids", []);
+      const clean = [];
+      const seen = new Set();
+      if (Array.isArray(raw)) {
+        for (const item of raw) {
+          const id = String(item || "").trim();
+          if (id && !seen.has(id) && clean.length < 5) {
+            seen.add(id);
+            clean.push(id);
+          }
+        }
+      }
+      state.settingsFallbackProviders = clean;
+      state.fallbackHydrated = true;
+    }
+    renderFallbackProviderPills();
+  }
+
+  function handleAddFallbackProvider() {
+    const sel = $("cfg-fallback-provider-select");
+    if (!sel) return;
+    const picked = String(sel.value || "").trim();
+    if (!picked) {
+      showToast("请先从下拉框选择一个备选模型", "warning", 2000);
+      return;
+    }
+    const list = Array.isArray(state.settingsFallbackProviders) ? [...state.settingsFallbackProviders] : [];
+    if (list.includes(picked)) {
+      showToast("该模型已在备选降级列表中", "info", 2000);
+      sel.value = "";
+      return;
+    }
+    if (list.length >= 5) {
+      showToast("最多可添加 5 个备选降级模型", "warning", 2200);
+      return;
+    }
+    list.push(picked);
+    state.settingsFallbackProviders = list;
+    state.fallbackHydrated = true;
+    sel.value = "";
+    renderFallbackProviderPills();
+    setSettingsDirty(true);
+  }
+
   function getActiveChatProviderLabel() {
+    const activeId = String(state.providers.active_chat_provider_id || state.status?.model?.active_provider_id || "").trim();
+    if (activeId) {
+      const hit = (state.providers.chat_providers || []).find((p) => p.id === activeId);
+      if (hit) return formatProviderLabel(hit);
+    }
     if (state.providers.active_chat_provider_name) {
       return state.providers.active_chat_provider_name;
     }
-    const activeId = state.providers.active_chat_provider_id || state.status?.model?.active_provider_id || "";
     if (activeId) {
       return resolveProviderDisplayName(activeId);
     }
     const activeObj = (state.providers.chat_providers || []).find((p) => p.is_active);
-    if (activeObj) return activeObj.model || activeObj.id;
+    if (activeObj) return formatProviderLabel(activeObj);
     return "AstrBot 默认对话模型";
+  }
+
+  function resolveCommentDefaultProviderLabel() {
+    const ciDefaultInfo = state.commentInteract?.resolved_default_provider || null;
+    const defId = String(ciDefaultInfo?.provider_id || "").trim();
+    if (defId) {
+      return resolveProviderDisplayName(defId);
+    }
+    return String(ciDefaultInfo?.provider_name || getActiveChatProviderLabel() || "").trim();
   }
 
   function populateSmartLlmSlotSelects(forceFromConfig = false) {
@@ -2099,8 +2287,7 @@
       activePill.className = "mini-badge is-running";
     }
 
-    const ciDefaultInfo = state.commentInteract?.resolved_default_provider || null;
-    const ciDefaultName = String(ciDefaultInfo?.provider_name || ciDefaultInfo?.provider_id || activeChatLabel || "").trim();
+    const ciDefaultName = resolveCommentDefaultProviderLabel();
 
     const slotSpecs = [
       {
@@ -2145,6 +2332,14 @@
           { value: "", label: `自动跟随对应私聊的 AstrBot 对话模型（推荐 · 默认：${ciDefaultName}）` },
         ],
       },
+      {
+        id: "cfg-bili-reply-provider",
+        cfgPath: "comment_interact.reply_provider_id",
+        inSettingsForm: true,
+        defaults: [
+          { value: "", label: `自动跟随对应私聊的 AstrBot 对话模型（推荐 · 默认：${ciDefaultName}）` },
+        ],
+      },
     ];
 
     for (const spec of slotSpecs) {
@@ -2166,8 +2361,8 @@
       for (const p of providers) {
         const opt = document.createElement("option");
         opt.value = p.id;
-        const label = p.model ? `${p.model}${p.is_active ? "（当前对话）" : ""}` : p.id;
-        opt.textContent = label;
+        const base = formatProviderLabel(p) || "未命名模型";
+        opt.textContent = p.is_active ? `${base} · 当前对话` : base;
         sel.appendChild(opt);
       }
       if (currentVal && ![...sel.options].some((o) => o.value === currentVal)) {
@@ -2188,6 +2383,19 @@
       } else {
         ciHint.textContent = `当前留空：已绑定熟人将自动沿用其对应私聊的 AstrBot 对话模型，未绑定网友默认使用 ${ciDefaultName}，不再拿识图或后台模型硬回。`;
       }
+    }
+    updateBiliReplyProviderHint($("cfg-bili-reply-provider")?.value || "");
+  }
+
+  function updateBiliReplyProviderHint(selectedId) {
+    const hint = $("cfg-bili-reply-provider-hint");
+    if (!hint) return;
+    const ciDefaultName = resolveCommentDefaultProviderLabel();
+    const picked = String(selectedId || "").trim();
+    if (picked) {
+      hint.textContent = `已手动指定 B 站评论区回复模型：${resolveProviderDisplayName(picked)}（与「03 口味、待看与 @ 互动」双向同步）。`;
+    } else {
+      hint.textContent = `留空最省心：已绑定熟人自动沿用对应私聊的 AstrBot 对话模型，未绑定网友默认使用 ${ciDefaultName}；与「03 口味、待看与 @ 互动」双向同步。`;
     }
   }
 
@@ -2608,7 +2816,7 @@
       const targetLabel = String(b.resolved_label || b.user_label || b.companion_user_id || "陪伴好友").trim();
       const biliName = String(b.bili_name || "").trim();
       const roleName = String(b.resolved_role || "").trim();
-      const provName = String(b.resolved_provider_name || (b.resolved_provider_id ? resolveProviderDisplayName(b.resolved_provider_id) : "")).trim();
+      const provName = String((b.resolved_provider_id ? resolveProviderDisplayName(b.resolved_provider_id) : "") || b.resolved_provider_name || "").trim();
       const note = String(b.note || "").trim();
       return `
         <div class="ci-binding-row">
@@ -2863,6 +3071,9 @@
       }
       const replySel = $("ci-reply-provider");
       if (replySel) delete replySel.dataset.userEdited;
+      if (!state.settingsDirty) {
+        populateSmartLlmSlotSelects(true);
+      }
       showToast("B 站评论区 @ 互动配置已保存并生效", "success");
       await loadCommentInteract(true);
     } catch (err) {
@@ -3444,12 +3655,21 @@
      ======================================================================== */
 
   function resolveProviderDisplayName(id) {
-    if (!id) return "跟随当前聊天默认大脑";
-    const found = state.providers.chat_providers.find((p) => p.id === id);
-    if (found) {
-      return found.model || found.id;
+    const pid = String(id || "").trim();
+    if (!pid) return "跟随当前聊天默认大脑";
+    const pools = [
+      state.providers.chat_providers,
+      state.providers.stt_providers,
+      state.providers.embedding_providers,
+    ];
+    for (const pool of pools) {
+      if (!Array.isArray(pool)) continue;
+      const found = pool.find((p) => p && p.id === pid);
+      if (found) {
+        return formatProviderLabel(found) || pid;
+      }
     }
-    return String(id);
+    return pid;
   }
 
   function renderOverview() {
@@ -3643,7 +3863,12 @@
       if (mdl.use_stt_fallback === false) {
         sttInfoEl.textContent = "已关闭";
       } else if (sttAvail) {
-        const sttLabel = mdl.stt_provider_label || mdl.stt_provider_id || st.stt_provider_id || "默认 STT";
+        const effSttId = String(mdl.stt_provider_id || st.stt_provider_id || "").trim();
+        const sttHit = (effSttId && (state.providers.stt_providers || []).find((p) => p.id === effSttId)) || null;
+        const sttLabel = (sttHit ? formatProviderLabel(sttHit) : "")
+          || mdl.stt_provider_label
+          || effSttId
+          || "默认 STT";
         sttInfoEl.textContent = `已就绪 · ${sttLabel}`;
       } else {
         sttInfoEl.textContent = "未配置 STT（靠字幕/画面）";
@@ -3991,7 +4216,8 @@
       for (const p of providers) {
         const opt = document.createElement("option");
         opt.value = p.id;
-        opt.textContent = p.model ? `${p.model}${p.is_active ? "（当前对话）" : ""}` : p.id;
+        const base = formatProviderLabel(p) || "未命名模型";
+        opt.textContent = p.is_active ? `${base} · 当前对话` : base;
         s.sel.appendChild(opt);
       }
       if (s.val && ![...s.sel.options].some((o) => o.value === s.val)) {
@@ -4143,7 +4369,7 @@
       const explicitSlot = String(ciCfg.reply_provider_id || "").trim();
       const resolvedName = explicitSlot
         ? resolveProviderDisplayName(explicitSlot)
-        : String(state.commentInteract.resolved_default_provider?.provider_name || getActiveChatProviderLabel());
+        : resolveCommentDefaultProviderLabel();
       modelHint.textContent = explicitSlot
         ? `指定模型：${resolvedName}`
         : `自动跟随对话主模型（${resolvedName}）`;
@@ -4667,7 +4893,7 @@
     const isAuto = !currentVisionId;
     const displayName = isAuto
       ? "自动跟随当前聊天大脑"
-      : (selectedObj?.model || currentVisionId);
+      : (selectedObj ? formatProviderLabel(selectedObj) : currentVisionId);
     const mods = (Array.isArray(effectiveObj?.modalities) ? effectiveObj.modalities : [])
       .map(labelModality)
       .filter(Boolean);
@@ -4686,47 +4912,14 @@
       const activeName = resolveProviderDisplayName(activeId) || getActiveChatProviderLabel() || "系统默认模型";
       explainText = `当前自动使用「${activeName}」，与日常对话保持一致，省心免折腾。`;
     } else if (selectedObj) {
-      const routeText = selectedObj.type ? `${selectedObj.type} 线路 · ` : "";
       explainText = selectedObj.recommended
-        ? `${routeText}支持直接理解视频画面或音轨，看视频效果更佳。`
-        : `${routeText}若不支持原生视频，将自动切换关键帧截图与字幕/语音转写。`;
+        ? "支持直接理解视频画面或音轨，看视频效果更佳。"
+        : "若不支持原生视频，将自动切换关键帧截图与字幕/语音转写。";
     } else {
       explainText = "已使用自定义指定模型；如需更换，可从右侧下拉框挑选其他模型。";
     }
 
-    const recommendedList = providers.filter((p) => Boolean(p.recommended));
-    const otherList = providers.filter((p) => !p.recommended);
-    const formatOptionLabel = (p) => {
-      const base = p.model || p.id || "未命名模型";
-      const activeTag = p.is_active ? " · 当前对话" : "";
-      const typeTag = p.type ? ` (${p.type})` : "";
-      return `${base}${activeTag}${typeTag}`;
-    };
-
-    const optHtml = [
-      `<option value="">自动跟随当前聊天大脑（省心默认）</option>`,
-    ];
-    if (recommendedList.length > 0) {
-      optHtml.push(
-        `<optgroup label="推荐看视频模型">`
-        + recommendedList
-          .map((p) => `<option value="${escapeHtml(p.id)}">${escapeHtml(formatOptionLabel(p))}</option>`)
-          .join("")
-        + `</optgroup>`
-      );
-    }
-    if (otherList.length > 0) {
-      optHtml.push(
-        `<optgroup label="其他模型">`
-        + otherList
-          .map((p) => `<option value="${escapeHtml(p.id)}">${escapeHtml(formatOptionLabel(p))}</option>`)
-          .join("")
-        + `</optgroup>`
-      );
-    }
-    if (currentVisionId && !selectedObj) {
-      optHtml.push(`<option value="${escapeHtml(currentVisionId)}">${escapeHtml(currentVisionId)}（当前已保存）</option>`);
-    }
+    const optHtml = buildGroupedVisionOptionsHtml(currentVisionId, "自动跟随当前聊天大脑（省心默认）", true);
 
     const nameEl = $("wiz-vision-active-name");
     const countEl = $("wiz-vision-count-pill");
@@ -4746,7 +4939,7 @@
     if (badgesEl) badgesEl.innerHTML = badges.join("");
     if (explainEl) explainEl.textContent = explainText;
     if (sel) {
-      sel.innerHTML = optHtml.join("");
+      sel.innerHTML = optHtml;
       sel.value = currentVisionId;
     }
   }
@@ -4829,7 +5022,7 @@
 
     const ciEnabled = Boolean(getNested(state.config, "comment_interact.enabled", state.status?.comment_interact?.enabled || false));
     const bindCount = Array.isArray(state.commentInteract.bindings) ? state.commentInteract.bindings.length : 0;
-    const replyModel = String(state.commentInteract.resolved_default_provider?.provider_name || getActiveChatProviderLabel());
+    const replyModel = resolveCommentDefaultProviderLabel();
 
     const s3List = $("wiz-step3-consequence-list");
     if (s3List) {
@@ -5033,9 +5226,11 @@
     if (!form) return;
 
     populateJudgeProviderSelects(true);
+    populateVisionProviderSelect(true);
     populateSttProviderSelect(true);
     populateEmbeddingProviderSelect(true);
     populateSmartLlmSlotSelects(true);
+    populateFallbackProviderPicker(true);
 
     form.querySelectorAll("[data-cfg]").forEach((el) => {
       const path = el.dataset.cfg;
@@ -5127,6 +5322,15 @@
       }
     }
     setNested(payload, "proactive.bili_zone_names", selectedZones);
+    setNested(
+      payload,
+      "understanding.fallback_provider_ids",
+      Array.isArray(state.settingsFallbackProviders) ? [...state.settingsFallbackProviders] : []
+    );
+    const biliReplySel = $("cfg-bili-reply-provider");
+    if (biliReplySel) {
+      setNested(payload, "comment_interact.reply_provider_id", String(biliReplySel.value || "").trim());
+    }
 
     return payload;
   }
@@ -5725,7 +5929,10 @@
         state.config = normalizeConfigShape(Object.assign({}, state.config || {}, payload));
       }
       state.configSnapshot = deepClone(state.config);
+      const ciReplySel = $("ci-reply-provider");
+      if (ciReplySel) delete ciReplySel.dataset.userEdited;
       populateSettingsForm(state.config);
+      renderProviderCards();
       syncSelectedFriendsFromConfig();
       await refreshAll(true);
       showToast("设置已保存并立即生效", "success");
@@ -5970,9 +6177,11 @@
         state.providers.active_chat_provider_id = String(data?.active_chat_provider_id || "");
         state.providers.active_chat_provider_name = String(data?.active_chat_provider_name || "");
         populateJudgeProviderSelects();
+        populateVisionProviderSelect();
         populateSttProviderSelect();
         populateEmbeddingProviderSelect();
         populateSmartLlmSlotSelects();
+        populateFallbackProviderPicker();
         populateWizardSlotSelects();
         renderWizardIdentityCard();
         renderProviderCards();
@@ -6249,6 +6458,34 @@
         updateEmbeddingAvailabilityHint(embSel.value);
       });
     }
+    const cfgVisionSel = $("cfg-vision-provider");
+    if (cfgVisionSel) {
+      cfgVisionSel.addEventListener("change", () => {
+        updateVisionAvailabilityHint(cfgVisionSel.value);
+      });
+    }
+    const cfgBiliReplySel = $("cfg-bili-reply-provider");
+    if (cfgBiliReplySel) {
+      cfgBiliReplySel.addEventListener("change", () => {
+        updateBiliReplyProviderHint(cfgBiliReplySel.value);
+      });
+    }
+    const addFallbackBtn = $("btn-cfg-fallback-add");
+    if (addFallbackBtn) {
+      addFallbackBtn.addEventListener("click", handleAddFallbackProvider);
+    }
+    const fallbackPillsWrap = $("cfg-fallback-providers-pills");
+    if (fallbackPillsWrap) {
+      fallbackPillsWrap.addEventListener("click", (ev) => {
+        const rmBtn = ev.target.closest("[data-remove-fallback-idx]");
+        if (!rmBtn) return;
+        const idx = parseInt(rmBtn.dataset.removeFallbackIdx, 10);
+        if (!Number.isFinite(idx) || idx < 0 || idx >= state.settingsFallbackProviders.length) return;
+        state.settingsFallbackProviders.splice(idx, 1);
+        renderFallbackProviderPills();
+        setSettingsDirty(true);
+      });
+    }
     const gotoBiliCiBtn = $("btn-settings-goto-bili-ci");
     if (gotoBiliCiBtn) {
       gotoBiliCiBtn.addEventListener("click", () => {
@@ -6280,8 +6517,14 @@
 
     // Settings form
     const settingsForm = $("settings-form");
-    settingsForm.addEventListener("input", () => setSettingsDirty(true));
-    settingsForm.addEventListener("change", () => setSettingsDirty(true));
+    settingsForm.addEventListener("input", (ev) => {
+      if (ev.target && ev.target.id === "cfg-fallback-provider-select") return;
+      setSettingsDirty(true);
+    });
+    settingsForm.addEventListener("change", (ev) => {
+      if (ev.target && ev.target.id === "cfg-fallback-provider-select") return;
+      setSettingsDirty(true);
+    });
     settingsForm.addEventListener("submit", handleSaveSettings);
     $("btn-settings-reset").addEventListener("click", () => {
       if (state.configSnapshot) {

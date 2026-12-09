@@ -1109,9 +1109,14 @@ async def test_v1_3_3_embedding_provider_discovery_config_and_search_forwarding(
         assert "stream_native_video" not in sdata["model"]
         assert "stream_chunk_idle_timeout_s" not in sdata["model"]
 
-        # 3. POST /config validates memory.embedding_provider_id (accepts string, rejects non-string)
+        # 3. POST /config validates memory.embedding_provider_id & understanding.fallback_provider_ids
         for bad_val in (123, True, ["bad"]):
             req_holder["req"] = _FakeReq(username="admin", body={"memory": {"embedding_provider_id": bad_val}})
+            with pytest.raises(ValueError):
+                await web_api.api_save_config()
+
+        for bad_fb in ("not-a-list", [123], [True], [{"id": "x"}]):
+            req_holder["req"] = _FakeReq(username="admin", body={"understanding": {"fallback_provider_ids": bad_fb}})
             with pytest.raises(ValueError):
                 await web_api.api_save_config()
 
@@ -1122,8 +1127,13 @@ async def test_v1_3_3_embedding_provider_discovery_config_and_search_forwarding(
                     "enable_embedding_search": True,
                     "embedding_provider_id": "  bge-m3-local  ",
                 },
+                "comment_interact": {
+                    "reply_provider_id": "  chat-reply-pro  ",
+                },
                 # Legacy keys in an old client payload are silently skipped
                 "understanding": {
+                    "vision_provider_id": "  gemini-2.5-pro  ",
+                    "fallback_provider_ids": [" gpt-4o ", "qwen2.5-vl", "gpt-4o", "  ", "claude-sonnet-4"],
                     "understanding_timeout_s": 75,
                     "stream_native_video": True,
                     "stream_chunk_idle_timeout_s": 20,
@@ -1133,6 +1143,13 @@ async def test_v1_3_3_embedding_provider_discovery_config_and_search_forwarding(
         ok_resp = await web_api.api_save_config()
         assert ok_resp["status"] == "ok"
         assert ok_resp["data"]["config"]["memory"]["embedding_provider_id"] == "bge-m3-local"
+        assert ok_resp["data"]["config"]["understanding"]["vision_provider_id"] == "gemini-2.5-pro"
+        assert ok_resp["data"]["config"]["understanding"]["fallback_provider_ids"] == [
+            "gpt-4o",
+            "qwen2.5-vl",
+            "claude-sonnet-4",
+        ]
+        assert ok_resp["data"]["config"]["comment_interact"]["reply_provider_id"] == "chat-reply-pro"
         assert ok_resp["data"]["config"]["understanding"]["understanding_timeout_s"] == 75
         assert "stream_native_video" not in ok_resp["data"]["config"]["understanding"]
 
@@ -1223,9 +1240,31 @@ def test_v1_3_3_settings_6_scoped_pages_compact_picker_and_non_streaming_contrac
         assert f'data-cfg="{dy_key}"' in form_html, f"Missing newly exposed Douyin key: {dy_key}"
 
     form_keys = re.findall(r'data-cfg="([^"]+)"', form_html)
+    all_keys = re.findall(r'data-cfg="([^"]+)"', html)
     dups = {k: c for k, c in Counter(form_keys).items() if c > 1}
+    all_dups = {k: c for k, c in Counter(all_keys).items() if c > 1}
     assert dups == {}, f"Duplicate data-cfg inside #settings-form: {dups}"
-    assert len(form_keys) == 101
+    assert all_dups == {}, f"Duplicate data-cfg across index.html: {all_dups}"
+    assert len(form_keys) == 102
+    assert len(all_keys) == 103
+
+    # 2b. Verify all 3 model pickers in Tab 05 sub-pages (vision, fallback pills, Bili reply)
+    m_gen_basic = re.search(r'<div id="settings-page-general-basic"[\s\S]*?(?=<div id="settings-page-general-advanced")', form_html)
+    m_gen_adv = re.search(r'<div id="settings-page-general-advanced"[\s\S]*?(?=<div id="settings-page-bili-basic")', form_html)
+    m_bili_basic = re.search(r'<div id="settings-page-bili-basic"[\s\S]*?(?=<div id="settings-page-bili-advanced")', form_html)
+    assert m_gen_basic and m_gen_adv and m_bili_basic
+
+    assert 'id="cfg-vision-provider"' in m_gen_basic.group(0)
+    assert 'data-cfg="understanding.vision_provider_id"' in m_gen_basic.group(0)
+    assert 'id="vision-availability-hint"' in m_gen_basic.group(0)
+
+    assert 'id="cfg-fallback-provider-select"' in m_gen_adv.group(0)
+    assert 'id="btn-cfg-fallback-add"' in m_gen_adv.group(0)
+    assert 'id="cfg-fallback-providers-pills"' in m_gen_adv.group(0)
+
+    assert 'id="cfg-bili-reply-provider"' in m_bili_basic.group(0)
+    assert 'id="cfg-bili-reply-provider-hint"' in m_bili_basic.group(0)
+    assert 'data-cfg="comment_interact.reply_provider_id"' not in m_bili_basic.group(0)
 
     schema_keys = {
         f"{sec}.{k}"
@@ -1233,7 +1272,7 @@ def test_v1_3_3_settings_6_scoped_pages_compact_picker_and_non_streaming_contrac
         if isinstance(sobj, dict)
         for k in (sobj.get("items") or {})
     }
-    assert set(form_keys).issubset(schema_keys)
+    assert set(all_keys).issubset(schema_keys)
 
     # 3. Removed streaming keys absent from api.py, index.html, and app.js
     for removed in ("stream_native_video", "stream_chunk_idle_timeout_s"):
@@ -1257,5 +1296,94 @@ def test_v1_3_3_settings_6_scoped_pages_compact_picker_and_non_streaming_contrac
     # 6. Settings navigation CSS & JS helpers present
     for css_tok in (".settings-subnav", ".settings-subtab.is-active", ".settings-scope-banner.is-bili", ".settings-scope-banner.is-douyin"):
         assert css_tok in css
-    for js_tok in ("switchSettingsPage", "populateEmbeddingProviderSelect", "updateEmbeddingAvailabilityHint"):
+    for js_tok in ("switchSettingsPage", "populateEmbeddingProviderSelect", "updateEmbeddingAvailabilityHint", "formatProviderLabel"):
         assert js_tok in js
+
+
+@pytest.mark.asyncio
+async def test_v1_3_3_multichannel_astrbot_provider_labels(tmp_path: Path) -> None:
+    """Verify multi-channel providers sharing identical model names retain distinct `<channel>/<model>` AstrBot labels."""
+    from video_watch.web.api import _format_provider_label
+
+    # 1. Direct formatter unit checks
+    assert _format_provider_label("gemini/gemini-4-hydrogen", "gemini-4-hydrogen") == "gemini/gemini-4-hydrogen"
+    assert _format_provider_label("gemini1/gemini-4-hydrogen", "gemini-4-hydrogen") == "gemini1/gemini-4-hydrogen"
+    assert _format_provider_label("备用渠道/gemini-3.6-flash", "gemini-3.6-flash") == "备用渠道/gemini-3.6-flash"
+    assert _format_provider_label("relay-a/cn/deepseek-v4.1-flash", "deepseek-v4.1-flash") == "relay-a/cn/deepseek-v4.1-flash"
+    assert _format_provider_label("渠道A/自定义名", "deepseek-v4") == "渠道A/自定义名 (deepseek-v4)"
+    assert _format_provider_label("openai_embedding", "@cf/baai/bge-m3") == "openai_embedding/@cf/baai/bge-m3"
+    assert _format_provider_label("Qwen/Qwen3-Embedding-8B", "Qwen3-Embedding-8B") == "Qwen/Qwen3-Embedding-8B"
+
+    store = WatchStore(tmp_path / "multichannel_v133.db")
+    await store.initialize()
+    try:
+        ctx = _FakeContextV13()
+
+        class _FakeChatProv:
+            def __init__(self, pid: str, model: str, ptype: str = "googlegenai_chat_completion") -> None:
+                self._meta = types.SimpleNamespace(id=pid, model=model, type=ptype)
+                self.modalities = ["text", "image", "video"]
+
+            def meta(self) -> Any:
+                return self._meta
+
+            def get_model(self) -> str:
+                return self._meta.model
+
+        class _FakeEmbProv:
+            def __init__(self, pid: str, model: str, ptype: str = "openai_embedding", dim: int = 1024) -> None:
+                self._meta = types.SimpleNamespace(id=pid, model=model, type=ptype)
+                self._dim = dim
+
+            def meta(self) -> Any:
+                return self._meta
+
+            def get_model(self) -> str:
+                return self._meta.model
+
+            def get_dim(self) -> int:
+                return self._dim
+
+        ch0 = _FakeChatProv("gemini/gemini-4-hydrogen", "gemini-4-hydrogen")
+        ch1 = _FakeChatProv("gemini1/gemini-4-hydrogen", "gemini-4-hydrogen")
+        ch2 = _FakeChatProv("gemini2/gemini-4-hydrogen", "gemini-4-hydrogen")
+        ch3 = _FakeChatProv("备用渠道/gemini-3.6-flash", "gemini-3.6-flash")
+        ch4 = _FakeChatProv("渠道A/自定义名", "deepseek-v4", "openai_chat_completion")
+        emb0 = _FakeEmbProv("openai_embedding", "@cf/baai/bge-m3", "openai_embedding", 1024)
+        emb1 = _FakeEmbProv("Qwen/Qwen3-Embedding-8B", "Qwen3-Embedding-8B", "openai_embedding", 4096)
+
+        ctx.get_all_providers = lambda: [ch0, ch1, ch2, ch3, ch4]
+        ctx.get_using_provider = lambda umo=None: ch1 if umo == "aiocqhttp:FriendMessage:10001" else ch0
+        ctx.get_all_embedding_providers = lambda: [emb0, emb1]
+        ctx.get_using_embedding_provider = lambda: emb0
+
+        plugin = _make_plugin(store, ctx)
+        plugin.config["comment_interact"] = {
+            "enabled": True,
+            "reply_scope": "whitelist",
+            "reply_provider_id": "",
+            "whitelist_bindings": ["123456=aiocqhttp:FriendMessage:10001|小陈"],
+        }
+        req_holder: dict[str, Any] = {"req": _FakeReq(username="admin")}
+        web_api = VideoWatchWebAPI(plugin, request_getter=lambda: req_holder["req"])
+
+        # 2. GET /providers preserves full `<channel>/<model>` on active_chat_provider_name
+        p_resp = await web_api.api_providers()
+        assert p_resp["status"] == "ok"
+        assert p_resp["data"]["active_chat_provider_id"] == "gemini/gemini-4-hydrogen"
+        assert p_resp["data"]["active_chat_provider_name"] == "gemini/gemini-4-hydrogen"
+
+        # 3. GET /status preserves `<source>/<model>` for embedding_provider_label
+        st_resp = await web_api.api_status()
+        assert st_resp["status"] == "ok"
+        assert st_resp["data"]["memory"]["embedding_provider_label"] == "openai_embedding/@cf/baai/bge-m3"
+
+        # 4. GET /comment-interact/status preserves distinct channel prefix for binding resolved_provider_name
+        req_holder["req"] = _FakeReq(username="admin", query={"limit": "10"})
+        ci_resp = await web_api.api_comment_interact_status()
+        assert ci_resp["status"] == "ok"
+        assert ci_resp["data"]["resolved_default_provider"]["provider_name"] == "gemini/gemini-4-hydrogen"
+        assert ci_resp["data"]["bindings"][0]["resolved_provider_id"] == "gemini1/gemini-4-hydrogen"
+        assert ci_resp["data"]["bindings"][0]["resolved_provider_name"] == "gemini1/gemini-4-hydrogen"
+    finally:
+        await store.close()
