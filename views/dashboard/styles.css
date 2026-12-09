@@ -2474,16 +2474,28 @@ button.kpi-card:hover {
 .provider-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
 .provider-picker-shell { display: block; }
 .provider-picker-card {
+  position: relative;
   display: grid;
   grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);
   gap: 16px;
   align-items: center;
-  padding: 14px 16px;
+  padding: 14px 16px 14px 20px;
   border-radius: var(--r-md);
   border: 1px solid var(--accent-border);
-  border-left: 3.5px solid var(--accent);
   background: var(--surface-muted);
   box-shadow: var(--shadow);
+  --accent-bar: var(--accent);
+}
+.provider-picker-card::before {
+  content: "";
+  position: absolute;
+  left: 7px;
+  top: 8px;
+  bottom: 8px;
+  width: 3.5px;
+  border-radius: 999px;
+  background: var(--accent-bar);
+  pointer-events: none;
 }
 .provider-picker-summary {
   display: flex;
@@ -3372,20 +3384,32 @@ button.kpi-card:hover {
 }
 
 .settings-scope-banner {
+  position: relative;
   display: flex;
   align-items: flex-start;
   gap: 11px;
-  padding: 12px 15px;
+  padding: 12px 15px 12px 20px;
   border-radius: var(--r-md);
   border: 1px solid var(--accent-border);
-  border-left: 3.5px solid var(--accent);
   background: var(--accent-soft);
   color: var(--ink);
+  --accent-bar: var(--accent);
+}
+.settings-scope-banner::before {
+  content: "";
+  position: absolute;
+  left: 7px;
+  top: 7px;
+  bottom: 7px;
+  width: 3.5px;
+  border-radius: 999px;
+  background: var(--accent-bar);
+  pointer-events: none;
 }
 .settings-scope-banner.is-models {
   border-color: var(--info-border);
-  border-left-color: var(--info);
   background: var(--info-soft);
+  --accent-bar: var(--info);
 }
 .settings-models-banner {
   align-items: center;
@@ -3408,13 +3432,13 @@ button.kpi-card:hover {
 }
 .settings-scope-banner.is-bili {
   border-color: var(--bili-border);
-  border-left-color: var(--bili-primary);
   background: var(--bili-soft);
+  --accent-bar: var(--bili-primary);
 }
 .settings-scope-banner.is-douyin {
   border-color: var(--dy-border);
-  border-left-color: var(--dy-primary);
   background: var(--dy-soft);
+  --accent-bar: var(--dy-primary);
 }
 .settings-scope-dot {
   width: 9px;
@@ -3502,25 +3526,39 @@ button.kpi-card:hover {
 .settings-section { display: flex; flex-direction: column; gap: 14px; }
 .settings-grid { display: flex; flex-direction: column; gap: 8px; }
 .toggle-row {
+  position: relative;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 14px;
-  padding: 12px 14px;
+  padding: 12px 14px 12px 18px;
   border-radius: var(--r-sm);
   background: var(--surface-muted);
   border: 1px solid var(--line);
-  border-left: 3px solid transparent;
   cursor: pointer;
   transition: border-color 0.16s var(--ease-out), background 0.16s var(--ease-out);
+}
+.toggle-row::before {
+  content: "";
+  position: absolute;
+  left: 5px;
+  top: 8px;
+  bottom: 8px;
+  width: 3px;
+  border-radius: 999px;
+  background: transparent;
+  pointer-events: none;
+  transition: background 0.16s var(--ease-out);
 }
 .toggle-row:hover {
   border-color: var(--line-strong);
 }
 .toggle-row.is-on {
   border-color: var(--ok-border);
-  border-left-color: var(--ok);
   background: color-mix(in srgb, var(--ok-soft) 45%, var(--surface));
+}
+.toggle-row.is-on::before {
+  background: var(--ok);
 }
 .toggle-copy { display: flex; flex-direction: column; gap: 4px; min-width: 0; flex: 1; }
 .toggle-copy strong { font-size: 13.5px; font-weight: 700; color: var(--ink-strong); line-height: 1.4; }
@@ -3619,7 +3657,8 @@ button.kpi-card:hover {
   padding: 0 10px;
   min-width: 40px;
   border: 1px solid var(--line-strong);
-  border-left: 1px solid var(--line);
+  border-width: 1px 1px 1px 0;
+  box-shadow: inset 1px 0 0 var(--line);
   border-radius: 0 var(--r-xs) var(--r-xs) 0;
   background: var(--surface-muted);
   color: var(--ink-soft);
@@ -4397,6 +4436,39 @@ button.kpi-card:hover {
 .fallback-empty-hint {
   font-size: 12px;
   color: var(--muted);
+}
+
+/* History total pill & pagination bar */
+.history-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.history-limit-select {
+  width: auto;
+  min-width: 108px;
+  padding: 6px 10px;
+  font-size: 12.5px;
+}
+
+.history-footer-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+}
+
+.history-footer-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
 }
 
 @media (prefers-reduced-motion: reduce) {

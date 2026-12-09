@@ -32,7 +32,7 @@
 3. **控制台深度对齐 `private_companion` 的 6 套同款主题与大白话体验**
    - 内置「我会陪你刷视频」可视化面板直接对齐 `private_companion` 的 **6 套同款主题**：日间 **庭院 / 晨雾 / 暮色 / 高对比** 与夜间 **夜读 / 深林**（支持顶栏一键切换、跟随系统，并在 AstrBot 沙箱内通过服务端持久化保存），保持一致的温暖排版与零技术术语的引导式大白话配置体验。
 4. **未安装 `private_companion` 亦可优雅独立运行**
-   - 如果你尚未安装 `private_companion`，插件的所有被动看片注入、7 个对话工具（含全文记忆检索与片段回看）、可视化控制台以及独立兜底主动分享模式均可完整流畅运行，零报错、零强制依赖。
+   - 如果你尚未安装 `private_companion`，插件的所有被动看片注入、6 个对话工具（含全文记忆检索与片段回看）、可视化控制台以及独立兜底主动分享模式均可完整流畅运行，零报错、零强制依赖。
 
 ### `v1.3.3` / `v1.3.2` / `v1.3.1` 重点更新
 
@@ -139,10 +139,11 @@
 | `video_watch(url, depth="standard")` | 观看并解读抖音或 B 站链接、分享文案、BV 号或作品 ID |
 | `video_hot(platform="all", limit=10)` | 获取抖音实时热搜与/或 B 站热门视频榜 |
 | `video_browse(keyword="", platform="all", limit=5)` | 浏览推荐流、热门榜或按关键词跨平台搜索视频候选 |
-| `video_selftest()` | 运行双平台全链路非破坏性自检 |
 | `rewatch_video_segment(target, start_s, end_s, question)` | 回看并精查视频指定时间片段（单次最多 180 秒） |
 | `save_to_watchlist(target, note="")` | 将对方安利的视频、BV 号、UP 主或主题存入待看备忘录（支持可配置 TTL / 永不过期） |
 | `search_watched(query, platform="all", top_k=5)` | 从本地长期观看记忆（FTS5 全文 + 可选向量 + 跨视频主题整理）中检索以前看过的视频 |
+
+> 注：双平台全链路自检可通过 `/video selftest` 指令或 WebUI 仪表盘「一键全链路自检」按钮随时运行，不占用常驻对话工具配额。
 
 ---
 

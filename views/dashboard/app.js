@@ -917,6 +917,12 @@
             level: mockState.biliLoggedIn ? 5 : 0,
             status_text: mockState.biliLoggedIn ? "已登录 · 用于高清视频 / AI 字幕 / 热门刷片与防风控（分享均在 QQ 进行）" : "未登录，扫码可解锁高清视频、AI 字幕与防风控",
             need_refresh: false,
+            auto_refresh_supported: true,
+            has_refresh_token: mockState.biliLoggedIn,
+            auto_refresh_ready: mockState.biliLoggedIn,
+            last_refreshed_at: mockState.biliLoggedIn ? Math.floor(Date.now() / 1000) - 86400 : 0,
+            auto_refresh_status: mockState.biliLoggedIn ? "ready" : "logged_out",
+            auto_refresh_label: mockState.biliLoggedIn ? "自动续期正常" : "扫码登录后自动开启",
           },
         },
         platforms: {
@@ -1079,22 +1085,42 @@
         if (clean === "history") {
           const p = params?.platform || "all";
           const sort = params?.sort === "ranked" ? "ranked" : "recent";
+          const lim = Math.max(1, Math.min(1000, Number(params?.limit || 30)));
           let items = deepClone(p === "all" ? mockState.history : mockState.history.filter((i) => i.platform === p));
           if (sort === "ranked") {
             items.sort((a, b) => (Number(Boolean(b.pinned)) - Number(Boolean(a.pinned))) || ((b.importance || 0) - (a.importance || 0)) || ((b.updated_at || 0) - (a.updated_at || 0)));
           } else {
             items.sort((a, b) => (b.updated_at || 0) - (a.updated_at || 0));
           }
-          return { items, sort };
+          const total = items.length;
+          const sliced = items.slice(0, lim);
+          return {
+            items: sliced,
+            sort,
+            total,
+            all_total: mockState.history.length,
+            limit: lim,
+            has_more: total > sliced.length,
+          };
         }
         if (clean === "history/search") {
           const q = String(params?.q || "").trim().toLowerCase();
           const p = params?.platform || "all";
-          const items = deepClone(mockState.history)
-            .filter((i) => (p === "all" || i.platform === p))
+          const topK = Math.max(1, Math.min(200, Number(params?.top_k || 50)));
+          const pool = deepClone(mockState.history).filter((i) => (p === "all" || i.platform === p));
+          const items = pool
             .filter((i) => !q || `${i.title} ${i.author} ${i.summary} ${i.taste_reason || ""}`.toLowerCase().includes(q))
+            .slice(0, topK)
             .map((i) => Object.assign(i, { score: 0.91, match_backend: mockConfig.memory.enable_embedding_search ? "fts5+embedding" : "fts5" }));
-          return { query: q, items, total: items.length, fts5_enabled: true, embedding_enabled: Boolean(mockConfig.memory.enable_embedding_search) };
+          return {
+            query: q,
+            items,
+            total: items.length,
+            library_total: pool.length,
+            top_k: topK,
+            fts5_enabled: true,
+            embedding_enabled: Boolean(mockConfig.memory.enable_embedding_search),
+          };
         }
         if (clean === "history/refresh-candidates") {
           return { items: deepClone(mockState.refreshCandidates), count: mockState.refreshCandidates.length, min_age_days: 7, platform: params?.platform || "all" };
@@ -1419,6 +1445,10 @@
     history: [],
     historyPlatform: "all",
     historySort: "recent",
+    historyLimit: 30,
+    historyTotal: 0,
+    historyAllTotal: 0,
+    historyHasMore: false,
     historyQuery: "",
     historySearchActive: false,
     historySearchMeta: null,
@@ -3272,6 +3302,50 @@
     }
   }
 
+  function formatMonthDayTime(tsSec) {
+    const n = Number(tsSec || 0);
+    if (!Number.isFinite(n) || n <= 0) return "";
+    const d = new Date(n * 1000);
+    if (Number.isNaN(d.getTime())) return "";
+    const mm = String(d.getMonth() + 1).padStart(2, "0");
+    const dd = String(d.getDate()).padStart(2, "0");
+    const hh = String(d.getHours()).padStart(2, "0");
+    const mi = String(d.getMinutes()).padStart(2, "0");
+    return `${mm}-${dd} ${hh}:${mi}`;
+  }
+
+  function updateHistoryMetaUi() {
+    const pill = $("history-total-pill");
+    if (pill) {
+      const total = Number(state.historyTotal || 0);
+      const allTotal = Number(state.historyAllTotal || total);
+      if (state.historyPlatform !== "all" && allTotal > 0 && allTotal !== total) {
+        pill.textContent = `${labelPlatform(state.historyPlatform)} ${total} 条 / 共 ${allTotal} 条`;
+      } else {
+        pill.textContent = `共 ${total} 条`;
+      }
+    }
+    const footer = $("history-footer-bar");
+    if (!footer) return;
+    const shown = state.history.length;
+    const total = Number(state.historyTotal || shown);
+    if (state.historySearchActive || total === 0) {
+      footer.hidden = true;
+      return;
+    }
+    footer.hidden = false;
+    const summaryEl = $("history-footer-summary");
+    if (summaryEl) {
+      summaryEl.textContent = state.historyHasMore
+        ? `当前展示最新 ${shown} 条 / 共 ${total} 条观看记录（顶部搜索框支持检索全部 ${total} 条）`
+        : `已展示全部 ${shown} 条观看记录`;
+    }
+    const moreBtn = $("btn-history-load-more");
+    if (moreBtn) moreBtn.hidden = !state.historyHasMore;
+    const allBtn = $("btn-history-show-all");
+    if (allBtn) allBtn.hidden = !state.historyHasMore;
+  }
+
   async function loadHistory(silent = false) {
     const container = $("history-list");
     if (!silent && container) {
@@ -3281,15 +3355,19 @@
       const data = await apiGet("history", {
         platform: state.historyPlatform,
         sort: state.historySort,
-        limit: 30,
+        limit: state.historyLimit,
       });
       state.history = Array.isArray(data?.items) ? data.items : [];
+      state.historyTotal = Number(data?.total ?? state.history.length);
+      state.historyAllTotal = Number(data?.all_total ?? state.historyTotal);
+      state.historyHasMore = Boolean(data?.has_more ?? (state.historyTotal > state.history.length));
       state.historySearchActive = false;
       state.historySearchMeta = null;
       const metaBar = $("history-search-meta");
       if (metaBar) metaBar.hidden = true;
       const clearBtn = $("btn-history-search-clear");
       if (clearBtn) clearBtn.hidden = !state.historyQuery.trim();
+      updateHistoryMetaUi();
       renderHistory();
     } catch (err) {
       if (container) {
@@ -3298,31 +3376,35 @@
     }
   }
 
-  async function runHistorySearch(silent = false) {
+  async function runHistorySearch(silent = false, customTopK = null) {
     const q = String($("history-search")?.value || state.historyQuery || "").trim();
     state.historyQuery = q;
     if (!q) {
       clearHistorySearch();
       return;
     }
+    const reqTopK = Math.max(10, Math.min(200, Number(customTopK || 50)));
     const container = $("history-list");
     const metaBar = $("history-search-meta");
     const clearBtn = $("btn-history-search-clear");
     if (clearBtn) clearBtn.hidden = false;
     if (!silent && container) {
-      container.innerHTML = `<div class="empty-state">正在检索历史看片记忆…</div>`;
+      container.innerHTML = `<div class="empty-state">正在检索全库历史看片记忆…</div>`;
     }
     try {
       const data = await apiGet("history/search", {
         q,
         platform: state.historyPlatform,
-        top_k: 20,
+        top_k: reqTopK,
       });
       state.history = Array.isArray(data?.items) ? data.items : [];
       state.historySearchActive = true;
+      const libTotal = Number(data?.library_total ?? state.historyTotal ?? state.history.length);
       state.historySearchMeta = {
         query: q,
         total: Number(data?.total ?? state.history.length),
+        library_total: libTotal,
+        top_k: Number(data?.top_k ?? reqTopK),
         fts5_enabled: Boolean(data?.fts5_enabled),
         embedding_enabled: Boolean(data?.embedding_enabled),
       };
@@ -3330,9 +3412,18 @@
         const modeTxt = state.historySearchMeta.embedding_enabled
           ? "中文全文 + 语义融合检索"
           : (state.historySearchMeta.fts5_enabled ? "本地中文全文检索" : "本地关键词匹配");
+        const scopeTxt = libTotal > 0 ? `（覆盖全库共 ${libTotal} 条）` : "";
+        const expandHtml = (state.historySearchMeta.total >= reqTopK && reqTopK < 200)
+          ? `<button type="button" class="btn btn-ghost btn-xs" data-action="history-search-expand">展开更多匹配（最多 200 条）</button>`
+          : "";
         metaBar.hidden = false;
-        metaBar.innerHTML = `<span><strong>${escapeHtml(modeTxt)}</strong> · 关键词「${escapeHtml(q)}」命中 <strong>${state.historySearchMeta.total}</strong> 条视频记忆</span>`;
+        metaBar.innerHTML = `<span><strong>${escapeHtml(modeTxt)}</strong>${escapeHtml(scopeTxt)} · 关键词「${escapeHtml(q)}」命中 <strong>${state.historySearchMeta.total}</strong> 条视频记忆</span>${expandHtml}`;
+        const expandBtn = metaBar.querySelector('[data-action="history-search-expand"]');
+        if (expandBtn) {
+          expandBtn.addEventListener("click", () => runHistorySearch(false, 200));
+        }
       }
+      updateHistoryMetaUi();
       renderHistory();
     } catch (err) {
       showToast(err.message || "检索观看记忆失败", "error");
@@ -3860,6 +3951,25 @@
       : "扫码可解锁高清视频、AI 字幕与热门刷片防风控，收看与分享全部在 QQ 内完成");
     $("btn-bili-login").textContent = bili.logged_in ? "切换扫码" : "扫码登录";
     $("btn-bili-logout").hidden = !bili.logged_in;
+
+    const biliArBadge = $("bili-auto-refresh-badge");
+    const biliArMeta = $("bili-auto-refresh-meta");
+    if (biliArBadge && biliArMeta) {
+      const lastRefText = formatMonthDayTime(bili.last_refreshed_at);
+      if (!bili.logged_in) {
+        biliArBadge.className = "mini-badge";
+        biliArBadge.textContent = bili.auto_refresh_label || "扫码登录后自动开启";
+        biliArMeta.textContent = "支持免重扫 RSA-OAEP 静默续期";
+      } else if (bili.auto_refresh_ready) {
+        biliArBadge.className = bili.need_refresh ? "mini-badge is-warn" : "mini-badge is-running";
+        biliArBadge.textContent = bili.auto_refresh_label || "自动续期正常";
+        biliArMeta.textContent = lastRefText ? `上次续期 ${lastRefText}` : "免重扫静默续期就绪";
+      } else {
+        biliArBadge.className = "mini-badge is-warn";
+        biliArBadge.textContent = bili.auto_refresh_label || "旧登录缺续期凭证 · 建议重扫";
+        biliArMeta.textContent = "重扫一次即可开启免重扫自动续期";
+      }
+    }
 
     const summary = st.config_summary || {};
     const biliQqMode = summary.bilibili_qq_share_mode || "smart_video_miniapp_link";
@@ -6791,6 +6901,34 @@
     });
     $("btn-history-search").addEventListener("click", () => runHistorySearch());
     $("btn-history-search-clear").addEventListener("click", clearHistorySearch);
+    const limitSel = $("history-limit-select");
+    if (limitSel) {
+      limitSel.addEventListener("change", (ev) => {
+        const nextLim = Math.max(10, Math.min(1000, parseInt(ev.target.value, 10) || 30));
+        state.historyLimit = nextLim;
+        loadHistory();
+      });
+    }
+    const loadMoreBtn = $("btn-history-load-more");
+    if (loadMoreBtn) {
+      loadMoreBtn.addEventListener("click", () => {
+        const nextLim = Math.min(1000, Math.max(state.historyLimit + 60, state.history.length + 60));
+        state.historyLimit = nextLim;
+        if (limitSel) {
+          const opt = Array.from(limitSel.options).find((o) => Number(o.value) >= nextLim);
+          if (opt) limitSel.value = opt.value;
+        }
+        loadHistory();
+      });
+    }
+    const showAllBtn = $("btn-history-show-all");
+    if (showAllBtn) {
+      showAllBtn.addEventListener("click", () => {
+        state.historyLimit = 1000;
+        if (limitSel) limitSel.value = "1000";
+        loadHistory();
+      });
+    }
     $("btn-refresh-history").addEventListener("click", () => {
       if (state.historySearchActive && state.historyQuery.trim()) runHistorySearch();
       else loadHistory();

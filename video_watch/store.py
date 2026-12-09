@@ -1648,6 +1648,20 @@ class WatchStore:
                 rows = await cur.fetchall()
         return [dict(r) for r in rows]
 
+    async def count_history(self, *, platform: str | None = None) -> int:
+        """Count total stored video history rows (optionally filtered by platform)."""
+        if platform:
+            sql = "SELECT COUNT(*) AS cnt FROM videos WHERE platform = ?"
+            params: tuple[Any, ...] = (str(platform),)
+        else:
+            sql = "SELECT COUNT(*) AS cnt FROM videos"
+            params = ()
+        async with self._lock:
+            conn = self._require_conn()
+            async with conn.execute(sql, params) as cur:
+                row = await cur.fetchone()
+        return int(row["cnt"]) if row is not None else 0
+
     async def list_history(
         self,
         *,

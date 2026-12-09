@@ -46,7 +46,7 @@ BILI_CONFIRM_REFRESH_URL = (
     "https://passport.bilibili.com/x/passport-login/web/confirm/refresh"
 )
 
-# Public RSA-2048 key published by Bilibili Web Passport for correspondPath OAEP-SHA256
+# Public RSA-1024 key published by Bilibili Web Passport for correspondPath OAEP-SHA256
 _BILI_CORRESPOND_PUBLIC_KEY_PEM: bytes = (
     b"-----BEGIN PUBLIC KEY-----\n"
     b"MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQDLgd2OAkcGVtoE3ThUREbio0Eg\n"
@@ -237,6 +237,7 @@ class BilibiliAuthManager:
         self._face: str = ""
         self._level: int = 0
         self._need_refresh: bool = False
+        self._last_refreshed_at: float = 0.0
         self.last_wbi_urls: tuple[str, str] = ("", "")
         self._last_health_check_at: float = 0.0
         self._last_auto_refresh_attempt_at: float = 0.0
@@ -301,6 +302,10 @@ class BilibiliAuthManager:
         except (TypeError, ValueError):
             self._level = 0
         self._need_refresh = bool(raw.get("need_refresh", False))
+        try:
+            self._last_refreshed_at = max(0.0, float(raw.get("last_refreshed_at") or 0.0))
+        except (TypeError, ValueError):
+            self._last_refreshed_at = 0.0
 
     def _save_session(self) -> None:
         self.data_dir.mkdir(parents=True, exist_ok=True)
@@ -319,6 +324,7 @@ class BilibiliAuthManager:
             "face": self._face,
             "level": self._level,
             "need_refresh": self._need_refresh,
+            "last_refreshed_at": self._last_refreshed_at,
             "updated_at": time.time(),
         }
         tmp = self.session_path.with_suffix(".json.tmp")
@@ -380,6 +386,32 @@ class BilibiliAuthManager:
     def account_info(self) -> BiliAccountInfo:
         """Alias for `get_account_info()`."""
         return self.get_account_info()
+
+    def get_auto_refresh_status(self) -> dict[str, Any]:
+        """Return safe, non-sensitive Cookie RSA-OAEP auto-refresh status for Dashboard UI."""
+        logged = self.is_logged_in()
+        has_token = self.has_refresh_token()
+        last_ts = float(self._last_refreshed_at or 0.0) if logged else 0.0
+        if not logged:
+            code = "logged_out"
+            label = "扫码登录后自动开启"
+        elif not has_token:
+            code = "missing_refresh_token"
+            label = "旧登录缺续期凭证 · 建议重扫开启"
+        elif self._need_refresh:
+            code = "pending_refresh"
+            label = "待静默续期 · 自动续期就绪"
+        else:
+            code = "ready"
+            label = "自动续期正常"
+        return {
+            "auto_refresh_supported": True,
+            "has_refresh_token": has_token,
+            "auto_refresh_ready": bool(logged and has_token),
+            "last_refreshed_at": last_ts,
+            "status_code": code,
+            "status_label": label,
+        }
 
     def get_cookies_dict(self, *, include_auth: bool = True) -> dict[str, str]:
         """Build cookie dict for `api.bilibili.com` / `api.vc.bilibili.com` (NEVER send to CDN!)."""
@@ -856,6 +888,7 @@ class BilibiliAuthManager:
             if new_refresh_token:
                 self._refresh_token = new_refresh_token
             self._need_refresh = False
+            self._last_refreshed_at = time.time()
             if self._dede_user_id.isdigit():
                 self._mid = int(self._dede_user_id)
             self._save_session()
@@ -1081,6 +1114,7 @@ class BilibiliAuthManager:
         self._face = ""
         self._level = 0
         self._need_refresh = False
+        self._last_refreshed_at = 0.0
         self._last_health_check_at = 0.0
         self._last_auto_refresh_attempt_at = 0.0
         self._save_session()
