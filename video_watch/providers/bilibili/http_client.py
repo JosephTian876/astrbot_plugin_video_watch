@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import html
-import logging
 import re
 import time
 import urllib.parse
@@ -41,9 +40,7 @@ from ..base import (
 from .auth import BILI_DEFAULT_HEADERS, BILI_DESKTOP_UA, BilibiliAuthManager
 from .wbi import WbiSigner
 
-from ...log_utils import get_logger
-
-logger = get_logger(__name__)
+from astrbot.api import logger
 
 BILI_VIEW_URL = "https://api.bilibili.com/x/web-interface/view"
 BILI_TAGS_URL = "https://api.bilibili.com/x/tag/archive/tags"

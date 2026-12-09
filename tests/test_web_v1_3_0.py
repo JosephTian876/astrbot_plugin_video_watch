@@ -84,7 +84,7 @@ class _FakeContextV13:
 
 def _make_plugin(store: WatchStore, ctx: _FakeContextV13) -> Any:
     p = types.SimpleNamespace()
-    p.PLUGIN_VERSION = "1.3.1"
+    p.PLUGIN_VERSION = "1.3.2"
     p.context = ctx
     p.config = {
         "reactive": {"enable": True},
@@ -393,7 +393,7 @@ async def test_v1_3_0_all_9_new_routes_end_to_end(tmp_path: Path) -> None:
         req_holder["req"] = _FakeReq(username="admin")
         r_status = await api.api_status()
         assert r_status["status"] == "ok"
-        assert r_status["data"]["plugin_version"] == "1.3.1"
+        assert r_status["data"]["plugin_version"] == "1.3.2"
         mem = r_status["data"]["memory"]
         assert mem["topic_count"] == 1
         assert mem["archived_count"] == 1
@@ -517,7 +517,7 @@ def test_v1_3_0_dashboard_brand_themes_routes_and_static_parity() -> None:
     assert "<title>我会陪你刷视频" in html
     assert '<h1 class="brand-title">我会陪你刷视频</h1>' in html
     assert 'src="./logo.png"' in html
-    assert ">v1.3.1<" in html
+    assert ">v1.3.2<" in html
     logo_bytes = (DASHBOARD_DIR / "logo.png").read_bytes()
     assert logo_bytes.startswith(b"\x89PNG\r\n\x1a\n"), "views/dashboard/logo.png must be a valid PNG"
 
@@ -946,7 +946,7 @@ def test_v1_3_1_dashboard_static_parity_and_smart_llm_slots() -> None:
     schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
 
     # 1. Version v1.3.1 + brand intact
-    assert ">v1.3.1<" in html
+    assert ">v1.3.2<" in html
     assert '<h1 class="brand-title">我会陪你刷视频</h1>' in html
 
     # 2. All 5 new v1.3.1 LLM slot data-cfg keys exist in index.html & _conf_schema.json
@@ -994,3 +994,53 @@ def test_v1_3_1_dashboard_static_parity_and_smart_llm_slots() -> None:
     visible_html = re.sub(r"<[^>]+>", " ", html)
     for forbidden in ("SESSDATA", "bili_jct", "DedeUserID", "Cookie", "provider_id", "UMO", "aweme_id"):
         assert not re.search(forbidden, visible_html, re.IGNORECASE), f"Forbidden jargon in HTML: {forbidden}"
+
+
+def test_v1_3_1_guided_wizard_editorial_polish_contracts() -> None:
+    """Verify the polished 4-step Guided Setup Wizard matches private_companion editorial craft with 0 new routes."""
+    html = (DASHBOARD_DIR / "index.html").read_text(encoding="utf-8")
+    css = (DASHBOARD_DIR / "styles.css").read_text(encoding="utf-8")
+    js = (DASHBOARD_DIR / "app.js").read_text(encoding="utf-8")
+
+    # 1. All new editorial wizard sections, inline Bilibili bind controls, 6-theme swatch strip & eco grid IDs exist
+    for wiz_id in (
+        "wiz-readiness-chip",
+        "wiz-inline-notice",
+        "wiz-companion-identity-card",
+        "wiz-slot-disclosure",
+        "wiz-slot-taste",
+        "wiz-slot-pick",
+        "btn-wiz-step1-skip",
+        "wiz-persona-taste-strip",
+        "wiz-rg-disclosure",
+        "wiz-step3-live-summary",
+        "wiz-ci-quick-card",
+        "wiz-ci-scope",
+        "wiz-ci-bind-mid",
+        "wiz-ci-bind-target",
+        "btn-wiz-ci-bind-add",
+        "wiz-ci-bindings-pills",
+        "wiz-channels-disclosure",
+        "wiz-douyin-disclosure",
+        "wiz-theme-strip",
+        "wiz-eco-grid",
+        "wiz-finish-banner",
+        "btn-wiz-goto-sandbox",
+    ):
+        assert f'id="{wiz_id}"' in html, f"Missing polished wizard DOM id: {wiz_id}"
+
+    # 2. Exact 6 private_companion theme swatches + auto in Step 4
+    for theme_id in ("courtyard", "dawn", "dusk", "contrast", "night", "walnut", "auto"):
+        assert f'data-wiz-theme="{theme_id}"' in html, f"Missing Step 4 theme swatch: {theme_id}"
+
+    # 3. Zero inline style="" inside #wizard-step-4 and zero inline on*= handlers anywhere
+    m_s4 = re.search(r'<div id="wizard-step-4"[\s\S]*?</section>', html)
+    assert m_s4 is not None
+    assert "style=" not in m_s4.group(0), "Step 4 must not contain inline style attributes"
+    assert not re.search(r"\son[a-z]+\s*=", html, re.IGNORECASE)
+
+    # 4. Editorial wizard CSS classes & JS helpers present
+    for css_sel in (".wiz-notice", ".wiz-identity-card", ".wiz-disclosure", ".wiz-live-summary", ".wiz-ci-card", ".wiz-theme-strip", ".wiz-eco-grid", ".wiz-finish-banner"):
+        assert css_sel in css, f"Missing wizard CSS selector: {css_sel}"
+    for js_fn in ("showWizardNotice", "renderWizardIdentityCard", "populateWizardSlotSelects", "renderWizardPersonaStrip", "renderWizardStep3LiveSummary", "renderWizardCommentInteractQuick", "handleWizardAddBinding", "renderWizardStep4"):
+        assert js_fn in js, f"Missing wizard JS function: {js_fn}"

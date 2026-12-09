@@ -16,7 +16,6 @@ from __future__ import annotations
 import asyncio
 import io
 import json
-import logging
 import os
 import re
 import time
@@ -26,12 +25,10 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+from astrbot.api import logger
 
-from ...log_utils import get_logger
 from ...models import BiliAccountInfo
 from ..base import BilibiliTransportError, RateLimitError
-
-logger = get_logger(__name__)
 
 BILI_SPI_URL = "https://api.bilibili.com/x/frontend/finger/spi"
 BILI_QR_GENERATE_URL = (

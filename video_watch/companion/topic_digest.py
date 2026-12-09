@@ -24,10 +24,9 @@ import re
 import time
 from typing import Any
 
-from ..log_utils import get_logger
-from ..models import VideoDigest
+from astrbot.api import logger
 
-logger = get_logger("astrbot_plugin_video_watch.companion.topic_digest")
+from ..models import VideoDigest
 
 DEFAULT_TOPIC_DIGEST_EVERY_N = 20
 DEFAULT_MIN_VIDEOS_PER_TOPIC = 2

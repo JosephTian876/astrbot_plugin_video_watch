@@ -13,7 +13,6 @@ import hashlib
 import importlib
 import inspect
 import json
-import logging
 import re
 import sys
 import time
@@ -25,10 +24,9 @@ from typing import Any, Literal
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
-from ..log_utils import get_logger
-from .role_gate import RoleContextSnapshot
+from astrbot.api import logger
 
-logger = get_logger("astrbot_plugin_video_watch.companion.bridge")
+from .role_gate import RoleContextSnapshot
 
 PRIVATE_COMPANION_STAR_NAME = "astrbot_plugin_private_companion"
 PRIVATE_COMPANION_MAIN_MODULE = "data.plugins.astrbot_plugin_private_companion.main"

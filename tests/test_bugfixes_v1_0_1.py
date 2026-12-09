@@ -500,18 +500,37 @@ def test_ordered_candidate_providers_does_not_march_through_all_9_providers() ->
 
 
 # ---------------------------------------------------------------------------
-# 7. log_utils routes through AstrBot plugin logger cleanly
+# 7. Marketplace logger & data-dir compliance (pure astrbot.api.logger, no log_utils)
 # ---------------------------------------------------------------------------
 
 
-def test_log_utils_exists_and_logs_cleanly() -> None:
-    from video_watch.log_utils import get_logger
+def test_marketplace_logger_and_data_dir_compliance() -> None:
+    import re
+    from astrbot.api import logger as astrbot_logger
 
-    lg = get_logger("video_watch.test")
-    assert hasattr(lg, "info")
-    assert hasattr(lg, "warning")
-    assert hasattr(lg, "error")
-    lg.debug("smoke debug")
+    assert hasattr(astrbot_logger, "info")
+    assert hasattr(astrbot_logger, "warning")
+    assert hasattr(astrbot_logger, "error")
+    astrbot_logger.debug("smoke debug")
+
+    plugin_root = Path(__file__).resolve().parent.parent
+    assert not (plugin_root / "video_watch" / "log_utils.py").exists()
+
+    prod_files = [plugin_root / "main.py", *(plugin_root / "video_watch").rglob("*.py")]
+    forbidden_patterns = (
+        re.compile(r"^\s*import\s+logging\b", re.MULTILINE),
+        re.compile(r"^\s*from\s+logging\b", re.MULTILINE),
+        re.compile(r"\blogging\.Handler\b"),
+        re.compile(r"\blogging\.getLogger\b"),
+        re.compile(r"\blog_utils\b"),
+        re.compile(r"\bgettempdir\s*\("),
+    )
+    for py_file in prod_files:
+        if "__pycache__" in py_file.parts:
+            continue
+        src = py_file.read_text(encoding="utf-8")
+        for pat in forbidden_patterns:
+            assert pat.search(src) is None, f"Forbidden pattern {pat.pattern} in {py_file}"
 
 
 # ---------------------------------------------------------------------------

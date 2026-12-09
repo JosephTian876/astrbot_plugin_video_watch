@@ -17,7 +17,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
-from ..log_utils import get_logger
+from astrbot.api import logger
+
 from ..media import async_media_workdir
 from ..media.embedding import (
     build_digest_embedding_text,
@@ -78,8 +79,6 @@ from .reactive import (
     VideoWatchService,
 )
 from .role_gate import RoleBrowseDecision, RoleBrowseGate
-
-logger = get_logger("astrbot_plugin_video_watch.companion.proactive")
 
 QqShareMode = Literal["off", "message_only", "video_only", "video_and_message"]
 BilibiliQqShareMode = Literal[

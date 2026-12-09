@@ -14,7 +14,6 @@ from __future__ import annotations
 import asyncio
 import io
 import json
-import logging
 import math
 import random
 import time
@@ -24,9 +23,9 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+from astrbot.api import logger
 from PIL import Image
 
-from ...log_utils import get_logger
 from ...models import (
     DmMessage,
     DmShareCardResult,
@@ -44,8 +43,6 @@ from ..base import (
 from .auth import BILI_DESKTOP_UA, BilibiliAuthManager
 from .http_client import BilibiliHttpClient, normalize_bili_url
 from .wbi import WbiSigner
-
-logger = get_logger(__name__)
 
 BILI_DM_GET_SESSIONS_URL = (
     "https://api.vc.bilibili.com/session_svr/v1/session_svr/get_sessions"

@@ -19,23 +19,19 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
-import logging
 import random
-import tempfile
 import time
 from collections.abc import AsyncGenerator, Mapping
 from pathlib import Path
 from typing import Any
 
 import httpx
+from astrbot.api import logger
 
-from ...log_utils import get_logger
 from ...models import DmMessage, WatchConfig
 from ..base import AuthExpiredError, BilibiliTransportError, RateLimitError
 from .auth import BILI_DESKTOP_UA, BilibiliAuthManager
 from .dm_client import BilibiliDmClient, chunk_bili_dm_text
-
-logger = get_logger("astrbot_plugin_video_watch.providers.bilibili.dm_adapter")
 
 try:
     from astrbot.api.message_components import Image, Plain
@@ -790,7 +786,9 @@ class BilibiliPlatformAdapter(Platform):
             self._save_peer_map()
 
     def _inbound_image_dir(self) -> Path:
-        base = self._temp_dir or (Path(tempfile.gettempdir()) / "astrbot_plugin_video_watch")
+        base = self._temp_dir or (
+            Path("data") / "plugin_data" / "astrbot_plugin_video_watch" / "tmp"
+        )
         return base / "bili_dm_inbound"
 
     async def poll_once(self) -> int:

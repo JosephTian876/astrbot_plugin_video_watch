@@ -6,7 +6,6 @@ import asyncio
 import base64
 import inspect
 import json
-import logging
 import os
 import re
 import time
@@ -60,9 +59,7 @@ from ..url_parser import (
     is_valid_bvid,
 )
 
-from ..log_utils import get_logger
-
-logger = get_logger("astrbot_plugin_video_watch.companion.reactive")
+from astrbot.api import logger
 
 MAX_REFS_PER_TURN = 2
 MAX_THUMB_CACHE_BYTES = 20 * 1024 * 1024  # 20 MB bounded LRU cache

@@ -23,7 +23,8 @@ import re
 import time
 from typing import Any, Literal
 
-from ..log_utils import get_logger
+from astrbot.api import logger
+
 from ..providers.base import AuthExpiredError, RateLimitError
 from ..providers.bilibili.comment_client import (
     BilibiliCommentClient,
@@ -32,8 +33,6 @@ from ..providers.bilibili.comment_client import (
 from ..store import WatchStore
 from .bridge import CompanionBridge, redact_identifier
 from .role_gate import RoleBrowseGate, RoleCommentDecision
-
-logger = get_logger("astrbot_plugin_video_watch.companion.comment_interact")
 
 ReplyScope = Literal["owner_only", "whitelist", "all"]
 VALID_REPLY_SCOPES: frozenset[str] = frozenset({"owner_only", "whitelist", "all"})

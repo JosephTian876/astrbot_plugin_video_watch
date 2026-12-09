@@ -17,9 +17,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
-import logging
 import random
-import tempfile
 import time
 from collections.abc import AsyncGenerator, Mapping
 from pathlib import Path
@@ -31,9 +29,7 @@ from .dm_client import DouyinDmClient, chunk_dm_text
 from .imapi_proto import sniff_image_ext
 from .shared_browser import SharedBrowserManager
 
-from ...log_utils import get_logger
-
-logger = get_logger("astrbot_plugin_video_watch.providers.douyin.dm_adapter")
+from astrbot.api import logger
 
 try:
     from astrbot.api.message_components import Image, Plain
@@ -808,7 +804,9 @@ class DouyinPlatformAdapter(Platform):
         return sid
 
     def _inbound_image_dir(self) -> Path:
-        base = self._temp_dir or (Path(tempfile.gettempdir()) / "astrbot_plugin_video_watch")
+        base = self._temp_dir or (
+            Path("data") / "plugin_data" / "astrbot_plugin_video_watch" / "tmp"
+        )
         return base / "douyin_dm_inbound"
 
     async def poll_once(self) -> int:

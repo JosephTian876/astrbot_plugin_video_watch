@@ -10,11 +10,9 @@ from __future__ import annotations
 
 import asyncio
 import json
-import logging
 import os
 import subprocess
 import sys
-import tempfile
 import time
 from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager
@@ -25,9 +23,7 @@ from typing import Any
 from ...models import DmLoginResult, HealthStatus, WatchConfig
 from ..base import BrowserUnavailableError, CaptchaError
 
-from ...log_utils import get_logger
-
-logger = get_logger(__name__)
+from astrbot.api import logger
 
 DOUYIN_HOME_URL = "https://www.douyin.com/"
 DOUYIN_CHAT_URL = "https://www.douyin.com/chat"
@@ -231,7 +227,12 @@ class SharedBrowserManager:
         configured = (self.config.browser_user_data_dir or "").strip()
         if configured:
             return Path(configured)
-        return Path(tempfile.gettempdir()) / "astrbot_video_watch_edge_profile"
+        return (
+            Path("data")
+            / "plugin_data"
+            / "astrbot_plugin_video_watch"
+            / "browser_profile"
+        )
 
     def _has_persisted_profile(self) -> bool:
         profile_dir = self._profile_dir_path()

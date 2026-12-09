@@ -49,7 +49,6 @@ from tests.test_role_gate import (
 @pytest.mark.asyncio
 async def test_role_gate_fail_closed_when_companion_installed_but_snapshot_fails_or_none(
     monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
 ) -> None:
     assert DEFAULT_JUDGE_TIMEOUT_S == 25.0
     assert RoleGateConfig().judge_timeout_s == 25.0
@@ -98,13 +97,20 @@ async def test_role_gate_fail_closed_when_companion_installed_but_snapshot_fails
     assert dec_standalone_comment.allow_reply is True
 
     # TimeoutError (which has empty str()) logs exception class name explicitly
+    from video_watch.companion import role_gate as role_gate_mod
+
     harness.mount(monkeypatch)
     bridge2 = CompanionBridge(_FakeLLMContext([asyncio.TimeoutError()]), CompanionBridgeConfig())
     gate2 = RoleBrowseGate(bridge2, context=bridge2.context, config=RoleGateConfig())
-    with caplog.at_level(logging.WARNING, logger="astrbot_plugin_video_watch.companion.role_gate"):
-        dec_to = await gate2.evaluate(force_fresh=True)
+    warnings_logged: list[str] = []
+
+    def _capture_warning(msg: Any, *args: Any, **_kw: Any) -> None:
+        warnings_logged.append((str(msg) % args) if args else str(msg))
+
+    monkeypatch.setattr(role_gate_mod.logger, "warning", _capture_warning)
+    dec_to = await gate2.evaluate(force_fresh=True)
     assert dec_to.tier == "fallback_closed"
-    assert any("TimeoutError" in rec.getMessage() for rec in caplog.records)
+    assert any("TimeoutError" in entry for entry in warnings_logged)
     harness.runtime.close()
 
 

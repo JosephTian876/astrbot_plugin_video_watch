@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import logging
 import sys
 import time
 import types
@@ -30,7 +29,6 @@ from video_watch.media.extractor import (
     plan_audio_stt_windows,
 )
 from video_watch.media.understand import (
-    SilentMediaDropError,
     VideoUnderstandingEngine,
     _SYSTEM_PROMPT,
     _build_metadata_context,
@@ -760,7 +758,7 @@ def test_rejects_prose_wrapped_mixed_refusal_and_non_cacheable_metadata_only() -
 
 
 @pytest.mark.asyncio
-async def test_astrbot_silent_media_drop_monitor_blocks_hallucination_and_is_task_isolated(
+async def test_astrbot_media_drop_and_refusal_fallback_without_logging_hooks(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     fake_mp4 = tmp_path / "sample.mp4"
@@ -776,52 +774,42 @@ async def test_astrbot_silent_media_drop_monitor_blocks_hallucination_and_is_tas
     monkeypatch.setattr(understand_mod, "extract_hybrid_keyframes", _fake_keyframes)
     monkeypatch.setattr(understand_mod, "extract_audio_track", _fake_audio)
 
-    async def _dropping_llm(**_kwargs: Any) -> Any:
-        # Simulate AstrBot core silently stripping images and retrying text-only!
-        logging.getLogger("astrbot").warning("请求失败，已移除图片并重试")
-        return types.SimpleNamespace(
-            completion_text=json.dumps(
-                {
-                    "summary": "纯靠标题脑补的咖啡机内容",
-                    "visual_highlights": ["[帧1] 脑补画面"],
-                },
-                ensure_ascii=False,
-            )
-        )
+    # 1. Provider returns empty text when images were attached -> rejected & degrades to non-cacheable metadata_only
+    async def _empty_llm(**_kwargs: Any) -> Any:
+        return types.SimpleNamespace(completion_text="   ")
 
-    prov = _FakeVisionOnlyProvider("vision_drop_prov")
-    ctx = _FakeContext([prov], llm_fn=_dropping_llm)
-    engine = VideoUnderstandingEngine(
-        ctx,
+    prov = _FakeVisionOnlyProvider("vision_empty_prov")
+    ctx_empty = _FakeContext([prov], llm_fn=_empty_llm)
+    engine_empty = VideoUnderstandingEngine(
+        ctx_empty,
         WatchConfig(enable_native_video=False, enable_native_audio=False, use_stt_fallback=False),
     )
 
-    with pytest.raises(SilentMediaDropError):
-        await engine._call_astrbot_vlm(
-            "vision_drop_prov", prompt="test", image_urls=[str(fake_frame)]
+    with pytest.raises(ValueError, match="empty text"):
+        await engine_empty._call_astrbot_vlm(
+            "vision_empty_prov", prompt="test", image_urls=[str(fake_frame)]
         )
 
-    # End-to-end understand() must reject the dropped call and degrade to non-cacheable metadata_only
-    digest = await engine.understand(_make_sample_media(), local_video_path=fake_mp4)
-    assert digest.mode_used == "metadata_only"
-    assert digest.cacheable is False
+    digest_empty = await engine_empty.understand(_make_sample_media(), local_video_path=fake_mp4)
+    assert digest_empty.mode_used == "metadata_only"
+    assert digest_empty.cacheable is False
 
-    # Verify ContextVar isolation across two concurrent tasks (task A logs drop, task B stays clean!)
-    async def _task_a() -> bool:
-        with understand_mod.monitor_astrbot_media_drop() as ev:
-            await asyncio.sleep(0.01)
-            logging.getLogger("astrbot").warning("已移除图片并重试")
-            await asyncio.sleep(0.02)
-            return bool(ev)
+    # 2. Provider echoes media-drop / blind refusal text -> caught purely by response inspection (no logging.Handler!)
+    assert detect_vision_refusal("请求失败，已移除图片并重试", expect_visual=True) is not None
 
-    async def _task_b() -> bool:
-        with understand_mod.monitor_astrbot_media_drop() as ev:
-            await asyncio.sleep(0.03)
-            return bool(ev)
+    async def _refusal_llm(**_kwargs: Any) -> Any:
+        return types.SimpleNamespace(
+            completion_text="抱歉，没有收到图片，我只能根据标题猜测这是咖啡机评测。"
+        )
 
-    dropped_a, dropped_b = await asyncio.gather(_task_a(), _task_b())
-    assert dropped_a is True
-    assert dropped_b is False
+    ctx_refusal = _FakeContext([prov], llm_fn=_refusal_llm)
+    engine_refusal = VideoUnderstandingEngine(
+        ctx_refusal,
+        WatchConfig(enable_native_video=False, enable_native_audio=False, use_stt_fallback=False),
+    )
+    digest_refusal = await engine_refusal.understand(_make_sample_media(), local_video_path=fake_mp4)
+    assert digest_refusal.mode_used == "metadata_only"
+    assert digest_refusal.cacheable is False
 
 
 @pytest.mark.asyncio

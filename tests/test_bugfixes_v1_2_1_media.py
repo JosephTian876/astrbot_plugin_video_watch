@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import logging
 import sys
 import types
 from dataclasses import dataclass
@@ -27,8 +26,6 @@ from video_watch.media.understand import (
     VideoUnderstandingEngine,
     _parse_self_score,
     _parse_timestamp_seconds,
-    detach_astrbot_media_drop_handler,
-    ensure_astrbot_media_drop_handler,
 )
 from video_watch.models import VideoAuthor, VideoMedia, WatchConfig
 from video_watch.providers.bilibili.auth import BilibiliAuthManager
@@ -362,27 +359,23 @@ async def test_compress_and_segment_preserve_valid_pass1_when_pass2_fails_mid_wr
 # ---------------------------------------------------------------------------
 
 
-def test_media_drop_handler_purges_stale_reloads_and_detaches_cleanly() -> None:
-    astrbot_logger = logging.getLogger("astrbot")
-    detach_astrbot_media_drop_handler()
+def test_media_modules_use_astrbot_api_logger_only_without_stdlib_logging_hooks() -> None:
+    """Marketplace security guardrail: zero stdlib `logging` / `logging.Handler` in media modules."""
+    for mod_path in (
+        Path(understand_mod.__file__),
+        Path(understand_mod.__file__).with_name("embedding.py"),
+    ):
+        src = mod_path.read_text(encoding="utf-8")
+        assert "from astrbot.api import logger" in src
+        assert "import logging" not in src
+        assert "from logging" not in src
+        assert "logging.Handler" not in src
+        assert "logging.getLogger" not in src
 
-    # Simulate 2 stale handlers left over from previous plugin hot-reloads
-    class _StaleHandler(logging.Handler):
-        _vwatch_media_drop_handler = True
-
-        def emit(self, record: logging.LogRecord) -> None:
-            pass
-
-    astrbot_logger.addHandler(_StaleHandler())
-    astrbot_logger.addHandler(_StaleHandler())
-
-    active = ensure_astrbot_media_drop_handler()
-    tagged = [h for h in astrbot_logger.handlers if getattr(h, "_vwatch_media_drop_handler", False)]
-    assert tagged == [active]
-
-    removed = detach_astrbot_media_drop_handler()
-    assert removed == 1
-    assert not [h for h in astrbot_logger.handlers if getattr(h, "_vwatch_media_drop_handler", False)]
+    assert not hasattr(understand_mod, "_AstrBotMediaDropHandler")
+    assert not hasattr(understand_mod, "ensure_astrbot_media_drop_handler")
+    assert not hasattr(understand_mod, "detach_astrbot_media_drop_handler")
+    assert not hasattr(understand_mod, "monitor_astrbot_media_drop")
 
 
 @pytest.mark.asyncio

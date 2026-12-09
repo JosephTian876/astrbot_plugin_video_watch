@@ -20,12 +20,10 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, Literal
 
-from ..log_utils import get_logger
+from astrbot.api import logger
 
 if TYPE_CHECKING:
     from .bridge import CompanionBridge
-
-logger = get_logger("astrbot_plugin_video_watch.companion.role_gate")
 
 GateMode = Literal["auto", "llm", "off"]
 PlatformPreference = Literal["douyin", "bilibili", "any"]

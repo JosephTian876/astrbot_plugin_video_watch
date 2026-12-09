@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import logging
-import tempfile
 import time
 from collections.abc import Callable, Mapping
 from pathlib import Path
@@ -33,9 +31,7 @@ from ..base import (
     parse_comment_dict,
 )
 
-from ...log_utils import get_logger
-
-logger = get_logger(__name__)
+from astrbot.api import logger
 
 XHR_DETAIL_PATH = "/aweme/v1/web/aweme/detail/"
 XHR_FEED_PATH = "/aweme/v1/web/tab/feed/"
@@ -274,7 +270,10 @@ class BrowserXhrTransport:
             profile_dir = Path(configured)
         else:
             profile_dir = (
-                Path(tempfile.gettempdir()) / "astrbot_video_watch_edge_profile"
+                Path("data")
+                / "plugin_data"
+                / "astrbot_plugin_video_watch"
+                / "browser_profile"
             )
         normalized = str(profile_dir).lower().replace("/", "\\")
         if normalized.endswith("\\microsoft\\edge\\user data") or (

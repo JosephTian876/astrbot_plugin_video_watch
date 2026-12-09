@@ -1,7 +1,7 @@
 name: astrbot_plugin_video_watch
 display_name: 我会陪你刷视频
 author: mofei-114
-version: 1.3.1
+version: 1.3.2
 repo: https://github.com/mofei-114/astrbot_plugin_video_watch
 astrbot_version: ">=4.27.2"
 category: media
@@ -11,7 +11,8 @@ links:
 short_desc: 深度为 private_companion 私人陪伴插件量身定制的抖音 + B 站双平台多模态视频陪伴扩展，支持人格化喜好评价、B 站 @ 白名单绑定、智能模型分工与 QQ 智能分享
 desc: 「我会陪你刷视频」是深度为 astrbot_plugin_private_companion 私人陪伴插件量身定制的抖音 + B 站双平台视频陪伴扩展（未安装陪伴插件时亦可独立运行）。以 private_companion 角色状态与作息节奏为主控（RoleBrowseGate 决定刷片与 B 站评论区回 @ 时机），严守 W1/W2/W3 记忆分层隔离与每日写回上限，内置与 private_companion 同款 6 套主题（庭院/晨雾/暮色/夜读/深林/高对比，服务端持久化）的引导式控制台；v1.3.1 新增 B 站 @ 陪伴白名单绑定与对话主模型回复、统一智能模型分工（视觉/品味复评/评论回复/挑片/分享文案/主题汇总）、人格化视频喜好评价，并延续 SQLite FTS5 记忆检索（search_watched）、跨视频主题整理与双门禁审计恢复。
 description: |
-  我会陪你刷视频（astrbot_plugin_video_watch v1.3.1）—— 深度为 astrbot_plugin_private_companion 私人陪伴插件量身定制的抖音 + 哔哩哔哩（B站）双平台多模态视频陪伴扩展（未安装时亦可优雅独立运行）。
+  我会陪你刷视频（astrbot_plugin_video_watch v1.3.2）—— 深度为 astrbot_plugin_private_companion 私人陪伴插件量身定制的抖音 + 哔哩哔哩（B站）双平台多模态视频陪伴扩展（未安装时亦可优雅独立运行）。
+  - 引导配置向导暖纸精修与市场安全合规（v1.3.2）：全新 4 步编辑风引导向导（身份与模型卡、实时现状 4 格快照、B 站 @ 快捷绑定、6 套主题一键试色与生态自检），全量代码严格遵循 AstrBot 插件市场安全规范（纯 `astrbot.api.logger` 与 `data/plugin_data/` 持久化路径）。
   - 深度联动 private_companion：以角色当前状态、作息与陪伴节奏为主控（RoleBrowseGate 决定此刻合不合适刷片或去 B 站评论区回 @）；严格遵守 W1/W2/W3 记忆分层与隔离（只走官方桥接 API，晋升分门禁 + 每日上限防记忆污染）；内置控制台对齐同款 6 套主题（庭院 / 晨雾 / 暮色 / 夜读 / 深林 / 高对比，服务端持久化）与引导式大白话体验。
   - B 站 @ 陪伴白名单与统一智能模型分工（v1.3.1）：支持将 B 站 UID / 空间主页绑定至 private_companion 私聊对象，回复默认自动跟随 AstrBot 当前对话主模型、读取完整人设并区分第三方视频归属，互动记忆精准写回对应私聊作用域；全插件 8 个模型分工槽位按需配置、默认零额外开销。
   - 人格化视频喜好与多模态理解回看：看片模型同轮注入安全角色人格品味输出「超爱 / 喜欢 / 一般 / 不感冒」、人格对齐打分与理由（可选二次精评模型）；支持流式原生 MP4、关键帧 + 音频/STT、弹幕提纯、广告过滤与 rewatch_video_segment 片段精查。

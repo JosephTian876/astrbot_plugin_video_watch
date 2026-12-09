@@ -550,7 +550,7 @@ async def test_main_v1_2_1_browser_hot_reload_rewatch_douyin_breakers_and_detach
     data_dir.mkdir(parents=True, exist_ok=True)
     main_mod = _load_main_with_stubs(monkeypatch, data_dir)
 
-    assert main_mod.PLUGIN_VERSION == "1.3.1"
+    assert main_mod.PLUGIN_VERSION == "1.3.2"
     # Timestamp parser edge cases
     assert main_mod._parse_segment_timestamp(30) == 30
     assert main_mod._parse_segment_timestamp("01:20") == 80
@@ -577,19 +577,6 @@ async def test_main_v1_2_1_browser_hot_reload_rewatch_douyin_breakers_and_detach
 
     plugin = main_mod.VideoWatchPlugin(_DummyCtx(), raw_cfg)
     await plugin.initialize()
-
-    detached_calls = 0
-
-    def _fake_detach() -> None:
-        nonlocal detached_calls
-        detached_calls += 1
-
-    monkeypatch.setattr(
-        main_mod._understand_module,
-        "detach_astrbot_media_drop_handler",
-        _fake_detach,
-        raising=False,
-    )
 
     try:
         # 1. apply_config_update() MUST hot-reload browser_transport.config (#199 #6)
@@ -668,5 +655,14 @@ async def test_main_v1_2_1_browser_hot_reload_rewatch_douyin_breakers_and_detach
         assert comment_cleared is True
     finally:
         await plugin.terminate()
-        # 4. terminate() detached the media drop logging handler (#197 #5)
-        assert detached_calls == 1
+
+    # 4. _resolve_data_dir falls back to data/plugin_data/<plugin_name> (NEVER system temp dir!)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(
+        main_mod.StarTools,
+        "get_data_dir",
+        staticmethod(lambda _name: (_ for _ in ()).throw(RuntimeError("no StarTools"))),
+    )
+    resolved_fb = plugin._resolve_data_dir()
+    assert resolved_fb == Path("data") / "plugin_data" / main_mod.PLUGIN_NAME
+    assert resolved_fb.is_dir()

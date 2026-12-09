@@ -25,19 +25,16 @@ import asyncio
 import base64
 import inspect
 import json
-import logging
 import math
 import re
-import threading
 import time
-from collections.abc import Callable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
-from contextvars import ContextVar
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
-from ..log_utils import get_logger
+from astrbot.api import logger
+
 from ..models import VALID_AUDIO_STATUSES, AnalysisDepth, VideoDigest, VideoMedia, WatchConfig
 from .ad_filter import AdFilterResult, filter_sponsored_segments
 from .danmaku_filter import purify_danmaku
@@ -51,8 +48,6 @@ from .extractor import (
     extract_segment_for_inspection,
     probe_video,
 )
-
-logger = get_logger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -164,6 +159,8 @@ _VISION_REFUSAL_MARKERS: tuple[str, ...] = (
     "don't have access to view",
     "do not have the ability to view",
     "as an ai text model",
+    "已移除图片并重试",
+    "移除图片并重试",
 )
 
 # Prose cues indicating a model mixed an apology/blind guess outside JSON.
@@ -190,88 +187,6 @@ _GENERIC_TIMELINE_FILLER_RE = re.compile(
 
 _SUBTITLE_TS_STRIP_RE = re.compile(r"^\s*\[\d{1,2}:\d{2}(?::\d{2})?\]\s*")
 _SUBTITLE_SKIP_STT_MIN_CHARS = 60
-
-_MEDIA_DROP_MARKERS: tuple[str, ...] = (
-    "已移除图片并重试",
-    "移除图片并重试",
-)
-_MEDIA_DROP_EVENTS: ContextVar[list[str] | None] = ContextVar(
-    "_vwatch_astrbot_media_drop_events", default=None
-)
-_MEDIA_DROP_HANDLER_LOCK = threading.Lock()
-_MEDIA_DROP_HANDLER_INSTANCE: logging.Handler | None = None
-
-
-class SilentMediaDropError(RuntimeError):
-    """Raised when AstrBot silently strips image attachments and retries text-only."""
-
-
-class _AstrBotMediaDropHandler(logging.Handler):
-    """Task-isolated logging handler watching AstrBot's `已移除图片并重试` drop signal."""
-
-    _vwatch_media_drop_handler: bool = True
-
-    def emit(self, record: logging.LogRecord) -> None:
-        events = _MEDIA_DROP_EVENTS.get()
-        if events is None:
-            return
-        try:
-            msg = record.getMessage()
-        except Exception:
-            return
-        if any(marker in msg for marker in _MEDIA_DROP_MARKERS):
-            events.append(msg)
-
-
-def ensure_astrbot_media_drop_handler() -> logging.Handler:
-    """Idempotently attach the silent media-drop handler, purging any stale hot-reloaded instances."""
-    global _MEDIA_DROP_HANDLER_INSTANCE
-    with _MEDIA_DROP_HANDLER_LOCK:
-        target_logger = logging.getLogger("astrbot")
-        if _MEDIA_DROP_HANDLER_INSTANCE is None:
-            _MEDIA_DROP_HANDLER_INSTANCE = _AstrBotMediaDropHandler()
-        for existing in list(target_logger.handlers):
-            if existing is _MEDIA_DROP_HANDLER_INSTANCE:
-                continue
-            if getattr(existing, "_vwatch_media_drop_handler", False):
-                try:
-                    target_logger.removeHandler(existing)
-                except Exception:
-                    pass
-        if _MEDIA_DROP_HANDLER_INSTANCE not in target_logger.handlers:
-            target_logger.addHandler(_MEDIA_DROP_HANDLER_INSTANCE)
-        return _MEDIA_DROP_HANDLER_INSTANCE
-
-
-def detach_astrbot_media_drop_handler() -> int:
-    """Detach all plugin media-drop handlers from `logging.getLogger('astrbot')` (call on terminate)."""
-    global _MEDIA_DROP_HANDLER_INSTANCE
-    removed = 0
-    with _MEDIA_DROP_HANDLER_LOCK:
-        target_logger = logging.getLogger("astrbot")
-        for existing in list(target_logger.handlers):
-            if existing is _MEDIA_DROP_HANDLER_INSTANCE or getattr(
-                existing, "_vwatch_media_drop_handler", False
-            ):
-                try:
-                    target_logger.removeHandler(existing)
-                    removed += 1
-                except Exception:
-                    pass
-        _MEDIA_DROP_HANDLER_INSTANCE = None
-    return removed
-
-
-@contextmanager
-def monitor_astrbot_media_drop() -> Iterator[list[str]]:
-    """Monitor the current async task for AstrBot's silent image-strip retry logs."""
-    ensure_astrbot_media_drop_handler()
-    events: list[str] = []
-    token = _MEDIA_DROP_EVENTS.set(events)
-    try:
-        yield events
-    finally:
-        _MEDIA_DROP_EVENTS.reset(token)
 
 
 _SYSTEM_PROMPT = (
@@ -2281,17 +2196,14 @@ class VideoUnderstandingEngine:
         }
         if audio_urls:
             kwargs["audio_urls"] = audio_urls
-        with monitor_astrbot_media_drop() as drop_events:
-            resp = await asyncio.wait_for(
-                self.context.llm_generate(**kwargs),
-                timeout=self.config.llm_timeout_s,
-            )
-        if image_urls and drop_events:
-            raise SilentMediaDropError(
-                f"AstrBot silently stripped images and retried text-only on {provider_id}: "
-                f"{drop_events[0][:160]}"
-            )
-        return _extract_llm_response_text(resp)
+        resp = await asyncio.wait_for(
+            self.context.llm_generate(**kwargs),
+            timeout=self.config.llm_timeout_s,
+        )
+        text, tokens = _extract_llm_response_text(resp)
+        if image_urls and not (text or "").strip():
+            raise ValueError(f"AstrBot VLM returned empty text on {provider_id}")
+        return text, tokens
 
     async def _resolve_stt_provider(self) -> Any | None:
         if not self.config.use_stt_fallback or self.context is None:
@@ -2972,9 +2884,6 @@ class VideoUnderstandingEngine:
                         image_urls=image_strs,
                         max_output_tokens=max_output_tokens,
                     )
-                except SilentMediaDropError as exc:
-                    logger.warning("Note VLM provider %s hit silent media drop: %s", pid, exc)
-                    continue
                 except Exception as exc:
                     if is_model_not_found_error(exc):
                         self._mark_provider_dead(pid)
@@ -3115,9 +3024,6 @@ class VideoUnderstandingEngine:
                     audio_path=audio_path,
                     max_output_tokens=max_output_tokens,
                 )
-            except SilentMediaDropError as exc:
-                logger.warning("Tier 2 keyframes+audio silent media drop on %s: %s", pid, exc)
-                continue
             except Exception as exc:
                 if is_model_not_found_error(exc):
                     self._mark_provider_dead(pid)
@@ -3240,9 +3146,6 @@ class VideoUnderstandingEngine:
                     image_urls=frame_strs,
                     max_output_tokens=max_output_tokens,
                 )
-            except SilentMediaDropError as exc:
-                logger.warning("Tier 3 (%s) silent media drop on %s: %s", mode_used, pid, exc)
-                continue
             except Exception as exc:
                 if is_model_not_found_error(exc):
                     self._mark_provider_dead(pid)

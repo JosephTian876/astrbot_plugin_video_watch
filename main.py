@@ -8,7 +8,6 @@ import base64
 import inspect
 import math
 import re
-import tempfile
 import time
 from collections.abc import Mapping
 from pathlib import Path
@@ -57,7 +56,6 @@ if __package__:
         find_ffmpeg_tools,
         provider_supports_image,
     )
-    from .video_watch.media import understand as _understand_module
     from .video_watch.media.embedding import embed_text_fail_open
     from .video_watch.models import (
         VALID_ANALYSIS_DEPTHS,
@@ -137,7 +135,6 @@ else:
         find_ffmpeg_tools,
         provider_supports_image,
     )
-    from video_watch.media import understand as _understand_module
     from video_watch.media.embedding import embed_text_fail_open
     from video_watch.models import (
         VALID_ANALYSIS_DEPTHS,
@@ -189,7 +186,7 @@ _ = _douyin_adapter_module
 
 PLUGIN_NAME = "astrbot_plugin_video_watch"
 LEGACY_PLUGIN_NAME = "astrbot_plugin_douyin_watch"
-PLUGIN_VERSION = "1.3.1"
+PLUGIN_VERSION = "1.3.2"
 
 
 def build_watch_config(
@@ -478,7 +475,7 @@ class VideoWatchPlugin(Star):
         try:
             return StarTools.get_data_dir(PLUGIN_NAME)
         except Exception:
-            fallback = Path(tempfile.gettempdir()) / PLUGIN_NAME
+            fallback = Path("data") / "plugin_data" / PLUGIN_NAME
             fallback.mkdir(parents=True, exist_ok=True)
             return fallback
 
@@ -756,13 +753,6 @@ class VideoWatchPlugin(Star):
                 logger.warning("[%s] Error unregistering web API routes: %s", PLUGIN_NAME, exc)
 
         unbind_shared_runtime()
-
-        detach_handler = getattr(_understand_module, "detach_astrbot_media_drop_handler", None)
-        if callable(detach_handler):
-            try:
-                detach_handler()
-            except Exception as exc:
-                logger.warning("[%s] Error detaching media drop handler: %s", PLUGIN_NAME, exc)
 
         if self.proactive is not None:
             try:
@@ -1839,7 +1829,7 @@ class VideoWatchPlugin(Star):
             yield event.plain_result("当前已禁用抖音浏览器后端，请先在「我会陪你刷视频」面板中开启。")
             return
 
-        qr_dir = (self.data_dir or Path(tempfile.gettempdir())) / "tmp"
+        qr_dir = (self.data_dir or (Path("data") / "plugin_data" / PLUGIN_NAME)) / "tmp"
         qr_dir.mkdir(parents=True, exist_ok=True)
         qr_path = qr_dir / f"dm_login_qr_{id(event)}.png"
 
@@ -1910,7 +1900,7 @@ class VideoWatchPlugin(Star):
             yield event.plain_result(f"生成 B 站登录二维码失败：{exc}")
             return
 
-        qr_dir = (self.data_dir or Path(tempfile.gettempdir())) / "tmp"
+        qr_dir = (self.data_dir or (Path("data") / "plugin_data" / PLUGIN_NAME)) / "tmp"
         qr_dir.mkdir(parents=True, exist_ok=True)
         qr_path = qr_dir / f"bili_login_qr_{id(event)}.png"
         try:

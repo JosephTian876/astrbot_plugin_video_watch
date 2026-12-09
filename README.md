@@ -9,7 +9,7 @@
   <p>
     <a href="https://github.com/AstrBotDevs/AstrBot"><img src="https://img.shields.io/badge/AstrBot-%3E%3D4.27.2-blue" alt="AstrBot"></a>
     <a href="https://www.python.org/"><img src="https://img.shields.io/badge/Python-3.10%2B-3776AB" alt="Python"></a>
-    <a href="./metadata.yaml"><img src="https://img.shields.io/badge/Version-1.3.1-f472b6" alt="Version"></a>
+    <a href="./metadata.yaml"><img src="https://img.shields.io/badge/Version-1.3.2-f472b6" alt="Version"></a>
     <a href="https://github.com/menglimi/astrbot_plugin_private_companion"><img src="https://img.shields.io/badge/Tailored%20for-private__companion-4a7c50" alt="Tailored for private_companion"></a>
     <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-green.svg" alt="License: MIT"></a>
   </p>
@@ -34,7 +34,9 @@
 4. **未安装 `private_companion` 亦可优雅独立运行**
    - 如果你尚未安装 `private_companion`，插件的所有被动看片注入、7 个对话工具（含全文记忆检索与片段回看）、可视化控制台以及独立兜底主动分享模式均可完整流畅运行，零报错、零强制依赖。
 
-### `v1.3.1` 重点更新
+### `v1.3.2` / `v1.3.1` 重点更新
+
+- **暖纸编辑风引导向导与 AstrBot 市场安全合规（`v1.3.2`）**：4 步引导配置向导全面精修（顶部身份与对话主模型卡、当前配置 4 格快照防误覆盖、第 3 步 B 站 `@` 白名单快捷绑定、第 4 步 6 套主题一键试色与 2×2 生态自检卡），全量代码严格对齐 AstrBot 插件市场安全规范（纯 `astrbot.api.logger` 与 `data/plugin_data/` 规范路径）。
 
 - **B 站评论 `@` 白名单与 `private_companion` 私聊用户绑定**：在控制台直接粘贴 B 站 UID 或个人空间主页链接绑定到对应的私聊陪伴对象；回复评论默认自动跟随 AstrBot 当前对话主模型（告别廉价任务模型）、读取完整人设并校验第三方视频归属避免误读，同时将互动记忆精准写回该私聊作用域（彻底消除 `unknown/bot_self`）。
 - **统一 8 槽智能模型分工**：视觉理解、语音转写、角色状态门禁、人格喜好复评、评论回复、自主挑片、QQ 分享文案与跨视频主题汇总 8 个模型槽位在控制台集中管理；默认零额外调用，按需指定 `__chat__` 或专属模型即可进一步提升陪伴细腻度。

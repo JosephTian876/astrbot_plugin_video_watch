@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import base64
 import io
-import logging
 import random
 import re
 import time
@@ -37,9 +36,7 @@ from .imapi_proto import (
 )
 from .shared_browser import DOUYIN_CHAT_URL, SharedBrowserManager
 
-from ...log_utils import get_logger
-
-logger = get_logger(__name__)
+from astrbot.api import logger
 
 # Case-sensitive selector fallback chains verified on live Douyin Web /chat.
 SEL_CONV_ITEMS: tuple[str, ...] = (

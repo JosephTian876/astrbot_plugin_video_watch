@@ -26,13 +26,11 @@ from typing import Any, Literal
 from urllib.parse import urlparse
 
 import httpx
+from astrbot.api import logger
 
-from ...log_utils import get_logger
 from ...models import WatchConfig
 from ..base import AuthExpiredError, BilibiliTransportError, RateLimitError
 from .auth import BILI_DEFAULT_HEADERS, BilibiliAuthManager
-
-logger = get_logger("astrbot_plugin_video_watch.providers.bilibili.comment_client")
 
 BILI_MSGFEED_AT_URL = "https://api.bilibili.com/x/msgfeed/at"
 BILI_MSGFEED_REPLY_URL = "https://api.bilibili.com/x/msgfeed/reply"

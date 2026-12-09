@@ -15,10 +15,8 @@ import copy
 import functools
 import inspect
 import json
-import logging
 import math
 import re
-import tempfile
 import time
 from collections.abc import Callable, Mapping
 from datetime import datetime, timezone
@@ -26,9 +24,7 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from ..log_utils import get_logger
-
-logger = get_logger("astrbot_plugin_video_watch.web.api")
+from astrbot.api import logger
 
 PLUGIN_NAME = "astrbot_plugin_video_watch"
 API_PREFIX = f"/{PLUGIN_NAME}"
@@ -1483,7 +1479,7 @@ class VideoWatchWebAPI:
 
         return _ok(
             {
-                "plugin_version": str(getattr(self.plugin, "PLUGIN_VERSION", "1.3.1")),
+                "plugin_version": str(getattr(self.plugin, "PLUGIN_VERSION", "1.3.2")),
                 "ui": {
                     "theme": ui_theme,
                 },
@@ -1873,7 +1869,12 @@ class VideoWatchWebAPI:
             if callable(cap_bytes):
                 qr_bytes, login_res = await cap_bytes()
             else:
-                tmp_path = Path(tempfile.gettempdir()) / f"vw_dy_qr_{uuid4().hex[:10]}.png"
+                qr_base = (
+                    getattr(self.plugin, "data_dir", None)
+                    or (Path("data") / "plugin_data" / PLUGIN_NAME)
+                ) / "tmp"
+                qr_base.mkdir(parents=True, exist_ok=True)
+                tmp_path = qr_base / f"vw_dy_qr_{uuid4().hex[:10]}.png"
                 try:
                     login_res = await shared_browser.capture_login_qr(tmp_path)
                     if tmp_path.is_file():

@@ -1,6 +1,6 @@
 @charset "UTF-8";
 /* ==========================================================================
-   我会陪你刷视频 · AstrBot 视频陪伴可视化控制台 · v1.3.0
+   我会陪你刷视频 · AstrBot 视频陪伴可视化控制台 · v1.3.2
    完整对齐 private_companion 六套主题（庭院 / 晨雾 / 暮色 / 夜读 / 深林 / 高对比）
    100% 自包含零外链 CDN · 零内联脚本 · WCAG AA+ 对比度
    ========================================================================== */
@@ -1556,10 +1556,19 @@ button.kpi-card:hover {
    ========================================================================== */
 
 .wizard-shell {
-  padding: 22px;
+  width: min(940px, 100%);
+  margin: 0 auto;
+  padding: 24px;
   display: flex;
   flex-direction: column;
   gap: 16px;
+  border-color: color-mix(in srgb, var(--accent) 20%, var(--line));
+  background: linear-gradient(
+    165deg,
+    color-mix(in srgb, var(--accent-soft) 45%, var(--surface)) 0%,
+    var(--surface) 32%
+  );
+  box-shadow: var(--shadow-lift);
 }
 
 .wiz-hero-head {
@@ -1568,6 +1577,33 @@ button.kpi-card:hover {
   justify-content: space-between;
   gap: 12px;
   flex-wrap: wrap;
+}
+
+.wiz-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.wiz-readiness-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 11px;
+  border-radius: var(--r-pill);
+  border: 1px solid var(--line-strong);
+  background: var(--surface);
+  color: var(--ink);
+  font-size: 12px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.wiz-readiness-chip.is-ok {
+  border-color: var(--ok-border);
+  background: var(--ok-soft);
+  color: var(--ok-ink);
 }
 
 .wiz-kicker {
@@ -1584,16 +1620,18 @@ button.kpi-card:hover {
 }
 
 .wiz-hero-title {
-  margin-top: 6px;
-  font-size: 17px;
+  margin-top: 7px;
+  font-size: 18px;
   font-weight: 700;
   color: var(--ink-strong);
+  letter-spacing: -0.01em;
 }
 
 .wiz-hero-desc {
-  margin-top: 2px;
+  margin-top: 3px;
   font-size: 13px;
   color: var(--muted);
+  line-height: 1.55;
 }
 
 .wiz-progress-rail {
@@ -1607,15 +1645,15 @@ button.kpi-card:hover {
   height: 100%;
   width: 25%;
   border-radius: var(--r-pill);
-  background: var(--accent-solid);
-  transition: width 0.25s var(--ease-out);
+  background: linear-gradient(90deg, var(--accent), var(--accent-solid));
+  transition: width 0.28s var(--ease-out);
 }
 
 .stepper {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 8px;
-  padding-bottom: 16px;
+  padding-bottom: 14px;
   border-bottom: 1px solid var(--line);
 }
 .step-pill {
@@ -1623,15 +1661,15 @@ button.kpi-card:hover {
   align-items: center;
   gap: 9px;
   border: 1px solid var(--line);
-  background: var(--surface-muted);
+  background: var(--surface);
   border-radius: var(--r-md);
   padding: 9px 11px;
   cursor: pointer;
   text-align: left;
-  transition: border-color 0.18s var(--ease-out), background 0.18s var(--ease-out);
+  transition: border-color 0.18s var(--ease-out), background 0.18s var(--ease-out), transform 0.15s var(--ease-out);
 }
-.step-pill:hover { border-color: var(--line-strong); background: var(--surface); }
-.step-pill.is-active { background: var(--accent-soft); border-color: var(--accent-border); }
+.step-pill:hover { border-color: var(--line-strong); background: var(--surface-muted); transform: translateY(-1px); }
+.step-pill.is-active { background: var(--accent-soft); border-color: var(--accent); }
 .step-num {
   width: 24px;
   height: 24px;
@@ -1640,7 +1678,7 @@ button.kpi-card:hover {
   place-items: center;
   font-size: 11.5px;
   font-weight: 800;
-  background: var(--surface);
+  background: var(--surface-muted);
   border: 1px solid var(--line-strong);
   color: var(--muted);
   flex-shrink: 0;
@@ -1651,6 +1689,160 @@ button.kpi-card:hover {
 .step-label { display: flex; flex-direction: column; min-width: 0; }
 .step-label strong { font-size: 13px; font-weight: 700; color: var(--ink-strong); }
 .step-label small { font-size: 11.5px; color: var(--muted); }
+
+/* Persistent Gentle Inline Notice Bar */
+.wiz-notice {
+  padding: 10px 14px;
+  border-radius: var(--r-md);
+  border: 1px solid var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+  font-size: 12.8px;
+  font-weight: 500;
+  line-height: 1.55;
+}
+.wiz-notice.is-ok {
+  border-color: var(--ok-border);
+  background: var(--ok-soft);
+  color: var(--ok-ink);
+}
+.wiz-notice.is-warn {
+  border-color: var(--warn-border);
+  background: var(--warn-soft);
+  color: var(--warn-ink);
+}
+
+/* Step 1: Companion & Active Conversation Model Identity Card */
+.wiz-identity-card {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 13px 16px;
+  margin-bottom: 14px;
+  border-radius: var(--r-md);
+  border: 1px solid color-mix(in srgb, var(--accent) 24%, var(--line));
+  background: var(--surface-muted);
+}
+.wiz-identity-avatar {
+  width: 44px;
+  height: 44px;
+  border-radius: var(--r-md);
+  border: 1px solid var(--accent-border);
+  background: linear-gradient(145deg, var(--accent-soft), var(--surface));
+  color: var(--accent-ink);
+  display: grid;
+  place-items: center;
+  font-size: 17px;
+  font-weight: 800;
+  flex-shrink: 0;
+}
+.wiz-identity-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+}
+.wiz-identity-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.wiz-identity-copy strong {
+  font-size: 14px;
+  color: var(--ink-strong);
+}
+.wiz-identity-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.wiz-identity-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 9px;
+  border-radius: var(--r-pill);
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--ink);
+  font-size: 11.5px;
+  font-weight: 600;
+}
+.wiz-identity-chip.is-ok {
+  border-color: var(--ok-border);
+  background: var(--ok-soft);
+  color: var(--ok-ink);
+}
+
+/* Editorial Progressive Disclosure (<details class="wiz-disclosure">) */
+.wiz-disclosure {
+  margin-top: 14px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--surface-muted);
+  overflow: hidden;
+}
+.wiz-disclosure-summary {
+  list-style: none;
+  padding: 12px 15px;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  user-select: none;
+}
+.wiz-disclosure-summary::-webkit-details-marker { display: none; }
+.wiz-disclosure-summary strong {
+  display: block;
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--ink-strong);
+}
+.wiz-disclosure-summary small {
+  display: block;
+  font-size: 12px;
+  margin-top: 2px;
+}
+.wiz-disclosure[open] .chevron { transform: rotate(225deg); }
+.wiz-disclosure-body {
+  padding: 13px 15px 15px;
+  border-top: 1px solid var(--line);
+  background: var(--surface);
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+}
+
+/* Step 2: Active Persona Taste Strip */
+.wiz-persona-strip {
+  margin-bottom: 14px;
+  padding: 12px 14px;
+  border-radius: var(--r-md);
+  border: 1px solid var(--accent-border);
+  background: var(--accent-soft);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.wiz-persona-strip-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.wiz-persona-strip-head strong {
+  font-size: 13px;
+  color: var(--accent-ink);
+}
+.wiz-persona-strip p {
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--ink);
+}
 
 /* Plain-Chinese Guided Toggle Cards & Live Consequence Box */
 .guide-toggle-grid {
@@ -1667,7 +1859,12 @@ button.kpi-card:hover {
   display: flex;
   flex-direction: column;
   gap: 8px;
-  transition: border-color 0.18s var(--ease-out), background 0.18s var(--ease-out);
+  transition: border-color 0.18s var(--ease-out), background 0.18s var(--ease-out), transform 0.15s var(--ease-out);
+}
+
+.guide-toggle-card:hover {
+  border-color: var(--line-strong);
+  transform: translateY(-1px);
 }
 
 .guide-toggle-card.is-on {
@@ -1680,6 +1877,30 @@ button.kpi-card:hover {
   align-items: flex-start;
   justify-content: space-between;
   gap: 10px;
+}
+
+.guide-toggle-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  flex-shrink: 0;
+}
+
+.guide-state-badge {
+  font-size: 11px;
+  font-weight: 700;
+  padding: 2px 7px;
+  border-radius: var(--r-pill);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.guide-toggle-card.is-on .guide-state-badge {
+  background: var(--ok-soft);
+  border-color: var(--ok-border);
+  color: var(--ok-ink);
 }
 
 .guide-toggle-title {
@@ -1696,6 +1917,374 @@ button.kpi-card:hover {
   background: var(--accent-soft);
   color: var(--accent-ink);
   margin-left: 6px;
+}
+
+/* Step 3: 4-Cell Live Config Snapshot Bar */
+.wiz-live-summary {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 13px 15px;
+  margin-bottom: 14px;
+  border-radius: var(--r-md);
+  border: 1px solid color-mix(in srgb, var(--ok) 28%, var(--line));
+  background: color-mix(in srgb, var(--ok-soft) 50%, var(--surface));
+}
+.wiz-live-summary-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.wiz-live-summary-head strong {
+  font-size: 13.5px;
+  color: var(--ink-strong);
+}
+.wiz-live-tag {
+  padding: 2px 9px;
+  border-radius: var(--r-pill);
+  border: 1px solid var(--ok-border);
+  background: var(--surface);
+  color: var(--ok-ink);
+  font-size: 11.5px;
+  font-weight: 700;
+}
+.wiz-live-facts {
+  margin: 0;
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+}
+.wiz-live-facts div {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 8px 10px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--line);
+  background: var(--surface);
+  min-width: 0;
+}
+.wiz-live-facts dt {
+  font-size: 11px;
+  color: var(--muted);
+}
+.wiz-live-facts dd {
+  margin: 0;
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--ink-strong);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.preset-points {
+  margin: 2px 0 0;
+  padding-left: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 12px;
+  color: var(--muted);
+  line-height: 1.45;
+}
+
+/* Step 3: Inline Bilibili @-Interact & Whitelist Quick-Bind Card */
+.wiz-ci-card {
+  margin-top: 14px;
+  padding: 15px 16px;
+  border-radius: var(--r-md);
+  border: 1px solid var(--line);
+  background: var(--surface-muted);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.wiz-ci-card.is-on {
+  border-color: var(--accent-border);
+  background: var(--surface);
+}
+.wiz-ci-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+.wiz-ci-sub {
+  margin-top: 4px;
+  line-height: 1.5;
+}
+.wiz-ci-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+}
+.wiz-ci-quick-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr);
+  gap: 10px;
+  align-items: end;
+}
+.wiz-ci-model-box {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 7px 10px;
+  border-radius: var(--r-xs);
+  border: 1px solid var(--line);
+  background: var(--surface-muted);
+}
+.wiz-ci-bind-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1.2fr) minmax(0, 1.2fr) auto;
+  gap: 8px;
+  align-items: end;
+}
+.wiz-ci-pills {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 7px;
+}
+.wiz-bind-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px 4px 10px;
+  border-radius: var(--r-pill);
+  background: var(--ok-soft);
+  border: 1px solid var(--ok-border);
+  color: var(--ok-ink);
+  font-size: 12px;
+  font-weight: 600;
+}
+.wiz-bind-pill-x {
+  border: none;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  font-size: 13px;
+  line-height: 1;
+  padding: 1px 4px;
+  border-radius: 50%;
+}
+.wiz-bind-pill-x:hover {
+  background: var(--danger-soft);
+  color: var(--danger-ink);
+}
+
+/* Step 4: 6-Theme Swatch Strip, 2x2 Eco Grid, Clean Verify & Finish Banner */
+.wiz-theme-box {
+  padding: 15px 16px;
+  border-radius: var(--r-md);
+  border: 1px solid var(--line);
+  background: var(--surface-muted);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.wiz-theme-box-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.wiz-theme-box-head h4 {
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--ink-strong);
+}
+.wiz-theme-auto-pill {
+  border: 1px solid var(--line-strong);
+  background: var(--surface);
+  color: var(--ink);
+  border-radius: var(--r-pill);
+  padding: 4px 11px;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: border-color 0.15s var(--ease-out), background 0.15s var(--ease-out);
+}
+.wiz-theme-auto-pill:hover,
+.wiz-theme-auto-pill.is-active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+}
+.wiz-theme-strip {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+.wiz-theme-swatch {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 9px 11px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--line-strong);
+  background: var(--surface);
+  color: var(--ink-strong);
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 0.15s var(--ease-out), transform 0.15s var(--ease-out), box-shadow 0.15s var(--ease-out);
+}
+.wiz-theme-swatch:hover {
+  border-color: var(--accent);
+  transform: translateY(-1px);
+  box-shadow: var(--shadow);
+}
+.wiz-theme-swatch.is-active {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
+.wiz-theme-copy {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.wiz-theme-copy strong {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--ink-strong);
+  line-height: 1.2;
+}
+.wiz-theme-copy small {
+  font-size: 11px;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.wiz-sub-tight { margin-top: 14px; }
+
+.wiz-eco-grid {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+.wiz-eco-card {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 13px 14px;
+  border-radius: var(--r-md);
+  border: 1px solid var(--line);
+  background: var(--surface);
+  transition: border-color 0.15s var(--ease-out), transform 0.15s var(--ease-out), box-shadow 0.15s var(--ease-out);
+}
+.wiz-eco-card:hover {
+  border-color: var(--line-strong);
+  transform: translateY(-1px);
+  box-shadow: var(--shadow);
+}
+.wiz-eco-card.is-ok {
+  border-color: color-mix(in srgb, var(--ok) 32%, var(--line));
+  background: color-mix(in srgb, var(--ok-soft) 36%, var(--surface));
+}
+.wiz-eco-card.is-warn {
+  border-color: color-mix(in srgb, var(--warn) 34%, var(--line));
+  background: color-mix(in srgb, var(--warn-soft) 36%, var(--surface));
+}
+.wiz-eco-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.wiz-eco-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--ink-strong);
+}
+.wiz-eco-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--line-strong);
+  flex-shrink: 0;
+}
+.wiz-eco-dot.is-ok {
+  background: var(--ok);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--ok) 22%, transparent);
+}
+.wiz-eco-dot.is-warn {
+  background: var(--warn);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--warn) 22%, transparent);
+}
+.wiz-eco-pill {
+  padding: 2px 8px;
+  border-radius: var(--r-pill);
+  font-size: 11px;
+  font-weight: 700;
+  background: var(--surface-muted);
+  border: 1px solid var(--line);
+  color: var(--muted);
+}
+.wiz-eco-pill.is-ok {
+  background: var(--ok-soft);
+  border-color: var(--ok-border);
+  color: var(--ok-ink);
+}
+.wiz-eco-pill.is-warn {
+  background: var(--warn-soft);
+  border-color: var(--warn-border);
+  color: var(--warn-ink);
+}
+.wiz-eco-desc {
+  margin: 0;
+  font-size: 12.2px;
+  color: var(--muted);
+  line-height: 1.5;
+  flex: 1;
+}
+.wiz-eco-foot {
+  display: flex;
+  justify-content: flex-end;
+  padding-top: 2px;
+}
+
+.wiz-try-box-flush { margin-top: 14px; }
+.wiz-verify-sub { margin-top: 3px; }
+
+.wiz-finish-banner {
+  margin-top: 14px;
+  padding: 14px 16px;
+  border-radius: var(--r-md);
+  border: 1px solid var(--ok-border);
+  background: var(--ok-soft);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.wiz-finish-banner.is-pending {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+}
+.wiz-finish-banner strong {
+  font-size: 14px;
+  color: var(--ink-strong);
+}
+.wiz-finish-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
 }
 
 .guide-consequence-lines {
@@ -2983,17 +3572,20 @@ button.kpi-card:hover {
 
 @media (max-width: 960px) {
   .kpi-strip, .grid-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .grid-3, .provider-grid, .zone-score-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .ci-bind-form { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .grid-3, .provider-grid, .zone-score-grid, .wiz-theme-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .ci-bind-form, .wiz-live-facts { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 
 @media (max-width: 760px) {
   .topbar-inner, .main-container { width: min(100% - 24px, 760px); }
-  .kpi-strip, .grid-2, .grid-3, .grid-4, .provider-grid, .preset-grid, .history-grid, .result-sections, .selftest-checks, .rg-grid, .wiz-judge-row, .watchlist-add-row, .watchlist-list, .zone-score-grid, .skipped-up-list, .scored-watch-list, .ci-history-list, .ci-bind-form, .guide-toggle-grid, .wiz-verify-grid, .topic-grid, .audit-split, .archive-controls {
+  .wizard-shell { padding: 16px; }
+  .kpi-strip, .grid-2, .grid-3, .grid-4, .provider-grid, .preset-grid, .history-grid, .result-sections, .selftest-checks, .rg-grid, .wiz-judge-row, .watchlist-add-row, .watchlist-list, .zone-score-grid, .skipped-up-list, .scored-watch-list, .ci-history-list, .ci-bind-form, .guide-toggle-grid, .wiz-verify-grid, .topic-grid, .audit-split, .archive-controls, .wiz-ci-quick-row, .wiz-ci-bind-row, .wiz-eco-grid, .wiz-theme-strip {
     grid-template-columns: minmax(0, 1fr);
   }
+  .wiz-live-facts { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .stepper { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .wiz-try-input-row { flex-direction: column; }
+  .wiz-identity-card { align-items: flex-start; }
   .history-search { width: 100%; }
   .theme-popover { right: auto; left: 0; }
 }

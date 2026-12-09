@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import logging
 import math
 import os
 import re
@@ -18,9 +17,7 @@ from typing import Any
 
 from PIL import Image, ImageDraw, ImageOps, ImageStat
 
-from ..log_utils import get_logger
-
-logger = get_logger(__name__)
+from astrbot.api import logger
 
 _PTS_TIME_RE = re.compile(r"pts_time:([0-9]+(?:\.[0-9]+)?)")
 

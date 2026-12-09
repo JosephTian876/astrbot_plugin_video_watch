@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import logging
 import time
 from collections.abc import Mapping
 from pathlib import Path
@@ -31,9 +30,7 @@ from ..base import (
     parse_router_data_html,
 )
 
-from ...log_utils import get_logger
-
-logger = get_logger(__name__)
+from astrbot.api import logger
 
 MOBILE_SAFARI_UA = (
     "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) "

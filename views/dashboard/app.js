@@ -837,7 +837,7 @@
       const pendingCount = mockState.watchlist.filter((item) => item.state === "pending").length;
       const effectiveSttId = mockConfig.understanding.stt_provider_id || "whisper_default";
       return {
-        plugin_version: "1.3.1",
+        plugin_version: "1.3.2",
         ui: {
           theme: mockState.uiTheme,
         },
@@ -1347,6 +1347,9 @@
     isStandalone: false,
     activeTab: "overview",
     wizardStep: 1,
+    wizardVisited: new Set([1]),
+    wizardVerified: { watch: false, selftest: false },
+    wizardDataLoaded: false,
     status: null,
     providers: { chat_providers: [], stt_providers: [], active_stt_provider_id: "", active_chat_provider_id: "", active_chat_provider_name: "" },
     config: null,
@@ -1507,6 +1510,14 @@
       const isSelected = btn.dataset.themeChoice === choice;
       btn.classList.toggle("is-active", isSelected);
       btn.setAttribute("aria-checked", isSelected ? "true" : "false");
+    });
+    document.querySelectorAll("[data-wiz-theme]").forEach((btn) => {
+      const targetChoice = btn.dataset.wizTheme || "";
+      const isSelected = targetChoice === choice || (choice !== "auto" && targetChoice === resolved);
+      btn.classList.toggle("is-active", isSelected);
+      if (btn.getAttribute("role") === "radio") {
+        btn.setAttribute("aria-checked", isSelected ? "true" : "false");
+      }
     });
   }
 
@@ -1717,7 +1728,12 @@
     });
 
     if (tabName === "wizard") {
-      if (state.wizardStep === 3 && !state.friendsLoaded) {
+      if (!state.wizardDataLoaded) {
+        state.wizardDataLoaded = true;
+        if (!state.friendsLoaded) loadFriends();
+        loadTaste(true);
+        loadCommentInteract(true);
+      } else if (state.wizardStep === 3 && !state.friendsLoaded) {
         loadFriends();
       }
       renderWizard();
@@ -1742,6 +1758,7 @@
     const num = Number(stepNum);
     if (![1, 2, 3, 4].includes(num)) return;
     state.wizardStep = num;
+    state.wizardVisited.add(num);
 
     [1, 2, 3, 4].forEach((n) => {
       const pill = $(`step-pill-${n}`);
@@ -1756,14 +1773,9 @@
     const fill = $("wiz-progress-fill");
     if (fill) fill.style.width = `${(num / 4) * 100}%`;
 
-    if (num === 1) {
-      renderProviderCards();
-    } else if (num === 2) {
-      syncWizardStep2FromConfig();
-    } else if (num === 3) {
-      if (!state.friendsLoaded) loadFriends();
-      else renderFriendPanels();
-      syncWizardStep3FromConfig();
+    renderWizard();
+    if (num === 3 && !state.friendsLoaded) {
+      loadFriends();
     }
   }
 
@@ -2191,6 +2203,10 @@
       const data = await apiGet("taste", { days: 7 });
       state.taste = data || null;
       renderTaste();
+      if (state.activeTab === "wizard") {
+        renderWizardIdentityCard();
+        renderWizardPersonaStrip();
+      }
     } catch (err) {
       if (summaryBar) {
         summaryBar.textContent = err.message || "暂时无法读取口味画像";
@@ -2618,6 +2634,10 @@
       populateCommentInteractForm();
       renderCommentInteractBindings();
       renderCommentInteractHistory();
+      if (state.activeTab === "wizard") {
+        syncWizardStep3FromConfig();
+        renderWizardStep4();
+      }
     } catch (err) {
       populateCommentInteractForm();
       renderCommentInteractBindings();
@@ -3313,7 +3333,7 @@
     const st = state.status;
     if (!st) return;
 
-    $("plugin-version").textContent = `v${st.plugin_version || "1.3.1"}`;
+    $("plugin-version").textContent = `v${st.plugin_version || "1.3.2"}`;
 
     // 1. Readiness Banner, Connection Pill & 4-KPI Strip
     const cl = st.checklist || {};
@@ -3765,8 +3785,477 @@
   }
 
   /* ========================================================================
-     9. Render: Guided 3-Step Wizard
+     9. Render: Guided 4-Step Editorial Wizard (private_companion style)
      ======================================================================== */
+
+  function showWizardNotice(message, tone = "info") {
+    const el = $("wiz-inline-notice");
+    if (!el) return;
+    const text = String(message || "").trim();
+    if (!text) {
+      el.hidden = true;
+      el.textContent = "";
+      return;
+    }
+    el.hidden = false;
+    el.className = `wiz-notice${tone === "ok" ? " is-ok" : (tone === "warn" ? " is-warn" : "")}`;
+    el.textContent = text;
+  }
+
+  function renderWizardIdentityCard() {
+    const card = $("wiz-companion-identity-card");
+    if (!card) return;
+    const comp = state.status?.companion || {};
+    const pt = state.taste?.active_persona_taste || {};
+    const personaName = String(pt.persona_name || "").trim();
+    const activeChatName = getActiveChatProviderLabel();
+    const avatarChar = (personaName || (comp.detected ? "伴" : "视")).slice(0, 1);
+
+    const headline = comp.detected
+      ? `已联动陪伴插件${comp.version ? ` v${comp.version}` : ""}${personaName ? ` · 当前人格「${personaName}」` : ""}`
+      : (personaName ? `当前对话人格「${personaName}」（独立模式）` : "独立视频陪伴模式（未检测到陪伴插件时也可完整使用）");
+
+    card.innerHTML = `
+      <div class="wiz-identity-avatar" aria-hidden="true">${escapeHtml(avatarChar)}</div>
+      <div class="wiz-identity-copy">
+        <div class="wiz-identity-title-row">
+          <strong>${escapeHtml(headline)}</strong>
+        </div>
+        <div class="wiz-identity-meta">
+          <span class="wiz-identity-chip is-ok">对话主模型：${escapeHtml(activeChatName)}</span>
+          <span class="wiz-identity-chip">评论区回复与分享文案自动跟随主对话模型</span>
+          <span class="wiz-identity-chip ${personaName ? "is-ok" : ""}">${personaName ? "视频喜好已按人格对齐" : "独立模式客观评分"}</span>
+        </div>
+      </div>
+    `;
+  }
+
+  function populateWizardSlotSelects() {
+    const providers = state.providers.chat_providers || [];
+    const activeChatLabel = getActiveChatProviderLabel();
+    const tasteSel = $("wiz-slot-taste");
+    const pickSel = $("wiz-slot-pick");
+    const tasteVal = String(getNested(state.config, "understanding.taste_provider_id", "") || "");
+    const pickVal = String(getNested(state.config, "proactive.pick_provider_id", "") || "");
+
+    const specs = [
+      {
+        sel: tasteSel,
+        val: tasteVal,
+        defaults: [
+          { value: "", label: "随视频大脑按人格同轮输出（默认 · 0 额外调用）" },
+          { value: "__chat__", label: `跟随 AstrBot 当前对话模型二次精评（当前：${activeChatLabel}）` },
+        ],
+      },
+      {
+        sel: pickSel,
+        val: pickVal,
+        defaults: [
+          { value: "", label: "关闭 · 仅规则与分区初筛（默认 · 0 额外调用）" },
+          { value: "__chat__", label: `跟随 AstrBot 当前对话模型按人格挑片（当前：${activeChatLabel}）` },
+        ],
+      },
+    ];
+
+    for (const s of specs) {
+      if (!s.sel) continue;
+      s.sel.innerHTML = "";
+      for (const d of s.defaults) {
+        const opt = document.createElement("option");
+        opt.value = d.value;
+        opt.textContent = d.label;
+        s.sel.appendChild(opt);
+      }
+      for (const p of providers) {
+        const opt = document.createElement("option");
+        opt.value = p.id;
+        opt.textContent = p.model ? `${p.model}${p.is_active ? "（当前对话）" : ""}` : p.id;
+        s.sel.appendChild(opt);
+      }
+      if (s.val && ![...s.sel.options].some((o) => o.value === s.val)) {
+        const extra = document.createElement("option");
+        extra.value = s.val;
+        extra.textContent = s.val === "__chat__" ? `跟随当前对话模型（${activeChatLabel}）` : s.val;
+        s.sel.appendChild(extra);
+      }
+      s.sel.value = s.val;
+    }
+
+    const hintEl = $("wiz-slot-summary-hint");
+    if (hintEl) {
+      const tasteDesc = !tasteVal
+        ? "同轮按人格评价（0 额外调用）"
+        : (tasteVal === "__chat__" ? `二次精评（跟随 ${activeChatLabel}）` : `二次精评（${resolveProviderDisplayName(tasteVal)}）`);
+      const pickDesc = !pickVal
+        ? "规则初筛（0 额外调用）"
+        : (pickVal === "__chat__" ? `人格挑片（跟随 ${activeChatLabel}）` : `人格挑片（${resolveProviderDisplayName(pickVal)}）`);
+      hintEl.textContent = `当前：${tasteDesc} · ${pickDesc}`;
+    }
+
+    const disc = $("wiz-slot-disclosure");
+    if (disc && !disc.dataset.userToggled && (tasteVal || pickVal)) {
+      disc.open = true;
+    }
+  }
+
+  async function handleWizardSlotChange(cfgPath, value, label) {
+    const patch = {};
+    setNested(patch, cfgPath, String(value || "").trim());
+    try {
+      const res = await apiPost("config", patch);
+      if (res?.config) {
+        state.config = normalizeConfigShape(res.config);
+        if (!state.settingsDirty) {
+          state.configSnapshot = deepClone(state.config);
+          populateSettingsForm(state.config);
+        }
+      } else {
+        setNested(state.config || (state.config = {}), cfgPath, String(value || "").trim());
+      }
+      populateWizardSlotSelects();
+      syncWizardStep2FromConfig();
+      showWizardNotice(`已保存「${label}」设置，即刻生效。`, "ok");
+      showToast(`已更新${label}`, "success", 2000);
+    } catch (err) {
+      populateWizardSlotSelects();
+      showWizardNotice(err.message || "保存模型分工设置失败，请稍后重试。", "warn");
+      showToast(err.message || "保存失败", "error");
+    }
+  }
+
+  function renderWizardPersonaStrip() {
+    const strip = $("wiz-persona-taste-strip");
+    if (!strip) return;
+    const pt = state.taste?.active_persona_taste || {};
+    const personaName = String(pt.persona_name || "").trim();
+    const profileText = String(pt.profile_text || "").trim();
+    const aligned = Number(state.taste?.persona_aligned_count || 0);
+
+    if (personaName || profileText) {
+      const snippet = profileText.length > 180 ? `${profileText.slice(0, 180)}…` : profileText;
+      strip.innerHTML = `
+        <div class="wiz-persona-strip-head">
+          <strong>当前生效人格品味 · ${escapeHtml(personaName || "陪伴角色")}</strong>
+          <span class="mini-badge is-running">${aligned > 0 ? `已按人格对齐 ${aligned} 条` : "自动贴合角色喜好与雷区"}</span>
+        </div>
+        <p>${escapeHtml(snippet || "看完视频后会贴合她的性格与平时聊天偏好判断「超爱 / 喜欢 / 一般 / 不感冒」，而不是死板打分。")}</p>
+      `;
+    } else {
+      strip.innerHTML = `
+        <div class="wiz-persona-strip-head">
+          <strong>当前人格品味参考</strong>
+          <span class="mini-badge">独立模式 · 客观评分</span>
+        </div>
+        <p>暂未读取到陪伴角色人格档案时，会自动按画面质量、节奏与分区偏好客观打分；连上陪伴插件后立刻切换为人格化喜好评估。</p>
+      `;
+    }
+  }
+
+  function inferWizardMatchedPreset() {
+    const biliQqMode = getNested(state.config, "proactive.bilibili_qq_share_mode", state.status?.config_summary?.bilibili_qq_share_mode || "smart_video_miniapp_link");
+    const qqMode = getNested(state.config, "proactive.qq_share_mode", state.status?.config_summary?.qq_share_mode || "message_only");
+    const dyMode = getNested(state.config, "proactive.douyin_share_mode", state.status?.config_summary?.douyin_share_mode || "off");
+    const autoBrowse = Boolean(getNested(state.config, "proactive.auto_browse_enabled", state.status?.config_summary?.auto_browse_enabled || false));
+
+    if (state.selectedPreset) return state.selectedPreset;
+    if (autoBrowse && biliQqMode === "smart_video_miniapp_link" && dyMode === "card_and_message" && qqMode === "message_only") return "full_auto";
+    if (!autoBrowse && dyMode === "card_only" && qqMode === "message_only" && biliQqMode === "smart_video_miniapp_link") return "card_dm_chat_qq";
+    if (!autoBrowse && dyMode === "off" && biliQqMode === "off" && qqMode === "off") return "qq_watch_only";
+    if (!autoBrowse && dyMode === "off" && biliQqMode === "smart_video_miniapp_link" && qqMode === "message_only") return "qq_smart_bili";
+    return "";
+  }
+
+  const PRESET_SHORT_NAMES = {
+    qq_watch_only: "QQ 轻体验",
+    qq_smart_bili: "QQ 陪伴主力",
+    card_dm_chat_qq: "跨端默契",
+    full_auto: "全自动巡航",
+  };
+
+  function renderWizardStep3LiveSummary() {
+    const box = $("wiz-step3-live-summary");
+    if (!box) return;
+    const biliQqMode = getNested(state.config, "proactive.bilibili_qq_share_mode", state.status?.config_summary?.bilibili_qq_share_mode || "smart_video_miniapp_link");
+    const dyMode = getNested(state.config, "proactive.douyin_share_mode", state.status?.config_summary?.douyin_share_mode || "off");
+    const autoBrowse = Boolean(getNested(state.config, "proactive.auto_browse_enabled", state.status?.config_summary?.auto_browse_enabled || false));
+    const ciEnabled = Boolean(getNested(state.config, "comment_interact.enabled", state.status?.comment_interact?.enabled || false));
+    const bindCount = Array.isArray(state.commentInteract.bindings) ? state.commentInteract.bindings.length : 0;
+    const matched = inferWizardMatchedPreset();
+
+    const tagText = matched
+      ? `匹配预设 · ${PRESET_SHORT_NAMES[matched] || matched}`
+      : "已自定义 · 保持现状不覆盖";
+    const rhythmText = autoBrowse ? "空闲自主刷视频" : "仅发链接时看懂";
+    const ciText = ciEnabled ? `已开启（${bindCount} 位熟人绑定）` : "已关闭（不发评论）";
+
+    box.innerHTML = `
+      <div class="wiz-live-summary-head">
+        <strong>当前生效方案快照</strong>
+        <span class="wiz-live-tag">${escapeHtml(tagText)}</span>
+      </div>
+      <dl class="wiz-live-facts">
+        <div><dt>当前节奏</dt><dd>${escapeHtml(rhythmText)}</dd></div>
+        <div><dt>B站发到QQ</dt><dd>${escapeHtml(labelBiliQqMode(biliQqMode))}</dd></div>
+        <div><dt>B站@互动</dt><dd>${escapeHtml(ciText)}</dd></div>
+        <div><dt>抖音私信</dt><dd>${escapeHtml(labelShareMode(dyMode))}</dd></div>
+      </dl>
+    `;
+  }
+
+  function renderWizardCommentInteractQuick() {
+    const card = $("wiz-ci-quick-card");
+    const ciCfg = (state.config && state.config.comment_interact) || {};
+    const ciEnabled = Boolean(ciCfg.enabled !== undefined ? ciCfg.enabled : state.status?.comment_interact?.enabled);
+    if (card) card.classList.toggle("is-on", ciEnabled);
+
+    const toggleEl = $("wiz-toggle-comment-interact");
+    if (toggleEl) toggleEl.checked = ciEnabled;
+
+    const scopeSel = $("wiz-ci-scope");
+    if (scopeSel) {
+      scopeSel.value = String(ciCfg.reply_scope || state.commentInteract.status?.reply_scope || "all");
+    }
+
+    const modelHint = $("wiz-ci-model-hint");
+    if (modelHint) {
+      const explicitSlot = String(ciCfg.reply_provider_id || "").trim();
+      const resolvedName = explicitSlot
+        ? resolveProviderDisplayName(explicitSlot)
+        : String(state.commentInteract.resolved_default_provider?.provider_name || getActiveChatProviderLabel());
+      modelHint.textContent = explicitSlot
+        ? `指定模型：${resolvedName}`
+        : `自动跟随对话主模型（${resolvedName}）`;
+    }
+
+    const targets = Array.isArray(state.commentInteract.companion_targets) && state.commentInteract.companion_targets.length > 0
+      ? state.commentInteract.companion_targets
+      : (Array.isArray(state.friends.companion_targets) ? state.friends.companion_targets : []);
+    const targetSel = $("wiz-ci-bind-target");
+    if (targetSel) {
+      const prev = targetSel.value;
+      targetSel.innerHTML = "";
+      const ph = document.createElement("option");
+      ph.value = "";
+      ph.textContent = targets.length > 0 ? "选择对应的陪伴私聊对象…" : "暂未检测到已配对陪伴对象";
+      targetSel.appendChild(ph);
+      for (const t of targets) {
+        const val = String(t.umo || t.id || "").trim();
+        if (!val) continue;
+        const opt = document.createElement("option");
+        opt.value = val;
+        opt.textContent = formatCompanionTargetOptionLabel(t);
+        targetSel.appendChild(opt);
+      }
+      if (prev && [...targetSel.options].some((o) => o.value === prev)) {
+        targetSel.value = prev;
+      }
+    }
+
+    const pillsEl = $("wiz-ci-bindings-pills");
+    const bindings = Array.isArray(state.commentInteract.bindings) ? state.commentInteract.bindings : [];
+    if (pillsEl) {
+      if (bindings.length === 0) {
+        pillsEl.innerHTML = `<span class="muted-text text-xs">暂未绑定 B 站熟人——绑定后对方在 B 站 @ 她会自动认出并沿用私聊记忆（自动计入白名单）。</span>`;
+      } else {
+        pillsEl.innerHTML = bindings.map((b) => {
+          const mid = String(b.bili_mid || "").trim();
+          const who = String(b.resolved_label || b.user_label || b.companion_user_id || "陪伴好友").trim();
+          return `
+            <span class="wiz-bind-pill">
+              <span>B站 UID ${escapeHtml(mid)} ↔ ${escapeHtml(who)}</span>
+              <button type="button" class="wiz-bind-pill-x" data-wiz-unbind-mid="${escapeHtml(mid)}" title="解除绑定" aria-label="解除绑定">×</button>
+            </span>
+          `;
+        }).join("");
+      }
+    }
+  }
+
+  async function handleWizardCiScopeChange(nextScope) {
+    try {
+      const res = await apiPost("config", { comment_interact: { reply_scope: nextScope } });
+      if (res?.config) {
+        state.config = normalizeConfigShape(res.config);
+        if (!state.settingsDirty) state.configSnapshot = deepClone(state.config);
+      }
+      const scopeName = nextScope === "whitelist" ? "仅白名单熟人" : (nextScope === "owner_only" ? "仅主人 UID" : "所有人");
+      showWizardNotice(`已将 B 站评论区 @ 互动范围调整为「${scopeName}」。`, "ok");
+      await loadCommentInteract(true);
+    } catch (err) {
+      renderWizardCommentInteractQuick();
+      showWizardNotice(err.message || "保存互动范围失败", "warn");
+      showToast(err.message || "保存失败", "error");
+    }
+  }
+
+  async function handleWizardAddBinding() {
+    const midInput = $("wiz-ci-bind-mid");
+    const targetSel = $("wiz-ci-bind-target");
+    const btn = $("btn-wiz-ci-bind-add");
+
+    const biliMid = normalizeBiliMidClient(midInput?.value || "");
+    if (!biliMid) {
+      showWizardNotice("请粘贴有效的 B 站数字 UID 或个人空间链接（例如 https://space.bilibili.com/12345）。", "warn");
+      showToast("请输入有效的 B 站 UID 或空间链接", "warning");
+      return;
+    }
+    const targetVal = String(targetSel?.value || "").trim();
+    if (!targetVal) {
+      showWizardNotice("请先从右侧下拉框选择一位已配对的陪伴私聊对象。", "warn");
+      showToast("请先选择对应的陪伴私聊对象", "warning");
+      return;
+    }
+
+    const targets = Array.isArray(state.commentInteract.companion_targets) && state.commentInteract.companion_targets.length > 0
+      ? state.commentInteract.companion_targets
+      : (Array.isArray(state.friends.companion_targets) ? state.friends.companion_targets : []);
+    const matched = targets.find((t) => String(t.umo || "") === targetVal || String(t.id || "") === targetVal);
+    const existing = Array.isArray(state.commentInteract.bindings) ? state.commentInteract.bindings : [];
+
+    const nextList = [];
+    let replaced = false;
+    for (const b of existing) {
+      if (String(b.bili_mid || "").trim() === biliMid) {
+        nextList.push({
+          bili_mid: biliMid,
+          companion_umo: matched?.umo || (targetVal.includes(":") ? targetVal : ""),
+          companion_user_id: matched?.id || (!targetVal.includes(":") ? targetVal : ""),
+          user_label: matched?.call_name || matched?.display_name || b.user_label || "",
+          bili_name: b.bili_name || "",
+          note: b.note || "",
+        });
+        replaced = true;
+      } else {
+        nextList.push({
+          bili_mid: b.bili_mid,
+          companion_umo: b.companion_umo || "",
+          companion_user_id: b.companion_user_id || "",
+          user_label: b.user_label || "",
+          bili_name: b.bili_name || "",
+          note: b.note || "",
+        });
+      }
+    }
+    if (!replaced) {
+      nextList.push({
+        bili_mid: biliMid,
+        companion_umo: matched?.umo || (targetVal.includes(":") ? targetVal : ""),
+        companion_user_id: matched?.id || (!targetVal.includes(":") ? targetVal : ""),
+        user_label: matched?.call_name || matched?.display_name || "",
+        bili_name: "",
+        note: "",
+      });
+    }
+
+    if (btn) btn.disabled = true;
+    try {
+      const res = await apiPost("config", { comment_interact: { whitelist_bindings: nextList } });
+      if (res?.config) {
+        state.config = normalizeConfigShape(res.config);
+        if (!state.settingsDirty) state.configSnapshot = deepClone(state.config);
+      }
+      if (midInput) midInput.value = "";
+      const who = matched?.call_name || matched?.display_name || "陪伴好友";
+      showWizardNotice(`已将 B 站 UID ${biliMid} 与「${who}」绑定并自动加入白名单！`, "ok");
+      showToast(`已绑定 B 站 UID ${biliMid} ↔ ${who}`, "success");
+      await loadCommentInteract(true);
+    } catch (err) {
+      showWizardNotice(err.message || "绑定保存失败，请检查输入。", "warn");
+      showToast(err.message || "保存绑定失败", "error");
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  async function handleWizardRemoveBinding(biliMid) {
+    await handleRemoveBinding(biliMid);
+    showWizardNotice(`已解除 B 站 UID ${biliMid} 的陪伴私聊绑定。`, "info");
+  }
+
+  function renderWizardStep4() {
+    const st = state.status || {};
+    const comp = st.companion || {};
+    const mem = st.memory || {};
+    const cl = st.checklist || {};
+    const bindCount = Array.isArray(state.commentInteract.bindings) ? state.commentInteract.bindings.length : 0;
+    const ciEnabled = Boolean(getNested(state.config, "comment_interact.enabled", st.comment_interact?.enabled || false));
+    const pendingWl = Number(st.watchlist_pending_count ?? state.watchlistPendingCount ?? 0);
+    const activeChatName = getActiveChatProviderLabel();
+
+    const ecoEl = $("wiz-eco-grid");
+    if (ecoEl) {
+      const cards = [
+        {
+          title: "陪伴插件联动",
+          tone: comp.detected ? "is-ok" : "is-warn",
+          pill: comp.detected ? `已联动 · ${Number(comp.paired_count || 0)} 位对象` : "独立模式",
+          desc: comp.detected
+            ? `已连接 private_companion${comp.version ? ` v${comp.version}` : ""}，共享作息门禁、人格喜好与日记写回。`
+            : "当前未检测到陪伴插件，依然可独立看视频、记口味与 QQ 分享。",
+          btnLabel: "查看总览 →",
+          jumpTab: "overview",
+        },
+        {
+          title: "待看备忘录",
+          tone: pendingWl > 0 ? "is-ok" : "",
+          pill: pendingWl > 0 ? `${pendingWl} 条待看` : "随时可添加",
+          desc: "聊天里随口安利或在面板添加的 B 站/抖音链接与主题，她空闲刷视频时会优先挑来看。",
+          btnLabel: "管理待看 →",
+          jumpTab: "taste",
+        },
+        {
+          title: "中文回忆检索与主题卡",
+          tone: mem.fts5_enabled ? "is-ok" : "",
+          pill: mem.fts5_enabled ? `检索就绪 · ${Number(mem.topic_count || 0)} 张主题卡` : "标准检索",
+          desc: "看过的视频会自动进入本地中文全文记忆库，支持置顶、按主题汇总与聊天自然回想。",
+          btnLabel: "去试看台与记忆 →",
+          jumpTab: "sandbox",
+        },
+        {
+          title: "B 站 @ 陪伴白名单",
+          tone: bindCount > 0 ? "is-ok" : (ciEnabled ? "is-warn" : ""),
+          pill: bindCount > 0 ? `已绑定 ${bindCount} 位熟人` : (ciEnabled ? "未绑定熟人" : "按需开启"),
+          desc: `回复自动跟随当前对话主模型（${activeChatName}），熟人 @ 她时自动识别并写回私聊记忆。`,
+          btnLabel: "管理 @ 互动 →",
+          jumpTab: "taste",
+        },
+      ];
+      ecoEl.innerHTML = cards.map((c) => `
+        <li class="wiz-eco-card ${c.tone}">
+          <div class="wiz-eco-head">
+            <span class="wiz-eco-title"><span class="wiz-eco-dot ${c.tone}"></span>${escapeHtml(c.title)}</span>
+            <span class="wiz-eco-pill ${c.tone}">${escapeHtml(c.pill)}</span>
+          </div>
+          <p class="wiz-eco-desc">${escapeHtml(c.desc)}</p>
+          <div class="wiz-eco-foot">
+            <button type="button" class="btn btn-ghost btn-xs" data-wiz-jump-tab="${escapeHtml(c.jumpTab)}">${escapeHtml(c.btnLabel)}</button>
+          </div>
+        </li>
+      `).join("");
+    }
+
+    const finEl = $("wiz-finish-banner");
+    if (finEl) {
+      const checks = [
+        { label: "视频账号", ok: Boolean(cl.account_ready) },
+        { label: "视频大脑", ok: Boolean(cl.model_ready) },
+        { label: "分享方案", ok: Boolean(cl.share_ready) },
+        { label: "只读验收", ok: Boolean(state.roleGatePreview || state.wizardVerified.watch || state.wizardVerified.selftest) },
+      ];
+      const doneCnt = checks.filter((x) => x.ok).length;
+      const allCoreReady = Boolean(cl.account_ready && cl.model_ready && cl.share_ready);
+      finEl.classList.toggle("is-pending", !allCoreReady);
+      finEl.innerHTML = `
+        <div>
+          <strong>${allCoreReady ? "核心准备已全部就绪 · 可以安心开始一起刷视频啦" : `已完成 ${doneCnt} / 4 项准备 · 剩余项随时可以回来补齐`}</strong>
+          <p class="muted-text text-xs">你刚才做出的每一步选择和主题配色都已自动保存，不会丢失。</p>
+        </div>
+        <div class="wiz-finish-pills">
+          ${checks.map((c) => `<span class="check-pill ${c.ok ? "is-done" : "is-todo"}">${c.ok ? "✓" : "○"} ${escapeHtml(c.label)}</span>`).join("")}
+        </div>
+      `;
+    }
+  }
 
   function renderWizard() {
     const st = state.status || {};
@@ -3775,14 +4264,43 @@
     const bili = st.accounts?.bilibili || {};
     const dyPlat = st.platforms?.douyin || {};
 
-    // Stepper completed flags (4 steps)
-    $("step-pill-1").classList.toggle("is-completed", Boolean(cl.account_ready && cl.model_ready));
-    $("step-pill-2").classList.toggle("is-completed", Boolean(state.config));
-    $("step-pill-3").classList.toggle("is-completed", Boolean(cl.share_ready));
-    const pill4 = $("step-pill-4");
-    if (pill4) pill4.classList.toggle("is-completed", Boolean(state.roleGatePreview));
+    // Honest 4-step completion predicates + real ✓ checkmark swap
+    const stepDone = {
+      1: Boolean(cl.account_ready && cl.model_ready),
+      2: Boolean(state.wizardVisited.has(2) || state.wizardStep > 2),
+      3: Boolean(cl.share_ready),
+      4: Boolean(state.roleGatePreview || state.wizardVerified.watch || state.wizardVerified.selftest),
+    };
+    [1, 2, 3, 4].forEach((n) => {
+      const pill = $(`step-pill-${n}`);
+      if (!pill) return;
+      const done = Boolean(stepDone[n]);
+      pill.classList.toggle("is-completed", done);
+      const numEl = pill.querySelector(".step-num");
+      if (numEl) {
+        const orig = numEl.dataset.stepNum || `0${n}`;
+        numEl.textContent = done ? "✓" : orig;
+      }
+    });
 
-    // Step 1 Douyin card
+    const readinessChip = $("wiz-readiness-chip");
+    if (readinessChip) {
+      const coreReadyCnt = [
+        Boolean(cl.account_ready),
+        Boolean(cl.model_ready),
+        Boolean(cl.share_ready),
+        Boolean(cl.friend_ready || st.companion?.detected),
+      ].filter(Boolean).length;
+      readinessChip.textContent = coreReadyCnt === 4
+        ? "核心准备 4 / 4 · 已就绪"
+        : `核心准备 ${coreReadyCnt} / 4 已就绪`;
+      readinessChip.classList.toggle("is-ok", coreReadyCnt === 4);
+    }
+
+    // Step 1 Companion Identity Card + Douyin/Bilibili cards + Optional LLM Slots
+    renderWizardIdentityCard();
+    populateWizardSlotSelects();
+
     const dyState = $("wiz-dy-state");
     dyState.className = `status-pill ${dy.logged_in ? "pill-success" : "pill-neutral"}`;
     dyState.textContent = dy.logged_in ? "已连接" : "未连接";
@@ -3794,7 +4312,6 @@
     $("btn-wiz-dy-qr").textContent = dy.logged_in ? "重新扫码" : "用抖音扫码登录";
     $("btn-wiz-dy-logout").hidden = !dy.logged_in;
 
-    // Step 1 Bilibili card
     const biliState = $("wiz-bili-state");
     biliState.className = `status-pill ${bili.logged_in ? "pill-success" : "pill-neutral"}`;
     biliState.textContent = bili.logged_in ? "已连接" : "未连接";
@@ -3814,13 +4331,29 @@
     $("btn-wiz-bili-logout").hidden = !bili.logged_in;
 
     // Step 2 Role Gate quick selector & Douyin DM toggle
-    $("wiz-rg-mode").value = String(getNested(state.config, "role_gate.gate_mode", st.role_gate?.gate_mode || "auto"));
+    const rgMode = String(getNested(state.config, "role_gate.gate_mode", st.role_gate?.gate_mode || "auto"));
+    const rgProv = String(getNested(state.config, "role_gate.judge_provider_id", st.role_gate?.judge_provider_id || ""));
+    $("wiz-rg-mode").value = rgMode;
     populateJudgeProviderSelects();
     const wizRgProv = $("wiz-rg-provider");
     if (wizRgProv && wizRgProv.dataset.userEdited !== "1") {
-      wizRgProv.value = String(getNested(state.config, "role_gate.judge_provider_id", st.role_gate?.judge_provider_id || ""));
+      wizRgProv.value = rgProv;
     }
+    const rgHint = $("wiz-rg-summary-hint");
+    if (rgHint) {
+      const provText = rgProv ? resolveProviderDisplayName(rgProv) : "自动复用陪伴轻量模型";
+      rgHint.textContent = `当前：${labelGateMode(rgMode)} · ${provText}`;
+    }
+    const rgDisc = $("wiz-rg-disclosure");
+    if (rgDisc && !rgDisc.dataset.userToggled && (rgProv || rgMode !== "auto")) {
+      rgDisc.open = true;
+    }
+
     $("toggle-wiz-dy-dm").checked = Boolean(dyPlat.enabled);
+    const dyDisc = $("wiz-douyin-disclosure");
+    if (dyDisc && !dyDisc.dataset.userToggled && Boolean(dyPlat.enabled)) {
+      dyDisc.open = true;
+    }
 
     const qqBadge = $("wiz-qq-companion-badge");
     if (st.companion?.detected) {
@@ -3832,9 +4365,12 @@
     }
 
     renderProviderCards();
+    renderWizardPersonaStrip();
     syncWizardStep2FromConfig();
     renderFriendPanels();
     syncWizardStep3FromConfig();
+    renderWizardStep4();
+    updateThemeSwitcherUi(state.themeChoice, resolveEffectiveTheme(state.themeChoice));
   }
 
   function syncWizardStep2FromConfig() {
@@ -3850,6 +4386,8 @@
       : 2;
     const useStt = getNested(cfg, "understanding.use_stt_fallback", state.status?.model?.use_stt_fallback) !== false;
     const adFilter = getNested(cfg, "understanding.enable_ad_filter", true) !== false;
+    const tasteSlot = String(getNested(cfg, "understanding.taste_provider_id", "") || "");
+    const pickSlot = String(getNested(cfg, "proactive.pick_provider_id", "") || "");
 
     const pairs = [
       ["wiz-toggle-auto-browse", "auto_browse", autoBrowse],
@@ -3864,31 +4402,40 @@
       if (el) el.checked = Boolean(checked);
       const card = document.querySelector(`[data-guide-card="${cardKey}"]`);
       if (card) card.classList.toggle("is-on", Boolean(checked));
+      const stateBadge = document.querySelector(`[data-guide-state="${cardKey}"]`);
+      if (stateBadge) stateBadge.textContent = checked ? "已开启" : "已关闭";
     }
 
     const listEl = $("wiz-step2-consequence-list");
     if (listEl) {
+      const tasteDesc = !tasteSlot
+        ? "随视频大脑同轮按人格判断喜好（0 额外调用）"
+        : (tasteSlot === "__chat__" ? "由当前对话主模型二次精评喜好" : `由指定模型（${resolveProviderDisplayName(tasteSlot)}）二次精评喜好`);
+      const pickDesc = !pickSlot
+        ? "刷视频前采用规则与分区初筛（0 额外开销）"
+        : (pickSlot === "__chat__" ? "刷视频前由当前对话主模型按人格挑片" : `刷视频前由指定模型（${resolveProviderDisplayName(pickSlot)}）按人格挑片`);
       const lines = [
         autoBrowse
-          ? "【自己刷片】已开启：空闲时她会自己逛视频，挑到高分好片再按真人节奏分享到 QQ。"
-          : "【自己刷片】已关闭：她平时不会在后台自己逛视频，只在你发链接给她时立刻看懂陪你聊。",
+          ? "【自己刷视频】已开启：空闲时她会自己逛视频，挑到真心觉得好看的视频再按真人节奏分享到 QQ。"
+          : "【自己刷视频】已关闭：她平时不会在后台自己逛视频，只在你发链接给她时立刻看懂陪你聊。",
         gateOn
-          ? "【作息门禁】已开启：刷片或回评论区 @ 前先看陪伴角色此刻状态，睡觉、上课或忙碌时会自动忍住。"
-          : "【作息门禁】已关闭：不会检查角色此刻有没有空，只按固定时间直接刷片。",
+          ? "【作息门禁】已开启：刷视频或回评论区 @ 前先看陪伴角色此刻状态，睡觉、上课或忙碌时会自动忍住。"
+          : "【作息门禁】已关闭：不会检查角色此刻有没有空，只按固定时间直接刷视频。",
         silentBrowse
           ? "【静默自刷】已开启：你忙或免打扰时她也能自己悄悄看 1 条并记在脑子里，不发消息打扰你。"
           : "【静默自刷】已关闭：只有在能直接发消息分享给你的时段才会打开视频。",
         writeback
           ? (activityCap > 0
-            ? `【陪伴日记】已开启：高分好片（≥6.5 分、非广告）会记进陪伴插件的日常活动与日记（每天最多 ${activityCap} 条）。`
+            ? `【陪伴日记】已开启：高分好视频（≥6.5 分、非广告）会记进陪伴插件的日常活动与日记（每天最多 ${activityCap} 条）。`
             : "【陪伴日记】已设每日上限 0 条：当前仅本地记录，不会写入陪伴插件的日常日记。")
-          : "【陪伴日记】已关闭：看片记录只留在本插件里，不会进入陪伴插件的日常日记。",
+          : "【陪伴日记】已关闭：观看记录只留在本插件里，不会进入陪伴插件的日常日记。",
         useStt
           ? "【语音转文字】已开启：视觉模型听不到声音且视频没字幕时，自动把口播转成文字，不对着画面瞎猜。"
           : "【语音转文字】已关闭：遇到无字幕视频时，仅靠关键帧截图与简介理解。",
         adFilter
           ? "【广告过滤】已开启：恰饭推广段会被剥离，整条纯广告直接跳过不分享、不污染口味。"
           : "【广告过滤】已关闭：推广和带货视频也会按普通视频看完。",
+        `【人格喜好与挑片】${tasteDesc}；${pickDesc}。`,
       ];
       listEl.innerHTML = lines.map((line) => `<li>${escapeHtml(line)}</li>`).join("");
     }
@@ -3917,7 +4464,10 @@
       if (checkboxEl) checkboxEl.disabled = false;
       syncWizardStep2FromConfig();
       syncWizardStep3FromConfig();
-      if (toastText) showToast(toastText, "success", 2200);
+      if (toastText) {
+        showWizardNotice(toastText, "ok");
+        showToast(toastText, "success", 2200);
+      }
       await refreshAll(true);
     } catch (err) {
       if (checkboxEl) {
@@ -3926,6 +4476,7 @@
       }
       syncWizardStep2FromConfig();
       syncWizardStep3FromConfig();
+      showWizardNotice(err.message || "保存引导开关失败", "warn");
       showToast(err.message || "保存引导开关失败", "error");
     } finally {
       if (checkboxEl) checkboxEl.disabled = false;
@@ -3941,24 +4492,28 @@
     }
     if (mount) {
       mount.hidden = false;
-      mount.innerHTML = `<div class="muted-text text-xs">正在检查双平台与看片大脑…</div>`;
+      mount.innerHTML = `<div class="muted-text text-xs">正在检查双平台与视频大脑…</div>`;
     }
     try {
       const res = await apiPost("test/selftest", {}, 60000);
       const checks = Array.isArray(res?.checks) ? res.checks : [];
+      state.wizardVerified.selftest = true;
       if (mount) {
         mount.innerHTML = `
-          <div class="consequence-box" style="margin-top:0">
+          <div class="consequence-box">
             <div class="consequence-box-title">${escapeHtml(res?.summary_text || "全链路体检完成")}</div>
             ${checks.length > 0 ? `<ul class="consequence-list">${checks.map((c) => `<li>${c.ok ? "✓" : "!"} ${escapeHtml(c.name || "检查项")}：${escapeHtml(c.detail || (c.ok ? "正常" : "异常"))}</li>`).join("")}</ul>` : ""}
           </div>
         `;
       }
+      renderWizard();
+      showWizardNotice(res?.summary_text || "一键全链路体检完成！", "ok");
       showToast("一键体检完成", "success", 2000);
     } catch (err) {
       if (mount) {
         mount.innerHTML = `<div class="muted-text text-xs">${escapeHtml(err.message || "体检未完成，请稍后重试")}</div>`;
       }
+      showWizardNotice(err.message || "体检未完成，请稍后重试。", "warn");
       showToast(err.message || "体检失败", "error");
     } finally {
       if (btn) {
@@ -4080,28 +4635,28 @@
     const biliQqMode = getNested(state.config, "proactive.bilibili_qq_share_mode", state.status?.config_summary?.bilibili_qq_share_mode || "smart_video_miniapp_link");
     const qqMode = getNested(state.config, "proactive.qq_share_mode", state.status?.config_summary?.qq_share_mode || "message_only");
     const dyMode = getNested(state.config, "proactive.douyin_share_mode", state.status?.config_summary?.douyin_share_mode || "off");
-    const autoBrowse = Boolean(getNested(state.config, "proactive.auto_browse_enabled", state.status?.config_summary?.auto_browse_enabled || false));
 
     $("wiz-mode-bili-qq").value = biliQqMode;
     $("wiz-mode-qq").value = qqMode;
     $("wiz-mode-douyin").value = dyMode;
 
-    // Infer matching preset highlight if user hasn't clicked a custom one
-    let matched = state.selectedPreset;
-    if (!matched) {
-      if (autoBrowse) matched = "full_auto";
-      else if (dyMode === "card_only" && qqMode === "message_only") matched = "card_dm_chat_qq";
-      else if (dyMode === "off" && biliQqMode === "off" && qqMode === "off") matched = "qq_watch_only";
-      else if (dyMode === "off" && biliQqMode === "smart_video_miniapp_link") matched = "qq_smart_bili";
-    }
-
+    const matched = inferWizardMatchedPreset();
     document.querySelectorAll(".preset-card").forEach((card) => {
-      card.classList.toggle("is-selected", card.dataset.preset === matched);
+      const isMatch = Boolean(matched && card.dataset.preset === matched);
+      card.classList.toggle("is-selected", isMatch);
+      const badge = card.querySelector("[data-preset-badge]");
+      if (badge) {
+        if (!badge.dataset.defaultLabel) badge.dataset.defaultLabel = badge.textContent;
+        badge.textContent = isMatch ? "当前方案" : badge.dataset.defaultLabel;
+      }
     });
 
+    renderWizardStep3LiveSummary();
+    renderWizardCommentInteractQuick();
+
     const ciEnabled = Boolean(getNested(state.config, "comment_interact.enabled", state.status?.comment_interact?.enabled || false));
-    const wizCiToggle = $("wiz-toggle-comment-interact");
-    if (wizCiToggle) wizCiToggle.checked = ciEnabled;
+    const bindCount = Array.isArray(state.commentInteract.bindings) ? state.commentInteract.bindings.length : 0;
+    const replyModel = String(state.commentInteract.resolved_default_provider?.provider_name || getActiveChatProviderLabel());
 
     const s3List = $("wiz-step3-consequence-list");
     if (s3List) {
@@ -4109,8 +4664,8 @@
         `【B 站发到 QQ】当前策略：${labelBiliQqMode(biliQqMode)}（不会启用已退役的 B 站私信）。`,
         `【QQ 通用 / 抖音通道】QQ：${labelShareMode(qqMode)}；抖音私信：${labelShareMode(dyMode)}。`,
         ciEnabled
-          ? "【B 站评论区 @ 互动】已开启：有人在 B 站 @ 她时先看角色此刻状态，有空就看完原视频再自然回复（建议小号）。"
-          : "【B 站评论区 @ 互动】已关闭：绝不会在 B 站公开发任何评论。",
+          ? `【B 站评论区 @ 互动】已开启（已绑定 ${bindCount} 位陪伴熟人，回复使用 ${replyModel}）：有空就看完原视频再自然回复，并自动区分创作者归属。`
+          : `【B 站评论区 @ 互动】已关闭（当前已预存 ${bindCount} 位熟人绑定）：绝不会在 B 站公开发任何评论。`,
       ];
       s3List.innerHTML = lines.map((line) => `<li>${escapeHtml(line)}</li>`).join("");
     }
@@ -4704,7 +5259,9 @@
       }
       renderProviderCards();
       await refreshAll(true);
-      showToast(`已切换视频大脑为：${resolveProviderDisplayName(providerId)}`, "success");
+      const provDisplay = resolveProviderDisplayName(providerId);
+      showWizardNotice(`已将看视频主大脑切换为「${provDisplay}」，立即生效。`, "ok");
+      showToast(`已切换视频大脑为：${provDisplay}`, "success");
     } catch (err) {
       showToast(err.message || "切换视频大脑失败", "error");
     }
@@ -4758,6 +5315,7 @@
         }
       }
       await refreshAll(true);
+      showWizardNotice("角色状态门禁裁判设置已保存并生效。", "ok");
       showToast("角色状态门禁设置已保存", "success");
     } catch (err) {
       showToast(err.message || "保存门禁设置失败", "error");
@@ -4793,9 +5351,11 @@
       const isWizardGate = customMount && customMount === $("wiz-gate-result");
       if (!customMount || isWizardGate) {
         state.roleGatePreview = decision;
-        const pill4 = $("step-pill-4");
-        if (pill4) pill4.classList.toggle("is-completed", true);
-        if (isWizardGate) renderRoleGateCard(state.status?.role_gate || {});
+        if (isWizardGate) {
+          renderRoleGateCard(state.status?.role_gate || {});
+          renderWizard();
+          showWizardNotice(isComment ? "已完成此刻 @ 回复状态门禁只读试测！" : "已完成此刻刷视频状态门禁只读试测！", "ok");
+        }
       }
       if (mount) {
         mount.hidden = false;
@@ -4832,6 +5392,7 @@
       const fb = $("preset-feedback");
       fb.textContent = res?.summary || "已套用该分享场景并自动保存。";
       fb.hidden = false;
+      showWizardNotice(res?.summary || "已套用该分享场景（你已选好的视频大脑与模型分工保持不变）。", "ok");
       await refreshAll(true);
       showToast("分享场景已生效", "success");
     } catch (err) {
@@ -4859,6 +5420,7 @@
       }
       syncWizardStep3FromConfig();
       await refreshAll(true);
+      showWizardNotice("手动三通道分享策略已保存，现有方案已更新为自定义组合。", "ok");
       showToast("分享策略组合已保存", "success");
     } catch (err) {
       showToast(err.message || "保存分享组合失败", "error");
@@ -4889,6 +5451,11 @@
       if (mountEl) {
         mountEl.hidden = false;
         mountEl.innerHTML = renderWatchResultHtml(data || {});
+        if (mountEl === $("wiz-try-result")) {
+          state.wizardVerified.watch = true;
+          renderWizard();
+          showWizardNotice("试看验收通过！画面与语音/字幕理解均运行顺畅。", "ok");
+        }
       }
       showToast("已看懂这条视频！", "success");
       refreshAll(true);
@@ -5070,6 +5637,11 @@
 
     // Wizard stepper & nav buttons (4 steps)
     $("btn-wiz-goto-settings").addEventListener("click", () => switchTab("settings"));
+    $("btn-wiz-step1-skip").addEventListener("click", () => {
+      showWizardNotice("已暂时跳过账号连接，随时可以回到第 1 步扫码或切换视频大脑。", "info");
+      switchWizardStep(2);
+    });
+    $("btn-wiz-goto-sandbox").addEventListener("click", () => switchTab("sandbox"));
     document.querySelectorAll(".step-pill").forEach((pill) => {
       pill.addEventListener("click", () => switchWizardStep(pill.dataset.step));
     });
@@ -5081,12 +5653,28 @@
       refreshAll(true);
     });
 
+    // Wizard Step 1 optional LLM slots & disclosure toggle memory
+    ["wiz-slot-disclosure", "wiz-rg-disclosure", "wiz-channels-disclosure", "wiz-douyin-disclosure"].forEach((id) => {
+      const el = $(id);
+      if (el) {
+        el.addEventListener("toggle", () => {
+          el.dataset.userToggled = "1";
+        });
+      }
+    });
+    $("wiz-slot-taste").addEventListener("change", (ev) => {
+      handleWizardSlotChange("understanding.taste_provider_id", ev.target.value, "喜好评价模型");
+    });
+    $("wiz-slot-pick").addEventListener("change", (ev) => {
+      handleWizardSlotChange("proactive.pick_provider_id", ev.target.value, "自主挑片模型");
+    });
+
     // Wizard Step 2 plain-Chinese guided toggles
     $("wiz-toggle-auto-browse").addEventListener("change", (ev) => {
       const on = ev.target.checked;
       handleWizardQuickToggle(
         { proactive: { auto_browse_enabled: on } },
-        on ? "已开启后台定时自己刷片" : "已关闭定时刷片（仅在你发链接时看片）",
+        on ? "已开启后台定时自己刷视频" : "已关闭定时刷视频（仅在你发链接时看懂）",
         ev.target
       );
     });
@@ -5104,7 +5692,7 @@
       const on = ev.target.checked;
       handleWizardQuickToggle(
         { role_gate: { allow_silent_browse: on, browse_only_when_shareable: !on } },
-        on ? "已允许你在忙时悄悄静默自刷" : "已改为仅在可分享时才刷片",
+        on ? "已允许你在忙时悄悄静默自刷" : "已改为仅在可分享时才刷视频",
         ev.target
       );
     });
@@ -5112,7 +5700,7 @@
       const on = ev.target.checked;
       handleWizardQuickToggle(
         { role_gate: { record_watch_to_companion: on } },
-        on ? "已开启高分刷片写进陪伴日常与日记" : "已关闭写回陪伴日记",
+        on ? "已开启高分视频写进陪伴日常与日记" : "已关闭写回陪伴日记",
         ev.target
       );
     });
@@ -5133,7 +5721,7 @@
       );
     });
 
-    // Wizard Step 3 comment-interact quick toggle & Step 4 quick verification buttons
+    // Wizard Step 3 comment-interact quick toggle, scope, inline whitelist bindings & Step 4 theme strip / eco grid
     $("wiz-toggle-comment-interact").addEventListener("change", (ev) => {
       const on = ev.target.checked;
       handleWizardQuickToggle(
@@ -5141,6 +5729,34 @@
         on ? "已开启 B 站评论区 @ 互动（受角色状态门禁把关）" : "已关闭 B 站评论区 @ 互动",
         ev.target
       );
+    });
+    $("wiz-ci-scope").addEventListener("change", (ev) => {
+      handleWizardCiScopeChange(ev.target.value);
+    });
+    $("btn-wiz-ci-bind-add").addEventListener("click", handleWizardAddBinding);
+    $("wiz-ci-bind-mid").addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter") {
+        ev.preventDefault();
+        handleWizardAddBinding();
+      }
+    });
+    $("wiz-ci-bindings-pills").addEventListener("click", (ev) => {
+      const btn = ev.target.closest("[data-wiz-unbind-mid]");
+      if (btn) handleWizardRemoveBinding(btn.dataset.wizUnbindMid);
+    });
+    document.querySelectorAll("[data-wiz-theme]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const choice = btn.dataset.wizTheme || "courtyard";
+        applyThemeChoice(choice, { persist: true, animate: true });
+        const label = choice === "auto"
+          ? "跟随宿主明暗"
+          : (THEME_META[choice]?.label || choice);
+        showWizardNotice(`已切换为「${label}」主题并自动保存到本地配置，下次打开也会保持这套配色。`, "ok");
+      });
+    });
+    $("wiz-eco-grid").addEventListener("click", (ev) => {
+      const btn = ev.target.closest("[data-wiz-jump-tab]");
+      if (btn) switchTab(btn.dataset.wizJumpTab);
     });
     $("btn-wiz-test-gate").addEventListener("click", () => {
       handleTestRoleGate("browse", $("wiz-gate-result"), $("btn-wiz-test-gate"));
@@ -5171,7 +5787,10 @@
         populateJudgeProviderSelects();
         populateSttProviderSelect();
         populateSmartLlmSlotSelects();
+        populateWizardSlotSelects();
+        renderWizardIdentityCard();
         renderProviderCards();
+        showWizardNotice("可用模型列表已刷新。", "info");
         showToast("模型列表已刷新", "success", 1800);
       } catch (err) {
         showToast(err.message || "刷新模型列表失败", "error");

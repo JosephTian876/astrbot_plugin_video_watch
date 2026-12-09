@@ -18,11 +18,9 @@ import json
 from collections.abc import Mapping
 from typing import Any
 
-from ..log_utils import get_logger
+from astrbot.api import logger
+
 from ..url_parser import is_valid_bvid
-
-logger = get_logger("astrbot_plugin_video_watch.providers.qq_miniapp")
-
 
 def normalize_https_pic_url(raw_url: str) -> str:
     """Normalize Bilibili cover URL to `https://...` suitable for Tencent AdaptShareInfo."""

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import logging
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -17,6 +16,7 @@ from video_watch.companion.topic_digest import (
     group_recent_digests_by_topic,
     parse_topic_synthesis_json,
 )
+from video_watch.media import embedding as embedding_mod
 from video_watch.media.embedding import (
     build_digest_embedding_text,
     embed_text_fail_open,
@@ -245,9 +245,19 @@ class TestEmbeddingFailOpenV130:
         assert vec == [0.4, 0.6]
 
     def test_embed_text_fail_open_returns_none_cleanly_without_warning_logs(
-        self, caplog: pytest.LogCaptureFixture
+        self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        caplog.set_level(logging.WARNING)
+        warn_or_error_calls: list[tuple[str, tuple[Any, ...]]] = []
+        monkeypatch.setattr(
+            embedding_mod.logger,
+            "warning",
+            lambda *args, **_kw: warn_or_error_calls.append(("warning", args)),
+        )
+        monkeypatch.setattr(
+            embedding_mod.logger,
+            "error",
+            lambda *args, **_kw: warn_or_error_calls.append(("error", args)),
+        )
 
         # 1. None context & empty text
         assert asyncio.run(embed_text_fail_open(None, "hello")) is None
@@ -302,7 +312,7 @@ class TestEmbeddingFailOpenV130:
             assert asyncio.run(embed_text_fail_open(_BadCtx(bad_output), "坏向量测试")) is None
 
         # Zero warning/error log pollution across all fail-open scenarios
-        assert [rec for rec in caplog.records if rec.levelno >= logging.WARNING] == []
+        assert warn_or_error_calls == []
 
     def test_build_digest_embedding_text(self) -> None:
         digest = VideoDigest(

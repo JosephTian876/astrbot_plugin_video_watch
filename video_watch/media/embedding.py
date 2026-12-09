@@ -14,9 +14,7 @@ import inspect
 import math
 from typing import Any
 
-from ..log_utils import get_logger
-
-logger = get_logger("astrbot_plugin_video_watch.media.embedding")
+from astrbot.api import logger
 
 DEFAULT_EMBED_TIMEOUT_S = 10.0
 DEFAULT_EMBED_MAX_CHARS = 2000
