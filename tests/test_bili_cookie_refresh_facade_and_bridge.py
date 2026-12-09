@@ -443,3 +443,196 @@ async def test_bridge_fallback_writes_memory_companion_with_idempotent_external_
     assert res3["ok"] is False
     assert res3["w3_status"] == "daily_cap_reached"
     assert len(calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_auto_cookie_refresh_on_check_cookie_status_and_cooldown(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """check_cookie(), background loop, and WebUI api_status() silently rotate need_refresh=True sessions with cooldown & safe degradation."""
+    from tests.test_main_v1_3_0 import _load_main_with_stubs
+    from video_watch.web.api import VideoWatchWebAPI
+
+    plugin_main = _load_main_with_stubs(monkeypatch, tmp_path)
+
+    def _make_rotation_transport(
+        *,
+        fail_refresh: bool = False,
+        counter: list[int] | None = None,
+    ) -> httpx.MockTransport:
+        def handler(request: httpx.Request) -> httpx.Response:
+            url = str(request.url)
+            if counter is not None:
+                counter[0] += 1
+            if "/x/web-interface/nav" in url:
+                return httpx.Response(
+                    200,
+                    json={
+                        "code": 0,
+                        "data": {
+                            "isLogin": True,
+                            "mid": 30001,
+                            "uname": "自动续期测试号",
+                            "face": "https://example.com/u.jpg",
+                            "level_info": {"current_level": 2},
+                        },
+                    },
+                )
+            if "/x/passport-login/web/cookie/info" in url:
+                return httpx.Response(
+                    200,
+                    json={"code": 0, "data": {"refresh": True, "timestamp": 1_760_000_000_000}},
+                )
+            if "/correspond/1/" in url:
+                return httpx.Response(
+                    200,
+                    text='<html><div id="1-name">AUTO_CSRF_SECRET_999</div></html>',
+                )
+            if "/x/passport-login/web/cookie/refresh" in url:
+                if fail_refresh:
+                    return httpx.Response(503, text="upstream busy")
+                return httpx.Response(
+                    200,
+                    json={"code": 0, "data": {"refresh_token": "NEW_RT_AUTO_888"}},
+                    headers=[
+                        ("set-cookie", "SESSDATA=NEW_SESS_AUTO_777; Path=/; HttpOnly"),
+                        ("set-cookie", "bili_jct=NEW_JCT_AUTO_666; Path=/"),
+                    ],
+                )
+            if "/x/passport-login/web/confirm/refresh" in url:
+                return httpx.Response(200, json={"code": 0, "data": {}})
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        return httpx.MockTransport(handler)
+
+    def _seed_session(directory: Path, sess: str, rt: str) -> None:
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / "bili_session.json").write_text(
+            json.dumps(
+                {
+                    "buvid3": "B3_AUTO",
+                    "buvid4": "B4_AUTO",
+                    "buvid_fetched_at": 9_999_999_999.0,
+                    "SESSDATA": sess,
+                    "bili_jct": "OLD_JCT_AUTO",
+                    "DedeUserID": "30001",
+                    "uname": "自动续期测试号",
+                    "level": 2,
+                    "refresh_token": rt,
+                    "need_refresh": True,
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    # 1. check_cookie() auto-rotates need_refresh=True session by default
+    dir_facade = tmp_path / "facade"
+    _seed_session(dir_facade, "OLD_SESS_FACADE_SECRET", "OLD_RT_FACADE_SECRET")
+    async with httpx.AsyncClient(transport=_make_rotation_transport()) as client:
+        plugin = object.__new__(plugin_main.VideoWatchPlugin)
+        plugin.bili_auth = BilibiliAuthManager(dir_facade, http_client=client)
+
+        async def _noop_init() -> None:
+            return None
+
+        plugin._ensure_initialized = _noop_init  # type: ignore[method-assign]
+        with caplog.at_level(logging.DEBUG):
+            ok, reason = await plugin.check_cookie()
+        assert ok is True
+        assert reason == "refreshed"
+        assert plugin.bili_auth.get_account_info().need_refresh is False
+        assert plugin.bili_auth.get_cookies_dict(include_auth=True)["SESSDATA"] == "NEW_SESS_AUTO_777"
+
+    # 2. WebUI api_status() silently refreshes a need_refresh=True session and clears warning text
+    dir_web = tmp_path / "web_overview"
+    _seed_session(dir_web, "OLD_SESS_WEB_SECRET", "OLD_RT_WEB_SECRET")
+    async with httpx.AsyncClient(transport=_make_rotation_transport()) as client:
+        bili_auth = BilibiliAuthManager(dir_web, http_client=client)
+        assert bili_auth.get_account_info().need_refresh is True
+
+        fake_context = SimpleNamespace(
+            get_all_providers=lambda: [],
+            get_using_provider=lambda: None,
+            get_all_stt_providers=lambda: [],
+            get_using_stt_provider=lambda: None,
+            platform_manager=SimpleNamespace(get_insts=lambda: []),
+        )
+        fake_plugin = SimpleNamespace(
+            config={},
+            context=fake_context,
+            bili_auth=bili_auth,
+            shared_browser=None,
+            dm_client=None,
+            bridge=None,
+            role_gate=None,
+            proactive=None,
+            store=None,
+            comment_interactor=None,
+            _ensure_initialized=_noop_init,
+        )
+        api = VideoWatchWebAPI(fake_plugin)
+        monkeypatch.setattr(api, "_require_operator", lambda: "admin")
+
+        resp = await api.api_status()
+        assert resp["status"] == "ok"
+        bili_out = resp["data"]["accounts"]["bilibili"]
+        assert bili_out["logged_in"] is True
+        assert bili_out["need_refresh"] is False
+        assert "建议重新扫码" not in bili_out["status_text"]
+        serialized = json.dumps(resp, ensure_ascii=False)
+        for secret in ("OLD_SESS_WEB_SECRET", "OLD_RT_WEB_SECRET", "NEW_SESS_AUTO_777", "NEW_RT_AUTO_888", "AUTO_CSRF_SECRET_999"):
+            assert secret not in serialized
+            assert secret not in caplog.text
+
+    # 2b. Background refresh loop rotates a need_refresh=True session and stops cleanly
+    dir_bg = tmp_path / "bg_loop"
+    _seed_session(dir_bg, "OLD_SESS_BG_SECRET", "OLD_RT_BG_SECRET")
+    async with httpx.AsyncClient(transport=_make_rotation_transport()) as client:
+        plugin_bg = object.__new__(plugin_main.VideoWatchPlugin)
+        plugin_bg.bili_auth = BilibiliAuthManager(dir_bg, http_client=client)
+        plugin_bg._bili_cookie_task = None
+        plugin_bg._bili_cookie_startup_delay_s = 0.0
+        plugin_bg._bili_cookie_check_interval_s = 3600.0
+        plugin_bg._start_bili_cookie_refresh_loop()
+        import asyncio as _asyncio
+
+        for _ in range(30):
+            if plugin_bg.bili_auth.get_account_info().need_refresh is False:
+                break
+            await _asyncio.sleep(0.02)
+        await plugin_bg._stop_bili_cookie_refresh_loop()
+        assert plugin_bg._bili_cookie_task is None
+        assert plugin_bg.bili_auth.get_account_info().need_refresh is False
+        assert plugin_bg.bili_auth.get_cookies_dict(include_auth=True)["SESSDATA"] == "NEW_SESS_AUTO_777"
+
+    # 3. Safe degradation + cooldown when refresh network fails (preserves old cookies & avoids hammering)
+    dir_fail = tmp_path / "fail_cooldown"
+    _seed_session(dir_fail, "KEEP_FAIL_SESS", "KEEP_FAIL_RT")
+    hit_counter = [0]
+    async with httpx.AsyncClient(transport=_make_rotation_transport(fail_refresh=True, counter=hit_counter)) as client:
+        auth_fail = BilibiliAuthManager(dir_fail, http_client=client)
+        res1 = await auth_fail.maybe_auto_refresh(force_probe=False, retry_cooldown_s=1800.0)
+        assert res1["skipped"] is False
+        assert res1["refreshed"] is False
+        assert auth_fail.get_cookies_dict(include_auth=True)["SESSDATA"] == "KEEP_FAIL_SESS"
+        calls_after_first = hit_counter[0]
+        assert calls_after_first > 0
+
+        # Immediate second call is debounced by cooldown without extra HTTP traffic
+        res2 = await auth_fail.maybe_auto_refresh(force_probe=False, retry_cooldown_s=1800.0)
+        assert res2["skipped"] is True
+        assert res2["reason"] == "cooldown"
+        assert hit_counter[0] == calls_after_first
+
+
+def test_dashboard_css_zero_border_left_and_uses_inset_accent_bars() -> None:
+    """views/dashboard/styles.css has zero border-left rules and uses concentric inset ::before bars."""
+    css_path = Path(__file__).resolve().parent.parent / "views" / "dashboard" / "styles.css"
+    css = css_path.read_text(encoding="utf-8")
+    assert "border-left" not in css.lower()
+    assert ".scope-banner::before" in css
+    assert ".taste-summary-bar::before" in css
+    assert ".toast::before" in css
+    assert "border-radius: 999px;" in css

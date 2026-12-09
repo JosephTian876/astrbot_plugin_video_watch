@@ -238,6 +238,8 @@ class BilibiliAuthManager:
         self._level: int = 0
         self._need_refresh: bool = False
         self.last_wbi_urls: tuple[str, str] = ("", "")
+        self._last_health_check_at: float = 0.0
+        self._last_auto_refresh_attempt_at: float = 0.0
 
         self._load_session()
 
@@ -972,6 +974,11 @@ class BilibiliAuthManager:
             rot = await self.refresh_cookies(timestamp_ms=info_timestamp_ms)
             refreshed = bool(rot.get("refreshed"))
 
+        now_mono = time.monotonic()
+        self._last_health_check_at = now_mono
+        if refreshed or self._need_refresh:
+            self._last_auto_refresh_attempt_at = now_mono
+
         latest = self.get_account_info()
         return {
             "ok": True,
@@ -982,6 +989,84 @@ class BilibiliAuthManager:
             "reason": "refreshed" if refreshed else ("need_refresh" if latest.need_refresh else "ok"),
             "account": latest.to_dict(),
         }
+
+    async def maybe_auto_refresh(
+        self,
+        *,
+        force_probe: bool = False,
+        probe_cooldown_s: float = 21600.0,
+        retry_cooldown_s: float = 1800.0,
+    ) -> dict[str, Any]:
+        """Debounced, fail-safe automatic RSA-OAEP cookie health check & silent rotation.
+
+        Never raises and never logs credentials; preserves existing session on network failures.
+        """
+        if not self.is_logged_in():
+            return {
+                "ok": False,
+                "logged_in": False,
+                "expired": False,
+                "need_refresh": False,
+                "refreshed": False,
+                "skipped": True,
+                "reason": "not_logged_in",
+                "account": self.get_account_info().to_dict(),
+            }
+        if not self.has_refresh_token() and not force_probe:
+            return {
+                "ok": True,
+                "logged_in": True,
+                "expired": False,
+                "need_refresh": self._need_refresh,
+                "refreshed": False,
+                "skipped": True,
+                "reason": "missing_refresh_token",
+                "account": self.get_account_info().to_dict(),
+            }
+
+        now_mono = time.monotonic()
+        if force_probe:
+            should_run = True
+        elif self._need_refresh and self.has_refresh_token():
+            should_run = (self._last_auto_refresh_attempt_at <= 0.0) or (
+                (now_mono - self._last_auto_refresh_attempt_at) >= max(0.0, float(retry_cooldown_s))
+            )
+        else:
+            should_run = (self._last_health_check_at <= 0.0) or (
+                (now_mono - self._last_health_check_at) >= max(0.0, float(probe_cooldown_s))
+            )
+
+        if not should_run:
+            return {
+                "ok": True,
+                "logged_in": True,
+                "expired": False,
+                "need_refresh": self._need_refresh,
+                "refreshed": False,
+                "skipped": True,
+                "reason": "cooldown",
+                "account": self.get_account_info().to_dict(),
+            }
+
+        self._last_health_check_at = now_mono
+        if self._need_refresh:
+            self._last_auto_refresh_attempt_at = now_mono
+
+        try:
+            res = await self.check_cookie_health(auto_refresh=True)
+        except Exception as exc:
+            logger.debug("Bilibili auto cookie refresh degraded softly: %s", type(exc).__name__)
+            return {
+                "ok": False,
+                "logged_in": self.is_logged_in(),
+                "expired": False,
+                "need_refresh": self._need_refresh,
+                "refreshed": False,
+                "skipped": False,
+                "reason": f"error:{type(exc).__name__}",
+                "account": self.get_account_info().to_dict(),
+            }
+        return {**res, "skipped": False}
 
     def _clear_auth_only(self) -> None:
         """Clear auth tokens and profile while preserving `buvid3`/`buvid4` anti-412 cookies."""
@@ -996,6 +1081,8 @@ class BilibiliAuthManager:
         self._face = ""
         self._level = 0
         self._need_refresh = False
+        self._last_health_check_at = 0.0
+        self._last_auto_refresh_attempt_at = 0.0
         self._save_session()
 
     async def logout(self) -> None:

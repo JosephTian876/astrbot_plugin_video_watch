@@ -1449,6 +1449,27 @@ class VideoWatchWebAPI:
         # Bilibili account snapshot (never exposes SESSDATA/bili_jct!)
         bili_auth = getattr(self.plugin, "bili_auth", None)
         bili_info = bili_auth.get_account_info() if (bili_auth is not None and callable(getattr(bili_auth, "get_account_info", None))) else None
+        if (
+            bili_auth is not None
+            and bili_info is not None
+            and bool(getattr(bili_info, "is_logged_in", False))
+            and bool(getattr(bili_info, "need_refresh", False))
+            and callable(getattr(bili_auth, "has_refresh_token", None))
+            and bili_auth.has_refresh_token()
+            and callable(getattr(bili_auth, "maybe_auto_refresh", None))
+        ):
+            try:
+                await asyncio.wait_for(
+                    bili_auth.maybe_auto_refresh(force_probe=False),
+                    timeout=8.0,
+                )
+            except Exception as exc:
+                logger.debug(
+                    "[%s] Overview Bilibili silent cookie refresh skipped softly: %s",
+                    PLUGIN_NAME,
+                    type(exc).__name__,
+                )
+            bili_info = bili_auth.get_account_info()
         bili_logged = bool(getattr(bili_info, "is_logged_in", False)) if bili_info is not None else False
         bili_uid = str(getattr(bili_info, "mid", "") or "") if bili_logged else ""
         bili_nick = str(getattr(bili_info, "uname", "") or "") if bili_logged else ""

@@ -465,6 +465,9 @@ class VideoWatchPlugin(Star):
         self.bili_http_client: BilibiliHttpClient | None = None
         self.bili_comment_client: BilibiliCommentClient | None = None
         self.bili_dm_client: Any = None
+        self._bili_cookie_task: asyncio.Task[Any] | None = None
+        self._bili_cookie_startup_delay_s: float = 3.0
+        self._bili_cookie_check_interval_s: float = 21600.0
 
         self.understand_engine: VideoUnderstandingEngine | None = None
         self.bridge: CompanionBridge = CompanionBridge(self.context, self.bridge_config)
@@ -672,6 +675,7 @@ class VideoWatchPlugin(Star):
             self.proactive.start()
         if self.comment_interact_config.enabled:
             self.comment_interactor.start()
+        self._start_bili_cookie_refresh_loop()
 
         logger.info(
             "[%s] v%s initialized (data_dir=%s, web_routes=%d, auto_browse=%s, comment_interact=%s, role_gate=%s, qq=%s, bili_qq=%s, douyin=%s)",
@@ -794,6 +798,8 @@ class VideoWatchPlugin(Star):
                 await self.comment_interactor.stop()
             except Exception as exc:
                 logger.warning("[%s] Error stopping comment interactor: %s", PLUGIN_NAME, exc)
+
+        await self._stop_bili_cookie_refresh_loop()
 
         for label, obj in (
             ("Douyin DM client", self.dm_client),
@@ -1016,6 +1022,79 @@ class VideoWatchPlugin(Star):
     # Read-Only Bilibili Media Headers & Cookie Facade (for Companion Together)
     # ------------------------------------------------------------------
 
+    def _start_bili_cookie_refresh_loop(self) -> None:
+        """Start lightweight background Bilibili RSA-OAEP cookie health & silent rotation loop."""
+        if self._bili_cookie_task is not None and not self._bili_cookie_task.done():
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._bili_cookie_task = loop.create_task(
+            self._bili_cookie_refresh_loop(),
+            name="video_watch_bili_cookie_refresh",
+        )
+
+    async def _stop_bili_cookie_refresh_loop(self) -> None:
+        """Cancel and await the background Bilibili cookie refresh loop cleanly."""
+        task = self._bili_cookie_task
+        self._bili_cookie_task = None
+        if task is None:
+            return
+        if not task.done():
+            task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+        except Exception as exc:
+            logger.debug(
+                "[%s] Background Bilibili cookie refresh task shutdown warning: %s",
+                PLUGIN_NAME,
+                type(exc).__name__,
+            )
+
+    async def _bili_cookie_refresh_loop(self) -> None:
+        """Periodically verify Bilibili cookie health and silently rotate via RSA-OAEP when needed."""
+        try:
+            auth = self.bili_auth
+            base_delay = max(0.0, float(self._bili_cookie_startup_delay_s))
+            need_now = bool(
+                auth is not None
+                and auth.is_logged_in()
+                and auth.has_refresh_token()
+                and auth.get_account_info().need_refresh
+            )
+            initial_delay = base_delay if need_now else (base_delay * 5.0)
+            if initial_delay > 0.0:
+                await asyncio.sleep(initial_delay)
+
+            while True:
+                auth = self.bili_auth
+                interval_s = max(60.0, float(self._bili_cookie_check_interval_s))
+                if auth is not None and auth.is_logged_in() and auth.has_refresh_token():
+                    try:
+                        res = await auth.maybe_auto_refresh(
+                            force_probe=False,
+                            probe_cooldown_s=interval_s,
+                        )
+                        if res.get("refreshed"):
+                            logger.info(
+                                "[%s] Bilibili cookie silently rotated via RSA-OAEP (need_refresh=False)",
+                                PLUGIN_NAME,
+                            )
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        logger.debug(
+                            "[%s] Background Bilibili cookie health check failed softly: %s",
+                            PLUGIN_NAME,
+                            type(exc).__name__,
+                        )
+                await asyncio.sleep(interval_s)
+        except asyncio.CancelledError:
+            return
+
     def _headers(self) -> dict[str, str]:
         """Return safe read-only Bilibili request headers (never exposes refresh_token)."""
         auth = self.bili_auth
@@ -1023,14 +1102,16 @@ class VideoWatchPlugin(Star):
             return {}
         return auth.get_media_headers(include_auth=True)
 
-    async def check_cookie(self) -> tuple[bool, str]:
-        """Read-only Bilibili session health check facade (duck-typed compatible with Companion Together)."""
+    async def check_cookie(self, *, auto_refresh: bool = True) -> tuple[bool, str]:
+        """Bilibili session health check facade with optional silent RSA-OAEP auto-refresh."""
         await self._ensure_initialized()
         auth = self.bili_auth
         if auth is None or not auth.is_logged_in():
             return False, "not_logged_in"
         try:
-            health = await auth.check_cookie_health(auto_refresh=False)
+            health = await auth.check_cookie_health(
+                auto_refresh=bool(auto_refresh and auth.has_refresh_token())
+            )
         except Exception as exc:
             logger.debug("Bilibili cookie facade health check failed: %s", type(exc).__name__)
             return False, f"error:{type(exc).__name__}"
