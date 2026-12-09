@@ -1207,11 +1207,12 @@ def test_v1_3_3_settings_6_scoped_pages_compact_picker_and_non_streaming_contrac
     api_src = api_path.read_text(encoding="utf-8")
     schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
 
-    # 1. Exact 6 scoped Settings sub-pages inside <form id="settings-form">
+    # 1. Exact 7 scoped Settings sub-pages (4 groups: Models / General / Bilibili / Douyin) inside <form id="settings-form">
     form_match = re.search(r'<form id="settings-form"[\s\S]*?</form>', html)
     assert form_match is not None
     form_html = form_match.group(0)
     expected_pages = (
+        "models",
         "general-basic",
         "general-advanced",
         "bili-basic",
@@ -1248,23 +1249,45 @@ def test_v1_3_3_settings_6_scoped_pages_compact_picker_and_non_streaming_contrac
     assert len(form_keys) == 102
     assert len(all_keys) == 103
 
-    # 2b. Verify all 3 model pickers in Tab 05 sub-pages (vision, fallback pills, Bili reply)
+    # 2b. Verify ALL 9 model controls live in dedicated `models` sub-page, and other sub-pages stay clean
+    m_models = re.search(r'<div id="settings-page-models"[\s\S]*?(?=<div id="settings-page-general-basic")', form_html)
     m_gen_basic = re.search(r'<div id="settings-page-general-basic"[\s\S]*?(?=<div id="settings-page-general-advanced")', form_html)
     m_gen_adv = re.search(r'<div id="settings-page-general-advanced"[\s\S]*?(?=<div id="settings-page-bili-basic")', form_html)
     m_bili_basic = re.search(r'<div id="settings-page-bili-basic"[\s\S]*?(?=<div id="settings-page-bili-advanced")', form_html)
-    assert m_gen_basic and m_gen_adv and m_bili_basic
+    assert m_models and m_gen_basic and m_gen_adv and m_bili_basic
 
-    assert 'id="cfg-vision-provider"' in m_gen_basic.group(0)
-    assert 'data-cfg="understanding.vision_provider_id"' in m_gen_basic.group(0)
-    assert 'id="vision-availability-hint"' in m_gen_basic.group(0)
+    models_html = m_models.group(0)
+    for model_id in (
+        "llm-slots-active-pill",
+        "btn-settings-refresh-providers",
+        "cfg-vision-provider",
+        "vision-availability-hint",
+        "cfg-stt-provider",
+        "stt-availability-hint",
+        "cfg-rg-judge-provider",
+        "cfg-bili-reply-provider",
+        "cfg-bili-reply-provider-hint",
+        "cfg-embedding-provider",
+        "embedding-availability-hint",
+        "settings-sec-llm-slots",
+        "cfg-taste-provider",
+        "cfg-pick-provider",
+        "cfg-share-copy-provider",
+        "cfg-topic-provider",
+        "cfg-fallback-provider-select",
+        "btn-cfg-fallback-add",
+        "cfg-fallback-providers-pills",
+    ):
+        assert f'id="{model_id}"' in models_html, f"Expected #{model_id} inside #settings-page-models"
+    assert 'data-cfg="comment_interact.reply_provider_id"' not in models_html
 
-    assert 'id="cfg-fallback-provider-select"' in m_gen_adv.group(0)
-    assert 'id="btn-cfg-fallback-add"' in m_gen_adv.group(0)
-    assert 'id="cfg-fallback-providers-pills"' in m_gen_adv.group(0)
-
-    assert 'id="cfg-bili-reply-provider"' in m_bili_basic.group(0)
-    assert 'id="cfg-bili-reply-provider-hint"' in m_bili_basic.group(0)
-    assert 'data-cfg="comment_interact.reply_provider_id"' not in m_bili_basic.group(0)
+    assert 'id="cfg-vision-provider"' not in m_gen_basic.group(0)
+    assert 'id="cfg-stt-provider"' not in m_gen_basic.group(0)
+    assert 'id="cfg-rg-judge-provider"' not in m_gen_basic.group(0)
+    assert 'id="cfg-embedding-provider"' not in m_gen_adv.group(0)
+    assert 'id="btn-memory-goto-models"' in m_gen_adv.group(0)
+    assert 'id="cfg-bili-reply-provider"' not in m_bili_basic.group(0)
+    assert 'id="btn-settings-goto-bili-ci"' in m_bili_basic.group(0)
 
     schema_keys = {
         f"{sec}.{k}"

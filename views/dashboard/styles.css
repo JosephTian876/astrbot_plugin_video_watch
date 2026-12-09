@@ -2989,10 +2989,10 @@ button.kpi-card:hover {
 
 .settings-layout { display: flex; flex-direction: column; gap: 14px; padding-bottom: 72px; }
 
-/* v1.3.3 6-Page Scoped Settings Navigation */
+/* v1.3.3 7-Page Scoped Settings Navigation (4 balanced groups: Models / General / Bilibili / Douyin) */
 .settings-subnav {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: minmax(132px, 0.72fr) repeat(3, minmax(0, 1.15fr));
   gap: 10px;
   padding: 12px 14px;
   border-radius: var(--r-lg);
@@ -3027,6 +3027,8 @@ button.kpi-card:hover {
   background: var(--accent);
   flex-shrink: 0;
 }
+.settings-subnav-group-label.is-models { color: var(--info); }
+.settings-subnav-group-label.is-models::before { background: var(--info); }
 .settings-subnav-group-label.is-bili { color: var(--bili-ink); }
 .settings-subnav-group-label.is-bili::before { background: var(--bili-primary); }
 .settings-subnav-group-label.is-douyin { color: var(--dy-ink); }
@@ -3036,6 +3038,9 @@ button.kpi-card:hover {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 6px;
+}
+.settings-subnav-pills.is-single {
+  grid-template-columns: minmax(0, 1fr);
 }
 .settings-subtab {
   border: 1px solid var(--line);
@@ -3063,6 +3068,17 @@ button.kpi-card:hover {
   color: var(--on-solid);
   font-weight: 700;
   box-shadow: var(--shadow);
+}
+.settings-subtab[data-settings-page="models"].is-active {
+  border-color: var(--info);
+  background: var(--info);
+  color: var(--on-solid);
+}
+[data-theme="dark"] .settings-subtab[data-settings-page="models"].is-active,
+[data-theme="night"] .settings-subtab[data-settings-page="models"].is-active,
+[data-theme="walnut"] .settings-subtab[data-settings-page="models"].is-active {
+  background: #3d6d99;
+  color: #ffffff;
 }
 .settings-subtab[data-settings-page^="bili-"].is-active {
   border-color: var(--bili-primary);
@@ -3095,6 +3111,30 @@ button.kpi-card:hover {
   background: var(--accent-soft);
   color: var(--ink);
 }
+.settings-scope-banner.is-models {
+  border-color: var(--info-border);
+  border-left-color: var(--info);
+  background: var(--info-soft);
+}
+.settings-models-banner {
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+}
+.settings-banner-main {
+  display: flex;
+  align-items: flex-start;
+  gap: 11px;
+  min-width: 0;
+  flex: 1 1 320px;
+}
+.settings-banner-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  flex-shrink: 0;
+}
 .settings-scope-banner.is-bili {
   border-color: var(--bili-border);
   border-left-color: var(--bili-primary);
@@ -3113,6 +3153,7 @@ button.kpi-card:hover {
   background: var(--accent);
   flex-shrink: 0;
 }
+.settings-scope-banner.is-models .settings-scope-dot { background: var(--info); }
 .settings-scope-banner.is-bili .settings-scope-dot { background: var(--bili-primary); }
 .settings-scope-banner.is-douyin .settings-scope-dot { background: var(--dy-primary); }
 .settings-scope-banner strong {
@@ -3814,6 +3855,10 @@ button.kpi-card:hover {
   font-weight: 650;
 }
 
+.llm-slot-span-2 {
+  grid-column: 1 / -1;
+}
+
 .fallback-slot-card {
   gap: 9px;
 }
@@ -3892,7 +3937,7 @@ button.kpi-card:hover {
   .kpi-strip, .grid-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .grid-3, .provider-grid, .zone-score-grid, .wiz-theme-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .ci-bind-form, .wiz-live-facts { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .settings-subnav { grid-template-columns: minmax(0, 1fr); }
+  .settings-subnav { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 
 @media (max-width: 760px) {

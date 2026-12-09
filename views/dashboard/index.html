@@ -1543,11 +1543,17 @@
         </article>
       </section>
 
-      <!-- ==================== TAB 05: 分享与详细设置（6 分区作用域子页，v1.3.3） ==================== -->
+      <!-- ==================== TAB 05: 分享与详细设置（7 分区作用域子页，v1.3.3） ==================== -->
       <section id="panel-settings" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-settings" hidden>
         <form id="settings-form" class="settings-layout" novalidate>
-          <!-- 顶部 6 分区配置子导航（按通用 / B 站 / 抖音清晰分组，跨子页修改统一保存） -->
+          <!-- 顶部 4 组 7 分区配置子导航（模型 / 双平台通用 / 哔哩哔哩 / 抖音，跨子页修改统一保存） -->
           <div id="settings-subnav" class="settings-subnav" role="tablist" aria-label="详细设置分区">
+            <div class="settings-subnav-group is-models-group">
+              <span class="settings-subnav-group-label is-models">模型</span>
+              <div class="settings-subnav-pills is-single">
+                <button type="button" class="settings-subtab" role="tab" aria-selected="false" data-settings-page="models">模型配置</button>
+              </div>
+            </div>
             <div class="settings-subnav-group">
               <span class="settings-subnav-group-label">双平台通用</span>
               <div class="settings-subnav-pills">
@@ -1569,6 +1575,141 @@
                 <button type="button" class="settings-subtab" role="tab" aria-selected="false" data-settings-page="douyin-advanced">高级抖音</button>
               </div>
             </div>
+          </div>
+
+          <!-- ========== SUBPAGE 0: 模型配置 (models) ========== -->
+          <div id="settings-page-models" class="settings-page" data-settings-pane="models" role="tabpanel" hidden>
+            <div class="settings-scope-banner is-models settings-models-banner">
+              <div class="settings-banner-main">
+                <span class="settings-scope-dot" aria-hidden="true"></span>
+                <div>
+                  <strong>模型配置 · 全插件模型分工集中管理</strong>
+                  <span class="muted-text text-xs">作用范围：统一配置看视频主大脑、语音转写、门禁裁判、评论回复、向量检索与进阶分工模型；采用 AstrBot 渠道/模型 命名</span>
+                </div>
+              </div>
+              <div class="settings-banner-actions">
+                <span id="llm-slots-active-pill" class="mini-badge">当前对话模型：读取中…</span>
+                <button id="btn-settings-refresh-providers" type="button" class="btn btn-secondary btn-xs">刷新模型列表</button>
+              </div>
+            </div>
+
+            <!-- 01. 核心基础模型 -->
+            <article class="card settings-section">
+              <div class="panel-heading">
+                <div class="section-title-wrap">
+                  <span class="section-index">01</span>
+                  <div>
+                    <h3>核心基础模型</h3>
+                    <p class="panel-sub">集中管理日常看视频、口播转写、状态门禁、评论区回复与向量语义检索所用的核心模型，留空均自动跟随 AstrBot 默认配置</p>
+                  </div>
+                </div>
+              </div>
+
+              <div class="grid-2 settings-fields-row llm-slots-grid">
+                <label class="field llm-slot-card">
+                  <span class="field-label">看视频主大脑</span>
+                  <select id="cfg-vision-provider" class="select" data-cfg="understanding.vision_provider_id">
+                    <option value="">自动跟随当前聊天大脑（默认推荐）</option>
+                  </select>
+                  <small id="vision-availability-hint" class="field-hint">正在检测当前可用看视频模型…</small>
+                </label>
+
+                <label class="field llm-slot-card">
+                  <span class="field-label">语音转写模型（STT）</span>
+                  <select id="cfg-stt-provider" class="select" data-cfg="understanding.stt_provider_id">
+                    <option value="">自动使用 AstrBot 默认 STT</option>
+                  </select>
+                  <small id="stt-availability-hint" class="field-hint">正在检测 AstrBot 已配置的 STT 服务…</small>
+                </label>
+
+                <label class="field llm-slot-card">
+                  <span class="field-label">角色状态门禁裁判模型</span>
+                  <select id="cfg-rg-judge-provider" class="select" data-cfg="role_gate.judge_provider_id">
+                    <option value="">自动复用陪伴轻量模型</option>
+                  </select>
+                  <small class="field-hint"><strong>负责什么：</strong>刷视频或回评论前判断此刻是否睡觉/忙碌。<strong>留空默认：</strong>自动复用陪伴插件的轻量模型。</small>
+                </label>
+
+                <label class="field llm-slot-card">
+                  <span class="field-label">B 站评论区 @ 回复模型</span>
+                  <select id="cfg-bili-reply-provider" class="select">
+                    <option value="">自动跟随对应私聊的 AstrBot 对话模型</option>
+                  </select>
+                  <small id="cfg-bili-reply-provider-hint" class="field-hint">留空最省心：已绑定熟人自动沿用对应私聊的 AstrBot 对话模型，未绑定网友使用默认对话模型；与「03 口味、待看与 @ 互动」双向同步。</small>
+                </label>
+
+                <label class="field llm-slot-card llm-slot-span-2">
+                  <span class="field-label">向量语义检索模型（可选）</span>
+                  <select id="cfg-embedding-provider" class="select" data-cfg="memory.embedding_provider_id">
+                    <option value="">自动使用 AstrBot 默认向量模型</option>
+                  </select>
+                  <small id="embedding-availability-hint" class="field-hint">正在检测 AstrBot 已配置的文本向量模型…</small>
+                </label>
+              </div>
+            </article>
+
+            <!-- 02. 进阶模型分工与备选降级 -->
+            <article class="card settings-section" id="settings-sec-llm-slots">
+              <div class="panel-heading">
+                <div class="section-title-wrap">
+                  <span class="section-index">02</span>
+                  <div>
+                    <h3>进阶模型分工与备选降级</h3>
+                    <p class="panel-sub">把品味评价、语义挑片、安利文案与主题汇总交给更擅长的模型；留空默认零额外开销或自动跟随主对话模型</p>
+                  </div>
+                </div>
+              </div>
+
+              <div class="grid-2 settings-fields-row llm-slots-grid">
+                <label class="field llm-slot-card">
+                  <span class="field-label">① 看完后的口味偏好评价模型</span>
+                  <select id="cfg-taste-provider" class="select" data-cfg="understanding.taste_provider_id">
+                    <option value="">随看视频模型同轮评价（默认，0 额外调用）</option>
+                    <option value="__chat__">跟随 AstrBot 当前对话模型二次精评</option>
+                  </select>
+                  <small class="field-hint"><strong>负责什么：</strong>结合角色人格判断「超爱 / 喜欢 / 一般 / 不感冒」与喜欢理由。<strong>留空默认：</strong>随视频大脑一次完成（零额外调用）；希望更贴合日常对话性格时可选「二次精评」或指定模型。</small>
+                </label>
+
+                <label class="field llm-slot-card">
+                  <span class="field-label">② 自主刷视频前的语义挑片模型</span>
+                  <select id="cfg-pick-provider" class="select" data-cfg="proactive.pick_provider_id">
+                    <option value="">关闭（仅规则初筛，默认 0 额外开销）</option>
+                    <option value="__chat__">跟随 AstrBot 当前对话模型按人格挑片</option>
+                  </select>
+                  <small class="field-hint"><strong>负责什么：</strong>后台刷视频前从一批候选标题里挑最合她胃口的那条。<strong>留空默认：</strong>纯规则与分区初筛零开销；选一款轻量便宜模型即可明显提升挑片品味。</small>
+                </label>
+
+                <label class="field llm-slot-card">
+                  <span class="field-label">③ 主动分享开场白文案模型</span>
+                  <select id="cfg-share-copy-provider" class="select" data-cfg="proactive.share_copy_provider_id">
+                    <option value="">自动跟随 AstrBot 当前对话模型（推荐）</option>
+                  </select>
+                  <small class="field-hint"><strong>负责什么：</strong>独立或兜底发 QQ 分享视频时，用自然口吻写安利开场白。<strong>留空默认：</strong>跟随 AstrBot 当前对话模型，告别识图模型干巴巴的汇报感。</small>
+                </label>
+
+                <label class="field llm-slot-card">
+                  <span class="field-label">④ 跨视频主题知识汇总模型</span>
+                  <select id="cfg-topic-provider" class="select" data-cfg="memory.topic_digest_provider_id">
+                    <option value="">自动跟随 AstrBot 默认对话模型（推荐）</option>
+                  </select>
+                  <small class="field-hint"><strong>负责什么：</strong>把多条同主题看过的视频提炼成一张跨视频知识汇总卡。<strong>留空默认：</strong>沿用默认对话模型；开启主题汇总时建议挑一款高性价比纯文本模型。</small>
+                </label>
+              </div>
+
+              <div class="field llm-slot-card fallback-slot-card">
+                <span class="field-label">⑤ 看视频备选降级模型（按顺序接棒，可选）</span>
+                <div class="fallback-picker-row">
+                  <select id="cfg-fallback-provider-select" class="select" aria-label="选择备选降级模型">
+                    <option value="">选择一个备选看视频模型…</option>
+                  </select>
+                  <button id="btn-cfg-fallback-add" type="button" class="btn btn-secondary btn-sm">添加备选</button>
+                </div>
+                <div id="cfg-fallback-providers-pills" class="fallback-pills-wrap" aria-live="polite">
+                  <span class="fallback-empty-hint">未设置备选降级模型（当前仅使用主大脑）</span>
+                </div>
+                <small class="field-hint"><strong>负责什么：</strong>看视频主大脑超时或不支持某类视频格式时，按先后顺序自动尝试这里的备用模型（最多 5 个）。<strong>留空默认：</strong>仅使用看视频主大脑。</small>
+              </div>
+            </article>
           </div>
 
           <!-- ========== SUBPAGE 1: 通用配置 (general-basic) ========== -->
@@ -1631,21 +1772,7 @@
                 </label>
               </div>
 
-              <div class="grid-3 settings-fields-row">
-                <label class="field">
-                  <span class="field-label">看视频主大脑</span>
-                  <select id="cfg-vision-provider" class="select" data-cfg="understanding.vision_provider_id">
-                    <option value="">自动跟随当前聊天大脑（默认推荐）</option>
-                  </select>
-                  <small id="vision-availability-hint" class="muted-text text-xs">正在检测当前可用看视频模型…</small>
-                </label>
-                <label class="field">
-                  <span class="field-label">语音转写模型（STT）</span>
-                  <select id="cfg-stt-provider" class="select" data-cfg="understanding.stt_provider_id">
-                    <option value="">自动使用 AstrBot 默认 STT</option>
-                  </select>
-                  <small id="stt-availability-hint" class="muted-text text-xs">正在检测 AstrBot 已配置的 STT 服务…</small>
-                </label>
+              <div class="grid-2 settings-fields-row">
                 <label class="field">
                   <span class="field-label">默认观看细致度</span>
                   <select class="select" data-cfg="extract.analysis_depth">
@@ -1653,6 +1780,7 @@
                     <option value="standard">均衡推荐</option>
                     <option value="deep">深度细看（细节更丰富）</option>
                   </select>
+                  <small class="field-hint">看视频主大脑与语音转写模型（STT）均集中在顶部「模型配置」分页。</small>
                 </label>
               </div>
             </article>
@@ -1752,7 +1880,7 @@
                 </div>
               </div>
 
-              <div class="grid-4 settings-fields-row">
+              <div class="grid-3 settings-fields-row">
                 <label class="field">
                   <span class="field-label">角色状态门禁模式</span>
                   <select class="select" data-cfg="role_gate.gate_mode">
@@ -1760,14 +1888,7 @@
                     <option value="llm">始终调用模型判断</option>
                     <option value="off">关闭门禁</option>
                   </select>
-                  <small class="field-hint">睡觉、上课或忙碌时自动忍住不刷视频。</small>
-                </label>
-                <label class="field">
-                  <span class="field-label">状态裁判轻量模型</span>
-                  <select id="cfg-rg-judge-provider" class="select" data-cfg="role_gate.judge_provider_id">
-                    <option value="">自动复用陪伴轻量模型</option>
-                  </select>
-                  <small class="field-hint">留空最省心，会自动借用陪伴插件的轻量模型。</small>
+                  <small class="field-hint">睡觉、上课或忙碌时自动忍住不刷视频（裁判模型可在「模型配置」中指定）。</small>
                 </label>
                 <label class="field">
                   <span class="field-label">每日写入角色日程上限（条）</span>
@@ -1815,85 +1936,22 @@
             <div class="settings-scope-banner is-general">
               <span class="settings-scope-dot" aria-hidden="true"></span>
               <div>
-                <strong>高级通用配置 · 智能模型分工、记忆检索治理与底层超时保护</strong>
-                <span class="muted-text text-xs">作用范围：同时作用于抖音与哔哩哔哩 · 各项参数默认已调优，按需微调即可</span>
+                <strong>高级通用配置 · 记忆检索治理、视频解析精度与底层超时保护</strong>
+                <span class="muted-text text-xs">作用范围：同时作用于抖音与哔哩哔哩 · 模型选择集中在「模型配置」分页，各项底层参数按需微调即可</span>
               </div>
             </div>
 
-            <!-- 01. 智能模型分工 -->
-            <article class="card settings-section" id="settings-sec-llm-slots">
-              <div class="panel-heading">
-                <div class="section-title-wrap">
-                  <span class="section-index">01</span>
-                  <div>
-                    <h3>智能模型分工</h3>
-                    <p class="panel-sub">把不同环节交给最擅长的模型：留空即可省心自动跟随默认模型。看视频主大脑 / 语音转文字 / 门禁裁判在「通用配置」，向量检索模型在下方「02 记忆检索」，B 站评论回复模型在「B 站配置」。</p>
-                  </div>
-                </div>
-                <span id="llm-slots-active-pill" class="mini-badge">当前对话模型：读取中…</span>
-              </div>
-
-              <div class="grid-2 settings-fields-row llm-slots-grid">
-                <label class="field llm-slot-card">
-                  <span class="field-label">① 看完后的口味偏好评价模型</span>
-                  <select id="cfg-taste-provider" class="select" data-cfg="understanding.taste_provider_id">
-                    <option value="">随看视频模型同轮评价（默认，0 额外调用）</option>
-                    <option value="__chat__">跟随 AstrBot 当前对话模型二次精评</option>
-                  </select>
-                  <small class="field-hint"><strong>负责什么：</strong>结合角色人格判断「超爱 / 喜欢 / 一般 / 不感冒」与喜欢理由。<strong>留空默认：</strong>随视频大脑一次完成（零额外调用）；希望更贴合日常对话性格时可选「二次精评」或指定模型。</small>
-                </label>
-
-                <label class="field llm-slot-card">
-                  <span class="field-label">② 自主刷视频前的语义挑片模型</span>
-                  <select id="cfg-pick-provider" class="select" data-cfg="proactive.pick_provider_id">
-                    <option value="">关闭（仅规则初筛，默认 0 额外开销）</option>
-                    <option value="__chat__">跟随 AstrBot 当前对话模型按人格挑片</option>
-                  </select>
-                  <small class="field-hint"><strong>负责什么：</strong>后台刷视频前从一批候选标题里挑最合她胃口的那条。<strong>留空默认：</strong>纯规则与分区初筛零开销；选一款轻量便宜模型即可明显提升挑片品味。</small>
-                </label>
-
-                <label class="field llm-slot-card">
-                  <span class="field-label">③ 主动分享开场白文案模型</span>
-                  <select id="cfg-share-copy-provider" class="select" data-cfg="proactive.share_copy_provider_id">
-                    <option value="">自动跟随 AstrBot 当前对话模型（推荐）</option>
-                  </select>
-                  <small class="field-hint"><strong>负责什么：</strong>独立或兜底发 QQ 分享视频时，用自然口吻写安利开场白。<strong>留空默认：</strong>跟随 AstrBot 当前对话模型，告别识图模型干巴巴的汇报感。</small>
-                </label>
-
-                <label class="field llm-slot-card">
-                  <span class="field-label">④ 跨视频主题知识汇总模型</span>
-                  <select id="cfg-topic-provider" class="select" data-cfg="memory.topic_digest_provider_id">
-                    <option value="">自动跟随 AstrBot 默认对话模型（推荐）</option>
-                  </select>
-                  <small class="field-hint"><strong>负责什么：</strong>把多条同主题看过的视频提炼成一张跨视频知识汇总卡。<strong>留空默认：</strong>沿用默认对话模型；开启主题汇总时建议挑一款高性价比纯文本模型。</small>
-                </label>
-              </div>
-
-              <div class="field llm-slot-card fallback-slot-card">
-                <span class="field-label">⑤ 看视频备选降级模型（按顺序接棒，可选）</span>
-                <div class="fallback-picker-row">
-                  <select id="cfg-fallback-provider-select" class="select" aria-label="选择备选降级模型">
-                    <option value="">选择一个备选看视频模型…</option>
-                  </select>
-                  <button id="btn-cfg-fallback-add" type="button" class="btn btn-secondary btn-sm">添加备选</button>
-                </div>
-                <div id="cfg-fallback-providers-pills" class="fallback-pills-wrap" aria-live="polite">
-                  <span class="fallback-empty-hint">未设置备选降级模型（当前仅使用主大脑）</span>
-                </div>
-                <small class="field-hint"><strong>负责什么：</strong>看视频主大脑超时或不支持某类视频格式时，按先后顺序自动尝试这里的备用模型（最多 5 个）。<strong>留空默认：</strong>仅使用看视频主大脑。</small>
-              </div>
-            </article>
-
-            <!-- 02. 看视频记忆检索、主题汇总与归档（含向量模型选择） -->
+            <!-- 01. 看视频记忆检索、主题汇总与归档 -->
             <article class="card settings-section" id="settings-sec-memory">
               <div class="panel-heading">
                 <div class="section-title-wrap">
-                  <span class="section-index">02</span>
+                  <span class="section-index">01</span>
                   <div>
                     <h3>看视频记忆检索、主题汇总与归档（进阶按需开启）</h3>
                     <p class="panel-sub">以下全部进阶治理开关默认关闭，打开后可解锁被拒恢复、向量语义融合检索、历史重算、跨视频主题卡与自动归档</p>
                   </div>
                 </div>
+                <button id="btn-memory-goto-models" type="button" class="btn btn-secondary btn-xs">去「模型配置」选向量模型 →</button>
               </div>
 
               <div class="settings-grid">
@@ -1919,22 +1977,7 @@
                 </label>
               </div>
 
-              <div class="grid-2 settings-fields-row">
-                <label class="field">
-                  <span class="field-label">向量语义检索模型（可选）</span>
-                  <select id="cfg-embedding-provider" class="select" data-cfg="memory.embedding_provider_id">
-                    <option value="">自动使用 AstrBot 默认向量模型</option>
-                  </select>
-                  <small id="embedding-availability-hint" class="field-hint">正在检测 AstrBot 已配置的文本向量模型…</small>
-                </label>
-                <label class="field">
-                  <span class="field-label">归档重要度阈值上限（0 ~ 2）</span>
-                  <input type="number" class="input" step="0.05" min="0" max="2" data-cfg="memory.archive_max_importance" data-type="float">
-                  <small class="field-hint">默认 0.6：仅当记录重要度严格低于该值时才归档，高评分、置顶或常分享视频不受影响。</small>
-                </label>
-              </div>
-
-              <div class="grid-4 settings-fields-row">
+              <div class="grid-3 settings-fields-row">
                 <label class="field">
                   <span class="field-label">同视频刷新最短冷却（小时）</span>
                   <input type="number" class="input" min="1" max="8760" data-cfg="memory.digest_refresh_ttl_hours" data-type="int">
@@ -1950,19 +1993,27 @@
                   <input type="number" class="input" min="1" max="500" data-cfg="memory.topic_digest_every_n" data-type="int">
                   <small class="field-hint">默认每新看 20 条视频自动触发一次轻量主题汇总。</small>
                 </label>
+              </div>
+
+              <div class="grid-2 settings-fields-row">
                 <label class="field">
                   <span class="field-label">冷数据归档年限（天）</span>
                   <input type="number" class="input" min="1" max="3650" data-cfg="memory.archive_after_days" data-type="int">
                   <small class="field-hint">默认 180 天未访问且未置顶的普通记录才归档。</small>
                 </label>
+                <label class="field">
+                  <span class="field-label">归档重要度阈值上限（0 ~ 2）</span>
+                  <input type="number" class="input" step="0.05" min="0" max="2" data-cfg="memory.archive_max_importance" data-type="float">
+                  <small class="field-hint">默认 0.6：仅当记录重要度严格低于该值时才归档，高评分、置顶或常分享视频不受影响。</small>
+                </label>
               </div>
             </article>
 
-            <!-- 03. 视频解析、抽帧精度与超时设置 -->
+            <!-- 02. 视频解析、抽帧精度与超时设置 -->
             <article class="card settings-section">
               <div class="panel-heading">
                 <div class="section-title-wrap">
-                  <span class="section-index">03</span>
+                  <span class="section-index">02</span>
                   <div>
                     <h3>视频解析、抽帧精度与超时设置</h3>
                     <p class="panel-sub">控制原生视频与音频直传、统一非流式总超时、抽帧尺寸、热评条数与本地缓存时长</p>
@@ -2010,11 +2061,11 @@
               </div>
             </article>
 
-            <!-- 04. 门禁进阶、连发停顿与通用冷却保护 -->
+            <!-- 03. 门禁进阶、连发停顿与通用冷却保护 -->
             <article class="card settings-section">
               <div class="panel-heading">
                 <div class="section-title-wrap">
-                  <span class="section-index">04</span>
+                  <span class="section-index">03</span>
                   <div>
                     <h3>门禁进阶、连发停顿与通用冷却保护</h3>
                     <p class="panel-sub">门禁异常兜底、动态复检窗口、连续分享停顿以及遇到频控时的冷却保护</p>
@@ -2177,26 +2228,13 @@
               </div>
             </article>
 
-            <!-- 03. B 站评论区 @ 回复模型与互动快捷入口 -->
-            <article class="card settings-section">
-              <div class="panel-heading">
-                <div class="section-title-wrap">
-                  <span class="section-index">03</span>
-                  <div>
-                    <h3>B 站评论区 @ 回复模型与互动管理</h3>
-                    <p class="panel-sub">在这里直接挑选评论区 @ 回复所用对话模型；互动开关、熟人白名单与记录集中在「03 口味、待看与 @ 互动」</p>
-                  </div>
-                </div>
-                <button id="btn-settings-goto-bili-ci" type="button" class="btn btn-secondary btn-sm">前往 B 站 @ 互动管理 →</button>
+            <!-- 03. B 站评论区 @ 互动快捷入口 -->
+            <article class="card settings-shortcut-card">
+              <div>
+                <strong>B 站评论区 @ 互动与陪伴白名单绑定</strong>
+                <p class="muted-text text-xs">互动开关、熟人 UID 绑定及近期互动记录集中在「03 口味、待看与 @ 互动」；评论区回复模型可在顶部「模型配置」分页统一指定。</p>
               </div>
-
-              <label class="field llm-slot-card">
-                <span class="field-label">B 站评论区 @ 回复模型</span>
-                <select id="cfg-bili-reply-provider" class="select">
-                  <option value="">自动跟随对应私聊的 AstrBot 对话模型</option>
-                </select>
-                <small id="cfg-bili-reply-provider-hint" class="field-hint">留空最省心：已绑定熟人自动沿用对应私聊的 AstrBot 对话模型，未绑定网友使用默认对话模型；与「03 口味、待看与 @ 互动」双向同步。</small>
-              </label>
+              <button id="btn-settings-goto-bili-ci" type="button" class="btn btn-secondary btn-sm">前往 B 站 @ 互动管理 →</button>
             </article>
           </div>
 

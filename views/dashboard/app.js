@@ -1781,6 +1781,7 @@
 
   function switchSettingsPage(pageId) {
     const validPages = [
+      "models",
       "general-basic",
       "general-advanced",
       "bili-basic",
@@ -6164,8 +6165,8 @@
       handleEmergencyImport($("wiz-dy-emergency-input"), $("btn-wiz-dy-emergency"));
     });
 
-    // Wizard Step 2 providers & friends (event delegation)
-    $("btn-reload-providers").addEventListener("click", async () => {
+    // Reload providers (shared between Wizard Step 1 & Settings Models sub-page)
+    async function handleReloadProvidersList(fromWizard = false) {
       try {
         const data = await apiGet("providers");
         state.providers.chat_providers = Array.isArray(data?.chat_providers) ? data.chat_providers : [];
@@ -6185,12 +6186,17 @@
         populateWizardSlotSelects();
         renderWizardIdentityCard();
         renderProviderCards();
-        showWizardNotice("可用模型列表已刷新。", "info");
+        if (fromWizard) showWizardNotice("可用模型列表已刷新。", "info");
         showToast("模型列表已刷新", "success", 1800);
       } catch (err) {
         showToast(err.message || "刷新模型列表失败", "error");
       }
-    });
+    }
+    $("btn-reload-providers").addEventListener("click", () => handleReloadProvidersList(true));
+    const settingsRefreshProvBtn = $("btn-settings-refresh-providers");
+    if (settingsRefreshProvBtn) {
+      settingsRefreshProvBtn.addEventListener("click", () => handleReloadProvidersList(false));
+    }
     $("wiz-rg-provider").addEventListener("change", (ev) => {
       ev.currentTarget.dataset.userEdited = "1";
     });
@@ -6484,6 +6490,17 @@
         state.settingsFallbackProviders.splice(idx, 1);
         renderFallbackProviderPills();
         setSettingsDirty(true);
+      });
+    }
+    const gotoMemModelsBtn = $("btn-memory-goto-models");
+    if (gotoMemModelsBtn) {
+      gotoMemModelsBtn.addEventListener("click", () => {
+        switchSettingsPage("models");
+        const target = $("cfg-embedding-provider");
+        if (target) {
+          target.scrollIntoView({ behavior: "smooth", block: "center" });
+          target.focus();
+        }
       });
     }
     const gotoBiliCiBtn = $("btn-settings-goto-bili-ci");
