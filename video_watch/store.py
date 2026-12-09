@@ -146,6 +146,7 @@ CREATE TABLE IF NOT EXISTS watchlist (
     recommender TEXT NOT NULL DEFAULT '',
     state TEXT NOT NULL DEFAULT 'pending' CHECK (state IN ('pending','done','skipped','expired')),
     reason TEXT NOT NULL DEFAULT '',
+    claimed_until REAL,
     created_at REAL NOT NULL,
     expires_at REAL NOT NULL,
     updated_at REAL NOT NULL
@@ -284,6 +285,7 @@ _VIDEOS_MIGRATION_COLUMNS: tuple[tuple[str, str], ...] = (
 _WATCHLIST_MIGRATION_COLUMNS: tuple[tuple[str, str], ...] = (
     ("nudge_sent", "INTEGER NOT NULL DEFAULT 0"),
     ("nudge_sent_at", "REAL"),
+    ("claimed_until", "REAL"),
 )
 
 _WATCH_TASTE_MIGRATION_COLUMNS: tuple[tuple[str, str], ...] = (
@@ -896,15 +898,20 @@ class WatchStore:
                 Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
             conn = await aiosqlite.connect(self.db_path)
             conn.row_factory = aiosqlite.Row
-            await conn.execute("PRAGMA journal_mode=WAL;")
-            await conn.execute("PRAGMA synchronous=NORMAL;")
-            await conn.execute("PRAGMA busy_timeout=5000;")
+            async with conn.execute("PRAGMA journal_mode=WAL;"):
+                pass
+            async with conn.execute("PRAGMA synchronous=NORMAL;"):
+                pass
+            async with conn.execute("PRAGMA busy_timeout=5000;"):
+                pass
             # Phase 1: Base tables + new tables + v1.2.1 indexes ONLY
-            await conn.executescript(_SCHEMA_SQL)
+            async with conn.executescript(_SCHEMA_SQL):
+                pass
             # Phase 2: Lazy idempotent ALTER TABLE migrations + one-time backfills
             await self._migrate_schema(conn)
             # Phase 3: Post-migration indexes referencing newly added columns
-            await conn.executescript(_POST_MIGRATION_INDEX_SQL)
+            async with conn.executescript(_POST_MIGRATION_INDEX_SQL):
+                pass
             # Phase 4: Fail-open FTS5 CJK index + delete trigger + backfill
             await self._init_fts5(conn)
             await conn.commit()
@@ -920,28 +927,30 @@ class WatchStore:
             ("replied_comments", _REPLIED_COMMENTS_MIGRATION_COLUMNS),
         )
         for table_name, col_defs in table_specs:
-            cur = await conn.execute(f"PRAGMA table_info({table_name})")
-            existing_cols = {str(r["name"]) for r in await cur.fetchall()}
+            async with conn.execute(f"PRAGMA table_info({table_name})") as cur:
+                existing_cols = {str(r["name"]) for r in await cur.fetchall()}
             for col_name, col_ddl in col_defs:
                 if col_name not in existing_cols:
-                    await conn.execute(
+                    async with conn.execute(
                         f"ALTER TABLE {table_name} ADD COLUMN {col_name} {col_ddl}"
-                    )
+                    ):
+                        pass
 
         # One-time backfill: shared rows from pre-v1.3.0 DBs start with share_count >= 1
-        await conn.execute(
+        async with conn.execute(
             "UPDATE videos SET share_count = 1 WHERE state = 'shared' AND share_count = 0"
-        )
+        ):
+            pass
 
         # Backfill importance on legacy watched/shared rows whose importance is still 0.0
-        cur_imp = await conn.execute(
+        async with conn.execute(
             """
             SELECT media_key, state, pinned, share_count, digest_json
             FROM videos
             WHERE state IN ('watched', 'shared') AND importance = 0.0
             """
-        )
-        legacy_rows = await cur_imp.fetchall()
+        ) as cur_imp:
+            legacy_rows = await cur_imp.fetchall()
         for r in legacy_rows:
             self_score: float | None = None
             raw_d = r["digest_json"]
@@ -958,15 +967,16 @@ class WatchStore:
                 pinned=bool(r["pinned"]),
                 state=str(r["state"] or "watched"),
             )
-            await conn.execute(
+            async with conn.execute(
                 "UPDATE videos SET importance = ? WHERE media_key = ?",
                 (imp, str(r["media_key"])),
-            )
+            ):
+                pass
 
     async def _init_fts5(self, conn: aiosqlite.Connection) -> None:
         """Fail-open FTS5 virtual table, delete trigger, and backfill for existing watched/shared rows."""
         try:
-            await conn.execute(
+            async with conn.execute(
                 """
                 CREATE VIRTUAL TABLE IF NOT EXISTS videos_fts USING fts5(
                     media_key UNINDEXED,
@@ -978,22 +988,24 @@ class WatchStore:
                     tokenize='unicode61'
                 )
                 """
-            )
-            await conn.execute(
+            ):
+                pass
+            async with conn.execute(
                 """
                 CREATE TRIGGER IF NOT EXISTS trg_videos_ad_fts
                 AFTER DELETE ON videos BEGIN
                     DELETE FROM videos_fts WHERE media_key = OLD.media_key;
                 END
                 """
-            )
+            ):
+                pass
             self._fts5_enabled = True
         except sqlite3.OperationalError:
             self._fts5_enabled = False
             return
 
         # Backfill any watched/shared videos missing from videos_fts
-        cur = await conn.execute(
+        async with conn.execute(
             """
             SELECT v.media_key, v.title, v.desc, v.author_name, v.digest_json
             FROM videos v
@@ -1002,8 +1014,8 @@ class WatchStore:
                   SELECT 1 FROM videos_fts f WHERE f.media_key = v.media_key
               )
             """
-        )
-        missing = await cur.fetchall()
+        ) as cur:
+            missing = await cur.fetchall()
         for r in missing:
             await self._sync_video_fts_locked(
                 conn,
@@ -1033,15 +1045,17 @@ class WatchStore:
                 author_name=author_name,
                 digest_json=digest_json,
             )
-            await conn.execute("DELETE FROM videos_fts WHERE media_key = ?", (media_key,))
-            await conn.execute(
+            async with conn.execute("DELETE FROM videos_fts WHERE media_key = ?", (media_key,)):
+                pass
+            async with conn.execute(
                 """
                 INSERT INTO videos_fts (
                     media_key, title, summary, tags, notable_comments, search_tokens
                 ) VALUES (?, ?, ?, ?, ?, ?)
                 """,
                 (media_key, t_out, s_out, tags_out, comm_out, search_toks),
-            )
+            ):
+                pass
         except sqlite3.OperationalError:
             self._fts5_enabled = False
 
@@ -1061,7 +1075,7 @@ class WatchStore:
             inputs_json = json.dumps(dict(inputs or {}), ensure_ascii=False)
         except (TypeError, ValueError):
             inputs_json = "{}"
-        cur = await conn.execute(
+        async with conn.execute(
             """
             INSERT INTO gate_audit (
                 media_key, gate, decision, reason, inputs_json, created_at
@@ -1075,8 +1089,8 @@ class WatchStore:
                 inputs_json[:2000],
                 ts,
             ),
-        )
-        return int(cur.lastrowid or 0)
+        ) as cur:
+            return int(cur.lastrowid or 0)
 
     async def close(self) -> None:
         async with self._lock:
@@ -1111,7 +1125,7 @@ class WatchStore:
         now = self._clock()
         async with self._lock:
             conn = self._require_conn()
-            cur = await conn.execute(
+            async with conn.execute(
                 """
                 INSERT OR IGNORE INTO videos (
                     media_key, platform, media_id, state, media_type, source_channel,
@@ -1135,9 +1149,10 @@ class WatchStore:
                     now,
                     now,
                 ),
-            )
+            ) as cur:
+                _rowcount = int(cur.rowcount or 0)
             await conn.commit()
-            return cur.rowcount > 0
+            return _rowcount > 0
 
     mark_discovered = record_discovered
 
@@ -1192,7 +1207,7 @@ class WatchStore:
                 )
                 if keep_rejected:
                     digest_json = digest.to_json()
-                    await conn.execute(
+                    async with conn.execute(
                         """
                         INSERT INTO videos (
                             media_key, platform, media_id, state, media_type, source_channel,
@@ -1228,7 +1243,8 @@ class WatchStore:
                             getattr(digest, "digest_checked_at", None),
                             max(1, int(getattr(digest, "digest_version", 1) or 1)),
                         ),
-                    )
+                    ):
+                        pass
                 await conn.commit()
             return False
 
@@ -1237,11 +1253,11 @@ class WatchStore:
         checked_at = getattr(digest, "digest_checked_at", None)
         async with self._lock:
             conn = self._require_conn()
-            cur_ex = await conn.execute(
+            async with conn.execute(
                 "SELECT state, pinned, share_count, digest_version FROM videos WHERE media_key = ?",
                 (mkey,),
-            )
-            ex = await cur_ex.fetchone()
+            ) as cur_ex:
+                ex = await cur_ex.fetchone()
             ex_state = str(ex["state"]) if ex is not None else "watched"
             ex_pinned = bool(ex["pinned"]) if ex is not None else False
             ex_shares = int(ex["share_count"] or 0) if ex is not None else 0
@@ -1254,7 +1270,7 @@ class WatchStore:
                 state=eff_state,
             )
 
-            await conn.execute(
+            async with conn.execute(
                 """
                 INSERT INTO videos (
                     media_key, platform, media_id, state, media_type, source_channel,
@@ -1305,7 +1321,8 @@ class WatchStore:
                     importance,
                     now,
                 ),
-            )
+            ):
+                pass
             await self._sync_video_fts_locked(
                 conn,
                 media_key=mkey,
@@ -1388,11 +1405,11 @@ class WatchStore:
         )
         async with self._lock:
             conn = self._require_conn()
-            cur_ex = await conn.execute(
+            async with conn.execute(
                 "SELECT pinned, share_count, digest_json, title, desc, author_name FROM videos WHERE media_key = ?",
                 (mkey,),
-            )
-            ex = await cur_ex.fetchone()
+            ) as cur_ex:
+                ex = await cur_ex.fetchone()
             ex_pinned = bool(ex["pinned"]) if ex is not None else False
             new_share_count = (int(ex["share_count"] or 0) + 1) if ex is not None else 1
 
@@ -1414,7 +1431,7 @@ class WatchStore:
                 state="shared",
             )
 
-            await conn.execute(
+            async with conn.execute(
                 """
                 INSERT INTO videos (
                     media_key, platform, media_id, state, media_type, source_channel,
@@ -1459,7 +1476,8 @@ class WatchStore:
                     importance,
                     now,
                 ),
-            )
+            ):
+                pass
             eff_digest_json = digest_json or (ex["digest_json"] if ex is not None else None)
             eff_title = title or (str(ex["title"] or "") if ex is not None else "")
             eff_desc = title or (str(ex["desc"] or "") if ex is not None else "")
@@ -1490,7 +1508,7 @@ class WatchStore:
         now = self._clock()
         async with self._lock:
             conn = self._require_conn()
-            await conn.execute(
+            async with conn.execute(
                 """
                 INSERT INTO videos (
                     media_key, platform, media_id, state, media_type, source_channel,
@@ -1517,7 +1535,8 @@ class WatchStore:
                     now,
                     now,
                 ),
-            )
+            ):
+                pass
             await conn.commit()
 
     async def mark_failed(
@@ -1534,10 +1553,10 @@ class WatchStore:
         now = self._clock()
         async with self._lock:
             conn = self._require_conn()
-            cur = await conn.execute(
+            async with conn.execute(
                 "SELECT attempts FROM videos WHERE media_key = ?", (mkey,)
-            )
-            row = await cur.fetchone()
+            ) as cur:
+                row = await cur.fetchone()
             prev_attempts = int(row["attempts"]) if row is not None else 0
             attempts = prev_attempts + 1
 
@@ -1548,7 +1567,7 @@ class WatchStore:
                 backoff_idx = min(attempts - 1, len(RETRY_BACKOFF_SECONDS) - 1)
                 next_retry_at = now + RETRY_BACKOFF_SECONDS[backoff_idx]
 
-            await conn.execute(
+            async with conn.execute(
                 """
                 INSERT INTO videos (
                     media_key, platform, media_id, state, media_type, source_channel,
@@ -1575,7 +1594,8 @@ class WatchStore:
                     now,
                     now,
                 ),
-            )
+            ):
+                pass
             await conn.commit()
             return attempts, next_retry_at, exhausted
 
@@ -1586,9 +1606,10 @@ class WatchStore:
         platform: str | None = None,
     ) -> dict[str, Any] | None:
         mkey, _, _ = _split_media_key(media_key_or_id, platform)
-        conn = self._require_conn()
-        cur = await conn.execute("SELECT * FROM videos WHERE media_key = ?", (mkey,))
-        row = await cur.fetchone()
+        async with self._lock:
+            conn = self._require_conn()
+            async with conn.execute("SELECT * FROM videos WHERE media_key = ?", (mkey,)) as cur:
+                row = await cur.fetchone()
         return dict(row) if row is not None else None
 
     async def list_videos(
@@ -1599,31 +1620,32 @@ class WatchStore:
         limit: int = 50,
         order_by: Literal["ranked", "recent"] = "ranked",
     ) -> list[dict[str, Any]]:
-        conn = self._require_conn()
-        clauses: list[str] = []
-        params: list[Any] = []
-        if state is not None:
-            if state not in VALID_VIDEO_STATES:
-                raise ValueError(f"Invalid video state: {state!r}")
-            clauses.append("state = ?")
-            params.append(state)
-        if platform is not None and platform != "all":
-            if platform not in VALID_PLATFORMS:
-                raise ValueError(f"Invalid platform: {platform!r}")
-            clauses.append("platform = ?")
-            params.append(platform)
-        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        order_sql = (
-            "ORDER BY updated_at DESC"
-            if str(order_by or "ranked").strip().lower() == "recent"
-            else "ORDER BY pinned DESC, importance DESC, updated_at DESC"
-        )
-        params.append(max(1, int(limit)))
-        cur = await conn.execute(
-            f"SELECT * FROM videos {where} {order_sql} LIMIT ?",
-            tuple(params),
-        )
-        rows = await cur.fetchall()
+        async with self._lock:
+            conn = self._require_conn()
+            clauses: list[str] = []
+            params: list[Any] = []
+            if state is not None:
+                if state not in VALID_VIDEO_STATES:
+                    raise ValueError(f"Invalid video state: {state!r}")
+                clauses.append("state = ?")
+                params.append(state)
+            if platform is not None and platform != "all":
+                if platform not in VALID_PLATFORMS:
+                    raise ValueError(f"Invalid platform: {platform!r}")
+                clauses.append("platform = ?")
+                params.append(platform)
+            where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+            order_sql = (
+                "ORDER BY updated_at DESC"
+                if str(order_by or "ranked").strip().lower() == "recent"
+                else "ORDER BY pinned DESC, importance DESC, updated_at DESC"
+            )
+            params.append(max(1, int(limit)))
+            async with conn.execute(
+                f"SELECT * FROM videos {where} {order_sql} LIMIT ?",
+                tuple(params),
+            ) as cur:
+                rows = await cur.fetchall()
         return [dict(r) for r in rows]
 
     async def list_history(
@@ -1704,20 +1726,21 @@ class WatchStore:
         max_attempts: int = MAX_RETRY_ATTEMPTS,
     ) -> list[dict[str, Any]]:
         now = self._clock()
-        conn = self._require_conn()
-        cur = await conn.execute(
-            """
-            SELECT * FROM videos
-            WHERE state = 'failed'
-              AND attempts < ?
-              AND next_retry_at IS NOT NULL
-              AND next_retry_at <= ?
-            ORDER BY next_retry_at ASC
-            LIMIT ?
-            """,
-            (max_attempts, now, max(1, int(limit))),
-        )
-        rows = await cur.fetchall()
+        async with self._lock:
+            conn = self._require_conn()
+            async with conn.execute(
+                """
+                SELECT * FROM videos
+                WHERE state = 'failed'
+                  AND attempts < ?
+                  AND next_retry_at IS NOT NULL
+                  AND next_retry_at <= ?
+                ORDER BY next_retry_at ASC
+                LIMIT ?
+                """,
+                (max_attempts, now, max(1, int(limit))),
+            ) as cur:
+                rows = await cur.fetchall()
         return [dict(r) for r in rows]
 
     # ------------------------------------------------------------------
@@ -1737,52 +1760,54 @@ class WatchStore:
     ) -> tuple[bool, str]:
         mkey, plat, _ = _split_media_key(media_key_or_id, platform)
         now = self._clock()
-        conn = self._require_conn()
+        async with self._lock:
+            conn = self._require_conn()
 
-        cur = await conn.execute(
-            "SELECT state, attempts, next_retry_at, shared_at FROM videos WHERE media_key = ?",
-            (mkey,),
-        )
-        row = await cur.fetchone()
-        if row is not None:
-            state = str(row["state"])
-            if state in blocked_states:
-                return True, f"layer1_media_key:{state}"
-            if state == "failed" and respect_failed_backoff:
-                attempts = int(row["attempts"])
-                next_retry_at = row["next_retry_at"]
-                if attempts >= max_attempts:
-                    return True, "layer1_failed_exhausted"
-                if next_retry_at is not None and float(next_retry_at) > now:
-                    return True, "layer1_failed_backoff"
-            if share_cooldown_seconds is not None and row["shared_at"] is not None:
-                if now - float(row["shared_at"]) < share_cooldown_seconds:
-                    return True, "layer3_recently_shared"
+            async with conn.execute(
+                "SELECT state, attempts, next_retry_at, shared_at FROM videos WHERE media_key = ?",
+                (mkey,),
+            ) as cur:
+                row = await cur.fetchone()
+            if row is not None:
+                state = str(row["state"])
+                if state in blocked_states:
+                    return True, f"layer1_media_key:{state}"
+                if state == "failed" and respect_failed_backoff:
+                    attempts = int(row["attempts"])
+                    next_retry_at = row["next_retry_at"]
+                    if attempts >= max_attempts:
+                        return True, "layer1_failed_exhausted"
+                    if next_retry_at is not None and float(next_retry_at) > now:
+                        return True, "layer1_failed_backoff"
+                if share_cooldown_seconds is not None and row["shared_at"] is not None:
+                    if now - float(row["shared_at"]) < share_cooldown_seconds:
+                        return True, "layer3_recently_shared"
 
-        if content_hash:
-            cur2 = await conn.execute(
-                """
-                SELECT media_key, state, shared_at FROM videos
-                WHERE content_hash = ?
-                  AND platform = ?
-                  AND media_key != ?
-                  AND desc != ''
-                  AND state IN ('watched', 'shared')
-                LIMIT 1
-                """,
-                (content_hash, plat, mkey),
-            )
-            dup_row = await cur2.fetchone()
-            if dup_row is not None:
-                return True, f"layer2_content_hash:{dup_row['media_key']}"
+            if content_hash:
+                async with conn.execute(
+                    """
+                    SELECT media_key, state, shared_at FROM videos
+                    WHERE content_hash = ?
+                      AND platform = ?
+                      AND media_key != ?
+                      AND desc != ''
+                      AND state IN ('watched', 'shared')
+                    LIMIT 1
+                    """,
+                    (content_hash, plat, mkey),
+                ) as cur2:
+                    dup_row = await cur2.fetchone()
+                if dup_row is not None:
+                    return True, f"layer2_content_hash:{dup_row['media_key']}"
 
         return False, ""
 
     async def find_content_hash_collisions(self, *, limit: int = 50) -> list[dict[str, Any]]:
         """Diagnostic query returning any same-platform `content_hash` collision groups (Issue #1)."""
-        conn = self._require_conn()
-        cur = await conn.execute(CONTENT_HASH_COLLISION_SQL, (max(1, int(limit)),))
-        rows = await cur.fetchall()
+        async with self._lock:
+            conn = self._require_conn()
+            async with conn.execute(CONTENT_HASH_COLLISION_SQL, (max(1, int(limit)),)) as cur:
+                rows = await cur.fetchall()
         results: list[dict[str, Any]] = []
         for r in rows:
             results.append(
@@ -1806,37 +1831,38 @@ class WatchStore:
     ) -> VideoDigest | None:
         mkey, _, _ = _split_media_key(media_key_or_id, platform)
         now = self._clock()
-        conn = self._require_conn()
-        cur = await conn.execute(
-            "SELECT state, digest_json, updated_at, digest_version, digest_checked_at FROM videos WHERE media_key = ?",
-            (mkey,),
-        )
-        row = await cur.fetchone()
-        if row is None or not row["digest_json"]:
-            return None
-        if str(row["state"] or "") not in ("watched", "shared"):
-            return None
-        updated_at = float(row["updated_at"])
-        if ttl_seconds > 0 and (now - updated_at) > ttl_seconds:
-            return None
-        try:
-            parsed = VideoDigest.from_json(str(row["digest_json"]))
-        except (ValueError, TypeError):
-            return None
-        if not getattr(parsed, "cacheable", True) or getattr(parsed, "is_pure_ad", False):
-            return None
-        if row["digest_version"] is not None:
-            parsed.digest_version = max(1, int(row["digest_version"]))
-        if row["digest_checked_at"] is not None:
-            parsed.digest_checked_at = float(row["digest_checked_at"])
-        # Record access timestamp for Issue #8 archive aging
         async with self._lock:
-            await conn.execute(
+            conn = self._require_conn()
+            async with conn.execute(
+                "SELECT state, digest_json, updated_at, digest_version, digest_checked_at FROM videos WHERE media_key = ?",
+                (mkey,),
+            ) as cur:
+                row = await cur.fetchone()
+            if row is None or not row["digest_json"]:
+                return None
+            if str(row["state"] or "") not in ("watched", "shared"):
+                return None
+            updated_at = float(row["updated_at"])
+            if ttl_seconds > 0 and (now - updated_at) > ttl_seconds:
+                return None
+            try:
+                parsed = VideoDigest.from_json(str(row["digest_json"]))
+            except (ValueError, TypeError):
+                return None
+            if not getattr(parsed, "cacheable", True) or getattr(parsed, "is_pure_ad", False):
+                return None
+            if row["digest_version"] is not None:
+                parsed.digest_version = max(1, int(row["digest_version"]))
+            if row["digest_checked_at"] is not None:
+                parsed.digest_checked_at = float(row["digest_checked_at"])
+            # Record access timestamp for Issue #8 archive aging
+            async with conn.execute(
                 "UPDATE videos SET last_accessed_at = ? WHERE media_key = ?",
                 (now, mkey),
-            )
+            ):
+                pass
             await conn.commit()
-        return parsed
+            return parsed
 
     # ------------------------------------------------------------------
     # Daily Usage & Soft/Hard Caps
@@ -1853,7 +1879,7 @@ class WatchStore:
         day = date_str or self._date_fn()
         async with self._lock:
             conn = self._require_conn()
-            await conn.execute(
+            async with conn.execute(
                 """
                 INSERT INTO daily_usage (date, watches, shares, tokens_est)
                 VALUES (?, ?, ?, ?)
@@ -1863,13 +1889,14 @@ class WatchStore:
                     tokens_est = daily_usage.tokens_est + excluded.tokens_est
                 """,
                 (day, max(0, int(watches)), max(0, int(shares)), max(0, int(tokens_est))),
-            )
+            ):
+                pass
             await conn.commit()
-            cur = await conn.execute(
+            async with conn.execute(
                 "SELECT watches, shares, tokens_est FROM daily_usage WHERE date = ?",
                 (day,),
-            )
-            row = await cur.fetchone()
+            ) as cur:
+                row = await cur.fetchone()
             return {
                 "watches": int(row["watches"]) if row else 0,
                 "shares": int(row["shares"]) if row else 0,
@@ -1889,7 +1916,7 @@ class WatchStore:
         s_dec = max(0, int(shares))
         async with self._lock:
             conn = self._require_conn()
-            await conn.execute(
+            async with conn.execute(
                 """
                 UPDATE daily_usage
                 SET watches = MAX(0, watches - ?),
@@ -1897,13 +1924,14 @@ class WatchStore:
                 WHERE date = ?
                 """,
                 (w_dec, s_dec, day),
-            )
+            ):
+                pass
             await conn.commit()
-            cur = await conn.execute(
+            async with conn.execute(
                 "SELECT watches, shares, tokens_est FROM daily_usage WHERE date = ?",
                 (day,),
-            )
-            row = await cur.fetchone()
+            ) as cur:
+                row = await cur.fetchone()
             return {
                 "watches": int(row["watches"]) if row else 0,
                 "shares": int(row["shares"]) if row else 0,
@@ -1912,12 +1940,13 @@ class WatchStore:
 
     async def get_daily_usage(self, date_str: str | None = None) -> dict[str, int]:
         day = date_str or self._date_fn()
-        conn = self._require_conn()
-        cur = await conn.execute(
-            "SELECT watches, shares, tokens_est FROM daily_usage WHERE date = ?",
-            (day,),
-        )
-        row = await cur.fetchone()
+        async with self._lock:
+            conn = self._require_conn()
+            async with conn.execute(
+                "SELECT watches, shares, tokens_est FROM daily_usage WHERE date = ?",
+                (day,),
+            ) as cur:
+                row = await cur.fetchone()
         if row is None:
             return {"watches": 0, "shares": 0, "tokens_est": 0}
         return {
@@ -1992,7 +2021,7 @@ class WatchStore:
         cooldown_until = now + max(1, int(cooldown_seconds))
         async with self._lock:
             conn = self._require_conn()
-            await conn.execute(
+            async with conn.execute(
                 """
                 INSERT INTO circuit_breaker (key, reason, opened_at, cooldown_until)
                 VALUES (?, ?, ?, ?)
@@ -2002,18 +2031,20 @@ class WatchStore:
                     cooldown_until = excluded.cooldown_until
                 """,
                 (key, reason[:500], now, cooldown_until),
-            )
+            ):
+                pass
             await conn.commit()
         return cooldown_until
 
     async def is_circuit_open(self, key: str) -> tuple[bool, str, float]:
         now = self._clock()
-        conn = self._require_conn()
-        cur = await conn.execute(
-            "SELECT reason, cooldown_until FROM circuit_breaker WHERE key = ?",
-            (key,),
-        )
-        row = await cur.fetchone()
+        async with self._lock:
+            conn = self._require_conn()
+            async with conn.execute(
+                "SELECT reason, cooldown_until FROM circuit_breaker WHERE key = ?",
+                (key,),
+            ) as cur:
+                row = await cur.fetchone()
         if row is None:
             return False, "", 0.0
         cooldown_until = float(row["cooldown_until"])
@@ -2025,28 +2056,31 @@ class WatchStore:
     async def reset_circuit(self, key: str) -> None:
         async with self._lock:
             conn = self._require_conn()
-            await conn.execute("DELETE FROM circuit_breaker WHERE key = ?", (key,))
+            async with conn.execute("DELETE FROM circuit_breaker WHERE key = ?", (key,)):
+                pass
             await conn.commit()
 
     async def reset_all_circuits(self) -> None:
         async with self._lock:
             conn = self._require_conn()
-            await conn.execute("DELETE FROM circuit_breaker")
+            async with conn.execute("DELETE FROM circuit_breaker"):
+                pass
             await conn.commit()
 
     async def list_open_circuits(self) -> list[dict[str, Any]]:
         now = self._clock()
-        conn = self._require_conn()
-        cur = await conn.execute(
-            """
-            SELECT key, reason, opened_at, cooldown_until
-            FROM circuit_breaker
-            WHERE cooldown_until > ?
-            ORDER BY cooldown_until ASC
-            """,
-            (now,),
-        )
-        rows = await cur.fetchall()
+        async with self._lock:
+            conn = self._require_conn()
+            async with conn.execute(
+                """
+                SELECT key, reason, opened_at, cooldown_until
+                FROM circuit_breaker
+                WHERE cooldown_until > ?
+                ORDER BY cooldown_until ASC
+                """,
+                (now,),
+            ) as cur:
+                rows = await cur.fetchall()
         return [
             {
                 "key": str(r["key"]),
@@ -2086,21 +2120,29 @@ class WatchStore:
             nudge_sent_at=nudge_sent_at,
         )
 
+    async def _expire_stale_watchlist_locked(
+        self,
+        conn: aiosqlite.Connection,
+        now: float,
+    ) -> int:
+        async with conn.execute(
+            """
+            UPDATE watchlist
+            SET state = 'expired', claimed_until = NULL, updated_at = ?
+            WHERE state = 'pending' AND expires_at > 0 AND expires_at <= ?
+            """,
+            (now, now),
+        ) as cur:
+            return int(cur.rowcount or 0)
+
     async def expire_stale_watchlist(self) -> int:
         """Mark expired pending watchlist items as `expired` and return count updated."""
         now = self._clock()
         async with self._lock:
             conn = self._require_conn()
-            cur = await conn.execute(
-                """
-                UPDATE watchlist
-                SET state = 'expired', updated_at = ?
-                WHERE state = 'pending' AND expires_at > 0 AND expires_at <= ?
-                """,
-                (now, now),
-            )
+            expired = await self._expire_stale_watchlist_locked(conn, now)
             await conn.commit()
-            return int(cur.rowcount or 0)
+            return expired
 
     async def add_watchlist_item(
         self,
@@ -2128,46 +2170,36 @@ class WatchStore:
 
         async with self._lock:
             conn = self._require_conn()
-            await conn.execute(
-                """
-                UPDATE watchlist
-                SET state = 'expired', updated_at = ?
-                WHERE state = 'pending' AND expires_at > 0 AND expires_at <= ?
-                """,
-                (now, now),
-            )
+            await self._expire_stale_watchlist_locked(conn, now)
 
             # Dedupe active pending entry by media_key (when present) or target_ref
             if norm_mkey:
-                cur = await conn.execute(
-                    """
+                dedupe_sql = """
                     SELECT * FROM watchlist
                     WHERE state = 'pending' AND (media_key = ? OR target_ref = ?)
                     ORDER BY id DESC LIMIT 1
-                    """,
-                    (norm_mkey, cleaned_target),
-                )
-            else:
-                cur = await conn.execute(
                     """
+                dedupe_params: tuple[Any, ...] = (norm_mkey, cleaned_target)
+            else:
+                dedupe_sql = """
                     SELECT * FROM watchlist
                     WHERE state = 'pending' AND target_ref = ?
                     ORDER BY id DESC LIMIT 1
-                    """,
-                    (cleaned_target,),
-                )
-            existing = await cur.fetchone()
+                    """
+                dedupe_params = (cleaned_target,)
+            async with conn.execute(dedupe_sql, dedupe_params) as cur:
+                existing = await cur.fetchone()
             if existing is not None:
                 new_title = title_hint.strip()[:200] or str(existing["title_hint"] or "")
                 new_note = note.strip()[:300] or str(existing["note"] or "")
                 new_rec = recommender.strip()[:80] or str(existing["recommender"] or "")
                 new_mkey = norm_mkey or str(existing["media_key"] or "")
-                await conn.execute(
+                async with conn.execute(
                     """
                     UPDATE watchlist
                     SET platform = ?, media_key = ?, title_hint = ?, note = ?,
                         recommender = ?, expires_at = ?, nudge_sent = 0,
-                        nudge_sent_at = NULL, updated_at = ?
+                        nudge_sent_at = NULL, claimed_until = NULL, updated_at = ?
                     WHERE id = ?
                     """,
                     (
@@ -2180,34 +2212,36 @@ class WatchStore:
                         now,
                         int(existing["id"]),
                     ),
-                )
+                ):
+                    pass
                 await conn.commit()
-                cur2 = await conn.execute(
+                async with conn.execute(
                     "SELECT * FROM watchlist WHERE id = ?", (int(existing["id"]),)
-                )
-                refreshed = await cur2.fetchone()
+                ) as cur2:
+                    refreshed = await cur2.fetchone()
                 return self._row_to_watchlist_item(refreshed)
 
             # Evict oldest pending entries if at/above cap
-            cur_cnt = await conn.execute(
+            async with conn.execute(
                 "SELECT id FROM watchlist WHERE state = 'pending' ORDER BY created_at ASC, id ASC"
-            )
-            pending_ids = [int(r["id"]) for r in await cur_cnt.fetchall()]
+            ) as cur_cnt:
+                pending_ids = [int(r["id"]) for r in await cur_cnt.fetchall()]
             overflow = len(pending_ids) - (cap - 1)
             if overflow > 0:
                 evict_ids = pending_ids[:overflow]
                 placeholders = ",".join("?" for _ in evict_ids)
-                await conn.execute(
+                async with conn.execute(
                     f"DELETE FROM watchlist WHERE id IN ({placeholders})",
                     tuple(evict_ids),
-                )
+                ):
+                    pass
 
-            cur_ins = await conn.execute(
+            async with conn.execute(
                 """
                 INSERT INTO watchlist (
                     platform, media_key, target_ref, title_hint, note,
-                    recommender, state, reason, created_at, expires_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, 'pending', '', ?, ?, ?)
+                    recommender, state, reason, claimed_until, created_at, expires_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, 'pending', '', NULL, ?, ?, ?)
                 """,
                 (
                     plat,
@@ -2220,11 +2254,13 @@ class WatchStore:
                     expires_at,
                     now,
                 ),
-            )
+            ) as cur_ins:
+                new_id = int(cur_ins.lastrowid or 0)
             await conn.commit()
-            new_id = int(cur_ins.lastrowid or 0)
-            cur_new = await conn.execute("SELECT * FROM watchlist WHERE id = ?", (new_id,))
-            row = await cur_new.fetchone()
+            async with conn.execute(
+                "SELECT * FROM watchlist WHERE id = ?", (new_id,)
+            ) as cur_new:
+                row = await cur_new.fetchone()
             return self._row_to_watchlist_item(row)
 
     async def list_watchlist(
@@ -2236,8 +2272,7 @@ class WatchStore:
         limit: int = 50,
     ) -> list[WatchlistItem]:
         """List watchlist items (always expiring stale pending rows first for consistency)."""
-        await self.expire_stale_watchlist()
-        conn = self._require_conn()
+        now = self._clock()
         clauses: list[str] = []
         params: list[Any] = []
         if include_demoted_expired and state in ("pending", "all", None):
@@ -2262,11 +2297,15 @@ class WatchStore:
             )
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         params.append(max(1, int(limit)))
-        cur = await conn.execute(
-            f"SELECT * FROM watchlist {where} {order} LIMIT ?",
-            tuple(params),
-        )
-        rows = await cur.fetchall()
+        async with self._lock:
+            conn = self._require_conn()
+            if await self._expire_stale_watchlist_locked(conn, now) > 0:
+                await conn.commit()
+            async with conn.execute(
+                f"SELECT * FROM watchlist {where} {order} LIMIT ?",
+                tuple(params),
+            ) as cur:
+                rows = await cur.fetchall()
         return [self._row_to_watchlist_item(r) for r in rows]
 
     async def list_expiring_watchlist_candidates(
@@ -2278,20 +2317,21 @@ class WatchStore:
         """Return active pending watchlist items approaching expiry that have not yet been nudged."""
         now = self._clock()
         lead = max(1, int(lead_seconds))
-        conn = self._require_conn()
-        cur = await conn.execute(
-            """
-            SELECT * FROM watchlist
-            WHERE state = 'pending'
-              AND expires_at > ?
-              AND expires_at <= ?
-              AND nudge_sent = 0
-            ORDER BY expires_at ASC, id ASC
-            LIMIT ?
-            """,
-            (now, now + lead, max(1, int(limit))),
-        )
-        rows = await cur.fetchall()
+        async with self._lock:
+            conn = self._require_conn()
+            async with conn.execute(
+                """
+                SELECT * FROM watchlist
+                WHERE state = 'pending'
+                  AND expires_at > ?
+                  AND expires_at <= ?
+                  AND nudge_sent = 0
+                ORDER BY expires_at ASC, id ASC
+                LIMIT ?
+                """,
+                (now, now + lead, max(1, int(limit))),
+            ) as cur:
+                rows = await cur.fetchall()
         return [self._row_to_watchlist_item(r) for r in rows]
 
     async def mark_watchlist_nudged(self, item_id: int) -> bool:
@@ -2299,31 +2339,78 @@ class WatchStore:
         now = self._clock()
         async with self._lock:
             conn = self._require_conn()
-            cur = await conn.execute(
+            async with conn.execute(
                 """
                 UPDATE watchlist
                 SET nudge_sent = 1, nudge_sent_at = ?, updated_at = ?
                 WHERE id = ?
                 """,
                 (now, now, int(item_id)),
-            )
+            ) as cur:
+                updated = int(cur.rowcount or 0) > 0
             await conn.commit()
-            return int(cur.rowcount or 0) > 0
+            return updated
 
-    async def pop_next_watchlist_item(self) -> WatchlistItem | None:
-        """Return the oldest active pending watchlist item (caller marks done/skipped after watching)."""
-        await self.expire_stale_watchlist()
-        conn = self._require_conn()
-        cur = await conn.execute(
-            """
-            SELECT * FROM watchlist
-            WHERE state = 'pending'
-            ORDER BY created_at ASC, id ASC
-            LIMIT 1
-            """
+    async def pop_next_watchlist_item(
+        self,
+        *,
+        claim_ttl_seconds: float = 300.0,
+        include_demoted_expired: bool = False,
+    ) -> WatchlistItem | None:
+        """Atomically claim and return the oldest unclaimed pending watchlist item.
+
+        Uses a time-bounded ``claimed_until`` lease inside ``self._lock`` so concurrent
+        callers never dequeue the same item twice, while crashed/abandoned runs recover
+        automatically once the lease expires. When ``include_demoted_expired`` is True,
+        falls back to unclaimed expired rows sorted strictly after active pending items.
+        """
+        now = self._clock()
+        lease_s = max(0.0, float(claim_ttl_seconds))
+        state_clause = (
+            "state IN ('pending', 'expired')" if include_demoted_expired else "state = 'pending'"
         )
-        row = await cur.fetchone()
-        return self._row_to_watchlist_item(row) if row is not None else None
+        order_clause = (
+            "CASE state WHEN 'pending' THEN 0 ELSE 1 END, created_at ASC, id ASC"
+            if include_demoted_expired
+            else "created_at ASC, id ASC"
+        )
+        async with self._lock:
+            conn = self._require_conn()
+            expired = await self._expire_stale_watchlist_locked(conn, now)
+            async with conn.execute(
+                f"""
+                SELECT * FROM watchlist
+                WHERE {state_clause}
+                  AND (claimed_until IS NULL OR claimed_until <= ?)
+                ORDER BY {order_clause}
+                LIMIT 1
+                """,
+                (now,),
+            ) as cur:
+                row = await cur.fetchone()
+            if row is None:
+                if expired > 0:
+                    await conn.commit()
+                return None
+            if lease_s > 0.0:
+                claimed_until = now + lease_s
+                async with conn.execute(
+                    f"""
+                    UPDATE watchlist
+                    SET claimed_until = ?, updated_at = ?
+                    WHERE id = ?
+                      AND {state_clause}
+                      AND (claimed_until IS NULL OR claimed_until <= ?)
+                    """,
+                    (claimed_until, now, int(row["id"]), now),
+                ) as upd:
+                    claimed_ok = int(upd.rowcount or 0) == 1
+                await conn.commit()
+                if not claimed_ok:
+                    return None
+            elif expired > 0:
+                await conn.commit()
+            return self._row_to_watchlist_item(row)
 
     async def mark_watchlist_state(
         self,
@@ -2338,24 +2425,28 @@ class WatchStore:
         now = self._clock()
         async with self._lock:
             conn = self._require_conn()
-            cur = await conn.execute(
+            async with conn.execute(
                 """
                 UPDATE watchlist
-                SET state = ?, reason = ?, updated_at = ?
+                SET state = ?, reason = ?, claimed_until = NULL, updated_at = ?
                 WHERE id = ?
                 """,
                 (cleaned_state, str(reason or "")[:300], now, int(item_id)),
-            )
+            ) as cur:
+                updated = int(cur.rowcount or 0) > 0
             await conn.commit()
-            return int(cur.rowcount or 0) > 0
+            return updated
 
     async def delete_watchlist_item(self, item_id: int) -> bool:
         """Permanently delete a watchlist item by ID."""
         async with self._lock:
             conn = self._require_conn()
-            cur = await conn.execute("DELETE FROM watchlist WHERE id = ?", (int(item_id),))
+            async with conn.execute(
+                "DELETE FROM watchlist WHERE id = ?", (int(item_id),)
+            ) as cur:
+                deleted = int(cur.rowcount or 0) > 0
             await conn.commit()
-            return int(cur.rowcount or 0) > 0
+            return deleted
 
     # ------------------------------------------------------------------
     # Watch Taste Tracking, UP Skip Filter & 24h Frequency Counts
@@ -2392,7 +2483,7 @@ class WatchStore:
 
         async with self._lock:
             conn = self._require_conn()
-            cur = await conn.execute(
+            async with conn.execute(
                 """
                 INSERT INTO watch_taste (
                     media_key, platform, tname, up_mid, up_name, title,
@@ -2412,26 +2503,28 @@ class WatchStore:
                     norm_affinity,
                     ts,
                 ),
-            )
+            ) as cur:
+                _lastrowid = int(cur.lastrowid or 0)
             await conn.commit()
-            return int(cur.lastrowid or 0)
+            return int(_lastrowid or 0)
 
     async def get_recent_taste_summary(self, days: int = 7) -> dict[str, Any]:
         """Summarize recent watch zones, average scores, persona affinities, liked/disliked zones, taste reasons, and items."""
         now = self._clock()
         cutoff = now - max(1, int(days)) * 86_400.0
-        conn = self._require_conn()
-        cur = await conn.execute(
-            """
-            SELECT media_key, platform, tname, up_mid, up_name, title,
-                   self_score, source_tag, taste_reason, persona_affinity, watched_at
-            FROM watch_taste
-            WHERE watched_at >= ?
-            ORDER BY watched_at DESC
-            """,
-            (cutoff,),
-        )
-        rows = await cur.fetchall()
+        async with self._lock:
+            conn = self._require_conn()
+            async with conn.execute(
+                """
+                SELECT media_key, platform, tname, up_mid, up_name, title,
+                       self_score, source_tag, taste_reason, persona_affinity, watched_at
+                FROM watch_taste
+                WHERE watched_at >= ?
+                ORDER BY watched_at DESC
+                """,
+                (cutoff,),
+            ) as cur:
+                rows = await cur.fetchall()
 
         zone_buckets: dict[str, dict[str, Any]] = {}
         all_scores: list[float] = []
@@ -2616,19 +2709,20 @@ class WatchStore:
         skip_s = max(1, int(skip_days)) * 86_400.0
         min_v = max(1, int(min_videos))
 
-        conn = self._require_conn()
-        cur = await conn.execute(
-            """
-            SELECT up_mid, up_name, self_score, persona_affinity, source_tag, watched_at
-            FROM watch_taste
-            WHERE up_mid != ''
-              AND (self_score IS NOT NULL OR persona_affinity != '')
-              AND watched_at >= ?
-            ORDER BY watched_at DESC
-            """,
-            (cutoff,),
-        )
-        rows = await cur.fetchall()
+        async with self._lock:
+            conn = self._require_conn()
+            async with conn.execute(
+                """
+                SELECT up_mid, up_name, self_score, persona_affinity, source_tag, watched_at
+                FROM watch_taste
+                WHERE up_mid != ''
+                  AND (self_score IS NOT NULL OR persona_affinity != '')
+                  AND watched_at >= ?
+                ORDER BY watched_at DESC
+                """,
+                (cutoff,),
+            ) as cur:
+                rows = await cur.fetchall()
 
         by_up: dict[str, list[dict[str, Any]]] = {}
         for r in rows:
@@ -2696,17 +2790,18 @@ class WatchStore:
         """Count how many times each UP (`up_mid`) was watched in the last `hours` hours."""
         now = self._clock()
         cutoff = now - max(1, int(hours)) * 3600.0
-        conn = self._require_conn()
-        cur = await conn.execute(
-            """
-            SELECT up_mid, COUNT(*) AS cnt
-            FROM watch_taste
-            WHERE up_mid != '' AND watched_at >= ?
-            GROUP BY up_mid
-            """,
-            (cutoff,),
-        )
-        rows = await cur.fetchall()
+        async with self._lock:
+            conn = self._require_conn()
+            async with conn.execute(
+                """
+                SELECT up_mid, COUNT(*) AS cnt
+                FROM watch_taste
+                WHERE up_mid != '' AND watched_at >= ?
+                GROUP BY up_mid
+                """,
+                (cutoff,),
+            ) as cur:
+                rows = await cur.fetchall()
         return {str(r["up_mid"]): int(r["cnt"]) for r in rows if str(r["up_mid"]).strip()}
 
     # ------------------------------------------------------------------
@@ -2737,21 +2832,22 @@ class WatchStore:
         max_ts = now - max(0.0, float(min_age_seconds))
         excluded = exclude_media_keys or set()
 
-        conn = self._require_conn()
-        cur = await conn.execute(
-            """
-            SELECT media_key, platform, media_id, state, source_channel,
-                   author_name, title, desc, digest_json, updated_at
-            FROM videos
-            WHERE state IN ('watched', 'shared')
-              AND updated_at >= ?
-              AND updated_at <= ?
-            ORDER BY updated_at DESC
-            LIMIT 80
-            """,
-            (cutoff, max_ts),
-        )
-        rows = await cur.fetchall()
+        async with self._lock:
+            conn = self._require_conn()
+            async with conn.execute(
+                """
+                SELECT media_key, platform, media_id, state, source_channel,
+                       author_name, title, desc, digest_json, updated_at
+                FROM videos
+                WHERE state IN ('watched', 'shared')
+                  AND updated_at >= ?
+                  AND updated_at <= ?
+                ORDER BY updated_at DESC
+                LIMIT 80
+                """,
+                (cutoff, max_ts),
+            ) as cur:
+                rows = await cur.fetchall()
 
         scored: list[tuple[float, float, dict[str, Any]]] = []
         for r in rows:
@@ -2832,12 +2928,13 @@ class WatchStore:
             return False
         if rpid_int <= 0:
             return False
-        conn = self._require_conn()
-        cur = await conn.execute(
-            "SELECT 1 FROM replied_comments WHERE rpid = ? LIMIT 1",
-            (rpid_int,),
-        )
-        return (await cur.fetchone()) is not None
+        async with self._lock:
+            conn = self._require_conn()
+            async with conn.execute(
+                "SELECT 1 FROM replied_comments WHERE rpid = ? LIMIT 1",
+                (rpid_int,),
+            ) as cur:
+                return (await cur.fetchone()) is not None
 
     async def record_comment_interaction(
         self,
@@ -2872,7 +2969,7 @@ class WatchStore:
         cleaned_prov = str(provider_used or "").strip()[:160]
         async with self._lock:
             conn = self._require_conn()
-            await conn.execute(
+            async with conn.execute(
                 """
                 INSERT INTO replied_comments (
                     rpid, feed_kind, oid, bvid, sender_mid, sender_name,
@@ -2903,7 +3000,8 @@ class WatchStore:
                     cleaned_prov,
                     ts,
                 ),
-            )
+            ):
+                pass
             await conn.commit()
         return True
 
@@ -2921,35 +3019,37 @@ class WatchStore:
             now = self._clock()
             day_start = now - 86_400.0
             day_end = now + 1.0
-        conn = self._require_conn()
-        cur = await conn.execute(
-            """
-            SELECT COUNT(*) AS cnt
-            FROM replied_comments
-            WHERE decision = 'reply'
-              AND created_at >= ?
-              AND created_at < ?
-            """,
-            (day_start, day_end),
-        )
-        row = await cur.fetchone()
+        async with self._lock:
+            conn = self._require_conn()
+            async with conn.execute(
+                """
+                SELECT COUNT(*) AS cnt
+                FROM replied_comments
+                WHERE decision = 'reply'
+                  AND created_at >= ?
+                  AND created_at < ?
+                """,
+                (day_start, day_end),
+            ) as cur:
+                row = await cur.fetchone()
         return int(row["cnt"]) if row is not None else 0
 
     async def list_comment_interactions(self, limit: int = 30) -> list[dict[str, Any]]:
         """Return recent Bilibili comment @/reply interaction records (newest first)."""
-        conn = self._require_conn()
-        cur = await conn.execute(
-            """
-            SELECT rpid, feed_kind, oid, bvid, sender_mid, sender_name,
-                   incoming_text, reply_text, decision, reason,
-                   companion_umo, bound_user_label, provider_used, created_at
-            FROM replied_comments
-            ORDER BY created_at DESC, rpid DESC
-            LIMIT ?
-            """,
-            (max(1, int(limit)),),
-        )
-        rows = await cur.fetchall()
+        async with self._lock:
+            conn = self._require_conn()
+            async with conn.execute(
+                """
+                SELECT rpid, feed_kind, oid, bvid, sender_mid, sender_name,
+                       incoming_text, reply_text, decision, reason,
+                       companion_umo, bound_user_label, provider_used, created_at
+                FROM replied_comments
+                ORDER BY created_at DESC, rpid DESC
+                LIMIT ?
+                """,
+                (max(1, int(limit)),),
+            ) as cur:
+                rows = await cur.fetchall()
         return [
             {
                 "rpid": int(r["rpid"]),
@@ -3009,28 +3109,29 @@ class WatchStore:
         limit: int = 50,
     ) -> list[dict[str, Any]]:
         """List recent dual-gate audit records (newest first)."""
-        conn = self._require_conn()
-        clauses: list[str] = []
-        params: list[Any] = []
-        if media_key.strip():
-            clauses.append("media_key = ?")
-            params.append(media_key.strip())
-        if gate.strip():
-            clauses.append("gate = ?")
-            params.append(gate.strip())
-        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        params.append(max(1, int(limit)))
-        cur = await conn.execute(
-            f"""
-            SELECT id, media_key, gate, decision, reason, inputs_json, created_at
-            FROM gate_audit
-            {where}
-            ORDER BY created_at DESC, id DESC
-            LIMIT ?
-            """,
-            tuple(params),
-        )
-        rows = await cur.fetchall()
+        async with self._lock:
+            conn = self._require_conn()
+            clauses: list[str] = []
+            params: list[Any] = []
+            if media_key.strip():
+                clauses.append("media_key = ?")
+                params.append(media_key.strip())
+            if gate.strip():
+                clauses.append("gate = ?")
+                params.append(gate.strip())
+            where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+            params.append(max(1, int(limit)))
+            async with conn.execute(
+                f"""
+                SELECT id, media_key, gate, decision, reason, inputs_json, created_at
+                FROM gate_audit
+                {where}
+                ORDER BY created_at DESC, id DESC
+                LIMIT ?
+                """,
+                tuple(params),
+            ) as cur:
+                rows = await cur.fetchall()
         out: list[dict[str, Any]] = []
         for r in rows:
             parsed_inputs: dict[str, Any] = {}
@@ -3057,17 +3158,18 @@ class WatchStore:
 
     async def list_rejected_videos(self, *, limit: int = 50) -> list[dict[str, Any]]:
         """Return retained gate-rejected videos (`state='skipped' AND last_error LIKE 'gate_rejected:%'`)."""
-        conn = self._require_conn()
-        cur = await conn.execute(
-            """
-            SELECT * FROM videos
-            WHERE state = 'skipped' AND last_error LIKE 'gate_rejected:%'
-            ORDER BY updated_at DESC
-            LIMIT ?
-            """,
-            (max(1, int(limit)),),
-        )
-        rows = await cur.fetchall()
+        async with self._lock:
+            conn = self._require_conn()
+            async with conn.execute(
+                """
+                SELECT * FROM videos
+                WHERE state = 'skipped' AND last_error LIKE 'gate_rejected:%'
+                ORDER BY updated_at DESC
+                LIMIT ?
+                """,
+                (max(1, int(limit)),),
+            ) as cur:
+                rows = await cur.fetchall()
         items: list[dict[str, Any]] = []
         for r in rows:
             summary = ""
@@ -3116,8 +3218,8 @@ class WatchStore:
         now = self._clock()
         async with self._lock:
             conn = self._require_conn()
-            cur = await conn.execute("SELECT * FROM videos WHERE media_key = ?", (mkey,))
-            row = await cur.fetchone()
+            async with conn.execute("SELECT * FROM videos WHERE media_key = ?", (mkey,)) as cur:
+                row = await cur.fetchone()
             if row is None:
                 return None
 
@@ -3145,7 +3247,7 @@ class WatchStore:
                 pinned=bool(row["pinned"]),
                 state="watched",
             )
-            await conn.execute(
+            async with conn.execute(
                 """
                 UPDATE videos
                 SET state = 'watched',
@@ -3157,7 +3259,8 @@ class WatchStore:
                 WHERE media_key = ?
                 """,
                 (updated_digest_json, importance, now, now, mkey),
-            )
+            ):
+                pass
             await self._sync_video_fts_locked(
                 conn,
                 media_key=mkey,
@@ -3176,8 +3279,8 @@ class WatchStore:
                 created_at=now,
             )
             await conn.commit()
-            cur2 = await conn.execute("SELECT * FROM videos WHERE media_key = ?", (mkey,))
-            restored = await cur2.fetchone()
+            async with conn.execute("SELECT * FROM videos WHERE media_key = ?", (mkey,)) as cur2:
+                restored = await cur2.fetchone()
             return dict(restored) if restored is not None else None
 
     # ------------------------------------------------------------------
@@ -3198,12 +3301,13 @@ class WatchStore:
         mkey, _, _ = _split_media_key(media_key_or_id, platform)
         async with self._lock:
             conn = self._require_conn()
-            cur = await conn.execute(
+            async with conn.execute(
                 "UPDATE videos SET digest_embedding = ? WHERE media_key = ?",
                 (blob, mkey),
-            )
+            ) as cur:
+                _rowcount = int(cur.rowcount or 0)
             await conn.commit()
-            return int(cur.rowcount or 0) > 0
+            return int(_rowcount or 0) > 0
 
     @staticmethod
     def _row_to_search_item(
@@ -3296,7 +3400,6 @@ class WatchStore:
                 raise ValueError(f"Invalid platform: {platform!r}")
             plat_filter = platform
 
-        conn = self._require_conn()
         q_low = q.lower()
         q_tokens = _extract_fts_query_tokens(q)
         match_expr = _build_fts5_match_expr(q_tokens)
@@ -3304,89 +3407,97 @@ class WatchStore:
         state_placeholders = ",".join("?" for _ in valid_states)
         candidates: dict[str, tuple[Any, float, str]] = {}
 
-        # Step 1: FTS5 primary path
-        if self._fts5_enabled and match_expr:
-            sql_params: list[Any] = [match_expr, *valid_states]
-            plat_clause = ""
-            if plat_filter is not None:
-                plat_clause = "AND v.platform = ?"
-                sql_params.append(plat_filter)
-            sql_params.append(max(40, k * 8))
-            try:
-                cur = await conn.execute(
+        # Step 1 & Step 2: FTS5 primary path + fail-open fallback under self._lock
+        async with self._lock:
+            conn = self._require_conn()
+            if self._fts5_enabled and match_expr:
+                sql_params: list[Any] = [match_expr, *valid_states]
+                plat_clause = ""
+                if plat_filter is not None:
+                    plat_clause = "AND v.platform = ?"
+                    sql_params.append(plat_filter)
+                sql_params.append(max(40, k * 8))
+                try:
+                    async with conn.execute(
+                        f"""
+                        SELECT v.*, bm25(videos_fts) AS fts_rank
+                        FROM videos_fts
+                        JOIN videos v ON v.media_key = videos_fts.media_key
+                        WHERE videos_fts MATCH ?
+                          AND v.state IN ({state_placeholders})
+                          {plat_clause}
+                        ORDER BY fts_rank ASC
+                        LIMIT ?
+                        """,
+                        tuple(sql_params),
+                    ) as cur:
+                        fts_rows = await cur.fetchall()
+                    for r in fts_rows:
+                        mkey = str(r["media_key"])
+                        bm25_raw = float(r["fts_rank"] or 0.0)
+                        # SQLite bm25() returns negative numbers (more negative = stronger match)
+                        bm25_norm = (
+                            min(1.0, abs(bm25_raw) / (abs(bm25_raw) + 2.0))
+                            if bm25_raw != 0.0
+                            else 0.25
+                        )
+                        t_out, s_out, tags_out, comm_out, _ = _extract_digest_fields_for_fts(
+                            title=str(r["title"] or ""),
+                            desc=str(r["desc"] or ""),
+                            author_name=str(r["author_name"] or ""),
+                            digest_json=r["digest_json"],
+                        )
+                        doc_text = " ".join(b for b in (t_out, s_out, tags_out, comm_out) if b)
+                        tok_rel = compute_text_relevance(q, doc_text)
+                        exact_bonus = 0.35 if q_low in doc_text.lower() else 0.0
+                        imp_bonus = min(0.15, float(r["importance"] or 0.0) * 0.08) + (
+                            0.05 if bool(r["pinned"]) else 0.0
+                        )
+                        score = 0.55 * bm25_norm + 0.45 * tok_rel + exact_bonus + imp_bonus
+                        candidates[mkey] = (r, score, "fts5")
+                except sqlite3.OperationalError:
+                    candidates.clear()
+
+            # Step 2: Fail-open fallback (when FTS5 disabled/unavailable or yielded no hits)
+            if not candidates:
+                fb_params: list[Any] = [*valid_states]
+                plat_clause = ""
+                if plat_filter is not None:
+                    plat_clause = "AND platform = ?"
+                    fb_params.append(plat_filter)
+                async with conn.execute(
                     f"""
-                    SELECT v.*, bm25(videos_fts) AS fts_rank
-                    FROM videos_fts
-                    JOIN videos v ON v.media_key = videos_fts.media_key
-                    WHERE videos_fts MATCH ?
-                      AND v.state IN ({state_placeholders})
+                    SELECT * FROM videos
+                    WHERE state IN ({state_placeholders})
                       {plat_clause}
-                    ORDER BY fts_rank ASC
-                    LIMIT ?
+                    ORDER BY pinned DESC, importance DESC, updated_at DESC
+                    LIMIT 500
                     """,
-                    tuple(sql_params),
-                )
-                fts_rows = await cur.fetchall()
-                for r in fts_rows:
-                    mkey = str(r["media_key"])
-                    bm25_raw = float(r["fts_rank"] or 0.0)
-                    # SQLite bm25() returns negative numbers (more negative = stronger match)
-                    bm25_norm = min(1.0, abs(bm25_raw) / (abs(bm25_raw) + 2.0)) if bm25_raw != 0.0 else 0.25
+                    tuple(fb_params),
+                ) as cur_fb:
+                    fb_rows = await cur_fb.fetchall()
+                for r in fb_rows:
                     t_out, s_out, tags_out, comm_out, _ = _extract_digest_fields_for_fts(
                         title=str(r["title"] or ""),
                         desc=str(r["desc"] or ""),
                         author_name=str(r["author_name"] or ""),
                         digest_json=r["digest_json"],
                     )
-                    doc_text = " ".join(b for b in (t_out, s_out, tags_out, comm_out) if b)
-                    tok_rel = compute_text_relevance(q, doc_text)
-                    exact_bonus = 0.35 if q_low in doc_text.lower() else 0.0
-                    imp_bonus = min(0.15, float(r["importance"] or 0.0) * 0.08) + (
-                        0.05 if bool(r["pinned"]) else 0.0
+                    doc_text = " ".join(
+                        b
+                        for b in (t_out, str(r["author_name"] or ""), s_out, tags_out, comm_out)
+                        if b
                     )
-                    score = 0.55 * bm25_norm + 0.45 * tok_rel + exact_bonus + imp_bonus
-                    candidates[mkey] = (r, score, "fts5")
-            except sqlite3.OperationalError:
-                candidates.clear()
+                    tok_rel = compute_text_relevance(q, doc_text)
+                    exact_hit = q_low in doc_text.lower()
+                    if tok_rel <= 0.0 and not exact_hit:
+                        continue
+                    score = tok_rel + (0.45 if exact_hit else 0.0) + min(
+                        0.15, float(r["importance"] or 0.0) * 0.08
+                    )
+                    candidates[str(r["media_key"])] = (r, score, "fallback_like")
 
-        # Step 2: Fail-open fallback (when FTS5 disabled/unavailable or yielded no hits)
-        if not candidates:
-            fb_params: list[Any] = [*valid_states]
-            plat_clause = ""
-            if plat_filter is not None:
-                plat_clause = "AND platform = ?"
-                fb_params.append(plat_filter)
-            cur_fb = await conn.execute(
-                f"""
-                SELECT * FROM videos
-                WHERE state IN ({state_placeholders})
-                  {plat_clause}
-                ORDER BY pinned DESC, importance DESC, updated_at DESC
-                LIMIT 500
-                """,
-                tuple(fb_params),
-            )
-            fb_rows = await cur_fb.fetchall()
-            for r in fb_rows:
-                t_out, s_out, tags_out, comm_out, _ = _extract_digest_fields_for_fts(
-                    title=str(r["title"] or ""),
-                    desc=str(r["desc"] or ""),
-                    author_name=str(r["author_name"] or ""),
-                    digest_json=r["digest_json"],
-                )
-                doc_text = " ".join(
-                    b for b in (t_out, str(r["author_name"] or ""), s_out, tags_out, comm_out) if b
-                )
-                tok_rel = compute_text_relevance(q, doc_text)
-                exact_hit = q_low in doc_text.lower()
-                if tok_rel <= 0.0 and not exact_hit:
-                    continue
-                score = tok_rel + (0.45 if exact_hit else 0.0) + min(
-                    0.15, float(r["importance"] or 0.0) * 0.08
-                )
-                candidates[str(r["media_key"])] = (r, score, "fallback_like")
-
-        # Step 3: Optional fail-open embedding similarity blend
+        # Step 3: Optional fail-open embedding similarity blend (await embed_fn outside self._lock)
         if use_embedding and embed_fn is not None:
             q_vec: list[float] | None = None
             try:
@@ -3402,18 +3513,21 @@ class WatchStore:
                 if plat_filter is not None:
                     plat_clause = "AND platform = ?"
                     emb_params.append(plat_filter)
-                cur_emb = await conn.execute(
-                    f"""
-                    SELECT * FROM videos
-                    WHERE state IN ({state_placeholders})
-                      {plat_clause}
-                      AND digest_embedding IS NOT NULL
-                    ORDER BY pinned DESC, importance DESC, updated_at DESC
-                    LIMIT 300
-                    """,
-                    tuple(emb_params),
-                )
-                for r in await cur_emb.fetchall():
+                async with self._lock:
+                    conn = self._require_conn()
+                    async with conn.execute(
+                        f"""
+                        SELECT * FROM videos
+                        WHERE state IN ({state_placeholders})
+                          {plat_clause}
+                          AND digest_embedding IS NOT NULL
+                        ORDER BY pinned DESC, importance DESC, updated_at DESC
+                        LIMIT 300
+                        """,
+                        tuple(emb_params),
+                    ) as cur_emb:
+                        emb_rows = await cur_emb.fetchall()
+                for r in emb_rows:
                     mkey = str(r["media_key"])
                     vec = unpack_embedding(r["digest_embedding"])
                     if not vec:
@@ -3473,17 +3587,18 @@ class WatchStore:
         cap = max(1, int(limit))
         params.append(max(cap * 5, 100))
 
-        conn = self._require_conn()
-        cur = await conn.execute(
-            f"""
-            SELECT * FROM videos
-            WHERE {' AND '.join(clauses)}
-            ORDER BY COALESCE(digest_checked_at, 0) ASC, created_at ASC
-            LIMIT ?
-            """,
-            tuple(params),
-        )
-        rows = await cur.fetchall()
+        async with self._lock:
+            conn = self._require_conn()
+            async with conn.execute(
+                f"""
+                SELECT * FROM videos
+                WHERE {' AND '.join(clauses)}
+                ORDER BY COALESCE(digest_checked_at, 0) ASC, created_at ASC
+                LIMIT ?
+                """,
+                tuple(params),
+            ) as cur:
+                rows = await cur.fetchall()
         out: list[dict[str, Any]] = []
         for r in rows:
             mode_used = str(r["mode_used"] or "")
@@ -3545,8 +3660,8 @@ class WatchStore:
 
         async with self._lock:
             conn = self._require_conn()
-            cur = await conn.execute("SELECT * FROM videos WHERE media_key = ?", (mkey,))
-            ex = await cur.fetchone()
+            async with conn.execute("SELECT * FROM videos WHERE media_key = ?", (mkey,)) as cur:
+                ex = await cur.fetchone()
             old_version = int(ex["digest_version"] or 1) if ex is not None else 0
 
             if not is_cacheable or is_pure_ad:
@@ -3588,7 +3703,7 @@ class WatchStore:
             )
 
             if ex is not None:
-                await conn.execute(
+                async with conn.execute(
                     """
                     UPDATE videos
                     SET state = ?,
@@ -3631,9 +3746,10 @@ class WatchStore:
                         now,
                         mkey,
                     ),
-                )
+                ):
+                    pass
             else:
-                await conn.execute(
+                async with conn.execute(
                     """
                     INSERT INTO videos (
                         media_key, platform, media_id, state, media_type, source_channel,
@@ -3664,7 +3780,8 @@ class WatchStore:
                         importance,
                         now,
                     ),
-                )
+                ):
+                    pass
             await self._sync_video_fts_locked(
                 conn,
                 media_key=mkey,
@@ -3732,7 +3849,7 @@ class WatchStore:
 
         async with self._lock:
             conn = self._require_conn()
-            await conn.execute(
+            async with conn.execute(
                 """
                 INSERT INTO topic_digest (
                     topic, media_keys_json, summary, bullets, source_count, updated_at
@@ -3752,32 +3869,35 @@ class WatchStore:
                     len(uniq_keys),
                     ts,
                 ),
-            )
+            ):
+                pass
             await conn.commit()
-            cur = await conn.execute(
+            async with conn.execute(
                 "SELECT * FROM topic_digest WHERE topic = ?", (cleaned_topic,)
-            )
-            row = await cur.fetchone()
+            ) as cur:
+                row = await cur.fetchone()
             return self._row_to_topic_digest(row)
 
     async def get_topic_digest(self, topic: str) -> dict[str, Any] | None:
         cleaned = " ".join(str(topic or "").split()).strip()
         if not cleaned:
             return None
-        conn = self._require_conn()
-        cur = await conn.execute(
-            "SELECT * FROM topic_digest WHERE topic = ?", (cleaned,)
-        )
-        row = await cur.fetchone()
+        async with self._lock:
+            conn = self._require_conn()
+            async with conn.execute(
+                "SELECT * FROM topic_digest WHERE topic = ?", (cleaned,)
+            ) as cur:
+                row = await cur.fetchone()
         return self._row_to_topic_digest(row) if row is not None else None
 
     async def list_topic_digests(self, *, limit: int = 20) -> list[dict[str, Any]]:
-        conn = self._require_conn()
-        cur = await conn.execute(
-            "SELECT * FROM topic_digest ORDER BY updated_at DESC LIMIT ?",
-            (max(1, int(limit)),),
-        )
-        rows = await cur.fetchall()
+        async with self._lock:
+            conn = self._require_conn()
+            async with conn.execute(
+                "SELECT * FROM topic_digest ORDER BY updated_at DESC LIMIT ?",
+                (max(1, int(limit)),),
+            ) as cur:
+                rows = await cur.fetchall()
         return [self._row_to_topic_digest(r) for r in rows]
 
     async def delete_topic_digest(self, topic: str) -> bool:
@@ -3786,25 +3906,25 @@ class WatchStore:
             return False
         async with self._lock:
             conn = self._require_conn()
-            cur = await conn.execute(
+            async with conn.execute(
                 "DELETE FROM topic_digest WHERE topic = ?", (cleaned,)
-            )
+            ) as cur:
+                _rowcount = int(cur.rowcount or 0)
             await conn.commit()
-            return int(cur.rowcount or 0) > 0
+            return int(_rowcount or 0) > 0
 
     async def count_videos_since(self, since_ts: float) -> int:
         """Count watched/shared videos updated strictly after `since_ts` (or all if `since_ts <= 0`)."""
-        conn = self._require_conn()
         if float(since_ts or 0.0) <= 0.0:
-            cur = await conn.execute(
-                "SELECT COUNT(*) AS cnt FROM videos WHERE state IN ('watched', 'shared')"
-            )
+            sql = "SELECT COUNT(*) AS cnt FROM videos WHERE state IN ('watched', 'shared')"
+            params: tuple[Any, ...] = ()
         else:
-            cur = await conn.execute(
-                "SELECT COUNT(*) AS cnt FROM videos WHERE state IN ('watched', 'shared') AND updated_at > ?",
-                (float(since_ts),),
-            )
-        row = await cur.fetchone()
+            sql = "SELECT COUNT(*) AS cnt FROM videos WHERE state IN ('watched', 'shared') AND updated_at > ?"
+            params = (float(since_ts),)
+        async with self._lock:
+            conn = self._require_conn()
+            async with conn.execute(sql, params) as cur:
+                row = await cur.fetchone()
         return int(row["cnt"]) if row is not None else 0
 
     # ------------------------------------------------------------------
@@ -3824,8 +3944,8 @@ class WatchStore:
         pin_int = 1 if pinned else 0
         async with self._lock:
             conn = self._require_conn()
-            cur = await conn.execute("SELECT * FROM videos WHERE media_key = ?", (mkey,))
-            row = await cur.fetchone()
+            async with conn.execute("SELECT * FROM videos WHERE media_key = ?", (mkey,)) as cur:
+                row = await cur.fetchone()
             if row is None:
                 return None
             self_score: float | None = None
@@ -3842,17 +3962,18 @@ class WatchStore:
                 pinned=bool(pinned),
                 state=str(row["state"] or "watched"),
             )
-            await conn.execute(
+            async with conn.execute(
                 """
                 UPDATE videos
                 SET pinned = ?, importance = ?, updated_at = ?
                 WHERE media_key = ?
                 """,
                 (pin_int, importance, now, mkey),
-            )
+            ):
+                pass
             await conn.commit()
-            cur2 = await conn.execute("SELECT * FROM videos WHERE media_key = ?", (mkey,))
-            updated = await cur2.fetchone()
+            async with conn.execute("SELECT * FROM videos WHERE media_key = ?", (mkey,)) as cur2:
+                updated = await cur2.fetchone()
             return dict(updated) if updated is not None else None
 
     async def archive_old_videos(
@@ -3871,7 +3992,7 @@ class WatchStore:
 
         async with self._lock:
             conn = self._require_conn()
-            cur = await conn.execute(
+            async with conn.execute(
                 """
                 SELECT * FROM videos
                 WHERE pinned = 0
@@ -3881,8 +4002,8 @@ class WatchStore:
                 LIMIT ?
                 """,
                 (imp_cap, cutoff, lim),
-            )
-            rows = await cur.fetchall()
+            ) as cur:
+                rows = await cur.fetchall()
             media_keys = [str(r["media_key"]) for r in rows]
             if dry_run or not rows:
                 return {
@@ -3893,7 +4014,7 @@ class WatchStore:
                 }
 
             for r in rows:
-                await conn.execute(
+                async with conn.execute(
                     """
                     INSERT OR REPLACE INTO videos_archive (
                         media_key, platform, media_id, state, media_type, source_channel,
@@ -3934,12 +4055,14 @@ class WatchStore:
                         r["digest_embedding"],
                         now,
                     ),
-                )
+                ):
+                    pass
             placeholders = ",".join("?" for _ in media_keys)
-            await conn.execute(
+            async with conn.execute(
                 f"DELETE FROM videos WHERE media_key IN ({placeholders})",
                 tuple(media_keys),
-            )
+            ):
+                pass
             await conn.commit()
             return {
                 "dry_run": False,
@@ -3950,12 +4073,13 @@ class WatchStore:
 
     async def list_archived_videos(self, *, limit: int = 50) -> list[dict[str, Any]]:
         """List archived cold video rows (most recently archived first)."""
-        conn = self._require_conn()
-        cur = await conn.execute(
-            "SELECT * FROM videos_archive ORDER BY archived_at DESC LIMIT ?",
-            (max(1, int(limit)),),
-        )
-        rows = await cur.fetchall()
+        async with self._lock:
+            conn = self._require_conn()
+            async with conn.execute(
+                "SELECT * FROM videos_archive ORDER BY archived_at DESC LIMIT ?",
+                (max(1, int(limit)),),
+            ) as cur:
+                rows = await cur.fetchall()
         return [dict(r) for r in rows]
 
     # ------------------------------------------------------------------
@@ -3967,12 +4091,13 @@ class WatchStore:
         clean_key = str(key or "").strip()
         if not clean_key:
             return default
-        conn = self._require_conn()
-        cur = await conn.execute(
-            "SELECT value FROM ui_preferences WHERE key = ?",
-            (clean_key,),
-        )
-        row = await cur.fetchone()
+        async with self._lock:
+            conn = self._require_conn()
+            async with conn.execute(
+                "SELECT value FROM ui_preferences WHERE key = ?",
+                (clean_key,),
+            ) as cur:
+                row = await cur.fetchone()
         if row is None:
             return default
         return str(row["value"] or "")
@@ -3986,7 +4111,7 @@ class WatchStore:
         now = self._clock()
         async with self._lock:
             conn = self._require_conn()
-            await conn.execute(
+            async with conn.execute(
                 """
                 INSERT INTO ui_preferences (key, value, updated_at)
                 VALUES (?, ?, ?)
@@ -3995,6 +4120,7 @@ class WatchStore:
                     updated_at = excluded.updated_at
                 """,
                 (clean_key, clean_val, now),
-            )
+            ):
+                pass
             await conn.commit()
         return clean_val
