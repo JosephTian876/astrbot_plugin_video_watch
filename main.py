@@ -189,7 +189,7 @@ _ = _douyin_adapter_module
 
 PLUGIN_NAME = "astrbot_plugin_video_watch"
 LEGACY_PLUGIN_NAME = "astrbot_plugin_douyin_watch"
-PLUGIN_VERSION = "1.3.0"
+PLUGIN_VERSION = "1.3.1"
 
 
 def build_watch_config(
@@ -251,6 +251,7 @@ def build_watch_config(
         "enable_native_video": _bool(und, "try_native_video", True),
         "enable_native_audio": _bool(und, "try_native_audio", True),
         "stt_provider_id": str(und.get("stt_provider_id") or "").strip(),
+        "taste_provider_id": str(und.get("taste_provider_id") or "").strip(),
         "use_stt_fallback": _bool(und, "use_stt_fallback", True),
         "enable_ad_filter": _bool(und, "enable_ad_filter", True),
         "enable_scene_keyframes": _bool(und, "enable_scene_keyframes", True),
@@ -310,6 +311,8 @@ def build_watch_config(
         "max_shares_per_session": min(3, _int(pro, "max_shares_per_session", 3, lo=1)),
         "multi_share_gap_min_s": _int(pro, "multi_share_gap_min_s", 90, lo=0),
         "multi_share_gap_max_s": _int(pro, "multi_share_gap_max_s", 360, lo=0),
+        "pick_provider_id": str(pro.get("pick_provider_id") or "").strip(),
+        "share_copy_provider_id": str(pro.get("share_copy_provider_id") or "").strip(),
         "role_gate_mode": str(rg.get("gate_mode") or "auto").strip(),
         "record_watch_to_companion": _bool(rg, "record_watch_to_companion", True),
         "daily_activity_cap": _int(rg, "daily_activity_cap", 2, lo=0),
@@ -326,6 +329,7 @@ def build_watch_config(
         "refresh_candidate_min_age_days": _int(mem, "refresh_candidate_min_age_days", 7, lo=0),
         "enable_topic_digest": _bool(mem, "enable_topic_digest", False),
         "topic_digest_every_n": _int(mem, "topic_digest_every_n", 20, lo=1),
+        "topic_digest_provider_id": str(mem.get("topic_digest_provider_id") or "").strip(),
         "enable_video_archive": _bool(mem, "enable_video_archive", False),
         "archive_after_days": _int(mem, "archive_after_days", 90, lo=1),
         "archive_max_importance": min(1.0, _float(mem, "archive_max_importance", 0.35, lo=0.0)),
@@ -628,6 +632,7 @@ class VideoWatchPlugin(Star):
             reactive_config=self.reactive_config,
             thumb_cache_dir=self.data_dir / "cache" / "thumbs",
         )
+        self.reactive.bridge = self.bridge  # type: ignore[attr-defined]
         self.reactive.topic_synthesizer = self.topic_synthesizer  # type: ignore[attr-defined]
 
         self.proactive = ProactiveBrowseOrchestrator(
@@ -724,6 +729,7 @@ class VideoWatchPlugin(Star):
         if self.reactive is not None:
             self.reactive.watch_config = self.watch_config
             self.reactive.reactive_config = self.reactive_config
+            self.reactive.bridge = self.bridge  # type: ignore[attr-defined]
             self.reactive.topic_synthesizer = self.topic_synthesizer  # type: ignore[attr-defined]
         if self.proactive is not None:
             self.proactive.watch_config = self.watch_config
@@ -1703,6 +1709,23 @@ class VideoWatchPlugin(Star):
         pstat = self.proactive.status()
 
         rgstat = self.role_gate.status() if self.role_gate is not None else {"gate_mode": "off"}
+        ci_cfg = (
+            self.config.get("comment_interact")
+            if isinstance(self.config.get("comment_interact"), Mapping)
+            else {}
+        )
+        ci_bindings = getattr(self.comment_interact_config, "whitelist_bindings", None)
+        if ci_bindings is None:
+            raw_bindings = ci_cfg.get("whitelist_bindings")
+            ci_bindings = list(raw_bindings) if isinstance(raw_bindings, (list, tuple)) else []
+        ci_reply_provider = (
+            str(
+                getattr(self.comment_interact_config, "reply_provider_id", "")
+                or ci_cfg.get("reply_provider_id")
+                or ""
+            ).strip()
+            or "跟随对话模型"
+        )
         lines: list[str] = [
             f"【视频观看插件状态 v{PLUGIN_VERSION}】",
             f"- 今日计数：观看 {usage['watches']}/{self.proactive_config.daily_watch_limit} | "
@@ -1718,6 +1741,8 @@ class VideoWatchPlugin(Star):
             f"- 自主刷片：auto={pstat['auto_browse_enabled']}, running={pstat['loop_running']}, "
             f"platforms={pstat['browse_platforms']}, interval={pstat['interval_minutes']}m±{pstat['jitter_minutes']}m, "
             f"max_per_session={pstat['max_shares_per_session']}, dry_run={pstat['dry_run']}, last={pstat['last_status']}",
+            f"- 评论互动：enabled={self.comment_interact_config.enabled}, scope={self.comment_interact_config.reply_scope}, "
+            f"bindings={len(ci_bindings)}, reply_model={ci_reply_provider}",
             f"- 分享策略：B站→QQ={pstat['bilibili_qq_share_mode']}(miniapp={pstat['enable_qq_miniapp_card']}, "
             f"mp4≤{pstat['qq_video_max_duration_s']}s/{pstat['qq_video_max_mb']}MB) | "
             f"通用QQ={pstat['qq_share_mode']} | 抖音私信={pstat['douyin_share_mode']}",

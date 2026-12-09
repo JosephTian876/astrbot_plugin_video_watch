@@ -1,6 +1,6 @@
 """AstrBot built-in Dashboard Web API backend for astrbot_plugin_video_watch.
 
-Implements all 34 REST routes under `/astrbot_plugin_video_watch/<subpath>` matching the
+Implements all 35 REST routes under `/astrbot_plugin_video_watch/<subpath>` matching the
 AstrBot 4.29.4 PluginView iframe bridge (`window.AstrBotPluginView.apiGet/apiPost`) contract:
 - Every route verifies an authenticated AstrBot Dashboard operator (`request.username`).
 - Every route returns the standard JSON envelope `{"status": "ok"|"error", "message": ..., "data": ...}`.
@@ -17,6 +17,7 @@ import inspect
 import json
 import logging
 import math
+import re
 import tempfile
 import time
 from collections.abc import Callable, Mapping
@@ -262,6 +263,161 @@ _CONFIG_NUMERIC_BOUNDS: dict[tuple[str, str], tuple[int | float | None, int | fl
 }
 
 
+_BILI_PURE_MID_RE = re.compile(r"^\d{1,20}$")
+_BILI_SPACE_MID_RE = re.compile(r"space\.bilibili\.com/(\d{1,20})", re.IGNORECASE)
+_BILI_PREFIX_MID_RE = re.compile(r"(?:^|\b)(?:uid|mid)\s*[:=：]\s*(\d{1,20})\b", re.IGNORECASE)
+_BINDING_DELIM_RE = re.compile(r"[|=\r\n]+")
+
+
+def _normalize_bili_mid(raw: Any) -> str:
+    """Extract a canonical numeric Bilibili UID from digits, UID:123, mid=123, or space.bilibili.com/123."""
+    if raw is None or isinstance(raw, bool):
+        return ""
+    if isinstance(raw, int):
+        return str(raw) if raw > 0 else ""
+    text = str(raw).strip()
+    if not text:
+        return ""
+    if _BILI_PURE_MID_RE.match(text):
+        val = text.lstrip("0")
+        return val if val else ""
+    m = _BILI_SPACE_MID_RE.search(text)
+    if m:
+        val = m.group(1).lstrip("0")
+        return val if val else ""
+    m2 = _BILI_PREFIX_MID_RE.search(text)
+    if m2:
+        val = m2.group(1).lstrip("0")
+        return val if val else ""
+    return ""
+
+
+def _clean_binding_seg(raw: Any, *, max_chars: int = 80) -> str:
+    text = _BINDING_DELIM_RE.sub(" ", str(raw or ""))
+    text = " ".join(text.split()).strip()
+    return text[:max_chars].rstrip()
+
+
+def _format_binding_str(entry: Mapping[str, Any]) -> str:
+    mid = str(entry.get("bili_mid") or "").strip()
+    target = str(entry.get("companion_umo") or entry.get("companion_user_id") or "").strip()
+    parts = [
+        target,
+        _clean_binding_seg(entry.get("user_label")),
+        _clean_binding_seg(entry.get("bili_name")),
+        _clean_binding_seg(entry.get("note")),
+    ]
+    while len(parts) > 1 and not parts[-1]:
+        parts.pop()
+    return f"{mid}={'|'.join(parts)}"
+
+
+def _parse_binding_entry(raw: Any, *, strict: bool = False) -> dict[str, str] | None:
+    """Parse a whitelist binding from either a dict (Dashboard) or normalized string."""
+    bili_mid = ""
+    companion_user_id = ""
+    companion_umo = ""
+    user_label = ""
+    bili_name = ""
+    note = ""
+
+    if isinstance(raw, Mapping):
+        raw_mid = raw.get("bili_mid") or raw.get("mid") or raw.get("uid") or ""
+        bili_mid = _normalize_bili_mid(raw_mid)
+        if not bili_mid:
+            if strict:
+                raise ValueError(f"B 站 UID 格式无效（支持纯数字或个人空间链接）：{raw_mid}")
+            return None
+        companion_umo = str(raw.get("companion_umo") or "").strip()
+        companion_user_id = str(raw.get("companion_user_id") or "").strip()
+        target_raw = str(raw.get("companion_target") or "").strip()
+        if target_raw and not companion_umo and not companion_user_id:
+            if ":" in target_raw:
+                companion_umo = target_raw
+            else:
+                companion_user_id = target_raw
+        if companion_umo and not companion_user_id and ":" in companion_umo:
+            companion_user_id = companion_umo.rsplit(":", 1)[-1].strip()
+        user_label = _clean_binding_seg(raw.get("user_label") or raw.get("label"))
+        bili_name = _clean_binding_seg(raw.get("bili_name"))
+        note = _clean_binding_seg(raw.get("note"))
+    elif isinstance(raw, str):
+        line = raw.strip()
+        if not line:
+            return None
+        if "=" not in line:
+            if strict:
+                raise ValueError(f"白名单绑定格式应为「B站UID=陪伴对象」：{line}")
+            return None
+        # Split on the LAST '=' before any '|' so URLs with query params stay safe
+        pipe_idx = line.find("|")
+        head = line if pipe_idx < 0 else line[:pipe_idx]
+        tail = "" if pipe_idx < 0 else line[pipe_idx + 1 :]
+        if "=" not in head:
+            if strict:
+                raise ValueError(f"白名单绑定格式应为「B站UID=陪伴对象」：{line}")
+            return None
+        left_raw, target_raw = head.rsplit("=", 1)
+        bili_mid = _normalize_bili_mid(left_raw)
+        if not bili_mid:
+            if strict:
+                raise ValueError(f"B 站 UID 格式无效（支持纯数字或个人空间链接）：{left_raw.strip()}")
+            return None
+        target_clean = target_raw.strip()
+        if ":" in target_clean:
+            companion_umo = target_clean
+            companion_user_id = target_clean.rsplit(":", 1)[-1].strip()
+        else:
+            companion_user_id = target_clean
+        segs = tail.split("|") if tail else []
+        if len(segs) >= 1:
+            user_label = _clean_binding_seg(segs[0])
+        if len(segs) >= 2:
+            bili_name = _clean_binding_seg(segs[1])
+        if len(segs) >= 3:
+            note = _clean_binding_seg(segs[2])
+    else:
+        if strict:
+            raise ValueError("白名单绑定项必须为文本或绑定对象")
+        return None
+
+    if not companion_umo and not companion_user_id:
+        if strict:
+            raise ValueError(f"请为 B 站 UID {bili_mid} 选择对应的陪伴私聊对象")
+        return None
+
+    return {
+        "bili_mid": bili_mid,
+        "companion_user_id": companion_user_id,
+        "companion_umo": companion_umo,
+        "user_label": user_label,
+        "bili_name": bili_name,
+        "note": note,
+    }
+
+
+def _parse_whitelist_bindings_list(raw_list: Any, *, strict: bool = False) -> list[dict[str, str]]:
+    if raw_list is None:
+        return []
+    if not isinstance(raw_list, (list, tuple)):
+        if strict:
+            raise ValueError("配置项 comment_interact.whitelist_bindings 必须为列表")
+        return []
+    dedup: dict[str, dict[str, str]] = {}
+    order: list[str] = []
+    for item in raw_list:
+        if item is None:
+            continue
+        parsed = _parse_binding_entry(item, strict=strict)
+        if parsed is None:
+            continue
+        mid = parsed["bili_mid"]
+        if mid not in dedup:
+            order.append(mid)
+        dedup[mid] = parsed
+    return [dedup[m] for m in order]
+
+
 def _validate_config_value(
     sec_name: str,
     key: str,
@@ -272,6 +428,42 @@ def _validate_config_value(
     full_key = f"{sec_name}.{key}"
     vtype = str(meta.get("type") or "").strip().lower()
     options = meta.get("options")
+
+    if (sec_name, key) == ("comment_interact", "whitelist_bindings"):
+        parsed_bindings = _parse_whitelist_bindings_list(value, strict=True)
+        return [_format_binding_str(b) for b in parsed_bindings]
+
+    if (sec_name, key) == ("comment_interact", "owner_mid"):
+        if isinstance(value, (bool, list, tuple, dict)):
+            raise ValueError(f"配置项 {full_key} 必须为文本")
+        sval = "" if value is None else str(value).strip()
+        if not sval:
+            return ""
+        norm = _normalize_bili_mid(sval)
+        if not norm:
+            raise ValueError(f"主人 B 站 UID 格式无效（支持纯数字或空间链接）：{sval}")
+        return norm
+
+    if (sec_name, key) == ("comment_interact", "whitelist_mids"):
+        if not isinstance(value, (list, tuple)):
+            raise ValueError(f"配置项 {full_key} 必须为列表")
+        out_mids: list[str] = []
+        seen_mids: set[str] = set()
+        for item in value:
+            if item is None:
+                continue
+            if isinstance(item, (dict, list, tuple, bool)):
+                raise ValueError(f"配置项 {full_key} 列表项必须为 B 站 UID 或空间链接")
+            raw_s = str(item).strip()
+            if not raw_s:
+                continue
+            norm = _normalize_bili_mid(raw_s)
+            if not norm:
+                raise ValueError(f"白名单 B 站 UID 格式无效：{raw_s}")
+            if norm not in seen_mids:
+                seen_mids.add(norm)
+                out_mids.append(norm)
+        return out_mids
 
     if vtype == "bool":
         if isinstance(value, bool):
@@ -349,7 +541,8 @@ def _validate_config_value(
         return out
 
     if vtype == "string":
-        if isinstance(value, (bool, list, tuple, dict)):
+        is_provider_slot = str(meta.get("_special") or "").startswith("select_provider") or key.endswith("_provider_id")
+        if isinstance(value, (bool, list, tuple, dict)) or (is_provider_slot and isinstance(value, (int, float))):
             raise ValueError(f"配置项 {full_key} 必须为文本")
         sval = "" if value is None else str(value).strip()
         if isinstance(options, list) and options and sval not in options:
@@ -750,7 +943,35 @@ class VideoWatchWebAPI:
             if inspect.isawaitable(res):
                 await res
 
-        return self._build_full_config_view()
+        # Also ensure live runtime modules hot-sync when plugin tests stub apply_config_update
+        merged_after = self._build_full_config_view()
+        if "comment_interact" in validated:
+            ci_obj = getattr(self.plugin, "comment_interactor", None)
+            upd_ci = getattr(ci_obj, "update_config", None) if ci_obj is not None else None
+            if callable(upd_ci):
+                try:
+                    upd_ci(merged_after)
+                except Exception:
+                    pass
+        if "memory" in validated:
+            ts_obj = getattr(self.plugin, "topic_synthesizer", None)
+            upd_ts = getattr(ts_obj, "update_config", None) if ts_obj is not None else None
+            if callable(upd_ts):
+                try:
+                    upd_ts(merged_after)
+                except Exception:
+                    pass
+        if "proactive" in validated:
+            pro_obj = getattr(self.plugin, "proactive", None)
+            if pro_obj is not None:
+                try:
+                    from ..companion.proactive import ProactiveConfig
+
+                    pro_obj.proactive_config = ProactiveConfig.from_plugin_config(merged_after)
+                except Exception:
+                    pass
+
+        return merged_after
 
     def _inspect_platform_status(self, platform_type: str, default_id: str, label: str) -> dict[str, Any]:
         ctx = getattr(self.plugin, "context", None)
@@ -850,19 +1071,35 @@ class VideoWatchWebAPI:
             "label": label,
         }
 
-    def _active_chat_provider_id(self) -> str:
+    def _active_chat_provider_id(self, umo: str = "") -> str:
         ctx = getattr(self.plugin, "context", None)
         getter = getattr(ctx, "get_using_provider", None) if ctx is not None else None
         if callable(getter):
-            try:
-                prov = getter()
-                if prov is not None:
+            prov = None
+            target_umo = str(umo or "").strip()
+            if target_umo:
+                try:
+                    prov = getter(umo=target_umo)
+                except TypeError:
+                    try:
+                        prov = getter(target_umo)
+                    except TypeError:
+                        prov = None
+                except Exception:
+                    prov = None
+            if prov is None:
+                try:
+                    prov = getter()
+                except Exception:
+                    prov = None
+            if prov is not None:
+                try:
                     meta = prov.meta() if callable(getattr(prov, "meta", None)) else None
                     pid = str(getattr(meta, "id", "") or "").strip()
                     if pid:
                         return pid
-            except Exception:
-                pass
+                except Exception:
+                    pass
         return ""
 
     def _inspect_stt_status(self, configured_stt_id: str = "") -> dict[str, Any]:
@@ -1246,7 +1483,7 @@ class VideoWatchWebAPI:
 
         return _ok(
             {
-                "plugin_version": str(getattr(self.plugin, "PLUGIN_VERSION", "1.3.0")),
+                "plugin_version": str(getattr(self.plugin, "PLUGIN_VERSION", "1.3.1")),
                 "ui": {
                     "theme": ui_theme,
                 },
@@ -1332,16 +1569,30 @@ class VideoWatchWebAPI:
             }
         )
 
-    # ------------------------------------------------------------------
-    # 2. GET /providers
-    # ------------------------------------------------------------------
-
-    async def api_providers(self) -> dict[str, Any]:
-        self._require_operator()
+    def _provider_display_name(self, provider_id: str, providers: list[dict[str, Any]] | None = None) -> str:
+        pid = str(provider_id or "").strip()
+        if not pid:
+            return ""
+        plist = providers if providers is not None else self._list_chat_providers_raw()
+        for p in plist:
+            if str(p.get("id") or "").strip() == pid:
+                return str(p.get("model") or p.get("id") or pid)
         ctx = getattr(self.plugin, "context", None)
-        active_id = self._active_chat_provider_id()
-        chat_providers: list[dict[str, Any]] = []
+        getter = getattr(ctx, "get_using_provider", None) if ctx is not None else None
+        if callable(getter):
+            try:
+                prov = getter()
+                if prov is not None:
+                    info = _extract_provider_info(prov)
+                    if info.get("id") == pid:
+                        return str(info.get("model") or pid)
+            except Exception:
+                pass
+        return pid
 
+    def _list_chat_providers_raw(self, active_id: str = "") -> list[dict[str, Any]]:
+        ctx = getattr(self.plugin, "context", None)
+        chat_providers: list[dict[str, Any]] = []
         get_all = getattr(ctx, "get_all_providers", None) if ctx is not None else None
         if callable(get_all):
             try:
@@ -1351,6 +1602,117 @@ class VideoWatchWebAPI:
                         chat_providers.append(info)
             except Exception as exc:
                 logger.debug("get_all_providers failed: %s", exc)
+        return chat_providers
+
+    async def _resolve_active_chat_provider(
+        self,
+        *,
+        umo: str = "",
+        slot_value: str = "",
+        providers: list[dict[str, Any]] | None = None,
+    ) -> tuple[str, str, str]:
+        """Resolve conversation LLM (provider_id, provider_name, source) via bridge or host context."""
+        bridge = getattr(self.plugin, "bridge", None)
+        pid = ""
+        source = "default_chat"
+        if bridge is not None:
+            resolve_slot = getattr(bridge, "resolve_slot_provider_id_async", None)
+            resolve_conv = getattr(bridge, "resolve_conversation_provider_id_async", None)
+            try:
+                if callable(resolve_slot):
+                    res = await resolve_slot(
+                        str(slot_value or ""),
+                        umo=str(umo or ""),
+                        default_policy="conversation",
+                    )
+                    if isinstance(res, tuple) and len(res) >= 2:
+                        pid, source = str(res[0] or ""), str(res[1] or "conversation")
+                elif callable(resolve_conv):
+                    res = await resolve_conv(
+                        umo=str(umo or ""),
+                        preferred_provider_id=str(slot_value or ""),
+                    )
+                    if isinstance(res, tuple) and len(res) >= 2:
+                        pid, source = str(res[0] or ""), str(res[1] or "conversation")
+            except Exception as exc:
+                logger.debug("Bridge conversation provider lookup skipped: %s", exc)
+        if not pid:
+            explicit = str(slot_value or "").strip()
+            if explicit and explicit != "__chat__":
+                pid = explicit
+                source = "explicit_slot_provider"
+            else:
+                pid = self._active_chat_provider_id(umo=str(umo or ""))
+                source = ("session_chat" if str(umo or "").strip() else "host_active_chat") if pid else "unconfigured"
+        pname = self._provider_display_name(pid, providers=providers)
+        return pid, pname, source
+
+    def _list_companion_targets_rich(self) -> list[dict[str, Any]]:
+        """Read rich private_companion target metadata cleanly (falling back to basic targets)."""
+        bridge = getattr(self.plugin, "bridge", None)
+        if bridge is None:
+            return []
+        raw_items: list[Any] = []
+        rich_fn = getattr(bridge, "list_companion_targets_rich", None)
+        if callable(rich_fn):
+            try:
+                raw_items = list(rich_fn() or ())
+            except Exception:
+                raw_items = []
+        if not raw_items:
+            basic_fn = getattr(bridge, "list_companion_targets", None)
+            if callable(basic_fn):
+                try:
+                    raw_items = list(basic_fn() or ())
+                except Exception:
+                    raw_items = []
+        out: list[dict[str, Any]] = []
+        for item in raw_items:
+            if not isinstance(item, Mapping):
+                continue
+            tid = str(item.get("id") or item.get("user_id") or "").strip()
+            umo = str(item.get("umo") or "").strip()
+            if not tid and umo and ":" in umo:
+                tid = umo.rsplit(":", 1)[-1].strip()
+            platform = str(item.get("platform") or "").strip()
+            call_name = str(item.get("call_name") or "").strip()
+            display_name = str(item.get("display_name") or "").strip()
+            role_name = str(item.get("role_name") or "").strip()
+            role_relation = str(item.get("role_relation") or "").strip()
+            persona_id = str(item.get("persona_id") or "").strip()
+            label = str(item.get("label") or call_name or display_name or tid or umo).strip()
+            note = str(item.get("note") or "").strip()
+            out.append(
+                {
+                    "id": tid or umo,
+                    "umo": umo,
+                    "platform": platform,
+                    "display_name": display_name,
+                    "call_name": call_name,
+                    "role_name": role_name,
+                    "role_relation": role_relation,
+                    "persona_id": persona_id,
+                    "label": label,
+                    "note": note,
+                }
+            )
+        return out
+
+    # ------------------------------------------------------------------
+    # 2. GET /providers
+    # ------------------------------------------------------------------
+
+    async def api_providers(self) -> dict[str, Any]:
+        self._require_operator()
+        active_id = self._active_chat_provider_id()
+        chat_providers = self._list_chat_providers_raw(active_id=active_id)
+        resolved_chat_id, resolved_chat_name, _ = await self._resolve_active_chat_provider(
+            providers=chat_providers
+        )
+        effective_chat_id = resolved_chat_id or active_id
+        effective_chat_name = resolved_chat_name or self._provider_display_name(
+            effective_chat_id, providers=chat_providers
+        )
 
         stt_info = self._inspect_stt_status()
         stt_providers = list(stt_info["providers"])
@@ -1359,6 +1721,8 @@ class VideoWatchWebAPI:
                 "chat_providers": chat_providers,
                 "stt_providers": stt_providers,
                 "active_stt_provider_id": stt_info["active_id"],
+                "active_chat_provider_id": effective_chat_id,
+                "active_chat_provider_name": effective_chat_name,
             }
         )
 
@@ -1805,8 +2169,7 @@ class VideoWatchWebAPI:
 
         # Bilibili DM adapter has been retired (all Bilibili sharing happens in QQ);
         # return an empty `bilibili` list for response-shape compatibility.
-        bridge = getattr(self.plugin, "bridge", None)
-        companion_targets = bridge.list_companion_targets() if bridge is not None else []
+        companion_targets = self._list_companion_targets_rich()
         return _ok(
             {
                 "douyin": douyin_list,
@@ -1994,6 +2357,7 @@ class VideoWatchWebAPI:
                 "audio_status": str(getattr(digest, "audio_status", "") or ""),
                 "impression": str(getattr(digest, "impression", "") or ""),
                 "self_score": getattr(digest, "self_score", None),
+                "persona_affinity": str(getattr(digest, "persona_affinity", "") or ""),
                 "taste_reason": str(getattr(digest, "taste_reason", "") or ""),
                 "digest_version": _safe_int(getattr(digest, "digest_version", 1), 1, lo=1),
                 "tname": str(getattr(digest, "tname", "") or ""),
@@ -2698,6 +3062,26 @@ class VideoWatchWebAPI:
         except ValueError:
             days = 7
 
+        active_persona_taste: dict[str, str] = {"persona_name": "", "profile_text": "", "source": ""}
+        bridge = getattr(self.plugin, "bridge", None)
+        if bridge is not None:
+            build_async = getattr(bridge, "build_persona_taste_profile_async", None)
+            build_sync = getattr(bridge, "build_persona_taste_profile", None)
+            try:
+                raw_pt: Any = None
+                if callable(build_async):
+                    raw_pt = await build_async()
+                elif callable(build_sync):
+                    raw_pt = build_sync()
+                if isinstance(raw_pt, Mapping):
+                    active_persona_taste = {
+                        "persona_name": str(raw_pt.get("persona_name") or ""),
+                        "profile_text": str(raw_pt.get("profile_text") or ""),
+                        "source": str(raw_pt.get("source") or ""),
+                    }
+            except Exception as exc:
+                logger.debug("Reading active_persona_taste skipped: %s", exc)
+
         store = getattr(self.plugin, "store", None)
         if store is None or not callable(getattr(store, "get_recent_taste_summary", None)):
             return _ok(
@@ -2709,6 +3093,9 @@ class VideoWatchWebAPI:
                     "zones": [],
                     "liked": [],
                     "disliked": [],
+                    "affinity_counts": {"love": 0, "like": 0, "neutral": 0, "dislike": 0},
+                    "persona_aligned_count": 0,
+                    "active_persona_taste": active_persona_taste,
                     "recent_items": [],
                     "recent_watches": [],
                     "recent_reasons": [],
@@ -2745,8 +3132,25 @@ class VideoWatchWebAPI:
                 )
             skipped_ups.sort(key=lambda x: x["last_watched_at"], reverse=True)
 
-        recent_items = list(summary.get("recent_items") or [])
+        recent_items: list[dict[str, Any]] = []
+        for raw_it in summary.get("recent_items") or ():
+            if isinstance(raw_it, Mapping):
+                item_copy = dict(raw_it)
+                item_copy.setdefault("persona_affinity", "")
+                recent_items.append(item_copy)
+        raw_aff = summary.get("affinity_counts")
+        affinity_counts = {
+            "love": _safe_int(raw_aff.get("love", 0), 0, lo=0) if isinstance(raw_aff, Mapping) else 0,
+            "like": _safe_int(raw_aff.get("like", 0), 0, lo=0) if isinstance(raw_aff, Mapping) else 0,
+            "neutral": _safe_int(raw_aff.get("neutral", 0), 0, lo=0) if isinstance(raw_aff, Mapping) else 0,
+            "dislike": _safe_int(raw_aff.get("dislike", 0), 0, lo=0) if isinstance(raw_aff, Mapping) else 0,
+        }
         payload = dict(summary)
+        payload["affinity_counts"] = affinity_counts
+        payload["persona_aligned_count"] = _safe_int(
+            summary.get("persona_aligned_count", sum(affinity_counts.values())), 0, lo=0
+        )
+        payload["active_persona_taste"] = active_persona_taste
         payload["recent_items"] = recent_items
         payload["recent_watches"] = recent_items
         payload["skipped_ups"] = skipped_ups
@@ -2782,6 +3186,7 @@ class VideoWatchWebAPI:
                 "handle_at": bool(ci_cfg.get("handle_at", True)),
                 "handle_reply": bool(ci_cfg.get("handle_reply", True)),
                 "reply_scope": str(ci_cfg.get("reply_scope", "all") or "all"),
+                "reply_provider_id": str(ci_cfg.get("reply_provider_id", "") or ""),
                 "daily_reply_limit": _safe_int(ci_cfg.get("daily_reply_limit", 10), 10, lo=0),
                 "watch_video_before_reply": bool(ci_cfg.get("watch_video_before_reply", True)),
                 "record_to_companion": bool(ci_cfg.get("record_to_companion", True)),
@@ -2800,9 +3205,67 @@ class VideoWatchWebAPI:
         if store is not None and callable(getattr(store, "list_comment_interactions", None)):
             try:
                 raw = await store.list_comment_interactions(limit=limit)
-                interactions = [dict(x) for x in raw if isinstance(x, Mapping)]
+                for x in raw:
+                    if isinstance(x, Mapping):
+                        row = dict(x)
+                        row.setdefault("companion_umo", "")
+                        row.setdefault("bound_user_label", "")
+                        row.setdefault("provider_used", "")
+                        interactions.append(row)
             except Exception:
                 interactions = []
+
+        companion_targets = self._list_companion_targets_rich()
+        chat_providers = self._list_chat_providers_raw()
+        reply_slot = str(ci_cfg.get("reply_provider_id") or "").strip()
+        def_pid, def_pname, def_src = await self._resolve_active_chat_provider(
+            slot_value=reply_slot,
+            providers=chat_providers,
+        )
+        resolved_default_provider = {
+            "provider_id": def_pid,
+            "provider_name": def_pname or def_pid,
+            "source": def_src,
+        }
+
+        target_by_umo = {t["umo"]: t for t in companion_targets if t.get("umo")}
+        target_by_id = {t["id"]: t for t in companion_targets if t.get("id")}
+        raw_bindings = _parse_whitelist_bindings_list(ci_cfg.get("whitelist_bindings") or [], strict=False)
+        bindings: list[dict[str, str]] = []
+        for b in raw_bindings:
+            matched_t = (
+                target_by_umo.get(b["companion_umo"])
+                or target_by_id.get(b["companion_user_id"])
+                or target_by_id.get(b["companion_umo"])
+            )
+            eff_umo = b["companion_umo"] or (matched_t["umo"] if matched_t else "")
+            resolved_label = (
+                b["user_label"]
+                or (matched_t.get("call_name") if matched_t else "")
+                or (matched_t.get("display_name") if matched_t else "")
+                or (matched_t.get("label") if matched_t else "")
+                or b["companion_user_id"]
+            )
+            resolved_role = (matched_t.get("role_name") if matched_t else "") or ""
+            b_pid, b_pname, _ = await self._resolve_active_chat_provider(
+                umo=eff_umo,
+                slot_value=reply_slot,
+                providers=chat_providers,
+            )
+            bindings.append(
+                {
+                    "bili_mid": b["bili_mid"],
+                    "companion_user_id": b["companion_user_id"] or (matched_t["id"] if matched_t else ""),
+                    "companion_umo": eff_umo,
+                    "user_label": b["user_label"],
+                    "bili_name": b["bili_name"],
+                    "note": b["note"],
+                    "resolved_label": str(resolved_label or ""),
+                    "resolved_role": str(resolved_role or ""),
+                    "resolved_provider_id": b_pid or def_pid,
+                    "resolved_provider_name": b_pname or b_pid or def_pname or def_pid,
+                }
+            )
 
         daily_reply_limit = _safe_int(
             ci_status.get("daily_reply_limit", ci_cfg.get("daily_reply_limit", 10)),
@@ -2815,6 +3278,9 @@ class VideoWatchWebAPI:
                 "interactions": interactions,
                 "today_replies": _safe_int(ci_status.get("today_replies", today_replies), 0, lo=0),
                 "daily_reply_limit": daily_reply_limit,
+                "bindings": bindings,
+                "companion_targets": companion_targets,
+                "resolved_default_provider": resolved_default_provider,
             }
         )
 
@@ -2837,5 +3303,19 @@ class VideoWatchWebAPI:
             dry_run=dry_run,
         )
         payload = dict(res) if isinstance(res, Mapping) else {"result": res}
+        raw_items = payload.get("items")
+        if isinstance(raw_items, list):
+            normalized_items: list[Any] = []
+            for it in raw_items:
+                if isinstance(it, Mapping):
+                    copy_it = dict(it)
+                    copy_it.setdefault("matched_companion_user", str(copy_it.get("bound_user_label") or ""))
+                    copy_it.setdefault("provider_used", "")
+                    copy_it.setdefault("provider_source", "")
+                    copy_it.setdefault("persona_name", "")
+                    normalized_items.append(copy_it)
+                else:
+                    normalized_items.append(it)
+            payload["items"] = normalized_items
         msg = "已完成一次评论区巡检演练（未真实发送评论）" if dry_run else "已完成一次 B 站评论区 @ 互动巡检"
         return _ok(payload, message=msg)

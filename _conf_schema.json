@@ -161,6 +161,13 @@
         "_special": "select_provider_stt",
         "default": ""
       },
+      "taste_provider_id": {
+        "description": "人格化视频喜好评价模型（留空由看片模型同轮输出）",
+        "hint": "留空默认由解析视频的视觉模型同轮注入生效角色人格直接输出喜好与打分（0 额外开销）；填 __chat__（跟随当前对话模型）或指定模型，则用该模型按完整人格做轻量二次复评。",
+        "type": "string",
+        "_special": "select_provider",
+        "default": ""
+      },
       "use_stt_fallback": {
         "description": "启用 STT 语音转写兜底",
         "hint": "视觉模型不支持原生视频/音频、且视频无内置字幕时，自动调用 STT 转写音频口播（长视频自动分段带时间戳）。",
@@ -525,6 +532,20 @@
         "hint": "默认关闭（到期自动标记为过期不再主动观看）；开启后在待看清单中保留过期条目并降权排在正常待看之后。",
         "type": "bool",
         "default": false
+      },
+      "pick_provider_id": {
+        "description": "自主刷片人格挑片模型（留空仅用规则初筛）",
+        "hint": "留空默认仅用规则初筛（0 额外开销）；填 __chat__（跟随当前对话模型）或指定模型，则结合生效角色人格与近期品味从候选中二次挑片。",
+        "type": "string",
+        "_special": "select_provider",
+        "default": ""
+      },
+      "share_copy_provider_id": {
+        "description": "独立/兜底发 QQ 分享文案所用模型（留空跟随当前对话模型）",
+        "hint": "未联动 private_companion 或走独立兜底发送 QQ 分享文案时使用的模型；留空默认跟随 AstrBot 当前对话模型，不再优先使用识图模型。",
+        "type": "string",
+        "_special": "select_provider",
+        "default": ""
       }
     }
   },
@@ -730,6 +751,13 @@
         "type": "int",
         "default": 20
       },
+      "topic_digest_provider_id": {
+        "description": "跨视频主题知识归纳所用模型（留空自动跟随默认模型）",
+        "hint": "用于跨视频主题知识汇总的模型；留空自动跟随当前默认模型。",
+        "type": "string",
+        "_special": "select_provider",
+        "default": ""
+      },
       "enable_video_archive": {
         "description": "启用长期低重要性历史记录自动归档",
         "hint": "默认关闭（历史记录永久留在主表）；开启后将超期、未置顶且低重要性的陈旧观看记录移入归档表，保持检索轻快。",
@@ -799,6 +827,22 @@
       "whitelist_mids": {
         "description": "允许回复的 B 站 UID 白名单",
         "hint": "当互动范围为 whitelist 时，仅响应此列表中的 B 站数字 UID。",
+        "type": "list",
+        "items": {
+          "type": "string"
+        },
+        "default": []
+      },
+      "reply_provider_id": {
+        "description": "评论回复所用模型（留空自动跟随当前对话模型）",
+        "hint": "留空时自动使用该绑定用户在 AstrBot 当前生效的对话模型（未绑定用户使用 AstrBot 默认对话模型），不再使用后台任务模型或识图模型。",
+        "type": "string",
+        "_special": "select_provider",
+        "default": ""
+      },
+      "whitelist_bindings": {
+        "description": "白名单 B 站用户与陪伴私聊对象绑定",
+        "hint": "推荐在仪表盘直接点选绑定；手动填写支持「B站UID=私聊对象ID」或「https://space.bilibili.com/UID=会话标识|称呼|B站昵称|备注」。绑定后自动计入白名单。",
         "type": "list",
         "items": {
           "type": "string"

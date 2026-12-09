@@ -84,7 +84,7 @@ class _FakeContextV13:
 
 def _make_plugin(store: WatchStore, ctx: _FakeContextV13) -> Any:
     p = types.SimpleNamespace()
-    p.PLUGIN_VERSION = "1.3.0"
+    p.PLUGIN_VERSION = "1.3.1"
     p.context = ctx
     p.config = {
         "reactive": {"enable": True},
@@ -393,7 +393,7 @@ async def test_v1_3_0_all_9_new_routes_end_to_end(tmp_path: Path) -> None:
         req_holder["req"] = _FakeReq(username="admin")
         r_status = await api.api_status()
         assert r_status["status"] == "ok"
-        assert r_status["data"]["plugin_version"] == "1.3.0"
+        assert r_status["data"]["plugin_version"] == "1.3.1"
         mem = r_status["data"]["memory"]
         assert mem["topic_count"] == 1
         assert mem["archived_count"] == 1
@@ -513,11 +513,11 @@ def test_v1_3_0_dashboard_brand_themes_routes_and_static_parity() -> None:
     js = (DASHBOARD_DIR / "app.js").read_text(encoding="utf-8")
     schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
 
-    # 1. Brand rename 「我会陪你刷视频」 + v1.3.0 + local logo.png
+    # 1. Brand rename 「我会陪你刷视频」 + v1.3.1 + local logo.png
     assert "<title>我会陪你刷视频" in html
     assert '<h1 class="brand-title">我会陪你刷视频</h1>' in html
     assert 'src="./logo.png"' in html
-    assert ">v1.3.0<" in html
+    assert ">v1.3.1<" in html
     logo_bytes = (DASHBOARD_DIR / "logo.png").read_bytes()
     assert logo_bytes.startswith(b"\x89PNG\r\n\x1a\n"), "views/dashboard/logo.png must be a valid PNG"
 
@@ -634,3 +634,363 @@ async def test_v1_3_0_ui_theme_persistence_survives_opaque_iframe_reopen(tmp_pat
         assert st3["data"]["ui"]["theme"] == "auto"
     finally:
         await store2.close()
+
+
+# ============================================================================
+# v1.3.1 Web API & Dashboard Tests (35 routes preserved, 6 new schema keys)
+# ============================================================================
+
+
+@pytest.mark.asyncio
+async def test_v1_3_1_config_validation_bindings_and_5_llm_slots(tmp_path: Path) -> None:
+    """Validate POST /config for whitelist_bindings (dict/str/space URL/dedup/reject) and 5 LLM slots + hot-sync."""
+    store = WatchStore(tmp_path / "cfg131.sqlite3")
+    await store.initialize()
+    ctx = _FakeContextV13()
+    plugin = _make_plugin(store, ctx)
+    synced: dict[str, Any] = {}
+
+    class _FakeInteractor:
+        def update_config(self, cfg: dict[str, Any]) -> None:
+            synced["comment_interact"] = dict(cfg.get("comment_interact", {}))
+
+    class _FakeTopicSynth:
+        def update_config(self, cfg: dict[str, Any]) -> None:
+            synced["memory"] = dict(cfg.get("memory", {}))
+
+    plugin.comment_interactor = _FakeInteractor()
+    plugin.topic_synthesizer = _FakeTopicSynth()
+    plugin.proactive = types.SimpleNamespace(proactive_config=None)
+
+    req_holder: dict[str, Any] = {"req": _FakeReq(username="admin")}
+    api = VideoWatchWebAPI(plugin, request_getter=lambda: req_holder["req"])
+
+    try:
+        assert api.register() == 35
+
+        # 1. Save whitelist_bindings as list[dict] with space.bilibili.com URL + dedup + 5 LLM slots
+        patch_dict = {
+            "understanding": {"taste_provider_id": "__chat__"},
+            "proactive": {
+                "pick_provider_id": "light-picker-1",
+                "share_copy_provider_id": "",
+            },
+            "memory": {"topic_digest_provider_id": "summary-llm-1"},
+            "comment_interact": {
+                "reply_provider_id": "chat-main-1",
+                "owner_mid": "https://space.bilibili.com/778899",
+                "whitelist_mids": ["https://space.bilibili.com/112233", "UID:445566"],
+                "whitelist_bindings": [
+                    {
+                        "bili_mid": "https://space.bilibili.com/123456",
+                        "companion_umo": "aiocqhttp:FriendMessage:10001",
+                        "user_label": "旧称呼",
+                    },
+                    {
+                        "bili_mid": "123456",
+                        "companion_umo": "aiocqhttp:FriendMessage:10001",
+                        "user_label": "小陈",
+                        "bili_name": "阿橘",
+                        "note": "猫咖好友",
+                    },
+                    "https://space.bilibili.com/654321=aiocqhttp:FriendMessage:20002|阿明",
+                ],
+            },
+        }
+        req_holder["req"] = _FakeReq(username="admin", body=patch_dict)
+        r_ok = await api.api_save_config()
+        assert r_ok["status"] == "ok"
+        saved = r_ok["data"]["config"]
+
+        assert saved["understanding"]["taste_provider_id"] == "__chat__"
+        assert saved["proactive"]["pick_provider_id"] == "light-picker-1"
+        assert saved["proactive"]["share_copy_provider_id"] == ""
+        assert saved["memory"]["topic_digest_provider_id"] == "summary-llm-1"
+        assert saved["comment_interact"]["reply_provider_id"] == "chat-main-1"
+        assert saved["comment_interact"]["owner_mid"] == "778899"
+        assert saved["comment_interact"]["whitelist_mids"] == ["112233", "445566"]
+        assert saved["comment_interact"]["whitelist_bindings"] == [
+            "123456=aiocqhttp:FriendMessage:10001|小陈|阿橘|猫咖好友",
+            "654321=aiocqhttp:FriendMessage:20002|阿明",
+        ]
+
+        # Hot-sync hooks fired
+        assert synced["comment_interact"]["reply_provider_id"] == "chat-main-1"
+        assert synced["memory"]["topic_digest_provider_id"] == "summary-llm-1"
+        assert plugin.proactive.proactive_config is not None
+
+        # 2. Invalid bindings / MIDs / provider slot types raise ValueError atomically
+        invalid_patches = [
+            {"comment_interact": {"whitelist_bindings": ["not_a_mid=aiocqhttp:FriendMessage:1"]}},
+            {"comment_interact": {"whitelist_bindings": [{"bili_mid": "abc", "companion_umo": "aiocqhttp:FriendMessage:1"}]}},
+            {"comment_interact": {"whitelist_bindings": [{"bili_mid": "123456", "companion_umo": "", "companion_user_id": ""}]}},
+            {"comment_interact": {"whitelist_bindings": "123456=qq:1"}},
+            {"comment_interact": {"reply_provider_id": 123}},
+            {"understanding": {"taste_provider_id": ["bad"]}},
+            {"proactive": {"pick_provider_id": True}},
+            {"proactive": {"share_copy_provider_id": 99}},
+            {"memory": {"topic_digest_provider_id": {}}},
+        ]
+        for bad in invalid_patches:
+            req_holder["req"] = _FakeReq(username="admin", body=bad)
+            with pytest.raises(ValueError):
+                await api.api_save_config()
+
+        # Verify zero mutation after rejected writes
+        assert plugin.config["comment_interact"]["whitelist_bindings"] == [
+            "123456=aiocqhttp:FriendMessage:10001|小陈|阿橘|猫咖好友",
+            "654321=aiocqhttp:FriendMessage:20002|阿明",
+        ]
+        assert plugin.config["understanding"]["taste_provider_id"] == "__chat__"
+    finally:
+        await store.close()
+
+
+@pytest.mark.asyncio
+async def test_v1_3_1_providers_friends_comment_interact_and_taste_enrichment(tmp_path: Path) -> None:
+    """Verify v1.3.1 enriched responses for GET /providers, /friends, /comment-interact/status, POST /comment-interact/run, GET /taste."""
+    store = WatchStore(tmp_path / "enrich131.sqlite3")
+    await store.initialize()
+
+    class _FakeProv:
+        def __init__(self, pid: str, model: str, ptype: str = "openai") -> None:
+            self._meta = types.SimpleNamespace(id=pid, model=model, type=ptype)
+            self.modalities = ["text", "image"]
+
+        def meta(self) -> Any:
+            return self._meta
+
+    chat_main = _FakeProv("chat-main-1", "gpt-4o-mini", "openai")
+    vision_prov = _FakeProv("vision-1", "gemini-2.5-flash", "google")
+
+    class _RichContext(_FakeContextV13):
+        def get_all_providers(self) -> list[Any]:
+            return [chat_main, vision_prov]
+
+        def get_using_provider(self, umo: str | None = None) -> Any:
+            if umo and "10001" in umo:
+                return chat_main
+            return vision_prov
+
+    ctx = _RichContext()
+    plugin = _make_plugin(store, ctx)
+    plugin.config["comment_interact"] = {
+        "enabled": True,
+        "reply_scope": "whitelist",
+        "reply_provider_id": "",
+        "whitelist_bindings": ["123456=aiocqhttp:FriendMessage:10001|小陈|阿橘|熟人"],
+        "daily_reply_limit": 10,
+    }
+    plugin.bridge = types.SimpleNamespace(
+        detect=lambda: True,
+        companion_version=lambda: "7.5.9",
+        path_1a_ready=lambda: True,
+        list_companion_targets_rich=lambda: [
+            {
+                "id": "10001",
+                "umo": "aiocqhttp:FriendMessage:10001",
+                "label": "小陈 · QQ私聊",
+                "display_name": "小陈",
+                "call_name": "小陈",
+                "role_name": "雪乃",
+                "platform": "aiocqhttp",
+            }
+        ],
+        list_companion_targets=lambda: [{"id": "10001", "label": "小陈 · QQ私聊", "platform": "aiocqhttp"}],
+        build_persona_taste_profile_async=AsyncMock(
+            return_value={
+                "persona_name": "雪乃",
+                "profile_text": "喜欢治愈系猫咪、咖啡与安静的纪录片，对广告引流不感冒。",
+                "source": "companion",
+            }
+        ),
+    )
+
+    async def _fake_run_once(*, respect_role_gate: bool = True, dry_run: bool = False) -> dict[str, Any]:
+        return {
+            "status": "ok",
+            "dry_run": dry_run,
+            "fetched_count": 1,
+            "actionable_count": 1,
+            "replied_count": 1,
+            "skipped_count": 0,
+            "failed_count": 0,
+            "items": [
+                {
+                    "rpid": 9001,
+                    "bvid": "BV1cat001",
+                    "sender_name": "阿橘",
+                    "reply_text": "小陈你也刷到这只橘猫啦！",
+                    "decision": "dry_run_reply",
+                    "matched_companion_user": "小陈",
+                    "provider_used": "chat-main-1",
+                    "provider_source": "session_chat",
+                    "persona_name": "雪乃",
+                }
+            ],
+        }
+
+    plugin.comment_interactor = types.SimpleNamespace(
+        status=lambda: {"enabled": True, "running": True, "reply_scope": "whitelist", "daily_reply_limit": 10},
+        run_once=_fake_run_once,
+    )
+
+    # Seed taste with persona_affinity + comment interaction with companion attribution
+    await store.record_watch_taste(
+        "bilibili:BV1cat001",
+        platform="bilibili",
+        tname="动物圈",
+        up_mid="101",
+        up_name="猫咖日记",
+        title="雨夜猫咖橘猫",
+        self_score=9.1,
+        taste_reason="太治愈了",
+        persona_affinity="love",
+    )
+    await store.record_watch_taste(
+        "bilibili:BV1ad002",
+        platform="bilibili",
+        tname="娱乐",
+        up_mid="202",
+        up_name="搬运号",
+        title="硬广合集",
+        self_score=3.2,
+        taste_reason="太水了",
+        persona_affinity="dislike",
+    )
+    await store.record_comment_interaction(
+        "9001",
+        feed_kind="at",
+        oid=1001,
+        bvid="BV1cat001",
+        sender_mid="123456",
+        sender_name="阿橘",
+        incoming_text="@小号 快看橘猫",
+        reply_text="哈哈太可爱了！",
+        decision="replied",
+        reason="熟人互动",
+        companion_umo="aiocqhttp:FriendMessage:10001",
+        bound_user_label="小陈",
+        provider_used="chat-main-1",
+    )
+
+    req_holder: dict[str, Any] = {"req": _FakeReq(username="admin")}
+    api = VideoWatchWebAPI(plugin, request_getter=lambda: req_holder["req"])
+
+    try:
+        # 1. GET /providers
+        r_prov = await api.api_providers()
+        assert r_prov["status"] == "ok"
+        assert r_prov["data"]["active_chat_provider_id"] == "vision-1"
+        assert r_prov["data"]["active_chat_provider_name"] == "gemini-2.5-flash"
+
+        # 2. GET /friends
+        req_holder["req"] = _FakeReq(username="admin", query={"platform": "all"})
+        r_fr = await api.api_friends()
+        assert r_fr["status"] == "ok"
+        ct = r_fr["data"]["companion_targets"]
+        assert len(ct) == 1
+        assert ct[0]["umo"] == "aiocqhttp:FriendMessage:10001"
+        assert ct[0]["call_name"] == "小陈"
+        assert ct[0]["role_name"] == "雪乃"
+
+        # 3. GET /comment-interact/status
+        req_holder["req"] = _FakeReq(username="admin", query={"limit": "20"})
+        r_ci = await api.api_comment_interact_status()
+        assert r_ci["status"] == "ok"
+        ci_data = r_ci["data"]
+        assert len(ci_data["bindings"]) == 1
+        b0 = ci_data["bindings"][0]
+        assert b0["bili_mid"] == "123456"
+        assert b0["resolved_label"] == "小陈"
+        assert b0["resolved_role"] == "雪乃"
+        assert b0["resolved_provider_id"] == "chat-main-1"
+        assert b0["resolved_provider_name"] == "gpt-4o-mini"
+        assert ci_data["resolved_default_provider"]["provider_id"] == "vision-1"
+        assert ci_data["companion_targets"][0]["call_name"] == "小陈"
+        assert ci_data["interactions"][0]["companion_umo"] == "aiocqhttp:FriendMessage:10001"
+        assert ci_data["interactions"][0]["bound_user_label"] == "小陈"
+        assert ci_data["interactions"][0]["provider_used"] == "chat-main-1"
+
+        # 4. POST /comment-interact/run
+        req_holder["req"] = _FakeReq(username="admin", body={"dry_run": True})
+        r_run = await api.api_comment_interact_run()
+        assert r_run["status"] == "ok"
+        item0 = r_run["data"]["items"][0]
+        assert item0["matched_companion_user"] == "小陈"
+        assert item0["provider_used"] == "chat-main-1"
+        assert item0["provider_source"] == "session_chat"
+        assert item0["persona_name"] == "雪乃"
+
+        # 5. GET /taste
+        req_holder["req"] = _FakeReq(username="admin", query={"days": "7"})
+        r_taste = await api.api_taste()
+        assert r_taste["status"] == "ok"
+        t_data = r_taste["data"]
+        assert t_data["affinity_counts"]["love"] == 1
+        assert t_data["affinity_counts"]["dislike"] == 1
+        assert t_data["persona_aligned_count"] == 2
+        assert t_data["active_persona_taste"]["persona_name"] == "雪乃"
+        assert "治愈系猫咪" in t_data["active_persona_taste"]["profile_text"]
+        affs = {it["persona_affinity"] for it in t_data["recent_items"]}
+        assert {"love", "dislike"}.issubset(affs)
+    finally:
+        await store.close()
+
+
+def test_v1_3_1_dashboard_static_parity_and_smart_llm_slots() -> None:
+    """Verify v1.3.1 Dashboard UI exposes all 5 new provider slots, Bilibili bindings panel, Taste persona badges, and zero jargon."""
+    html = (DASHBOARD_DIR / "index.html").read_text(encoding="utf-8")
+    css = (DASHBOARD_DIR / "styles.css").read_text(encoding="utf-8")
+    js = (DASHBOARD_DIR / "app.js").read_text(encoding="utf-8")
+    schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
+
+    # 1. Version v1.3.1 + brand intact
+    assert ">v1.3.1<" in html
+    assert '<h1 class="brand-title">我会陪你刷视频</h1>' in html
+
+    # 2. All 5 new v1.3.1 LLM slot data-cfg keys exist in index.html & _conf_schema.json
+    new_slot_keys = (
+        "understanding.taste_provider_id",
+        "proactive.pick_provider_id",
+        "proactive.share_copy_provider_id",
+        "memory.topic_digest_provider_id",
+        "comment_interact.reply_provider_id",
+    )
+    for key_path in new_slot_keys:
+        assert f'data-cfg="{key_path}"' in html, f"Missing v1.3.1 slot data-cfg in index.html: {key_path}"
+        sec, leaf = key_path.split(".", 1)
+        assert leaf in schema[sec]["items"], f"Key missing from _conf_schema.json: {key_path}"
+    assert "whitelist_bindings" in schema["comment_interact"]["items"]
+
+    # 3. Interactive Bilibili bindings, Taste persona callout & Smart LLM Slots section
+    for required_id in (
+        "taste-persona-callout",
+        "taste-affinity-row",
+        "ci-reply-provider",
+        "ci-reply-provider-hint",
+        "ci-bindings-section",
+        "ci-bind-mid",
+        "ci-bind-target",
+        "ci-bind-label",
+        "btn-ci-bind-add",
+        "ci-bindings-list",
+        "settings-sec-llm-slots",
+        "llm-slots-active-pill",
+        "cfg-taste-provider",
+        "cfg-pick-provider",
+        "cfg-share-copy-provider",
+        "cfg-topic-provider",
+    ):
+        assert f'id="{required_id}"' in html, f"Missing v1.3.1 DOM id: {required_id}"
+
+    for token in ("populateSmartLlmSlotSelects", "renderCommentInteractBindings", "handleAddBinding", "handleRemoveBinding", "renderPersonaAffinityBadge"):
+        assert token in js, f"Missing v1.3.1 JS helper: {token}"
+
+    for css_cls in (".persona-taste-callout", ".affinity-pill.is-love", ".ci-bindings-box", ".ci-binding-row", ".llm-slot-card"):
+        assert css_cls in css, f"Missing v1.3.1 CSS class: {css_cls}"
+
+    # 4. Zero forbidden technical jargon in visible HTML
+    visible_html = re.sub(r"<[^>]+>", " ", html)
+    for forbidden in ("SESSDATA", "bili_jct", "DedeUserID", "Cookie", "provider_id", "UMO", "aweme_id"):
+        assert not re.search(forbidden, visible_html, re.IGNORECASE), f"Forbidden jargon in HTML: {forbidden}"

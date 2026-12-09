@@ -6,6 +6,7 @@
   <meta name="color-scheme" content="light dark">
   <meta name="theme-color" id="meta-theme-color" content="#eef3ec">
   <title>我会陪你刷视频 · 视频陪伴控制台</title>
+  <link rel="icon" type="image/png" href="./logo.png">
   <link rel="stylesheet" href="./styles.css">
 </head>
 <body>
@@ -31,7 +32,7 @@
                 <span class="eyebrow">
                   <span class="eyebrow-dot" aria-hidden="true"></span>
                   <span>视频陪伴</span>
-                  <span id="plugin-version">v1.3.0</span>
+                  <span id="plugin-version">v1.3.1</span>
                 </span>
               </div>
               <span class="brand-subtitle">抖音 · 哔哩哔哩看片、状态门禁、口味记忆与 QQ 智能分享</span>
@@ -976,7 +977,9 @@
             <button id="btn-refresh-taste" type="button" class="btn btn-ghost btn-sm">刷新口味</button>
           </div>
 
+          <div id="taste-persona-callout" class="persona-taste-callout" hidden></div>
           <div id="taste-summary-bar" class="taste-summary-bar">正在读取近期口味记录…</div>
+          <div id="taste-affinity-row" class="taste-tags-row" hidden></div>
           <div id="taste-labels-row" class="taste-tags-row" hidden></div>
           <div id="taste-zones-grid" class="zone-score-grid"></div>
 
@@ -1052,7 +1055,7 @@
               </label>
               <label class="field">
                 <span class="field-label">主人 B 站 UID（仅主人模式必填）</span>
-                <input id="ci-owner-mid" type="text" class="input" placeholder="例如：12345678">
+                <input id="ci-owner-mid" type="text" class="input" placeholder="例如：12345678 或粘贴个人空间链接">
               </label>
               <label class="field">
                 <span class="field-label">每日最多回复条数（1~30）</span>
@@ -1063,13 +1066,21 @@
             <div class="grid-2">
               <label class="field">
                 <span class="field-label">白名单 B 站 UID（逗号或换行分隔，白名单模式生效）</span>
-                <input id="ci-whitelist-mids" type="text" class="input" placeholder="例如：12345678, 87654321">
+                <input id="ci-whitelist-mids" type="text" class="input" placeholder="例如：12345678, 87654321（也支持个人空间链接）">
               </label>
               <label class="field">
                 <span class="field-label">后台巡检基准间隔（分钟）</span>
                 <input id="ci-poll-interval" type="number" class="input" min="5" max="120" value="15">
               </label>
             </div>
+
+            <label class="field">
+              <span class="field-label">回复所用模型</span>
+              <select id="ci-reply-provider" class="select" data-cfg="comment_interact.reply_provider_id">
+                <option value="">自动跟随对应私聊的 AstrBot 对话模型（推荐）</option>
+              </select>
+              <small id="ci-reply-provider-hint" class="field-hint">留空将自动跟随已绑定私聊的 AstrBot 对话模型，未绑定用户则使用默认对话模型，绝不拿识图或后台模型硬回。</small>
+            </label>
 
             <div class="ci-checks-bar">
               <div class="check-group" style="flex-wrap:wrap">
@@ -1079,6 +1090,40 @@
                 <label class="check-chip"><input type="checkbox" id="ci-record-companion" checked><span>写入陪伴记忆</span></label>
               </div>
               <button id="btn-save-ci-config" type="button" class="btn btn-primary btn-sm">保存互动设置</button>
+            </div>
+          </div>
+
+          <div id="ci-bindings-section" class="ci-bindings-box">
+            <div class="ci-bindings-head">
+              <div>
+                <strong>白名单与陪伴私聊用户绑定</strong>
+                <p class="muted-text text-xs" style="margin-top:2px">把熟人的 B 站账号和对应的陪伴私聊对象连起来后，对方在 B 站 @ 她时会自动认出是谁，直接沿用那段私聊的人格、对话模型与相处记忆（绑定后自动计入白名单）。</p>
+              </div>
+              <span id="ci-bindings-count" class="mini-badge">已绑定 0 位</span>
+            </div>
+
+            <div class="ci-bind-form">
+              <label class="field">
+                <span class="field-label">B 站 UID 或个人空间链接</span>
+                <input id="ci-bind-mid" type="text" class="input input-sm" placeholder="如 12345678 或 https://space.bilibili.com/12345678">
+              </label>
+              <label class="field">
+                <span class="field-label">对应的陪伴私聊对象</span>
+                <select id="ci-bind-target" class="select input-sm">
+                  <option value="">选择对应的陪伴私聊对象…</option>
+                </select>
+              </label>
+              <label class="field">
+                <span class="field-label">称呼 / 备注（可选）</span>
+                <input id="ci-bind-label" type="text" class="input input-sm" placeholder="如：小陈（留空自动读取私聊称呼）">
+              </label>
+              <button id="btn-ci-bind-add" type="button" class="btn btn-primary btn-sm">添加绑定</button>
+            </div>
+
+            <div id="ci-bind-target-hint" class="muted-text text-xs" hidden></div>
+
+            <div id="ci-bindings-list" class="ci-bindings-list">
+              <div class="empty-state">尚未绑定 B 站与陪伴私聊对应关系——添加后，对方在 B 站 @ 她时会自动认出熟人并沿用私聊记忆</div>
             </div>
           </div>
 
@@ -1731,6 +1776,56 @@
                 <span class="field-label">归档重要度阈值上限（0 ~ 2）</span>
                 <input type="number" class="input" step="0.05" min="0" max="2" data-cfg="memory.archive_max_importance" data-type="float">
                 <small class="field-hint">默认 0.6：仅当记录重要度严格低于该值时才归档，高评分、置顶或常分享视频不受影响。</small>
+              </label>
+            </div>
+          </article>
+
+          <!-- 07. 智能模型分工（v1.3.1） -->
+          <article class="card settings-section" id="settings-sec-llm-slots">
+            <div class="panel-heading">
+              <div class="section-title-wrap">
+                <span class="section-index">07</span>
+                <div>
+                  <h3>智能模型分工</h3>
+                  <p class="panel-sub">把不同环节交给最擅长的模型：留空即可省心自动跟随默认模型，按需单独指定可兼顾表达自然度与额度消耗（评论区回复模型在「03 口味与 @ 互动」中配置）</p>
+                </div>
+              </div>
+              <span id="llm-slots-active-pill" class="mini-badge">当前对话模型：读取中…</span>
+            </div>
+
+            <div class="grid-2 settings-fields-row llm-slots-grid">
+              <label class="field llm-slot-card">
+                <span class="field-label">① 看完后的口味偏好评价模型</span>
+                <select id="cfg-taste-provider" class="select" data-cfg="understanding.taste_provider_id">
+                  <option value="">随看视频模型同轮评价（默认，0 额外调用）</option>
+                  <option value="__chat__">跟随 AstrBot 当前对话模型二次精评</option>
+                </select>
+                <small class="field-hint"><strong>负责什么：</strong>结合角色人格判断「超爱 / 喜欢 / 一般 / 不感冒」与喜欢理由。<strong>留空默认：</strong>随看片模型一次完成（零额外调用）；希望更贴合日常对话性格时可选「二次精评」或指定模型。</small>
+              </label>
+
+              <label class="field llm-slot-card">
+                <span class="field-label">② 自主刷片前的语义挑片模型</span>
+                <select id="cfg-pick-provider" class="select" data-cfg="proactive.pick_provider_id">
+                  <option value="">关闭（仅规则初筛，默认 0 额外开销）</option>
+                  <option value="__chat__">跟随 AstrBot 当前对话模型按人格挑片</option>
+                </select>
+                <small class="field-hint"><strong>负责什么：</strong>后台刷片前从一批候选标题里挑最合她胃口的那条。<strong>留空默认：</strong>纯规则与分区初筛零开销；选一款轻量便宜模型即可明显提升挑片品味。</small>
+              </label>
+
+              <label class="field llm-slot-card">
+                <span class="field-label">③ 主动分享开场白文案模型</span>
+                <select id="cfg-share-copy-provider" class="select" data-cfg="proactive.share_copy_provider_id">
+                  <option value="">自动跟随 AstrBot 当前对话模型（推荐）</option>
+                </select>
+                <small class="field-hint"><strong>负责什么：</strong>独立或兜底发 QQ 分享视频时，用自然口吻写安利开场白。<strong>留空默认：</strong>跟随 AstrBot 当前对话模型，告别识图模型干巴巴的汇报感。</small>
+              </label>
+
+              <label class="field llm-slot-card">
+                <span class="field-label">④ 跨视频主题知识汇总模型</span>
+                <select id="cfg-topic-provider" class="select" data-cfg="memory.topic_digest_provider_id">
+                  <option value="">自动跟随 AstrBot 默认对话模型（推荐）</option>
+                </select>
+                <small class="field-hint"><strong>负责什么：</strong>把多条同主题看过的视频提炼成一张跨视频知识汇总卡。<strong>留空默认：</strong>沿用默认对话模型；开启主题汇总时建议挑一款高性价比纯文本模型。</small>
               </label>
             </div>
           </article>

@@ -2014,6 +2014,11 @@ button.kpi-card:hover {
   gap: 8px;
 }
 
+.watchlist-item-head > .muted-text {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
 .watchlist-item-title {
   font-size: 13.5px;
   font-weight: 700;
@@ -2774,6 +2779,204 @@ button.kpi-card:hover {
   gap: 12px;
 }
 
+/* v1.3.1 Persona Taste Callout, Affinity Pills, Bilibili Bindings & Smart LLM Slots */
+.persona-taste-callout {
+  margin-top: 14px;
+  padding: 12px 14px;
+  border-radius: var(--r-md);
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-border);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.persona-taste-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.persona-taste-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--accent-ink);
+}
+
+.persona-taste-body {
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--ink);
+}
+
+.affinity-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2px 8px;
+  border-radius: var(--r-pill);
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+
+.affinity-pill.is-love {
+  background: var(--dy-soft);
+  color: var(--dy-ink);
+  border: 1px solid rgba(226, 61, 95, 0.28);
+}
+
+.affinity-pill.is-like {
+  background: var(--ok-soft);
+  color: var(--ok-ink);
+  border: 1px solid var(--ok-border);
+}
+
+.affinity-pill.is-neutral {
+  background: var(--surface);
+  color: var(--muted);
+  border: 1px solid var(--line-strong);
+}
+
+.affinity-pill.is-dislike {
+  background: var(--warn-soft);
+  color: var(--warn-ink);
+  border: 1px solid var(--warn-border);
+}
+
+.ci-bindings-box {
+  padding: 14px;
+  border-radius: var(--r-md);
+  background: var(--surface-muted);
+  border: 1px solid var(--line);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.ci-bindings-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.ci-bindings-head strong {
+  font-size: 13.5px;
+  color: var(--ink-strong);
+}
+
+.ci-bind-form {
+  display: grid;
+  grid-template-columns: minmax(0, 1.15fr) minmax(0, 1.25fr) minmax(0, 0.9fr) auto;
+  gap: 10px;
+  align-items: end;
+}
+
+.ci-bindings-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ci-binding-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  border-radius: var(--r-sm);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  flex-wrap: wrap;
+}
+
+.ci-binding-main {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+  flex: 1;
+}
+
+.ci-binding-pair {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+  font-size: 13px;
+  font-weight: 650;
+  color: var(--ink-strong);
+}
+
+.ci-binding-arrow {
+  color: var(--accent-ink);
+  font-weight: 700;
+}
+
+.ci-binding-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.ci-companion-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: var(--r-pill);
+  background: var(--ok-soft);
+  border: 1px solid var(--ok-border);
+  color: var(--ok-ink);
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.ci-model-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: var(--r-pill);
+  background: var(--info-soft);
+  border: 1px solid var(--info-border);
+  color: var(--info);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.llm-slots-grid {
+  gap: 12px;
+}
+
+.llm-slot-card {
+  padding: 13px 14px;
+  border-radius: var(--r-md);
+  background: var(--surface-muted);
+  border: 1px solid var(--line);
+  gap: 7px;
+}
+
+.llm-slot-card .field-label {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--ink-strong);
+}
+
+.llm-slot-card .field-hint strong {
+  color: var(--ink-strong);
+  font-weight: 650;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; scroll-behavior: auto !important; }
 }
@@ -2781,11 +2984,12 @@ button.kpi-card:hover {
 @media (max-width: 960px) {
   .kpi-strip, .grid-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .grid-3, .provider-grid, .zone-score-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .ci-bind-form { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 
 @media (max-width: 760px) {
   .topbar-inner, .main-container { width: min(100% - 24px, 760px); }
-  .kpi-strip, .grid-2, .grid-3, .grid-4, .provider-grid, .preset-grid, .history-grid, .result-sections, .selftest-checks, .rg-grid, .wiz-judge-row, .watchlist-add-row, .watchlist-list, .zone-score-grid, .skipped-up-list, .scored-watch-list, .ci-history-list, .guide-toggle-grid, .wiz-verify-grid, .topic-grid, .audit-split, .archive-controls {
+  .kpi-strip, .grid-2, .grid-3, .grid-4, .provider-grid, .preset-grid, .history-grid, .result-sections, .selftest-checks, .rg-grid, .wiz-judge-row, .watchlist-add-row, .watchlist-list, .zone-score-grid, .skipped-up-list, .scored-watch-list, .ci-history-list, .ci-bind-form, .guide-toggle-grid, .wiz-verify-grid, .topic-grid, .audit-split, .archive-controls {
     grid-template-columns: minmax(0, 1fr);
   }
   .stepper { grid-template-columns: repeat(2, minmax(0, 1fr)); }

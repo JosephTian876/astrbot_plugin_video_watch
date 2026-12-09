@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import inspect
 import json
 import logging
 import os
@@ -195,6 +196,7 @@ class ReactiveConfig:
     keep_rejected_digests: bool = False
     enable_embedding_search: bool = False
     digest_refresh_ttl_hours: int | None = None
+    taste_provider_id: str = ""
 
     @property
     def cache_ttl_seconds(self) -> int:
@@ -206,6 +208,7 @@ class ReactiveConfig:
         reac = cfg.get("reactive") if isinstance(cfg.get("reactive"), Mapping) else {}
         rg = cfg.get("role_gate") if isinstance(cfg.get("role_gate"), Mapping) else {}
         ext = cfg.get("extract") if isinstance(cfg.get("extract"), Mapping) else {}
+        und = cfg.get("understanding") if isinstance(cfg.get("understanding"), Mapping) else {}
         pol = cfg.get("policy") if isinstance(cfg.get("policy"), Mapping) else {}
         mem = cfg.get("memory") if isinstance(cfg.get("memory"), Mapping) else {}
 
@@ -269,6 +272,7 @@ class ReactiveConfig:
             keep_rejected_digests=_b(mem, "keep_rejected_digests", False),
             enable_embedding_search=_b(mem, "enable_embedding_search", False),
             digest_refresh_ttl_hours=refresh_ttl_hours,
+            taste_provider_id=str(und.get("taste_provider_id") or "").strip(),
         )
 
 
@@ -706,6 +710,7 @@ class VideoWatchService:
         thumb_cache_dir: str | Path,
         bili_http_client: BilibiliHttpClient | None = None,
         topic_synthesizer: Any | None = None,
+        bridge: Any | None = None,
     ) -> None:
         self.context = context
         self.http_transport = http_transport
@@ -716,6 +721,7 @@ class VideoWatchService:
         self.watch_config = watch_config
         self.reactive_config = reactive_config
         self.topic_synthesizer = topic_synthesizer
+        self.bridge = bridge
         self.thumb_cache = ThumbnailLruCache(thumb_cache_dir)
         self.debounce = UrlDebounceCache(ttl_seconds=watch_config.url_debounce_ttl_s)
         self._inflight: dict[str, asyncio.Task[WatchResult]] = {}
@@ -724,6 +730,88 @@ class VideoWatchService:
     def set_topic_synthesizer(self, synthesizer: Any | None) -> None:
         """Attach or replace the optional cross-video topic digest synthesizer."""
         self.topic_synthesizer = synthesizer
+
+    def set_bridge(self, bridge: Any | None) -> None:
+        """Attach or replace the optional CompanionBridge for persona taste & slot routing."""
+        self.bridge = bridge
+
+    async def _resolve_persona_taste_and_provider(
+        self,
+        *,
+        persona_taste_profile: str = "",
+        taste_provider_id: str = "",
+        umo: str = "",
+    ) -> tuple[str, str]:
+        """Resolve `(persona_taste_profile, effective_taste_provider_id)` fail-open."""
+        eff_profile = str(persona_taste_profile or "").strip()
+        bridge = getattr(self, "bridge", None)
+        if not eff_profile and bridge is not None:
+            build_fn = getattr(bridge, "build_persona_taste_profile_async", None)
+            if callable(build_fn):
+                try:
+                    info = await build_fn(umo=umo)
+                    if isinstance(info, Mapping):
+                        eff_profile = str(info.get("profile_text") or "").strip()
+                except Exception as exc:
+                    logger.debug("Fail-open persona taste profile lookup skipped: %s", exc)
+
+        raw_slot = (
+            str(taste_provider_id or "").strip()
+            or str(getattr(self.watch_config, "taste_provider_id", "") or "").strip()
+            or str(getattr(self.reactive_config, "taste_provider_id", "") or "").strip()
+        )
+        eff_taste_pid = ""
+        if raw_slot:
+            slot_fn = getattr(bridge, "resolve_slot_provider_id_async", None) if bridge is not None else None
+            if callable(slot_fn):
+                try:
+                    pid, _src = await slot_fn(
+                        raw_slot,
+                        umo=umo,
+                        default_policy="disabled",
+                    )
+                    eff_taste_pid = str(pid or "").strip()
+                except Exception as exc:
+                    logger.debug("Fail-open taste_provider_id resolution skipped: %s", exc)
+                    eff_taste_pid = ""
+            else:
+                eff_taste_pid = raw_slot
+        return eff_profile, eff_taste_pid
+
+    async def _call_understand_engine(
+        self,
+        media: VideoMedia,
+        *,
+        transport: Any = None,
+        local_video_path: Path | None = None,
+        local_image_paths: list[Path] | None = None,
+        analysis_depth: AnalysisDepth,
+        persona_taste_profile: str = "",
+        taste_provider_id: str = "",
+        umo: str = "",
+    ) -> VideoDigest:
+        fn = self.understand_engine.understand
+        kwargs: dict[str, Any] = {"analysis_depth": analysis_depth}
+        if transport is not None:
+            kwargs["transport"] = transport
+        if local_video_path is not None:
+            kwargs["local_video_path"] = local_video_path
+        if local_image_paths is not None:
+            kwargs["local_image_paths"] = local_image_paths
+        try:
+            sig = inspect.signature(fn)
+            has_varkw = any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            )
+            if persona_taste_profile and (has_varkw or "persona_taste_profile" in sig.parameters):
+                kwargs["persona_taste_profile"] = persona_taste_profile
+            if taste_provider_id and (has_varkw or "taste_provider_id" in sig.parameters):
+                kwargs["taste_provider_id"] = taste_provider_id
+            if umo and (has_varkw or "umo" in sig.parameters):
+                kwargs["umo"] = umo
+        except (TypeError, ValueError):
+            pass
+        return await fn(media, **kwargs)
 
     def _keep_rejected_enabled(self) -> bool:
         return bool(
@@ -1095,10 +1183,18 @@ class VideoWatchService:
         *,
         eff_depth: AnalysisDepth,
         collect_thumbs: bool,
+        persona_taste_profile: str = "",
+        taste_provider_id: str = "",
+        umo: str = "",
     ) -> tuple[VideoDigest, list[Path]]:
         """Download media/note assets into a temp workdir, run multimodal understanding, and cache thumbs."""
         mkey = media.media_key
         provider = self._provider_for_platform(media.platform)
+        eff_profile, eff_taste_pid = await self._resolve_persona_taste_and_provider(
+            persona_taste_profile=persona_taste_profile,
+            taste_provider_id=taste_provider_id,
+            umo=umo,
+        )
         thumbs: list[Path] = []
         async with async_media_workdir(self.watch_config.temp_dir or None) as workdir:
             local_video_path: Path | None = None
@@ -1114,11 +1210,14 @@ class VideoWatchService:
                         )
                     except Exception as exc:
                         logger.warning("Note image download failed for %s: %s", mkey, exc)
-                digest = await self.understand_engine.understand(
+                digest = await self._call_understand_engine(
                     media,
                     transport=provider,
                     local_image_paths=local_note_paths,
                     analysis_depth=eff_depth,
+                    persona_taste_profile=eff_profile,
+                    taste_provider_id=eff_taste_pid,
+                    umo=umo,
                 )
             else:
                 if (
@@ -1140,10 +1239,13 @@ class VideoWatchService:
                             exc,
                         )
                 if local_video_path is not None:
-                    digest = await self.understand_engine.understand(
+                    digest = await self._call_understand_engine(
                         media,
                         local_video_path=local_video_path,
                         analysis_depth=eff_depth,
+                        persona_taste_profile=eff_profile,
+                        taste_provider_id=eff_taste_pid,
+                        umo=umo,
                     )
                 else:
                     digest = build_metadata_only_digest(
@@ -1170,6 +1272,9 @@ class VideoWatchService:
         force_refresh: bool = False,
         source_channel: str = "proactive",
         collect_thumbs: bool = True,
+        persona_taste_profile: str = "",
+        taste_provider_id: str = "",
+        umo: str = "",
     ) -> WatchResult:
         """Understand an already-fetched Douyin or Bilibili VideoMedia with SQLite caching."""
         eff_depth: AnalysisDepth = (
@@ -1199,6 +1304,9 @@ class VideoWatchService:
             media,
             eff_depth=eff_depth,
             collect_thumbs=collect_thumbs,
+            persona_taste_profile=persona_taste_profile,
+            taste_provider_id=taste_provider_id,
+            umo=umo,
         )
 
         if not digest.tname and media.tname:
@@ -1526,6 +1634,9 @@ class VideoWatchService:
         include_comments: bool | None = None,
         source_channel: str = "reactive",
         collect_thumbs: bool = True,
+        persona_taste_profile: str = "",
+        taste_provider_id: str = "",
+        umo: str = "",
     ) -> WatchResult:
         """Resolve any Douyin or Bilibili URL / share text / BV / av / aweme_id and watch it."""
         resolved = await self._parse_and_resolve_ref(ref_or_text, source_channel=source_channel)
@@ -1574,6 +1685,9 @@ class VideoWatchService:
                 force_refresh=force_refresh,
                 source_channel=source_channel,
                 collect_thumbs=collect_thumbs,
+                persona_taste_profile=persona_taste_profile,
+                taste_provider_id=taste_provider_id,
+                umo=umo,
             )
             result.ref = resolved
             return result
@@ -1667,7 +1781,12 @@ class VideoWatchService:
                                 )
                                 continue
                         watch_res = await asyncio.wait_for(
-                            self.watch_ref(ref, source_channel="reactive", collect_thumbs=True),
+                            self.watch_ref(
+                                ref,
+                                source_channel="reactive",
+                                collect_thumbs=True,
+                                umo="" if scope_key == "default" else scope_key,
+                            ),
                             timeout=remaining,
                         )
                         resolved_key = watch_res.digest.media_key or make_media_key(

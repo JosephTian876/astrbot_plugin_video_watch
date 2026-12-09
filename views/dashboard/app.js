@@ -239,6 +239,41 @@
     return { text: "已记录", cls: "pill-neutral" };
   }
 
+  const PERSONA_AFFINITY_META = {
+    love: { label: "超爱", cls: "is-love" },
+    like: { label: "喜欢", cls: "is-like" },
+    neutral: { label: "一般", cls: "is-neutral" },
+    dislike: { label: "不感冒", cls: "is-dislike" },
+  };
+
+  function renderPersonaAffinityBadge(affinity) {
+    const key = String(affinity || "").trim().toLowerCase();
+    const meta = PERSONA_AFFINITY_META[key];
+    if (!meta) return "";
+    return `<span class="affinity-pill ${meta.cls}">${escapeHtml(meta.label)}</span>`;
+  }
+
+  function normalizeBiliMidClient(raw) {
+    const text = String(raw || "").trim();
+    if (!text) return "";
+    const spaceMatch = text.match(/space\.bilibili\.com\/(\d{1,16})/i);
+    if (spaceMatch) return spaceMatch[1];
+    const uidMatch = text.match(/^(?:uid|mid)\s*[:：=]?\s*(\d{1,16})$/i);
+    if (uidMatch) return uidMatch[1];
+    if (/^\d{1,16}$/.test(text)) return text;
+    return "";
+  }
+
+  function formatCompanionTargetOptionLabel(target) {
+    if (!target || typeof target !== "object") return "陪伴私聊对象";
+    const name = String(target.call_name || target.display_name || target.label || target.id || "").trim() || "陪伴好友";
+    const plat = labelPlatform(target.platform);
+    const hasPlatPrefix = /^(QQ|抖音|B站|哔哩哔哩)\s*[·•\-:：]/.test(name) || name.includes("QQ");
+    const base = hasPlatPrefix ? name : `${name} · ${plat}私聊`;
+    const role = String(target.role_name || "").trim();
+    return role ? `${base}（角色：${role}）` : base;
+  }
+
   function formatTimestampMmSs(seconds) {
     const num = Math.max(0, Math.floor(Number(seconds) || 0));
     const m = Math.floor(num / 60);
@@ -378,6 +413,7 @@
         vision_provider_id: "gemini-flash-vision",
         fallback_provider_ids: [],
         stt_provider_id: "",
+        taste_provider_id: "",
         use_stt_fallback: true,
         try_native_video: true,
         try_native_audio: true,
@@ -432,6 +468,8 @@
         watchlist_ttl_hours: 72,
         watchlist_nudge_lead_hours: 24,
         watchlist_soft_demote_expired: false,
+        pick_provider_id: "",
+        share_copy_provider_id: "",
       },
       role_gate: {
         gate_mode: "auto",
@@ -458,6 +496,7 @@
         refresh_candidate_min_age_days: 7,
         enable_topic_digest: false,
         topic_digest_every_n: 20,
+        topic_digest_provider_id: "",
         enable_video_archive: false,
         archive_after_days: 180,
         archive_max_importance: 0.6,
@@ -487,6 +526,10 @@
         reply_scope: "all",
         owner_mid: "",
         whitelist_mids: [],
+        reply_provider_id: "",
+        whitelist_bindings: [
+          "123456=aiocqhttp:FriendMessage:12000089|小陈|路人阿橘|常一起聊猫咖",
+        ],
         daily_reply_limit: 10,
         min_reply_interval_s: 45,
         watch_video_before_reply: true,
@@ -542,16 +585,23 @@
         ],
         liked: ["动物圈", "美食"],
         disliked: ["娱乐"],
+        affinity_counts: { love: 2, like: 1, neutral: 1, dislike: 0 },
+        persona_aligned_count: 4,
+        active_persona_taste: {
+          persona_name: "演示角色",
+          profile_text: "偏爱治愈系猫咪日常、手作料理与节奏舒服的独立游戏幕后，对生硬带货与引战吐槽不太感冒。",
+          source: "companion",
+        },
         summary_text: "近7天看过11条（均分7.4）；偏爱：动物圈(8.6分/4条)、美食(7.9分/3条)；兴致偏低：娱乐(4.1分/2条)",
         recent_items: [
-          { media_key: "bilibili:BV1demo001", platform: "bilibili", tname: "动物圈", up_mid: "10086", up_name: "演示猫咖日记", title: "雨夜猫咖的橘猫偷喝拿铁全过程", self_score: 8.8, taste_reason: "橘猫擦嘴的反差动作太治愈，节奏轻快", source_tag: "rcmd", watched_at: Math.floor(Date.now() / 1000) - 1800 },
-          { media_key: "douyin:739000000001", platform: "douyin", tname: "美食", up_mid: "20086", up_name: "演示美食家", title: "三分钟学会超嫩滑蛋牛肉饭", self_score: 8.1, taste_reason: "步骤很清楚不废话，看饿了", source_tag: "feed", watched_at: Math.floor(Date.now() / 1000) - 7200 },
-          { media_key: "bilibili:BV1demo009", platform: "bilibili", tname: "科技", up_mid: "30086", up_name: "演示极客室", title: "十年前的老掌机还能跑什么", self_score: 6.6, taste_reason: "怀旧科普不错但中段偏长", source_tag: "zone", watched_at: Math.floor(Date.now() / 1000) - 21600 },
+          { media_key: "bilibili:BV1demo001", platform: "bilibili", tname: "动物圈", up_mid: "10086", up_name: "演示猫咖日记", title: "雨夜猫咖的橘猫偷喝拿铁全过程", self_score: 8.8, persona_affinity: "love", taste_reason: "橘猫擦嘴的反差动作太治愈，节奏轻快", source_tag: "rcmd", watched_at: Math.floor(Date.now() / 1000) - 1800 },
+          { media_key: "douyin:739000000001", platform: "douyin", tname: "美食", up_mid: "20086", up_name: "演示美食家", title: "三分钟学会超嫩滑蛋牛肉饭", self_score: 8.1, persona_affinity: "like", taste_reason: "步骤很清楚不废话，看饿了", source_tag: "feed", watched_at: Math.floor(Date.now() / 1000) - 7200 },
+          { media_key: "bilibili:BV1demo009", platform: "bilibili", tname: "科技", up_mid: "30086", up_name: "演示极客室", title: "十年前的老掌机还能跑什么", self_score: 6.6, persona_affinity: "neutral", taste_reason: "怀旧科普不错但中段偏长", source_tag: "zone", watched_at: Math.floor(Date.now() / 1000) - 21600 },
         ],
         recent_watches: [
-          { media_key: "bilibili:BV1demo001", platform: "bilibili", tname: "动物圈", up_mid: "10086", up_name: "演示猫咖日记", title: "雨夜猫咖的橘猫偷喝拿铁全过程", self_score: 8.8, taste_reason: "橘猫擦嘴的反差动作太治愈，节奏轻快", source_tag: "rcmd", watched_at: Math.floor(Date.now() / 1000) - 1800 },
-          { media_key: "douyin:739000000001", platform: "douyin", tname: "美食", up_mid: "20086", up_name: "演示美食家", title: "三分钟学会超嫩滑蛋牛肉饭", self_score: 8.1, taste_reason: "步骤很清楚不废话，看饿了", source_tag: "feed", watched_at: Math.floor(Date.now() / 1000) - 7200 },
-          { media_key: "bilibili:BV1demo009", platform: "bilibili", tname: "科技", up_mid: "30086", up_name: "演示极客室", title: "十年前的老掌机还能跑什么", self_score: 6.6, taste_reason: "怀旧科普不错但中段偏长", source_tag: "zone", watched_at: Math.floor(Date.now() / 1000) - 21600 },
+          { media_key: "bilibili:BV1demo001", platform: "bilibili", tname: "动物圈", up_mid: "10086", up_name: "演示猫咖日记", title: "雨夜猫咖的橘猫偷喝拿铁全过程", self_score: 8.8, persona_affinity: "love", taste_reason: "橘猫擦嘴的反差动作太治愈，节奏轻快", source_tag: "rcmd", watched_at: Math.floor(Date.now() / 1000) - 1800 },
+          { media_key: "douyin:739000000001", platform: "douyin", tname: "美食", up_mid: "20086", up_name: "演示美食家", title: "三分钟学会超嫩滑蛋牛肉饭", self_score: 8.1, persona_affinity: "like", taste_reason: "步骤很清楚不废话，看饿了", source_tag: "feed", watched_at: Math.floor(Date.now() / 1000) - 7200 },
+          { media_key: "bilibili:BV1demo009", platform: "bilibili", tname: "科技", up_mid: "30086", up_name: "演示极客室", title: "十年前的老掌机还能跑什么", self_score: 6.6, persona_affinity: "neutral", taste_reason: "怀旧科普不错但中段偏长", source_tag: "zone", watched_at: Math.floor(Date.now() / 1000) - 21600 },
         ],
         recent_reasons: [
           "橘猫擦嘴的反差动作太治愈，节奏轻快",
@@ -573,6 +623,9 @@
           reply_text: "对！！而且它还一脸淡定地擦了擦嘴，太会装无辜了哈哈",
           decision: "replied",
           reason: "友好日常互动",
+          companion_umo: "aiocqhttp:FriendMessage:12000089",
+          bound_user_label: "小陈",
+          provider_used: "gpt-4o-mini-chat",
           created_at: Math.floor(Date.now() / 1000) - 2400,
         },
         {
@@ -586,6 +639,9 @@
           reply_text: "",
           decision: "skipped",
           reason: "疑似推广引流信息",
+          companion_umo: "",
+          bound_user_label: "",
+          provider_used: "",
           created_at: Math.floor(Date.now() / 1000) - 9600,
         },
       ],
@@ -679,13 +735,109 @@
       }
     }
 
+    const mockCompanionTargets = [
+      {
+        id: "12000089",
+        umo: "aiocqhttp:FriendMessage:12000089",
+        label: "小陈 · QQ私聊",
+        display_name: "小陈",
+        call_name: "小陈",
+        role_name: "演示角色",
+        platform: "aiocqhttp",
+      },
+      {
+        id: "23000045",
+        umo: "aiocqhttp:FriendMessage:23000045",
+        label: "阿明 · QQ私聊",
+        display_name: "阿明",
+        call_name: "阿明",
+        role_name: "演示角色",
+        platform: "aiocqhttp",
+      },
+    ];
+
+    function parseMockBindingEntry(raw) {
+      if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+        const mid = normalizeBiliMidClient(raw.bili_mid || raw.mid || "");
+        const umo = String(raw.companion_umo || raw.target || "").trim();
+        const uid = String(raw.companion_user_id || raw.user_id || "").trim();
+        const target = umo || uid;
+        if (!mid) throw new Error("请填写有效的 B 站数字 UID 或个人空间链接");
+        if (!target) throw new Error("请选择对应的陪伴私聊对象");
+        return {
+          bili_mid: mid,
+          companion_umo: umo.includes(":") ? umo : (target.includes(":") ? target : ""),
+          companion_user_id: uid || (target.includes(":") ? target.split(":").pop() : target),
+          user_label: String(raw.user_label || raw.label || "").trim(),
+          bili_name: String(raw.bili_name || "").trim(),
+          note: String(raw.note || "").trim(),
+        };
+      }
+      const line = String(raw || "").trim();
+      if (!line || !line.includes("=")) throw new Error("绑定格式不正确");
+      const eqIdx = line.indexOf("=");
+      const mid = normalizeBiliMidClient(line.slice(0, eqIdx));
+      if (!mid) throw new Error("请填写有效的 B 站数字 UID 或个人空间链接");
+      const parts = line.slice(eqIdx + 1).split("|").map((s) => s.trim());
+      const target = parts[0] || "";
+      if (!target) throw new Error("请选择对应的陪伴私聊对象");
+      return {
+        bili_mid: mid,
+        companion_umo: target.includes(":") ? target : "",
+        companion_user_id: target.includes(":") ? target.split(":").pop() : target,
+        user_label: parts[1] || "",
+        bili_name: parts[2] || "",
+        note: parts[3] || "",
+      };
+    }
+
+    function formatMockBindingString(b) {
+      const target = b.companion_umo || b.companion_user_id;
+      const tail = [b.user_label || "", b.bili_name || "", b.note || ""];
+      while (tail.length > 0 && !tail[tail.length - 1]) tail.pop();
+      return tail.length > 0 ? `${b.bili_mid}=${target}|${tail.join("|")}` : `${b.bili_mid}=${target}`;
+    }
+
+    function buildMockEnrichedBindings() {
+      const replySlot = String(mockConfig.comment_interact.reply_provider_id || "").trim();
+      const defProvId = replySlot || "gemini-flash-vision";
+      const defProvName = defProvId === "gemini-flash-vision"
+        ? "gemini-2.5-flash"
+        : (defProvId === "gpt-4o-mini-chat" ? "gpt-4o-mini" : defProvId);
+      const out = [];
+      for (const raw of mockConfig.comment_interact.whitelist_bindings || []) {
+        let b;
+        try {
+          b = parseMockBindingEntry(raw);
+        } catch (_err) {
+          continue;
+        }
+        const matched = mockCompanionTargets.find(
+          (t) => (b.companion_umo && t.umo === b.companion_umo) || (b.companion_user_id && t.id === b.companion_user_id)
+        );
+        out.push({
+          bili_mid: b.bili_mid,
+          companion_user_id: b.companion_user_id || matched?.id || "",
+          companion_umo: b.companion_umo || matched?.umo || "",
+          user_label: b.user_label,
+          bili_name: b.bili_name,
+          note: b.note,
+          resolved_label: b.user_label || matched?.call_name || matched?.display_name || matched?.label || b.companion_user_id,
+          resolved_role: matched?.role_name || "",
+          resolved_provider_id: defProvId,
+          resolved_provider_name: defProvName,
+        });
+      }
+      return out;
+    }
+
     function buildStatus() {
       const accountReady = mockState.douyinLoggedIn || mockState.biliLoggedIn;
       const friendReady = true;
       const pendingCount = mockState.watchlist.filter((item) => item.state === "pending").length;
       const effectiveSttId = mockConfig.understanding.stt_provider_id || "whisper_default";
       return {
-        plugin_version: "1.3.0",
+        plugin_version: "1.3.1",
         ui: {
           theme: mockState.uiTheme,
         },
@@ -820,6 +972,8 @@
               { id: "whisper_default", model: "whisper-1", type: "openai_stt", is_active: true },
             ],
             active_stt_provider_id: "whisper_default",
+            active_chat_provider_id: "gemini-flash-vision",
+            active_chat_provider_name: "gemini-2.5-flash",
           };
         }
         if (clean === "watchlist") {
@@ -835,6 +989,11 @@
         }
         if (clean === "comment-interact/status") {
           const repliedToday = mockState.commentInteractions.filter((x) => x.decision === "replied").length;
+          const replySlot = String(mockConfig.comment_interact.reply_provider_id || "").trim();
+          const effProvId = replySlot || "gemini-flash-vision";
+          const effProvName = effProvId === "gemini-flash-vision"
+            ? "gemini-2.5-flash"
+            : (effProvId === "gpt-4o-mini-chat" ? "gpt-4o-mini" : effProvId);
           return {
             status: {
               enabled: Boolean(mockConfig.comment_interact.enabled),
@@ -843,12 +1002,20 @@
               handle_at: mockConfig.comment_interact.handle_at,
               handle_reply: mockConfig.comment_interact.handle_reply,
               reply_scope: mockConfig.comment_interact.reply_scope,
+              reply_provider_id: replySlot,
               daily_reply_limit: mockConfig.comment_interact.daily_reply_limit,
               today_replies: repliedToday,
             },
             interactions: deepClone(mockState.commentInteractions),
             today_replies: repliedToday,
             daily_reply_limit: mockConfig.comment_interact.daily_reply_limit,
+            bindings: buildMockEnrichedBindings(),
+            companion_targets: deepClone(mockCompanionTargets),
+            resolved_default_provider: {
+              provider_id: effProvId,
+              provider_name: effProvName,
+              source: replySlot ? "explicit" : "active_chat",
+            },
           };
         }
         if (clean === "config") return deepClone(mockConfig);
@@ -859,9 +1026,7 @@
               { id: "dy_f2", nickname: "阿喵的日常", avatar: "", subtitle: "互关好友" },
             ],
             bilibili: [],
-            companion_targets: [
-              { id: "qq_main", label: "QQ · 12***89", platform: "aiocqhttp" },
-            ],
+            companion_targets: deepClone(mockCompanionTargets),
           };
         }
         if (clean === "history") {
@@ -915,7 +1080,23 @@
         const clean = normalizeEndpoint(ep);
         await new Promise((r) => setTimeout(r, 180));
         if (clean === "config") {
-          mergeDeep(mockConfig, body);
+          const patchCopy = deepClone(body);
+          if (patchCopy.comment_interact && Array.isArray(patchCopy.comment_interact.whitelist_bindings)) {
+            const seen = new Map();
+            const ordered = [];
+            for (const item of patchCopy.comment_interact.whitelist_bindings) {
+              const parsed = parseMockBindingEntry(item);
+              const str = formatMockBindingString(parsed);
+              if (seen.has(parsed.bili_mid)) {
+                ordered[seen.get(parsed.bili_mid)] = str;
+              } else {
+                seen.set(parsed.bili_mid, ordered.length);
+                ordered.push(str);
+              }
+            }
+            patchCopy.comment_interact.whitelist_bindings = ordered;
+          }
+          mergeDeep(mockConfig, patchCopy);
           return { saved: true, config: deepClone(mockConfig) };
         }
         if (clean === "preset") {
@@ -982,6 +1163,7 @@
             audio_status: "speech",
             impression: "画面很舒服，节奏不拖沓，听完真的有点想明天早上自己冲一杯。",
             self_score: 8.4,
+            persona_affinity: "love",
             taste_reason: "步骤实用、氛围放松，适合分享聊日常",
             digest_version: 1,
             tname: detected === "bilibili" ? "美食" : "生活",
@@ -1109,6 +1291,10 @@
                 reply_text: "哈哈对呀，它喝完还一脸淡定地擦嘴，演得跟没事猫一样！",
                 decision: body.dry_run ? "dry_run_reply" : "reply",
                 reason: "友好日常互动",
+                matched_companion_user: "小陈",
+                provider_used: mockConfig.comment_interact.reply_provider_id || "gemini-flash-vision",
+                provider_source: mockConfig.comment_interact.reply_provider_id ? "explicit" : "session_chat",
+                persona_name: "演示角色",
               },
             ],
           };
@@ -1162,7 +1348,7 @@
     activeTab: "overview",
     wizardStep: 1,
     status: null,
-    providers: { chat_providers: [], stt_providers: [] },
+    providers: { chat_providers: [], stt_providers: [], active_stt_provider_id: "", active_chat_provider_id: "", active_chat_provider_name: "" },
     config: null,
     configSnapshot: null,
     settingsDirty: false,
@@ -1197,6 +1383,9 @@
       interactions: [],
       today_replies: 0,
       daily_reply_limit: 10,
+      bindings: [],
+      companion_targets: [],
+      resolved_default_provider: null,
     },
     previewSkinIndex: 0,
     breakerTickTimer: null,
@@ -1615,10 +1804,13 @@
           chat_providers: Array.isArray(providersData.chat_providers) ? providersData.chat_providers : [],
           stt_providers: Array.isArray(providersData.stt_providers) ? providersData.stt_providers : [],
           active_stt_provider_id: String(providersData.active_stt_provider_id || ""),
+          active_chat_provider_id: String(providersData.active_chat_provider_id || ""),
+          active_chat_provider_name: String(providersData.active_chat_provider_name || ""),
         };
       }
       populateJudgeProviderSelects();
       populateSttProviderSelect();
+      populateSmartLlmSlotSelects();
       if (configData && !state.settingsDirty) {
         state.configSnapshot = deepClone(state.config);
         populateSettingsForm(state.config);
@@ -1745,6 +1937,121 @@
         hint.textContent = `已检测到可用 STT 服务（${activeLabel}），无字幕时可自动转写口播`;
       } else {
         hint.textContent = "暂未检测到 AstrBot STT 服务；如需语音转写，请先在 AstrBot 控制台添加 STT 提供商";
+      }
+    }
+  }
+
+  function getActiveChatProviderLabel() {
+    if (state.providers.active_chat_provider_name) {
+      return state.providers.active_chat_provider_name;
+    }
+    const activeId = state.providers.active_chat_provider_id || state.status?.model?.active_provider_id || "";
+    if (activeId) {
+      return resolveProviderDisplayName(activeId);
+    }
+    const activeObj = (state.providers.chat_providers || []).find((p) => p.is_active);
+    if (activeObj) return activeObj.model || activeObj.id;
+    return "AstrBot 默认对话模型";
+  }
+
+  function populateSmartLlmSlotSelects(forceFromConfig = false) {
+    const providers = state.providers.chat_providers || [];
+    const activeChatLabel = getActiveChatProviderLabel();
+
+    const activePill = $("llm-slots-active-pill");
+    if (activePill) {
+      activePill.textContent = `当前对话模型：${activeChatLabel}`;
+      activePill.className = "mini-badge is-running";
+    }
+
+    const ciDefaultInfo = state.commentInteract?.resolved_default_provider || null;
+    const ciDefaultName = String(ciDefaultInfo?.provider_name || ciDefaultInfo?.provider_id || activeChatLabel || "").trim();
+
+    const slotSpecs = [
+      {
+        id: "cfg-taste-provider",
+        cfgPath: "understanding.taste_provider_id",
+        inSettingsForm: true,
+        defaults: [
+          { value: "", label: "随看视频模型同轮评价（默认，0 额外调用）" },
+          { value: "__chat__", label: `跟随 AstrBot 当前对话模型二次精评（当前：${activeChatLabel}）` },
+        ],
+      },
+      {
+        id: "cfg-pick-provider",
+        cfgPath: "proactive.pick_provider_id",
+        inSettingsForm: true,
+        defaults: [
+          { value: "", label: "关闭（仅规则初筛，默认 0 额外开销）" },
+          { value: "__chat__", label: `跟随 AstrBot 当前对话模型按人格挑片（当前：${activeChatLabel}）` },
+        ],
+      },
+      {
+        id: "cfg-share-copy-provider",
+        cfgPath: "proactive.share_copy_provider_id",
+        inSettingsForm: true,
+        defaults: [
+          { value: "", label: `自动跟随 AstrBot 当前对话模型（当前：${activeChatLabel}）` },
+        ],
+      },
+      {
+        id: "cfg-topic-provider",
+        cfgPath: "memory.topic_digest_provider_id",
+        inSettingsForm: true,
+        defaults: [
+          { value: "", label: `自动跟随 AstrBot 默认对话模型（当前：${activeChatLabel}）` },
+        ],
+      },
+      {
+        id: "ci-reply-provider",
+        cfgPath: "comment_interact.reply_provider_id",
+        inSettingsForm: false,
+        defaults: [
+          { value: "", label: `自动跟随对应私聊的 AstrBot 对话模型（推荐 · 默认：${ciDefaultName}）` },
+        ],
+      },
+    ];
+
+    for (const spec of slotSpecs) {
+      const sel = $(spec.id);
+      if (!sel) continue;
+      const cfgVal = String(getNested(state.config, spec.cfgPath, "") || "");
+      const preserveCurrent = !forceFromConfig
+        && sel.dataset.hydrated === "1"
+        && (spec.inSettingsForm ? state.settingsDirty : sel.dataset.userEdited === "1");
+      const currentVal = preserveCurrent ? sel.value : cfgVal;
+
+      sel.innerHTML = "";
+      for (const d of spec.defaults) {
+        const opt = document.createElement("option");
+        opt.value = d.value;
+        opt.textContent = d.label;
+        sel.appendChild(opt);
+      }
+      for (const p of providers) {
+        const opt = document.createElement("option");
+        opt.value = p.id;
+        const label = p.model ? `${p.model}${p.is_active ? "（当前对话）" : ""}` : p.id;
+        opt.textContent = label;
+        sel.appendChild(opt);
+      }
+      if (currentVal && ![...sel.options].some((o) => o.value === currentVal)) {
+        const extra = document.createElement("option");
+        extra.value = currentVal;
+        extra.textContent = currentVal === "__chat__" ? `跟随当前对话模型（${activeChatLabel}）` : currentVal;
+        sel.appendChild(extra);
+      }
+      sel.value = currentVal;
+      sel.dataset.hydrated = "1";
+    }
+
+    const ciHint = $("ci-reply-provider-hint");
+    if (ciHint) {
+      const ciSelVal = String($("ci-reply-provider")?.value || "").trim();
+      if (ciSelVal) {
+        ciHint.textContent = `当前已手动指定评论区回复模型：${resolveProviderDisplayName(ciSelVal)}（所有评论回复统一使用该模型）。`;
+      } else {
+        ciHint.textContent = `当前留空：已绑定熟人将自动沿用其对应私聊的 AstrBot 对话模型，未绑定网友默认使用 ${ciDefaultName}，不再拿识图或后台模型硬回。`;
       }
     }
   }
@@ -1893,7 +2200,9 @@
 
   function renderTaste() {
     const data = state.taste || {};
+    const personaCallout = $("taste-persona-callout");
     const summaryBar = $("taste-summary-bar");
+    const affinityRow = $("taste-affinity-row");
     const labelsRow = $("taste-labels-row");
     const zonesGrid = $("taste-zones-grid");
     const recentWrap = $("taste-recent-wrap");
@@ -1909,6 +2218,35 @@
       ? data.recent_watches
       : (Array.isArray(data.recent_items) ? data.recent_items : []);
     const skipped = Array.isArray(data.skipped_ups) ? data.skipped_ups : [];
+    const personaTaste = data.active_persona_taste && typeof data.active_persona_taste === "object"
+      ? data.active_persona_taste
+      : {};
+    const affCounts = data.affinity_counts && typeof data.affinity_counts === "object"
+      ? data.affinity_counts
+      : {};
+    const alignedCount = Number(data.persona_aligned_count || 0);
+
+    if (personaCallout) {
+      const pName = String(personaTaste.persona_name || "").trim();
+      const pText = String(personaTaste.profile_text || "").trim();
+      if (pName || pText) {
+        const displayText = pText.length > 220 ? `${pText.slice(0, 220)}…` : pText;
+        personaCallout.hidden = false;
+        personaCallout.innerHTML = `
+          <div class="persona-taste-head">
+            <span class="persona-taste-title">
+              <span>当前生效人格偏好</span>
+              ${pName ? `<span class="mini-badge is-running">${escapeHtml(pName)}</span>` : ""}
+            </span>
+            ${alignedCount > 0 ? `<span class="chip tabular">已按人格评估 ${alignedCount} 条</span>` : ""}
+          </div>
+          ${displayText ? `<div class="persona-taste-body">${escapeHtml(displayText)}</div>` : ""}
+        `;
+      } else {
+        personaCallout.hidden = true;
+        personaCallout.innerHTML = "";
+      }
+    }
 
     if (summaryBar) {
       summaryBar.textContent = data.summary_text || (
@@ -1916,6 +2254,22 @@
           ? `近 ${Number(data.days || 7)} 天共记录了 ${total} 条观看作品。`
           : "近 7 天暂无带评分的刷片记录——等她看过几条视频后，这里会自动长出分区偏好与打分画像。"
       );
+    }
+
+    if (affinityRow) {
+      const affOrder = [
+        ["love", "超爱", "is-love"],
+        ["like", "喜欢", "is-like"],
+        ["neutral", "一般", "is-neutral"],
+        ["dislike", "不感冒", "is-dislike"],
+      ];
+      const pills = affOrder
+        .filter(([k]) => Number(affCounts[k] || 0) > 0)
+        .map(([k, label, cls]) => `<span class="affinity-pill ${cls}">${label} · ${Number(affCounts[k])}</span>`);
+      affinityRow.hidden = pills.length === 0;
+      affinityRow.innerHTML = pills.length > 0
+        ? `<span class="muted-text text-xs">人格好感分布：</span>${pills.join("")}`
+        : "";
     }
 
     if (labelsRow) {
@@ -1964,12 +2318,14 @@
           const tagCls = plat === "douyin" ? "tag-douyin" : "tag-bilibili";
           const hasScore = item.self_score !== null && item.self_score !== undefined && Number.isFinite(Number(item.self_score));
           const scoreNum = hasScore ? Number(item.self_score) : 0;
+          const affBadge = renderPersonaAffinityBadge(item.persona_affinity);
           return `
             <div class="scored-watch-item">
               <div class="watchlist-item-head">
                 <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
                   <span class="platform-tag ${tagCls}">${escapeHtml(labelPlatform(plat))}</span>
                   ${item.tname ? `<span class="chip">${escapeHtml(item.tname)}</span>` : ""}
+                  ${affBadge}
                 </div>
                 ${hasScore ? `<span class="score-pill ${scoreClass(scoreNum)}">${scoreNum.toFixed(1)} / 10</span>` : ""}
               </div>
@@ -2050,6 +2406,197 @@
     if (watchEl) watchEl.checked = ciCfg.watch_video_before_reply !== false;
     const recEl = $("ci-record-companion");
     if (recEl) recEl.checked = ciCfg.record_to_companion !== false;
+
+    populateSmartLlmSlotSelects(false);
+  }
+
+  function renderCommentInteractBindings() {
+    const targetSel = $("ci-bind-target");
+    const targetHint = $("ci-bind-target-hint");
+    const countEl = $("ci-bindings-count");
+    const listEl = $("ci-bindings-list");
+
+    const targets = Array.isArray(state.commentInteract.companion_targets) && state.commentInteract.companion_targets.length > 0
+      ? state.commentInteract.companion_targets
+      : (Array.isArray(state.friends.companion_targets) ? state.friends.companion_targets : []);
+    const bindings = Array.isArray(state.commentInteract.bindings) ? state.commentInteract.bindings : [];
+
+    if (targetSel) {
+      const prevVal = targetSel.value;
+      targetSel.innerHTML = "";
+      const ph = document.createElement("option");
+      ph.value = "";
+      ph.textContent = targets.length > 0
+        ? "选择对应的陪伴私聊对象…"
+        : "暂未检测到已配对的陪伴私聊对象";
+      targetSel.appendChild(ph);
+      for (const t of targets) {
+        const val = String(t.umo || t.id || "").trim();
+        if (!val) continue;
+        const opt = document.createElement("option");
+        opt.value = val;
+        opt.textContent = formatCompanionTargetOptionLabel(t);
+        targetSel.appendChild(opt);
+      }
+      if (prevVal && [...targetSel.options].some((o) => o.value === prevVal)) {
+        targetSel.value = prevVal;
+      }
+    }
+
+    if (targetHint) {
+      if (targets.length === 0) {
+        targetHint.hidden = false;
+        targetHint.textContent = "暂未检测到已配对的陪伴私聊对象；在陪伴插件完成好友私聊配对后，点「刷新记录」即可在下拉框中点选绑定。";
+      } else {
+        targetHint.hidden = true;
+        targetHint.textContent = "";
+      }
+    }
+
+    if (countEl) {
+      countEl.textContent = `已绑定 ${bindings.length} 位`;
+      countEl.className = bindings.length > 0 ? "mini-badge is-running" : "mini-badge";
+    }
+
+    if (!listEl) return;
+    if (bindings.length === 0) {
+      listEl.innerHTML = `<div class="empty-state">尚未绑定 B 站与陪伴私聊对应关系——添加后，对方在 B 站 @ 她时会自动认出熟人并沿用私聊记忆</div>`;
+      return;
+    }
+
+    listEl.innerHTML = bindings.map((b) => {
+      const mid = String(b.bili_mid || "").trim();
+      const targetLabel = String(b.resolved_label || b.user_label || b.companion_user_id || "陪伴好友").trim();
+      const biliName = String(b.bili_name || "").trim();
+      const roleName = String(b.resolved_role || "").trim();
+      const provName = String(b.resolved_provider_name || (b.resolved_provider_id ? resolveProviderDisplayName(b.resolved_provider_id) : "")).trim();
+      const note = String(b.note || "").trim();
+      return `
+        <div class="ci-binding-row">
+          <div class="ci-binding-main">
+            <div class="ci-binding-pair">
+              <span class="platform-tag tag-bilibili">B站 UID ${escapeHtml(mid)}</span>
+              ${biliName ? `<span class="muted-text text-xs">（${escapeHtml(biliName)}）</span>` : ""}
+              <span class="ci-binding-arrow" aria-hidden="true">↔</span>
+              <span>${escapeHtml(targetLabel)}</span>
+            </div>
+            <div class="ci-binding-meta">
+              ${roleName ? `<span class="ci-companion-badge">沿用角色：${escapeHtml(roleName)}</span>` : `<span class="ci-companion-badge">已连接陪伴私聊</span>`}
+              ${provName ? `<span class="ci-model-badge">回复模型：${escapeHtml(provName)}</span>` : ""}
+              ${note ? `<span class="chip">${escapeHtml(note)}</span>` : ""}
+            </div>
+          </div>
+          <button type="button" class="btn btn-danger btn-xs" data-unbind-mid="${escapeHtml(mid)}">解绑</button>
+        </div>
+      `;
+    }).join("");
+  }
+
+  async function handleAddBinding() {
+    const midInput = $("ci-bind-mid");
+    const targetSel = $("ci-bind-target");
+    const labelInput = $("ci-bind-label");
+    const btn = $("btn-ci-bind-add");
+
+    const rawMid = String(midInput?.value || "").trim();
+    const biliMid = normalizeBiliMidClient(rawMid);
+    if (!biliMid) {
+      showToast("请输入有效的 B 站数字 UID 或个人空间链接（如 https://space.bilibili.com/12345）", "warning");
+      return;
+    }
+
+    const targetVal = String(targetSel?.value || "").trim();
+    if (!targetVal) {
+      showToast("请先从下拉框选择对应的陪伴私聊对象", "warning");
+      return;
+    }
+
+    const targets = Array.isArray(state.commentInteract.companion_targets) && state.commentInteract.companion_targets.length > 0
+      ? state.commentInteract.companion_targets
+      : (Array.isArray(state.friends.companion_targets) ? state.friends.companion_targets : []);
+    const matched = targets.find((t) => String(t.umo || "") === targetVal || String(t.id || "") === targetVal);
+
+    const customLabel = String(labelInput?.value || "").trim();
+    const existing = Array.isArray(state.commentInteract.bindings) ? state.commentInteract.bindings : [];
+    const nextList = [];
+    let replaced = false;
+    for (const b of existing) {
+      if (String(b.bili_mid || "").trim() === biliMid) {
+        nextList.push({
+          bili_mid: biliMid,
+          companion_umo: matched?.umo || (targetVal.includes(":") ? targetVal : ""),
+          companion_user_id: matched?.id || (!targetVal.includes(":") ? targetVal : ""),
+          user_label: customLabel || matched?.call_name || matched?.display_name || b.user_label || "",
+          bili_name: b.bili_name || "",
+          note: b.note || "",
+        });
+        replaced = true;
+      } else {
+        nextList.push({
+          bili_mid: b.bili_mid,
+          companion_umo: b.companion_umo || "",
+          companion_user_id: b.companion_user_id || "",
+          user_label: b.user_label || "",
+          bili_name: b.bili_name || "",
+          note: b.note || "",
+        });
+      }
+    }
+    if (!replaced) {
+      nextList.push({
+        bili_mid: biliMid,
+        companion_umo: matched?.umo || (targetVal.includes(":") ? targetVal : ""),
+        companion_user_id: matched?.id || (!targetVal.includes(":") ? targetVal : ""),
+        user_label: customLabel || matched?.call_name || matched?.display_name || "",
+        bili_name: "",
+        note: "",
+      });
+    }
+
+    if (btn) btn.disabled = true;
+    try {
+      const res = await apiPost("config", { comment_interact: { whitelist_bindings: nextList } });
+      if (res?.config) {
+        state.config = normalizeConfigShape(res.config);
+        if (!state.settingsDirty) state.configSnapshot = deepClone(state.config);
+      }
+      if (midInput) midInput.value = "";
+      if (labelInput) labelInput.value = "";
+      showToast(replaced ? `已更新 B 站 UID ${biliMid} 的私聊绑定` : `已绑定 B 站 UID ${biliMid} 并自动加入白名单`, "success");
+      await loadCommentInteract(true);
+    } catch (err) {
+      showToast(err.message || "保存绑定关系失败", "error");
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  async function handleRemoveBinding(biliMid) {
+    const mid = String(biliMid || "").trim();
+    if (!mid) return;
+    const existing = Array.isArray(state.commentInteract.bindings) ? state.commentInteract.bindings : [];
+    const nextList = existing
+      .filter((b) => String(b.bili_mid || "").trim() !== mid)
+      .map((b) => ({
+        bili_mid: b.bili_mid,
+        companion_umo: b.companion_umo || "",
+        companion_user_id: b.companion_user_id || "",
+        user_label: b.user_label || "",
+        bili_name: b.bili_name || "",
+        note: b.note || "",
+      }));
+
+    try {
+      const res = await apiPost("config", { comment_interact: { whitelist_bindings: nextList } });
+      if (res?.config) {
+        state.config = normalizeConfigShape(res.config);
+        if (!state.settingsDirty) state.configSnapshot = deepClone(state.config);
+      }
+      showToast(`已解除 B 站 UID ${mid} 的绑定`, "info", 2200);
+      await loadCommentInteract(true);
+    } catch (err) {
+      showToast(err.message || "解除绑定失败", "error");
+    }
   }
 
   async function loadCommentInteract(silent = false) {
@@ -2064,11 +2611,16 @@
         interactions: Array.isArray(data?.interactions) ? data.interactions : [],
         today_replies: Number(data?.today_replies ?? 0),
         daily_reply_limit: Number(data?.daily_reply_limit ?? 10),
+        bindings: Array.isArray(data?.bindings) ? data.bindings : [],
+        companion_targets: Array.isArray(data?.companion_targets) ? data.companion_targets : [],
+        resolved_default_provider: data?.resolved_default_provider || null,
       };
       populateCommentInteractForm();
+      renderCommentInteractBindings();
       renderCommentInteractHistory();
     } catch (err) {
       populateCommentInteractForm();
+      renderCommentInteractBindings();
       if (listEl) {
         listEl.innerHTML = `<div class="empty-state">${escapeHtml(err.message || "暂时无法读取评论区互动记录")}</div>`;
       }
@@ -2096,6 +2648,8 @@
             : { text: "已跳过", cls: "pill-neutral" }));
       const sender = item.sender_name || item.sender_mid || "B 站网友";
       const bvid = String(item.bvid || "").trim();
+      const boundLabel = String(item.bound_user_label || item.matched_companion_user || "").trim();
+      const providerUsed = String(item.provider_used || "").trim();
       return `
         <article class="ci-history-item">
           <div class="watchlist-item-head">
@@ -2103,6 +2657,8 @@
               <span class="platform-tag ${isAt ? "tag-bilibili" : "tag-sage"}">${isAt ? "@ 提及" : "评论回复"}</span>
               <span class="status-pill ${decPill.cls}">${escapeHtml(decPill.text)}</span>
               ${bvid ? `<span class="chip">${escapeHtml(bvid)}</span>` : ""}
+              ${boundLabel ? `<span class="ci-companion-badge">已识别陪伴对象：${escapeHtml(boundLabel)}</span>` : ""}
+              ${providerUsed ? `<span class="ci-model-badge">模型：${escapeHtml(resolveProviderDisplayName(providerUsed))}</span>` : ""}
             </div>
             <span class="muted-text text-xs">${escapeHtml(formatRelativeTime(item.created_at))}</span>
           </div>
@@ -2145,6 +2701,7 @@
         reply_scope: $("ci-reply-scope")?.value || "all",
         owner_mid: String($("ci-owner-mid")?.value || "").trim(),
         whitelist_mids: parseListText($("ci-whitelist-mids")?.value || ""),
+        reply_provider_id: String($("ci-reply-provider")?.value || "").trim(),
         daily_reply_limit: Number.isFinite(limitNum) ? Math.max(1, Math.min(30, limitNum)) : 10,
         poll_interval_minutes: Number.isFinite(pollNum) ? Math.max(5, Math.min(120, pollNum)) : 15,
         handle_at: Boolean($("ci-handle-at")?.checked),
@@ -2161,6 +2718,8 @@
         state.config = normalizeConfigShape(res.config);
         if (!state.settingsDirty) state.configSnapshot = deepClone(state.config);
       }
+      const replySel = $("ci-reply-provider");
+      if (replySel) delete replySel.dataset.userEdited;
       showToast("B 站评论区 @ 互动配置已保存并生效", "success");
       await loadCommentInteract(true);
     } catch (err) {
@@ -2259,9 +2818,22 @@
             </div>
             ${previewItems.length > 0 ? `
               <div style="margin-top:8px;display:flex;flex-direction:column;gap:6px">
-                ${previewItems.map((it) => `
-                  <div class="ci-reply-box"><strong>拟回复 @${escapeHtml(it.sender_name || "网友")}：</strong>${escapeHtml(it.reply_text)}</div>
-                `).join("")}
+                ${previewItems.map((it) => {
+                  const matchedUser = String(it.matched_companion_user || it.bound_user_label || "").trim();
+                  const provUsed = String(it.provider_used || "").trim();
+                  const pName = String(it.persona_name || "").trim();
+                  const metaBadges = [
+                    matchedUser ? `<span class="ci-companion-badge">已识别陪伴对象：${escapeHtml(matchedUser)}</span>` : "",
+                    pName ? `<span class="chip">人格：${escapeHtml(pName)}</span>` : "",
+                    provUsed ? `<span class="ci-model-badge">所用模型：${escapeHtml(resolveProviderDisplayName(provUsed))}</span>` : "",
+                  ].filter(Boolean).join("");
+                  return `
+                    <div class="ci-reply-box">
+                      ${metaBadges ? `<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:5px">${metaBadges}</div>` : ""}
+                      <div><strong>拟回复 @${escapeHtml(it.sender_name || "网友")}：</strong>${escapeHtml(it.reply_text)}</div>
+                    </div>
+                  `;
+                }).join("")}
               </div>
             ` : ""}
           </div>
@@ -2741,7 +3313,7 @@
     const st = state.status;
     if (!st) return;
 
-    $("plugin-version").textContent = `v${st.plugin_version || "1.3.0"}`;
+    $("plugin-version").textContent = `v${st.plugin_version || "1.3.1"}`;
 
     // 1. Readiness Banner, Connection Pill & 4-KPI Strip
     const cl = st.checklist || {};
@@ -3582,6 +4154,7 @@
             <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
               <span class="platform-tag ${tagCls}">${escapeHtml(labelPlatform(plat))}</span>
               ${tname ? `<span class="chip">${escapeHtml(tname)}</span>` : ""}
+              ${renderPersonaAffinityBadge(data.persona_affinity)}
               ${hasScore ? `<span class="score-pill ${scoreClass(scoreNum)}">自评 ${scoreNum.toFixed(1)} / 10</span>` : ""}
               ${digestVer > 1 ? `<span class="version-badge">v${digestVer}</span>` : ""}
               ${audioLabel ? `<span class="mini-badge">${escapeHtml(audioLabel)}</span>` : ""}
@@ -3733,6 +4306,7 @@
 
     populateJudgeProviderSelects(true);
     populateSttProviderSelect(true);
+    populateSmartLlmSlotSelects(true);
 
     form.querySelectorAll("[data-cfg]").forEach((el) => {
       const path = el.dataset.cfg;
@@ -4592,8 +5166,11 @@
         state.providers.chat_providers = Array.isArray(data?.chat_providers) ? data.chat_providers : [];
         state.providers.stt_providers = Array.isArray(data?.stt_providers) ? data.stt_providers : [];
         state.providers.active_stt_provider_id = String(data?.active_stt_provider_id || "");
+        state.providers.active_chat_provider_id = String(data?.active_chat_provider_id || "");
+        state.providers.active_chat_provider_name = String(data?.active_chat_provider_name || "");
         populateJudgeProviderSelects();
         populateSttProviderSelect();
+        populateSmartLlmSlotSelects();
         renderProviderCards();
         showToast("模型列表已刷新", "success", 1800);
       } catch (err) {
@@ -4696,6 +5273,32 @@
     $("btn-ci-dry-run").addEventListener("click", handleDryRunCommentInteract);
     $("btn-refresh-ci").addEventListener("click", () => loadCommentInteract());
     $("btn-save-ci-config").addEventListener("click", handleSaveCommentInteractConfig);
+    $("ci-reply-provider").addEventListener("change", (ev) => {
+      ev.currentTarget.dataset.userEdited = "1";
+      const hint = $("ci-reply-provider-hint");
+      if (hint) {
+        const val = String(ev.currentTarget.value || "").trim();
+        if (val) {
+          hint.textContent = `已选择评论区回复模型：${resolveProviderDisplayName(val)}（点击「保存互动设置」后生效）。`;
+        } else {
+          hint.textContent = `留空将自动跟随已绑定私聊的 AstrBot 对话模型，未绑定用户则使用默认对话模型（点击「保存互动设置」后生效）。`;
+        }
+      }
+    });
+    $("btn-ci-bind-add").addEventListener("click", handleAddBinding);
+    [$("ci-bind-mid"), $("ci-bind-label")].forEach((inputEl) => {
+      if (!inputEl) return;
+      inputEl.addEventListener("keydown", (ev) => {
+        if (ev.key === "Enter") {
+          ev.preventDefault();
+          handleAddBinding();
+        }
+      });
+    });
+    $("ci-bindings-list").addEventListener("click", (ev) => {
+      const btn = ev.target.closest("[data-unbind-mid]");
+      if (btn) handleRemoveBinding(btn.dataset.unbindMid);
+    });
 
     // Sandbox tab
     $("sandbox-url-input").addEventListener("input", (ev) => {

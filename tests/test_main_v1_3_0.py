@@ -164,9 +164,13 @@ def test_build_watch_config_v1_3_0_all_14_fields_and_defaults(
     data_dir = tmp_path / "cfg_data"
     main_mod = _load_main_with_stubs(monkeypatch, data_dir)
 
-    assert main_mod.PLUGIN_VERSION == "1.3.0"
+    assert main_mod.PLUGIN_VERSION == "1.3.1"
 
     default_cfg = main_mod.build_watch_config({}, data_dir=data_dir)
+    assert default_cfg.taste_provider_id == ""
+    assert default_cfg.topic_digest_provider_id == ""
+    assert default_cfg.pick_provider_id == ""
+    assert default_cfg.share_copy_provider_id == ""
     assert default_cfg.keep_rejected_digests is False
     assert default_cfg.enable_embedding_search is False
     assert default_cfg.enable_digest_refresh is False
@@ -183,6 +187,9 @@ def test_build_watch_config_v1_3_0_all_14_fields_and_defaults(
     assert default_cfg.watchlist_soft_demote_expired is False
 
     custom_raw = {
+        "understanding": {
+            "taste_provider_id": "__chat__",
+        },
         "memory": {
             "keep_rejected_digests": True,
             "enable_embedding_search": True,
@@ -191,6 +198,7 @@ def test_build_watch_config_v1_3_0_all_14_fields_and_defaults(
             "refresh_candidate_min_age_days": 0,
             "enable_topic_digest": True,
             "topic_digest_every_n": 12,
+            "topic_digest_provider_id": "custom/topic-llm",
             "enable_video_archive": True,
             "archive_after_days": 120,
             "archive_max_importance": 0.45,
@@ -202,9 +210,15 @@ def test_build_watch_config_v1_3_0_all_14_fields_and_defaults(
             "watchlist_ttl_hours": 0,
             "watchlist_nudge_lead_hours": 0,
             "watchlist_soft_demote_expired": True,
+            "pick_provider_id": "custom/pick-llm",
+            "share_copy_provider_id": "__chat__",
         },
     }
     custom_cfg = main_mod.build_watch_config(custom_raw, data_dir=data_dir)
+    assert custom_cfg.taste_provider_id == "__chat__"
+    assert custom_cfg.topic_digest_provider_id == "custom/topic-llm"
+    assert custom_cfg.pick_provider_id == "custom/pick-llm"
+    assert custom_cfg.share_copy_provider_id == "__chat__"
     assert custom_cfg.keep_rejected_digests is True
     assert custom_cfg.enable_embedding_search is True
     assert custom_cfg.enable_digest_refresh is True
@@ -424,15 +438,19 @@ async def test_topic_synthesizer_hot_reload_and_refresh_digest_delegation(
         assert plugin.topic_synthesizer is not None
         assert plugin.topic_synthesizer.config.enable_topic_digest is False
         assert plugin.topic_synthesizer.config.topic_digest_every_n == 20
+        assert getattr(plugin.reactive, "bridge", None) is plugin.bridge
         assert getattr(plugin.reactive, "topic_synthesizer", None) is plugin.topic_synthesizer
         assert getattr(plugin.proactive, "topic_synthesizer", None) is plugin.topic_synthesizer
 
         # Hot-reload topic digest settings
         raw_cfg["memory"]["enable_topic_digest"] = True
         raw_cfg["memory"]["topic_digest_every_n"] = 10
+        raw_cfg["memory"]["topic_digest_provider_id"] = "custom/topic-llm"
         await plugin.apply_config_update()
         assert plugin.topic_synthesizer.config.enable_topic_digest is True
         assert plugin.topic_synthesizer.config.topic_digest_every_n == 10
+        assert plugin.topic_synthesizer.config.provider_id == "custom/topic-llm"
+        assert getattr(plugin.reactive, "bridge", None) is plugin.bridge
         assert getattr(plugin.reactive, "topic_synthesizer", None) is plugin.topic_synthesizer
         assert getattr(plugin.proactive, "topic_synthesizer", None) is plugin.topic_synthesizer
 
@@ -480,7 +498,7 @@ def test_v1_3_0_marketplace_metadata_i18n_logo_and_readme_compliance() -> None:
     assert re.search(r"^name:\s*astrbot_plugin_video_watch\s*$", meta_text, re.MULTILINE)
     assert re.search(r"^display_name:\s*我会陪你刷视频\s*$", meta_text, re.MULTILINE)
     assert re.search(r"^author:\s*mofei-114\s*$", meta_text, re.MULTILINE)
-    assert re.search(r"^version:\s*1\.3\.0\s*$", meta_text, re.MULTILINE)
+    assert re.search(r"^version:\s*1\.3\.1\s*$", meta_text, re.MULTILINE)
     assert re.search(
         r"^repo:\s*https://github\.com/mofei-114/astrbot_plugin_video_watch\s*$",
         meta_text,
@@ -501,7 +519,7 @@ def test_v1_3_0_marketplace_metadata_i18n_logo_and_readme_compliance() -> None:
         parsed_meta = yaml.safe_load(meta_text)
         assert parsed_meta["name"] == "astrbot_plugin_video_watch"
         assert parsed_meta["display_name"] == "我会陪你刷视频"
-        assert parsed_meta["version"] == "1.3.0"
+        assert parsed_meta["version"] == "1.3.1"
         assert parsed_meta["category"] == "media"
         assert parsed_meta["social_link"] == "https://github.com/mofei-114"
         assert parsed_meta["links"]["issues"] == "https://github.com/mofei-114/astrbot_plugin_video_watch/issues"

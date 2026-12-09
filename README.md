@@ -9,7 +9,7 @@
   <p>
     <a href="https://github.com/AstrBotDevs/AstrBot"><img src="https://img.shields.io/badge/AstrBot-%3E%3D4.27.2-blue" alt="AstrBot"></a>
     <a href="https://www.python.org/"><img src="https://img.shields.io/badge/Python-3.10%2B-3776AB" alt="Python"></a>
-    <a href="./metadata.yaml"><img src="https://img.shields.io/badge/Version-1.3.0-f472b6" alt="Version"></a>
+    <a href="./metadata.yaml"><img src="https://img.shields.io/badge/Version-1.3.1-f472b6" alt="Version"></a>
     <a href="https://github.com/menglimi/astrbot_plugin_private_companion"><img src="https://img.shields.io/badge/Tailored%20for-private__companion-4a7c50" alt="Tailored for private_companion"></a>
     <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-green.svg" alt="License: MIT"></a>
   </p>
@@ -30,9 +30,16 @@
 2. **严格遵守 `private_companion` 的记忆分层与隔离（W1 / W2 / W3）**
    - 全程只通过官方桥接 API 与陪伴插件通信，绝不越权改写内部数据库；静默看片内容需达到晋升分（或开启软模式低权重记录）才会受控写回 W2/W3 陪伴记忆与日程，并严格执行每日写回上限（`daily_activity_cap`），杜绝低质刷片污染角色核心记忆。
 3. **控制台深度对齐 `private_companion` 的 6 套同款主题与大白话体验**
-   - 内置「我会陪你刷视频」可视化面板直接对齐 `private_companion` 的 **6 套同款主题**：日间 **庭院 / 晨雾 / 暮色 / 高对比** 与夜间 **夜读 / 深林**（支持顶栏一键切换与跟随系统），保持一致的温暖排版与零技术术语的引导式大白话配置体验。
+   - 内置「我会陪你刷视频」可视化面板直接对齐 `private_companion` 的 **6 套同款主题**：日间 **庭院 / 晨雾 / 暮色 / 高对比** 与夜间 **夜读 / 深林**（支持顶栏一键切换、跟随系统，并在 AstrBot 沙箱内通过服务端持久化保存），保持一致的温暖排版与零技术术语的引导式大白话配置体验。
 4. **未安装 `private_companion` 亦可优雅独立运行**
    - 如果你尚未安装 `private_companion`，插件的所有被动看片注入、7 个对话工具（含全文记忆检索与片段回看）、可视化控制台以及独立兜底主动分享模式均可完整流畅运行，零报错、零强制依赖。
+
+### `v1.3.1` 重点更新
+
+- **B 站评论 `@` 白名单与 `private_companion` 私聊用户绑定**：在控制台直接粘贴 B 站 UID 或个人空间主页链接绑定到对应的私聊陪伴对象；回复评论默认自动跟随 AstrBot 当前对话主模型（告别廉价任务模型）、读取完整人设并校验第三方视频归属避免误读，同时将互动记忆精准写回该私聊作用域（彻底消除 `unknown/bot_self`）。
+- **统一 8 槽智能模型分工**：视觉理解、语音转写、角色状态门禁、人格喜好复评、评论回复、自主挑片、QQ 分享文案与跨视频主题汇总 8 个模型槽位在控制台集中管理；默认零额外调用，按需指定 `__chat__` 或专属模型即可进一步提升陪伴细腻度。
+- **人格化视频喜好评价**：看片时默认同轮注入当前生效角色的安全人格品味（零私聊隐私、0 额外开销），在保持画面/台词严格客观的前提下输出 `超爱 / 喜欢 / 一般 / 不感冒` 与贴合人设的打分及理由，并联动主动分享筛选与低契合 UP 暂避。
+- **AstrBot 沙箱主题持久化**：控制台所选主题自动保存到插件本地 SQLite 偏好表，在受限 iframe 沙箱或重新打开页面后稳定保持。
 
 ---
 

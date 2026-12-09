@@ -595,7 +595,7 @@ class TopicDigestConfig:
         )
         provider_raw = mem.get(
             "topic_digest_provider_id",
-            cfg.get("provider_id", ""),
+            cfg.get("topic_digest_provider_id", cfg.get("provider_id", "")),
         )
 
         return cls(
@@ -692,22 +692,79 @@ class TopicDigestSynthesizer:
         )
 
     async def _resolve_chat_provider(self) -> tuple[str, Any | None]:
-        """Resolve an AstrBot chat LLM provider ID and instance without raising."""
+        """Resolve an AstrBot chat LLM provider ID and instance without raising.
+
+        Honors `self.config.provider_id` (from `memory.topic_digest_provider_id`) when set,
+        supports `"__chat__"` to follow AstrBot's active conversation model, and fails open
+        to the default provider if an explicitly configured ID is missing from the host registry.
+        """
         ctx = self.context
         if ctx is None:
             return "", None
 
         wanted_id = str(self.config.provider_id or "").strip()
-        if wanted_id:
-            get_by_id = getattr(ctx, "get_provider_by_id", None)
+        get_by_id = getattr(ctx, "get_provider_by_id", None)
+        get_all = getattr(ctx, "get_all_providers", None)
+        pm = getattr(ctx, "provider_manager", None)
+        pm_insts = getattr(pm, "provider_insts", None) if pm is not None else None
+
+        cached_all_provs: list[Any] | None = None
+
+        async def _get_all_provs() -> list[Any]:
+            nonlocal cached_all_provs
+            if cached_all_provs is not None:
+                return cached_all_provs
+            found: list[Any] = []
+            if callable(get_all):
+                try:
+                    raw = await _maybe_await(get_all(), timeout_s=5.0)
+                    if isinstance(raw, (list, tuple)):
+                        found.extend(raw)
+                except Exception:
+                    pass
+            if not found and isinstance(pm_insts, (list, tuple)):
+                found.extend(pm_insts)
+            cached_all_provs = found
+            return found
+
+        if wanted_id and wanted_id != "__chat__":
+            registry_checked = False
             if callable(get_by_id):
+                registry_checked = True
                 try:
                     prov = await _maybe_await(get_by_id(wanted_id), timeout_s=5.0)
                     if prov is not None:
                         return wanted_id, prov
                 except Exception:
                     pass
-            return wanted_id, None
+
+            if callable(get_all) or isinstance(pm_insts, (list, tuple)):
+                registry_checked = True
+                for prov in await _get_all_provs():
+                    if _extract_provider_id(prov) == wanted_id:
+                        return wanted_id, prov
+
+            if not registry_checked:
+                return wanted_id, None
+
+            logger.debug(
+                "Configured topic_digest_provider_id=%r not found in host registry; falling back to default provider.",
+                wanted_id,
+            )
+
+        get_cur = getattr(ctx, "get_current_chat_provider_id", None)
+        if callable(get_cur):
+            try:
+                cur_pid = await _maybe_await(get_cur(""), timeout_s=5.0)
+            except TypeError:
+                try:
+                    cur_pid = await _maybe_await(get_cur(), timeout_s=5.0)
+                except Exception:
+                    cur_pid = ""
+            except Exception:
+                cur_pid = ""
+            if isinstance(cur_pid, str) and cur_pid.strip():
+                return cur_pid.strip(), None
 
         for attr in ("get_using_provider_async", "get_using_provider"):
             fn = getattr(ctx, attr, None)
@@ -720,26 +777,13 @@ class TopicDigestSynthesizer:
                 except Exception:
                     pass
 
-        get_all = getattr(ctx, "get_all_providers", None)
-        if callable(get_all):
-            try:
-                all_provs = await _maybe_await(get_all(), timeout_s=5.0)
-                if isinstance(all_provs, (list, tuple)):
-                    for prov in all_provs:
-                        pid = _extract_provider_id(prov)
-                        if pid or prov is not None:
-                            return pid, prov
-            except Exception:
-                pass
+        for prov in await _get_all_provs():
+            pid = _extract_provider_id(prov)
+            if pid or prov is not None:
+                return pid, prov
 
-        pm = getattr(ctx, "provider_manager", None)
-        if pm is not None:
-            insts = getattr(pm, "provider_insts", None)
-            if isinstance(insts, (list, tuple)):
-                for prov in insts:
-                    pid = _extract_provider_id(prov)
-                    if pid or prov is not None:
-                        return pid, prov
+        if wanted_id and wanted_id != "__chat__":
+            return wanted_id, None
 
         return "", None
 

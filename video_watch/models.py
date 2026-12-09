@@ -14,6 +14,7 @@ MediaHint = Literal["video", "note", "opus", "unknown"]
 ConfidenceLevel = Literal["high", "medium", "low", "metadata_only"]
 AnalysisDepth = Literal["lean", "standard", "deep"]
 VideoState = Literal["discovered", "watched", "shared", "skipped", "failed"]
+PersonaAffinity = Literal["love", "like", "neutral", "dislike", ""]
 
 VALID_PLATFORMS: frozenset[str] = frozenset(("douyin", "bilibili"))
 VALID_VIDEO_STATES: frozenset[str] = frozenset(
@@ -25,6 +26,9 @@ VALID_AUDIO_STATUSES: frozenset[str] = frozenset(
 )
 VALID_WATCHLIST_STATES: frozenset[str] = frozenset(
     ("pending", "done", "skipped", "expired")
+)
+VALID_PERSONA_AFFINITIES: frozenset[str] = frozenset(
+    ("", "love", "like", "neutral", "dislike")
 )
 
 
@@ -414,6 +418,7 @@ class VideoDigest:
     cacheable: bool = True
     is_pure_ad: bool = False
     taste_reason: str = ""
+    persona_affinity: PersonaAffinity = ""
     digest_version: int = 1
     digest_checked_at: float | None = None
 
@@ -428,6 +433,7 @@ class VideoDigest:
         if self.self_score is not None:
             self.self_score = _safe_optional_score(self.self_score)
         self.taste_reason = _safe_taste_reason(self.taste_reason)
+        self.persona_affinity = normalize_persona_affinity(self.persona_affinity)
         self.digest_version = max(1, _safe_int(self.digest_version, 1))
         if self.digest_checked_at is not None:
             self.digest_checked_at = _safe_optional_float(self.digest_checked_at)
@@ -487,6 +493,7 @@ class VideoDigest:
             cacheable=_safe_bool(data.get("cacheable"), True),
             is_pure_ad=_safe_bool(data.get("is_pure_ad"), False),
             taste_reason=_safe_taste_reason(data.get("taste_reason")),
+            persona_affinity=normalize_persona_affinity(data.get("persona_affinity")),
             digest_version=max(1, _safe_int(data.get("digest_version"), 1)),
             digest_checked_at=_safe_optional_float(data.get("digest_checked_at")),
         )
@@ -920,6 +927,7 @@ class WatchConfig:
     native_video_provider_id: str = ""
     fallback_provider_ids: list[str] = field(default_factory=list)
     stt_provider_id: str = ""
+    taste_provider_id: str = ""
     use_stt_fallback: bool = True
     max_output_tokens: int = 4096
     llm_timeout_s: float = 60.0
@@ -971,6 +979,8 @@ class WatchConfig:
     max_shares_per_session: int = 3
     multi_share_gap_min_s: int = 90
     multi_share_gap_max_s: int = 360
+    pick_provider_id: str = ""
+    share_copy_provider_id: str = ""
     role_gate_mode: str = "auto"
     record_watch_to_companion: bool = True
     daily_activity_cap: int = 2
@@ -985,6 +995,7 @@ class WatchConfig:
     refresh_candidate_min_age_days: int = 7
     enable_topic_digest: bool = False
     topic_digest_every_n: int = 20
+    topic_digest_provider_id: str = ""
     enable_video_archive: bool = False
     archive_after_days: int = 180
     archive_max_importance: float = 0.6
@@ -1064,6 +1075,7 @@ class WatchConfig:
             ("try_native_video", "enable_native_video"),
             ("try_native_audio", "enable_native_audio"),
             ("stt_provider_id", "stt_provider_id"),
+            ("taste_provider_id", "taste_provider_id"),
             ("use_stt_fallback", "use_stt_fallback"),
             ("max_output_tokens", "max_output_tokens"),
             ("understanding_timeout_s", "llm_timeout_s"),
@@ -1113,6 +1125,8 @@ class WatchConfig:
             ("watchlist_ttl_hours", "watchlist_ttl_hours"),
             ("watchlist_nudge_lead_hours", "watchlist_nudge_lead_hours"),
             ("watchlist_soft_demote_expired", "watchlist_soft_demote_expired"),
+            ("pick_provider_id", "pick_provider_id"),
+            ("share_copy_provider_id", "share_copy_provider_id"),
         ):
             if src_k in proactive and dst_k not in flat:
                 flat[dst_k] = proactive[src_k]
@@ -1136,6 +1150,7 @@ class WatchConfig:
             "refresh_candidate_min_age_days",
             "enable_topic_digest",
             "topic_digest_every_n",
+            "topic_digest_provider_id",
             "enable_video_archive",
             "archive_after_days",
             "archive_max_importance",
@@ -1312,6 +1327,9 @@ class WatchConfig:
             fallback_provider_ids=fallbacks,
             stt_provider_id=str(
                 cfg.get("stt_provider_id", defaults.stt_provider_id) or ""
+            ).strip(),
+            taste_provider_id=str(
+                cfg.get("taste_provider_id", defaults.taste_provider_id) or ""
             ).strip(),
             use_stt_fallback=_safe_bool(
                 cfg.get("use_stt_fallback"), defaults.use_stt_fallback
@@ -1497,6 +1515,13 @@ class WatchConfig:
                     cfg.get("multi_share_gap_max_s"), defaults.multi_share_gap_max_s
                 ),
             ),
+            pick_provider_id=str(
+                cfg.get("pick_provider_id", defaults.pick_provider_id) or ""
+            ).strip(),
+            share_copy_provider_id=str(
+                cfg.get("share_copy_provider_id", defaults.share_copy_provider_id)
+                or ""
+            ).strip(),
             role_gate_mode=str(
                 cfg.get("role_gate_mode", defaults.role_gate_mode) or defaults.role_gate_mode
             ).strip(),
@@ -1547,6 +1572,10 @@ class WatchConfig:
                     cfg.get("topic_digest_every_n"), defaults.topic_digest_every_n
                 ),
             ),
+            topic_digest_provider_id=str(
+                cfg.get("topic_digest_provider_id", defaults.topic_digest_provider_id)
+                or ""
+            ).strip(),
             enable_video_archive=_safe_bool(
                 cfg.get("enable_video_archive"), defaults.enable_video_archive
             ),
@@ -1677,6 +1706,30 @@ def _safe_taste_reason(value: Any) -> str:
         return ""
     cleaned = " ".join(str(value).split()).strip()
     return cleaned[:120]
+
+
+def normalize_persona_affinity(value: Any) -> PersonaAffinity:
+    """Normalize English or common Chinese persona affinity labels into `love|like|neutral|dislike|''`."""
+    if value is None or isinstance(value, bool):
+        return ""
+    raw = " ".join(str(value).split()).strip()
+    if not raw:
+        return ""
+    low = raw.lower()
+    if low in ("love", "like", "neutral", "dislike"):
+        return low  # type: ignore[return-value]
+    if any(tok in raw for tok in ("超爱", "非常喜欢", "很喜欢", "特别喜欢", "最爱", "强推")):
+        return "love"
+    if any(tok in raw for tok in ("不喜欢", "不感冒", "无感", "劝退", "讨厌", "反感", "没兴趣")):
+        return "dislike"
+    if any(tok in raw for tok in ("喜欢", "合胃口", "感兴趣", "不错", "挺好")):
+        return "like"
+    if any(tok in raw for tok in ("一般", "中立", "还行", "普通", "凑合", "中庸")):
+        return "neutral"
+    return ""
+
+
+_safe_persona_affinity = normalize_persona_affinity
 
 
 def _safe_timeline(value: Any) -> tuple[dict[str, Any], ...]:

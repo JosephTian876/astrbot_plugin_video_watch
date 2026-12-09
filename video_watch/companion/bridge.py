@@ -14,6 +14,7 @@ import importlib
 import inspect
 import json
 import logging
+import re
 import sys
 import time
 from collections.abc import Mapping, Sequence
@@ -34,6 +35,13 @@ PRIVATE_COMPANION_MAIN_MODULE = "data.plugins.astrbot_plugin_private_companion.m
 READONLY_CONTEXT_API_VERSION = "companion.readonly-context.v1"
 ROLE_CONTEXT_SNAPSHOT_SCHEMA = "companion.role-context-snapshot.v1"
 PROACTIVE_CONTACT_STATUS_SCHEMA = "companion.proactive-contact-status.v1"
+CHAT_MODEL_SENTINEL = "__chat__"
+
+_PII_DIGIT_RE = re.compile(r"(?<!\d)\d{6,}(?!\d)")
+_PII_UMO_RE = re.compile(
+    r"[A-Za-z0-9_-]+:(?:FriendMessage|GroupMessage):[A-Za-z0-9_.:-]+",
+    re.IGNORECASE,
+)
 
 # Verified PURPOSES from private_companion companion_v2/proactive/configuration.py
 VALID_COMPANION_PURPOSES: frozenset[str] = frozenset(
@@ -254,6 +262,7 @@ class CompanionBridgeConfig:
     target_user_ids: list[str] = field(default_factory=list)
     standalone_fallback_umos: list[str] = field(default_factory=list)
     vision_provider_id: str = ""
+    share_copy_provider_id: str = ""
     min_promote_score: float = DEFAULT_MIN_PROMOTE_SCORE
     promote_score_soft_mode: bool = False
 
@@ -326,6 +335,7 @@ class CompanionBridgeConfig:
             target_user_ids=target_ids,
             standalone_fallback_umos=fallback_umos,
             vision_provider_id=str(und.get("vision_provider_id") or "").strip(),
+            share_copy_provider_id=str(pro.get("share_copy_provider_id") or "").strip(),
             min_promote_score=min_promote,
             promote_score_soft_mode=soft_mode,
         )
@@ -839,8 +849,163 @@ class CompanionBridge:
             )
         return pid_l == norm
 
-    def list_companion_targets(self) -> list[dict[str, str]]:
-        """List discovered private_companion targets with platform classification for Dashboard."""
+    @staticmethod
+    def _extract_provider_id(provider: Any) -> str:
+        if provider is None:
+            return ""
+        if isinstance(provider, str):
+            return provider.strip()
+        meta_fn = getattr(provider, "meta", None)
+        if callable(meta_fn):
+            try:
+                meta = meta_fn()
+                pid = getattr(meta, "id", None)
+                if pid:
+                    return str(pid).strip()
+            except Exception:
+                pass
+        for attr in ("provider_id", "id"):
+            val = getattr(provider, attr, None)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+        return ""
+
+    @staticmethod
+    async def _maybe_await(value: Any) -> Any:
+        if inspect.isawaitable(value):
+            return await value
+        return value
+
+    @staticmethod
+    def _build_target_umo(api: Any, target_ctx: Any, fallback_uid: str) -> str:
+        """Build a canonical private UMO (`<platform>:FriendMessage:<session_id>`) read-only."""
+        scope = getattr(target_ctx, "scope", None)
+        platform_id = str(getattr(scope, "platform", "") or "default").strip() or "default"
+        account_id = str(getattr(scope, "bot_id", "") or "").strip()
+        native_id = str(getattr(scope, "native_scope_id", "") or fallback_uid or "").strip()
+        session_native = native_id
+        controller = getattr(api, "controller", None)
+        topology = getattr(controller, "topology", None) if controller is not None else None
+        priv_fn = getattr(topology, "private_session_id", None) if topology is not None else None
+        if callable(priv_fn) and platform_id and native_id:
+            try:
+                resolved_sid = priv_fn(platform_id, account_id, native_id)
+                if isinstance(resolved_sid, str) and resolved_sid.strip():
+                    session_native = resolved_sid.strip()
+            except Exception:
+                pass
+        if not session_native:
+            return ""
+        if ":" in session_native:
+            return session_native
+        return f"{platform_id}:FriendMessage:{session_native}"
+
+    @staticmethod
+    def _lookup_cached_display_name(api: Any, target_ctx: Any, fallback_uid: str) -> str:
+        """Read-only cached display name lookup (zero network/OneBot calls)."""
+        controller = getattr(api, "controller", None)
+        if controller is None:
+            return ""
+        scope = getattr(target_ctx, "scope", None)
+        platform_id = str(getattr(scope, "platform", "") or "").strip()
+        account_id = str(getattr(scope, "bot_id", "") or "").strip()
+        native_id = str(getattr(scope, "native_scope_id", "") or fallback_uid or "").strip()
+        if not (platform_id and native_id):
+            return ""
+        resolver = getattr(controller, "_display_names", None)
+        if resolver is None:
+            # Try importing display_names helper if module already loaded
+            for mod_name, mod in list(sys.modules.items()):
+                if mod_name.endswith("astrbot_host.display_names") and callable(
+                    getattr(mod, "display_names", None)
+                ):
+                    try:
+                        resolver = mod.display_names(controller)
+                    except Exception:
+                        resolver = None
+                    break
+        if resolver is None:
+            return ""
+        cache = getattr(resolver, "_cache", None)
+        if isinstance(cache, Mapping):
+            key = (platform_id, account_id, "private", native_id)
+            entry = cache.get(key)
+            if isinstance(entry, tuple) and len(entry) >= 2 and isinstance(entry[1], str):
+                return entry[1].strip()[:60]
+            if isinstance(entry, str):
+                return entry.strip()[:60]
+        return ""
+
+    def _read_profile_fields_sync(
+        self,
+        api: Any,
+        application: Any,
+        target_ctx: Any,
+    ) -> tuple[dict[str, str], dict[str, str]]:
+        """Read-only capture of `(role_profile_fields, relationship_profile_fields)`."""
+        runtime = getattr(application, "runtime", None)
+        if runtime is None:
+            return {}, {}
+        at = self._resolve_timestamp(application, None)
+        role_mod = self._import_v2_module(api, "role_profile.context")
+        role_cls = getattr(role_mod, "ConversationRoleProfileContext", None) if role_mod is not None else None
+        rel_mod = self._import_v2_module(api, "relationships.profile")
+        rel_cls = (
+            getattr(rel_mod, "ConversationRelationshipProfileContext", None)
+            if rel_mod is not None
+            else None
+        )
+
+        def _capture() -> tuple[dict[str, str], dict[str, str]]:
+            role_fields: dict[str, str] = {}
+            rel_fields: dict[str, str] = {}
+            if role_cls is not None:
+                try:
+                    snap = role_cls(runtime).capture(target_ctx, at)
+                    fields = snap.get("fields", {}) if isinstance(snap, Mapping) else {}
+                    if isinstance(fields, Mapping):
+                        for k, v in fields.items():
+                            if isinstance(v, str) and v.strip():
+                                role_fields[str(k)] = " ".join(v.split()).strip()[:200]
+                except Exception:
+                    pass
+            if rel_cls is not None:
+                try:
+                    snap = rel_cls(runtime).capture(target_ctx, at)
+                    fields = snap.get("fields", {}) if isinstance(snap, Mapping) else {}
+                    if isinstance(fields, Mapping):
+                        for k, v in fields.items():
+                            if isinstance(v, str) and v.strip():
+                                rel_fields[str(k)] = " ".join(v.split()).strip()[:300]
+                except Exception:
+                    pass
+            return role_fields, rel_fields
+
+        ro_ctx = getattr(runtime, "read_only_snapshot", None)
+        try:
+            if callable(ro_ctx):
+                with ro_ctx():
+                    return _capture()
+            return _capture()
+        except Exception as exc:
+            logger.debug("_read_profile_fields_sync skipped: %s", exc)
+            return {}, {}
+
+    def resolve_primary_user_id(self, *, prefer_platform: str = "aiocqhttp") -> str:
+        """Return primary paired companion user_id (or '') strictly read-only."""
+        api, _source, _version = self.discover_api()
+        if api is None:
+            return ""
+        resolved = self._resolve_primary_target(api, prefer_platform=prefer_platform)
+        if resolved is not None:
+            return str(resolved[0] or "").strip()
+        if self.config.target_user_ids:
+            return str(self.config.target_user_ids[0] or "").strip()
+        discovered = self._discover_pairing_targets(api)
+        return str(discovered[0] or "").strip() if discovered else ""
+
+    def list_companion_targets_rich(self) -> list[dict[str, str]]:
+        """List paired private_companion targets with rich read-only identity metadata for Dashboard."""
         api, _source, _version = self.discover_api()
         if api is None:
             return []
@@ -853,11 +1018,34 @@ class CompanionBridge:
                 continue
             seen.add(uid)
             pkind = "unknown"
+            umo = ""
+            display_name = ""
+            call_name = ""
+            role_name = ""
+            role_relation = ""
+            persona_id = ""
             if callable(resolve_ctx):
                 try:
                     triple = resolve_ctx(uid)
                     if isinstance(triple, tuple) and len(triple) == 3:
-                        pkind = self._resolve_target_platform_kind(triple[2]) or "unknown"
+                        _session, application, target_ctx = triple
+                        pkind = self._resolve_target_platform_kind(target_ctx) or "unknown"
+                        umo = self._build_target_umo(api, target_ctx, uid)
+                        display_name = self._lookup_cached_display_name(api, target_ctx, uid)
+                        role_fields, rel_fields = self._read_profile_fields_sync(
+                            api, application, target_ctx
+                        )
+                        role_name = str(role_fields.get("name") or "").strip()[:48]
+                        call_name = str(rel_fields.get("default_nickname") or "").strip()[:48]
+                        role_relation = str(rel_fields.get("role_relation") or "").strip()[:80]
+                        role_obj = getattr(getattr(target_ctx, "role_binding", None), "role", None)
+                        raw_pid = str(
+                            getattr(getattr(target_ctx, "role_binding", None), "persona_id", "")
+                            or getattr(role_obj, "subject_id", "")
+                            or ""
+                        ).strip()
+                        if raw_pid:
+                            persona_id = raw_pid[:80]
                 except Exception:
                     pass
             platform_label = {
@@ -865,14 +1053,597 @@ class CompanionBridge:
                 "douyin": "抖音",
                 "bilibili": "B站",
             }.get(pkind, pkind)
+            redacted = redact_identifier(uid)
+            name_part = call_name or display_name
+            label_bits: list[str] = []
+            if name_part:
+                label_bits.append(name_part)
+            if role_name:
+                label_bits.append(f"角色:{role_name}")
+            label_bits.append(f"{platform_label} · {redacted}")
+            note_bits = [b for b in (role_relation, display_name if display_name != call_name else "") if b]
             targets.append(
                 {
                     "id": uid,
-                    "label": f"{platform_label} · {redact_identifier(uid)}",
+                    "umo": umo,
                     "platform": pkind,
+                    "display_name": display_name,
+                    "call_name": call_name,
+                    "role_name": role_name,
+                    "role_relation": role_relation,
+                    "persona_id": persona_id,
+                    "label": " · ".join(label_bits),
+                    "note": " / ".join(note_bits)[:120],
                 }
             )
         return targets
+
+    def list_companion_targets(self) -> list[dict[str, str]]:
+        """List discovered private_companion targets (rich superset of `{id, label, platform}`)."""
+        return self.list_companion_targets_rich()
+
+    def collect_companion_user_identity(
+        self,
+        *,
+        user_id: str = "",
+        umo: str = "",
+    ) -> dict[str, Any]:
+        """Read-only lookup of a bound companion user's relationship profile, live state & recent turns."""
+        empty: dict[str, Any] = {
+            "matched": False,
+            "user_id": "",
+            "umo": str(umo or "").strip(),
+            "platform": "",
+            "call_name": "",
+            "display_name": "",
+            "role_name": "",
+            "role_relation": "",
+            "interaction_style": "",
+            "recent_turns": [],
+            "mood": "",
+            "location": "",
+            "activity": "",
+        }
+        api, _source, _version = self.discover_api()
+        if api is None:
+            return empty
+
+        cleaned_uid = str(user_id or "").strip()
+        cleaned_umo = str(umo or "").strip()
+        if not cleaned_uid and cleaned_umo:
+            cleaned_uid = cleaned_umo.rsplit(":", 1)[-1].strip() if ":" in cleaned_umo else cleaned_umo
+        if not cleaned_uid:
+            return empty
+
+        resolved = self._resolve_primary_target(api, user_id=cleaned_uid, prefer_platform="")
+        if resolved is None:
+            return empty
+
+        uid, _session, application, target_ctx = resolved
+        pkind = self._resolve_target_platform_kind(target_ctx) or "unknown"
+        resolved_umo = cleaned_umo or self._build_target_umo(api, target_ctx, uid)
+        display_name = self._lookup_cached_display_name(api, target_ctx, uid)
+        runtime = getattr(application, "runtime", None)
+        at = self._resolve_timestamp(application, None)
+
+        role_fields, rel_fields = self._read_profile_fields_sync(api, application, target_ctx)
+        recent_turns: list[dict[str, str]] = []
+        mood = ""
+        location = ""
+        activity = ""
+
+        def _read_state_and_turns() -> tuple[list[dict[str, str]], str, str, str]:
+            turns_out: list[dict[str, str]] = []
+            mood_v = ""
+            loc_v = ""
+            act_v = ""
+
+            role_state_svc = getattr(application, "role_state", None)
+            if role_state_svc is not None and callable(getattr(role_state_svc, "read", None)):
+                raw_state = None
+                try:
+                    raw_state = role_state_svc.read(target_ctx, at=at, injection=True)
+                except TypeError:
+                    try:
+                        raw_state = role_state_svc.read(target_ctx, at=at)
+                    except Exception:
+                        raw_state = None
+                except Exception:
+                    raw_state = None
+                if isinstance(raw_state, Mapping):
+                    vals = raw_state.get("values") if isinstance(raw_state.get("values"), Mapping) else {}
+                    raw_mood = vals.get("mood")
+                    if isinstance(raw_mood, str):
+                        mood_v = raw_mood.strip()[:80]
+                    elif isinstance(raw_mood, Mapping):
+                        mood_v = str(raw_mood.get("description") or "").strip()[:80]
+                    loc_v = str(vals.get("location") or "").strip()[:80]
+                    lease = raw_state.get("life_lease") or raw_state.get("active_episode")
+                    if isinstance(lease, Mapping):
+                        act_v = str(lease.get("activity") or "").strip()[:80]
+
+            proactive_svc = getattr(application, "proactive", None)
+            bg_hist = getattr(application, "background_history", None) or getattr(
+                proactive_svc, "history", None
+            )
+            conv_hist = getattr(bg_hist, "conversation", None) if bg_hist is not None else None
+            if (
+                conv_hist is not None
+                and callable(getattr(conv_hist, "capture", None))
+                and callable(getattr(conv_hist, "read", None))
+            ):
+                try:
+                    snap = conv_hist.capture(
+                        target_ctx, at, limit=6, max_chars=900, action="proactive.contact"
+                    )
+                    items = conv_hist.read(snap, target_ctx, at, action="proactive.contact")
+                    for msg in list(items or ())[-4:]:
+                        if not isinstance(msg, Mapping):
+                            continue
+                        txt = " ".join(str(msg.get("text") or "").split())[:120]
+                        if not txt:
+                            continue
+                        turns_out.append(
+                            {
+                                "role": str(msg.get("role") or "unknown"),
+                                "at": str(msg.get("received_at") or msg.get("delivered_at") or ""),
+                                "text": txt,
+                            }
+                        )
+                except Exception:
+                    pass
+            return turns_out, mood_v, loc_v, act_v
+
+        ro_ctx = getattr(runtime, "read_only_snapshot", None) if runtime is not None else None
+        try:
+            if callable(ro_ctx):
+                with ro_ctx():
+                    recent_turns, mood, location, activity = _read_state_and_turns()
+            else:
+                recent_turns, mood, location, activity = _read_state_and_turns()
+        except Exception as exc:
+            logger.debug("collect_companion_user_identity state read skipped: %s", exc)
+
+        return {
+            "matched": True,
+            "user_id": uid,
+            "umo": resolved_umo,
+            "platform": pkind,
+            "call_name": str(rel_fields.get("default_nickname") or "").strip()[:48],
+            "display_name": display_name,
+            "role_name": str(role_fields.get("name") or "").strip()[:48],
+            "role_relation": str(rel_fields.get("role_relation") or "").strip()[:160],
+            "interaction_style": str(rel_fields.get("interaction") or "").strip()[:400],
+            "recent_turns": recent_turns,
+            "mood": mood,
+            "location": location,
+            "activity": activity,
+        }
+
+    async def resolve_conversation_provider_id_async(
+        self,
+        umo: str = "",
+        *,
+        preferred_provider_id: str = "",
+        context_override: Any = None,
+    ) -> tuple[str, str]:
+        """Resolve AstrBot's active conversation chat provider ID (`(provider_id, source)`).
+
+        CRITICAL invariant (fixes #256): NEVER calls `task_model_route("proactive.judge")`
+        and NEVER falls back to `vision_provider_id`.
+        """
+        explicit = str(preferred_provider_id or "").strip()
+        if explicit and explicit != CHAT_MODEL_SENTINEL:
+            return explicit, "explicit_reply_provider"
+
+        ctx = context_override if context_override is not None else self.context
+        if ctx is None:
+            return "", "unavailable"
+
+        cleaned_umo = str(umo or "").strip()
+        get_current = getattr(ctx, "get_current_chat_provider_id", None)
+        get_using_async = getattr(ctx, "get_using_provider_async", None)
+        get_using_sync = getattr(ctx, "get_using_provider", None)
+
+        # 1. Session-scoped AstrBot conversation provider (when umo is known)
+        if cleaned_umo:
+            if callable(get_current):
+                try:
+                    pid = await self._maybe_await(get_current(cleaned_umo))
+                    if isinstance(pid, str) and pid.strip():
+                        return pid.strip(), "astrbot_umo_chat_provider"
+                except Exception:
+                    pass
+            if callable(get_using_async):
+                try:
+                    try:
+                        prov = await self._maybe_await(get_using_async(umo=cleaned_umo))
+                    except TypeError:
+                        prov = await self._maybe_await(get_using_async(cleaned_umo))
+                    pid = self._extract_provider_id(prov)
+                    if pid:
+                        return pid, "astrbot_umo_chat_provider"
+                except Exception:
+                    pass
+
+        # 2. AstrBot default active conversation model
+        if callable(get_current):
+            for call_args in (("",), ()):
+                try:
+                    pid = await self._maybe_await(get_current(*call_args))
+                    if isinstance(pid, str) and pid.strip():
+                        return pid.strip(), "astrbot_default_chat_provider"
+                except TypeError:
+                    continue
+                except Exception:
+                    break
+        if callable(get_using_async):
+            for call_kwargs in ({"umo": ""}, {}):
+                try:
+                    prov = await self._maybe_await(get_using_async(**call_kwargs))
+                    pid = self._extract_provider_id(prov)
+                    if pid:
+                        return pid, "astrbot_default_chat_provider"
+                except TypeError:
+                    continue
+                except Exception:
+                    break
+
+        # 3. Sync get_using_provider compatibility
+        if callable(get_using_sync):
+            attempts: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+            if cleaned_umo:
+                attempts.append(((), {"umo": cleaned_umo}))
+            attempts.append(((), {}))
+            for args, kwargs in attempts:
+                try:
+                    prov = await self._maybe_await(get_using_sync(*args, **kwargs))
+                    pid = self._extract_provider_id(prov)
+                    if pid:
+                        return pid, "astrbot_sync_provider"
+                except TypeError:
+                    continue
+                except Exception:
+                    continue
+
+        # 4. First registered chat provider fallback
+        get_all = getattr(ctx, "get_all_providers", None)
+        if callable(get_all):
+            try:
+                for prov in (await self._maybe_await(get_all())) or ():
+                    pid = self._extract_provider_id(prov)
+                    if pid:
+                        return pid, "astrbot_first_provider"
+            except Exception:
+                pass
+
+        return "", "unavailable"
+
+    async def _provider_exists_in_host(self, provider_id: str, *, context_override: Any = None) -> bool:
+        """Check whether `provider_id` exists in AstrBot's registry (returns True if registry absent)."""
+        cleaned = str(provider_id or "").strip()
+        if not cleaned:
+            return False
+        ctx = context_override if context_override is not None else self.context
+        if ctx is None:
+            return True
+        get_by_id = getattr(ctx, "get_provider_by_id", None)
+        if callable(get_by_id):
+            try:
+                found = await self._maybe_await(get_by_id(cleaned))
+                if found is not None:
+                    return True
+            except Exception:
+                pass
+        get_all = getattr(ctx, "get_all_providers", None)
+        if callable(get_all):
+            try:
+                provs = list((await self._maybe_await(get_all())) or ())
+                if not provs:
+                    return True
+                for prov in provs:
+                    if self._extract_provider_id(prov) == cleaned:
+                        return True
+                return False
+            except Exception:
+                return True
+        return True
+
+    async def resolve_slot_provider_id_async(
+        self,
+        slot_value: str,
+        *,
+        umo: str = "",
+        default_policy: Literal["disabled", "conversation", "judge"] = "conversation",
+        user_id: str | None = None,
+        context_override: Any = None,
+    ) -> tuple[str, str]:
+        """Single-source-of-truth LLM slot router across the plugin (v1.3.1).
+
+        - `""` + `"disabled"`     -> `("", "disabled")`
+        - `""` + `"conversation"` -> AstrBot active conversation model (never `proactive.judge`)
+        - `""` + `"judge"`        -> lightweight judge model (`resolve_judge_provider_id_async`)
+        - `"__chat__"`            -> AstrBot active conversation model
+        - `"<explicit_id>"`       -> validated explicit provider (fail-open to `default_policy` if removed)
+        """
+        cleaned = str(slot_value or "").strip()
+        if not cleaned:
+            if default_policy == "disabled":
+                return "", "disabled"
+            if default_policy == "judge":
+                pid = await self.resolve_judge_provider_id_async(user_id=user_id, umo=umo)
+                return pid, ("judge_default" if pid else "unavailable")
+            return await self.resolve_conversation_provider_id_async(
+                umo=umo,
+                context_override=context_override,
+            )
+
+        if cleaned == CHAT_MODEL_SENTINEL:
+            return await self.resolve_conversation_provider_id_async(
+                umo=umo,
+                context_override=context_override,
+            )
+
+        if await self._provider_exists_in_host(cleaned, context_override=context_override):
+            return cleaned, "explicit_slot_provider"
+
+        # Configured slot provider was deleted/renamed in host -> fail-open per policy
+        if default_policy == "disabled":
+            return "", "slot_provider_missing"
+        if default_policy == "judge":
+            pid = await self.resolve_judge_provider_id_async(user_id=user_id, umo=umo)
+            return pid, ("judge_fallback" if pid else "unavailable")
+        return await self.resolve_conversation_provider_id_async(
+            umo=umo,
+            context_override=context_override,
+        )
+
+    @staticmethod
+    def _extract_persona_text_and_name(persona: Any, fallback_name: str = "") -> tuple[str, str]:
+        if persona is None:
+            return "", fallback_name
+        if isinstance(persona, str):
+            return persona.strip(), fallback_name
+        if isinstance(persona, Mapping):
+            text = str(persona.get("prompt") or persona.get("system_prompt") or "").strip()
+            name = str(persona.get("name") or persona.get("persona_id") or fallback_name or "").strip()
+            return text, name
+        text = str(getattr(persona, "prompt", "") or getattr(persona, "system_prompt", "") or "").strip()
+        name = str(
+            getattr(persona, "name", "") or getattr(persona, "persona_id", "") or fallback_name or ""
+        ).strip()
+        return text, name
+
+    async def resolve_persona_prompt_for_umo_async(
+        self,
+        umo: str = "",
+        *,
+        user_id: str | None = None,
+        max_chars: int = 4500,
+        context_override: Any = None,
+    ) -> tuple[str, str]:
+        """Resolve full active AstrBot persona prompt + name for `umo`, supplemented by companion role."""
+        cap = max(200, int(max_chars))
+        ctx = context_override if context_override is not None else self.context
+        cleaned_umo = str(umo or "").strip()
+        eff_uid = str(user_id or "").strip() or (
+            cleaned_umo.rsplit(":", 1)[-1].strip() if ":" in cleaned_umo else ""
+        )
+
+        astrbot_prompt = ""
+        persona_name = ""
+
+        persona_mgr = getattr(ctx, "persona_manager", None) if ctx is not None else None
+        if persona_mgr is not None:
+            conv_persona_id: str | None = None
+            conv_mgr = getattr(ctx, "conversation_manager", None)
+            if cleaned_umo and conv_mgr is not None:
+                get_curr = getattr(conv_mgr, "get_curr_conversation_id", None)
+                get_conv = getattr(conv_mgr, "get_conversation", None)
+                if callable(get_curr) and callable(get_conv):
+                    try:
+                        cid = await self._maybe_await(get_curr(cleaned_umo))
+                        if cid:
+                            try:
+                                conv = await self._maybe_await(
+                                    get_conv(cleaned_umo, cid, create_if_not_exists=False)
+                                )
+                            except TypeError:
+                                conv = await self._maybe_await(get_conv(cleaned_umo, cid))
+                            if isinstance(conv, Mapping):
+                                raw_pid = conv.get("persona_id")
+                            else:
+                                raw_pid = getattr(conv, "persona_id", None)
+                            if raw_pid is not None and str(raw_pid).strip():
+                                conv_persona_id = str(raw_pid).strip()
+                    except Exception as exc:
+                        logger.debug("conversation_manager lookup skipped: %s", exc)
+
+            resolver = getattr(persona_mgr, "resolve_selected_persona", None)
+            if callable(resolver):
+                provider_settings: dict[str, Any] | None = None
+                cfg_mgr = getattr(persona_mgr, "acm", None) or getattr(ctx, "astrbot_config_mgr", None)
+                get_conf = getattr(cfg_mgr, "get_conf", None) if cfg_mgr is not None else None
+                if callable(get_conf):
+                    try:
+                        conf = await self._maybe_await(get_conf(cleaned_umo or None))
+                        if callable(getattr(conf, "get", None)):
+                            ps = conf.get("provider_settings", {})
+                            if isinstance(ps, Mapping):
+                                provider_settings = dict(ps)
+                    except Exception:
+                        pass
+                platform_name = cleaned_umo.split(":", 1)[0] if ":" in cleaned_umo else ""
+                try:
+                    sig = inspect.signature(resolver)
+                    call_kw: dict[str, Any] = {}
+                    has_varkw = any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                    )
+                    if has_varkw or "umo" in sig.parameters:
+                        call_kw["umo"] = cleaned_umo
+                    if has_varkw or "conversation_persona_id" in sig.parameters:
+                        call_kw["conversation_persona_id"] = conv_persona_id
+                    if has_varkw or "platform_name" in sig.parameters:
+                        call_kw["platform_name"] = platform_name
+                    if has_varkw or "provider_settings" in sig.parameters:
+                        call_kw["provider_settings"] = provider_settings
+                    raw_res = await self._maybe_await(resolver(**call_kw))
+                    if isinstance(raw_res, tuple) and len(raw_res) >= 2:
+                        pid_val, persona_obj = raw_res[0], raw_res[1]
+                        astrbot_prompt, persona_name = self._extract_persona_text_and_name(
+                            persona_obj, fallback_name=str(pid_val or "").strip()
+                        )
+                    else:
+                        astrbot_prompt, persona_name = self._extract_persona_text_and_name(
+                            raw_res, fallback_name=conv_persona_id or ""
+                        )
+                except Exception as exc:
+                    logger.debug("persona_manager.resolve_selected_persona skipped: %s", exc)
+
+            if not astrbot_prompt:
+                default_getter = getattr(persona_mgr, "get_default_persona_v3", None)
+                if callable(default_getter):
+                    try:
+                        try:
+                            raw_def = await self._maybe_await(default_getter(cleaned_umo))
+                        except TypeError:
+                            raw_def = await self._maybe_await(default_getter())
+                        astrbot_prompt, def_name = self._extract_persona_text_and_name(raw_def)
+                        if not persona_name and def_name:
+                            persona_name = def_name
+                    except Exception as exc:
+                        logger.debug("persona_manager.get_default_persona_v3 skipped: %s", exc)
+
+        # Companion role instruction fallback/supplement
+        companion_prompt = ""
+        try:
+            companion_prompt = await self.resolve_role_instruction(user_id=eff_uid or None)
+        except Exception:
+            companion_prompt = ""
+
+        if not persona_name:
+            api, _src, _ver = self.discover_api()
+            if api is not None:
+                resolved = self._resolve_primary_target(
+                    api, user_id=eff_uid or None, prefer_platform="aiocqhttp"
+                )
+                if resolved is not None:
+                    role_fields, _ = self._read_profile_fields_sync(api, resolved[2], resolved[3])
+                    persona_name = str(role_fields.get("name") or "").strip()[:48]
+
+        if astrbot_prompt and companion_prompt:
+            if companion_prompt in astrbot_prompt:
+                combined = astrbot_prompt
+            elif astrbot_prompt in companion_prompt:
+                combined = companion_prompt
+            else:
+                remaining = cap - len(astrbot_prompt) - 2
+                if remaining >= 120:
+                    combined = f"{astrbot_prompt}\n\n{companion_prompt[:remaining]}"
+                else:
+                    combined = astrbot_prompt
+        else:
+            combined = astrbot_prompt or companion_prompt
+
+        return combined[:cap].strip(), persona_name.strip()
+
+    @staticmethod
+    def _sanitize_persona_taste_text(text: str, *, max_chars: int = 400) -> str:
+        """Strip any potential numeric UIDs/QQ numbers/UMO strings from persona taste text."""
+        cleaned = _PII_UMO_RE.sub("", str(text or ""))
+        cleaned = _PII_DIGIT_RE.sub("", cleaned)
+        cleaned = " ".join(cleaned.split()).strip()
+        return cleaned[: max(60, int(max_chars))].rstrip()
+
+    def build_persona_taste_profile(
+        self,
+        *,
+        user_id: str | None = None,
+        umo: str = "",
+        max_chars: int = 400,
+    ) -> dict[str, str]:
+        """Sync read-only builder of a safe character taste profile (ZERO private chat / UIDs!)."""
+        cap = max(80, int(max_chars))
+        eff_uid = str(user_id or "").strip() or (
+            str(umo).rsplit(":", 1)[-1].strip() if ":" in str(umo or "") else ""
+        )
+
+        # Priority 1: private_companion structured ConversationRoleProfileContext (character traits ONLY!)
+        api, _src, _ver = self.discover_api()
+        if api is not None:
+            resolved = self._resolve_primary_target(
+                api, user_id=eff_uid or None, prefer_platform="aiocqhttp"
+            )
+            if resolved is not None:
+                role_fields, _rel_fields = self._read_profile_fields_sync(
+                    api, resolved[2], resolved[3]
+                )
+                if role_fields:
+                    name = str(role_fields.get("name") or "").strip()
+                    parts: list[str] = []
+                    for key, label in (
+                        ("name", "角色"),
+                        ("occupation", "身份"),
+                        ("personality", "性格"),
+                        ("hobbies", "兴趣爱好"),
+                        ("daily_habits", "日常习惯"),
+                        ("boundaries", "雷点/偏好边界"),
+                    ):
+                        val = str(role_fields.get(key) or "").strip()
+                        if val:
+                            parts.append(f"{label}：{val}")
+                    if parts:
+                        text = self._sanitize_persona_taste_text("；".join(parts), max_chars=cap)
+                        if text:
+                            return {
+                                "profile_text": text,
+                                "persona_name": name,
+                                "source": "private_companion_role_profile",
+                            }
+
+        return {"profile_text": "", "persona_name": "", "source": "none"}
+
+    async def build_persona_taste_profile_async(
+        self,
+        *,
+        user_id: str | None = None,
+        umo: str = "",
+        max_chars: int = 400,
+        context_override: Any = None,
+    ) -> dict[str, str]:
+        """Async safe character taste profile (private_companion RoleProfile -> AstrBot active persona)."""
+        cap = max(80, int(max_chars))
+        sync_profile = self.build_persona_taste_profile(
+            user_id=user_id,
+            umo=umo,
+            max_chars=cap,
+        )
+        if sync_profile.get("profile_text"):
+            return sync_profile
+
+        eff_umo = str(umo or "").strip()
+        if not eff_umo:
+            qq_umos = self.resolve_qq_target_umos()
+            if qq_umos:
+                eff_umo = qq_umos[0]
+
+        prompt, persona_name = await self.resolve_persona_prompt_for_umo_async(
+            umo=eff_umo,
+            user_id=user_id,
+            max_chars=min(900, cap * 2),
+            context_override=context_override,
+        )
+        if prompt:
+            prefix = f"角色：{persona_name}；" if persona_name and persona_name not in prompt[:40] else ""
+            safe_text = self._sanitize_persona_taste_text(f"{prefix}{prompt}", max_chars=cap)
+            if safe_text:
+                return {
+                    "profile_text": safe_text,
+                    "persona_name": persona_name,
+                    "source": "astrbot_persona",
+                }
+        return {"profile_text": "", "persona_name": persona_name, "source": "none"}
 
     def status(self) -> dict[str, Any]:
         """Inspect companion availability, Path 1A readiness, targets (redacted), and fallbacks."""
@@ -945,6 +1716,7 @@ class CompanionBridge:
         platform_filter: str | None = None,
         include_url: bool = True,
         extra_context_note: str = "",
+        share_copy_provider_id: str = "",
     ) -> ShareOutcome:
         """Submit a watched VideoDigest into Path 1A (private_companion) or Path 1B (standalone)."""
         effective_purpose = (purpose or self.config.contact_purpose or "chat").strip().lower()
@@ -997,6 +1769,7 @@ class CompanionBridge:
                 platform_filter=platform_filter,
                 include_url=include_url,
                 extra_context_note=extra_context_note,
+                share_copy_provider_id=share_copy_provider_id,
             )
 
         return ShareOutcome(
@@ -1601,6 +2374,7 @@ class CompanionBridge:
         platform_filter: str | None = None,
         include_url: bool = True,
         extra_context_note: str = "",
+        share_copy_provider_id: str = "",
     ) -> ShareOutcome:
         """Standalone fallback using AstrBot Context.llm_generate + Context.send_message."""
         ctx = self.context
@@ -1639,6 +2413,7 @@ class CompanionBridge:
                     reason=reason,
                     include_url=include_url,
                     extra_context_note=extra_context_note,
+                    share_copy_provider_id=share_copy_provider_id,
                 )
                 chain = self._build_plain_chain(text)
                 sent = await ctx.send_message(umo, chain)
@@ -1692,12 +2467,16 @@ class CompanionBridge:
         reason: str,
         include_url: bool = True,
         extra_context_note: str = "",
+        share_copy_provider_id: str = "",
     ) -> str:
         platform_cn = _platform_cn_name(_digest_platform(digest))
         ctx = self.context
         llm_generate = getattr(ctx, "llm_generate", None)
         if callable(llm_generate):
-            provider_id = await self._resolve_standalone_provider_id(umo)
+            provider_id = await self._resolve_standalone_provider_id(
+                umo,
+                share_copy_provider_id=share_copy_provider_id,
+            )
             if provider_id:
                 url_rule = (
                     "并在末尾保留原链接。"
@@ -1737,29 +2516,27 @@ class CompanionBridge:
         base = f"刚刷到一条挺有意思的{platform_cn}：{author}{snippet[:180]}"
         return f"{base}\n{canonical_url}" if include_url else base
 
-    async def _resolve_standalone_provider_id(self, umo: str) -> str:
+    async def _resolve_standalone_provider_id(
+        self,
+        umo: str,
+        *,
+        share_copy_provider_id: str = "",
+    ) -> str:
+        """Resolve standalone share copy LLM via unified slot router (conversation model default, never vision-first)."""
+        slot_val = (
+            str(share_copy_provider_id or "").strip()
+            or str(getattr(self.config, "share_copy_provider_id", "") or "").strip()
+        )
+        pid, _src = await self.resolve_slot_provider_id_async(
+            slot_val,
+            umo=umo,
+            default_policy="conversation",
+        )
+        if pid:
+            return pid
+        # Last-resort fallback only when AstrBot has no active conversation provider
         if self.config.vision_provider_id:
             return self.config.vision_provider_id
-        ctx = self.context
-        get_current = getattr(ctx, "get_current_chat_provider_id", None)
-        if callable(get_current):
-            try:
-                pid = await get_current(umo)
-                if pid:
-                    return str(pid)
-            except Exception:
-                pass
-        get_all = getattr(ctx, "get_all_providers", None)
-        if callable(get_all):
-            try:
-                providers = get_all() or []
-                for prov in providers:
-                    meta = prov.meta() if callable(getattr(prov, "meta", None)) else None
-                    pid = getattr(meta, "id", None)
-                    if pid:
-                        return str(pid)
-            except Exception:
-                pass
         return ""
 
     @staticmethod
@@ -3674,12 +4451,21 @@ class CompanionBridge:
         daily_activity_cap: int = 2,
         user_id: str | None = None,
         now: datetime | None = None,
+        umo: str = "",
+        bound_user_label: str = "",
     ) -> dict[str, Any]:
-        """Fail-open W2/W3 write-back recording a notable Bilibili comment @/reply interaction."""
+        """Fail-open W2/W3 write-back recording a notable Bilibili comment @/reply interaction.
+
+        When `umo` or `bound_user_label` identifies a paired private companion user, writes W2
+        under `scope="private"` + `session_id=resolved_umo` instead of `unknown/bot_self`.
+        """
         result: dict[str, Any] = {
             "ok": False,
             "w2_pushed": False,
             "w2_memory_id": None,
+            "w2_scope": "unknown",
+            "w2_session_id": "private_companion_v2:video_watch",
+            "w2_visibility": "bot_self",
             "w3_recorded": False,
             "w3_status": "skipped",
             "w3_activity_id": "",
@@ -3693,13 +4479,35 @@ class CompanionBridge:
         if api is None:
             result["w3_status"] = "companion_unavailable"
             return result
-        resolved = self._resolve_primary_target(api, user_id=user_id, prefer_platform="aiocqhttp")
+
+        cleaned_umo = str(umo or "").strip()
+        cleaned_label = " ".join(str(bound_user_label or "").split()).strip()[:48]
+        eff_uid = str(user_id or "").strip()
+        if not eff_uid and cleaned_umo:
+            eff_uid = cleaned_umo.rsplit(":", 1)[-1].strip() if ":" in cleaned_umo else cleaned_umo
+
+        resolved = self._resolve_primary_target(
+            api,
+            user_id=eff_uid or None,
+            prefer_platform="aiocqhttp",
+        )
         if resolved is None:
             result["w3_status"] = "target_unavailable"
             return result
 
-        _uid, _session, application, target_ctx = resolved
+        resolved_uid, _session, application, target_ctx = resolved
         at = self._resolve_timestamp(application, now)
+
+        is_bound_private = bool(cleaned_umo or cleaned_label)
+        resolved_umo = cleaned_umo or (
+            self._build_target_umo(api, target_ctx, resolved_uid) if is_bound_private else ""
+        )
+        w2_scope = "private" if (is_bound_private and resolved_umo) else "unknown"
+        w2_session_id = resolved_umo if w2_scope == "private" else "private_companion_v2:video_watch"
+        w2_visibility = "private_pair" if w2_scope == "private" else "bot_self"
+        result["w2_scope"] = w2_scope
+        result["w2_session_id"] = w2_session_id
+        result["w2_visibility"] = w2_visibility
 
         rpid = str(getattr(item, "rpid", "") or "")
         role_obj_pre = getattr(getattr(target_ctx, "role_binding", None), "role", None)
@@ -3724,13 +4532,18 @@ class CompanionBridge:
 
         feed_kind = str(getattr(item, "feed_kind", "at") or "at")
         sender_name = " ".join(str(getattr(item, "sender_name", "") or "网友").split())[:40]
+        actor_label = (
+            f"{cleaned_label}（B站：{sender_name}）"
+            if cleaned_label and cleaned_label != sender_name
+            else (cleaned_label or sender_name)
+        )
         title = " ".join(str(getattr(item, "title", "") or "").split())[:80]
         incoming = " ".join(str(getattr(item, "content", "") or "").split())[:180]
         reply_clean = " ".join(str(reply_text or "").split())[:180]
         action_word = "@了自己" if feed_kind == "at" else "回复了自己"
         where = f"《{title}》评论区" if title else "B站评论区"
-        description = f"在{where}回复了{sender_name}的互动"[:160]
-        checkpoint = f"{sender_name}在{where}{action_word}：“{incoming}”，我回复了：“{reply_clean}”"[:800]
+        description = f"在{where}回复了{actor_label}的互动"[:160]
+        checkpoint = f"{actor_label}在{where}{action_word}：“{incoming}”，我回复了：“{reply_clean}”"[:800]
 
         # ---- W2: MemoryPushPort (fail-open) ----
         mem_push_port = getattr(application, "memory_push", None)
@@ -3750,6 +4563,8 @@ class CompanionBridge:
                     push_fn = getattr(mp_mod, "push_memory")
                     id_fn = getattr(mp_mod, "push_memory_id")
                     kind_life = getattr(mp_mod, "PUSH_PERSONA_LIFE", "persona_life")
+                    kind_shared = getattr(mp_mod, "PUSH_SHARED_EXPERIENCE", kind_life)
+                    record_kind = kind_shared if w2_scope == "private" else kind_life
 
                     scope = getattr(target_ctx, "scope", None)
                     role_obj = getattr(getattr(target_ctx, "role_binding", None), "role", None)
@@ -3765,25 +4580,31 @@ class CompanionBridge:
                         if (task_ctx_cls is None or isinstance(target_ctx, task_ctx_cls))
                         else None
                     )
+                    meta_items: list[tuple[str, object]] = [
+                        ("event_type", "bili_comment_reply"),
+                        ("action_label", "B站评论互动"),
+                        ("rpid", rpid),
+                        ("feed_kind", feed_kind),
+                    ]
+                    if cleaned_label:
+                        meta_items.append(("bound_user_label", cleaned_label))
+                    if w2_scope == "private" and resolved_umo:
+                        meta_items.append(("companion_umo", resolved_umo))
+
                     record = record_cls(
-                        memory_id=id_fn(kind_life, "bili_comment", role_anchor, rpid or "unknown"),
+                        memory_id=id_fn(record_kind, "bili_comment", role_anchor, rpid or "unknown"),
                         content=f"{description}。{checkpoint}"[:1000],
-                        kind=kind_life,
-                        scope="unknown",
-                        session_id="private_companion_v2:video_watch",
+                        kind=record_kind,
+                        scope=w2_scope,
+                        session_id=w2_session_id,
                         platform=plat_name,
                         occurred_at=at.isoformat(timespec="seconds"),
                         tags=("video_watch", "bilibili", "comment_interact", "persona_life"),
-                        metadata=(
-                            ("event_type", "bili_comment_reply"),
-                            ("action_label", "B站评论互动"),
-                            ("rpid", rpid),
-                            ("feed_kind", feed_kind),
-                        ),
+                        metadata=tuple(meta_items),
                         confidence=0.85,
-                        importance=0.40,
+                        importance=0.45 if w2_scope == "private" else 0.40,
                         context=push_ctx,
-                        visibility="bot_self",
+                        visibility=w2_visibility,
                     )
                     pushed_id = await push_fn(mem_push_port, record)
                     if pushed_id:

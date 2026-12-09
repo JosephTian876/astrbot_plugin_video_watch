@@ -28,6 +28,7 @@ from .models import (
     WatchConfig,
     WatchlistItem,
     make_media_key,
+    normalize_persona_affinity,
 )
 
 RETRY_BACKOFF_SECONDS: tuple[int, ...] = (3_600, 21_600, 86_400)  # 1h, 6h, 24h
@@ -164,6 +165,8 @@ CREATE TABLE IF NOT EXISTS watch_taste (
     title TEXT NOT NULL DEFAULT '',
     self_score REAL,
     source_tag TEXT NOT NULL DEFAULT '',
+    taste_reason TEXT NOT NULL DEFAULT '',
+    persona_affinity TEXT NOT NULL DEFAULT '',
     watched_at REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_watch_taste_watched_at
@@ -184,6 +187,9 @@ CREATE TABLE IF NOT EXISTS replied_comments (
     reply_text TEXT NOT NULL DEFAULT '',
     decision TEXT NOT NULL DEFAULT 'reply',
     reason TEXT NOT NULL DEFAULT '',
+    companion_umo TEXT NOT NULL DEFAULT '',
+    bound_user_label TEXT NOT NULL DEFAULT '',
+    provider_used TEXT NOT NULL DEFAULT '',
     created_at REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_replied_comments_created_at
@@ -282,6 +288,13 @@ _WATCHLIST_MIGRATION_COLUMNS: tuple[tuple[str, str], ...] = (
 
 _WATCH_TASTE_MIGRATION_COLUMNS: tuple[tuple[str, str], ...] = (
     ("taste_reason", "TEXT NOT NULL DEFAULT ''"),
+    ("persona_affinity", "TEXT NOT NULL DEFAULT ''"),
+)
+
+_REPLIED_COMMENTS_MIGRATION_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("companion_umo", "TEXT NOT NULL DEFAULT ''"),
+    ("bound_user_label", "TEXT NOT NULL DEFAULT ''"),
+    ("provider_used", "TEXT NOT NULL DEFAULT ''"),
 )
 
 CONTENT_HASH_COLLISION_SQL = """
@@ -898,12 +911,13 @@ class WatchStore:
             self._conn = conn
 
     async def _migrate_schema(self, conn: aiosqlite.Connection) -> None:
-        """Idempotently add missing v1.3.0 columns on existing pre-v1.3.0 databases."""
+        """Idempotently add missing v1.3.0 / v1.3.1 columns on existing databases."""
         table_specs: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
             ("videos", _VIDEOS_MIGRATION_COLUMNS),
             ("videos_archive", _VIDEOS_MIGRATION_COLUMNS),
             ("watchlist", _WATCHLIST_MIGRATION_COLUMNS),
             ("watch_taste", _WATCH_TASTE_MIGRATION_COLUMNS),
+            ("replied_comments", _REPLIED_COMMENTS_MIGRATION_COLUMNS),
         )
         for table_name, col_defs in table_specs:
             cur = await conn.execute(f"PRAGMA table_info({table_name})")
@@ -2359,9 +2373,10 @@ class WatchStore:
         self_score: float | None = None,
         source_tag: str = "",
         taste_reason: str = "",
+        persona_affinity: str = "",
         watched_at: float | None = None,
     ) -> int:
-        """Record a watched item's zone, creator, self_score, taste_reason, and source_tag."""
+        """Record a watched item's zone, creator, self_score, taste_reason, persona_affinity, and source_tag."""
         mkey, plat, _ = _split_media_key(media_key, platform)
         ts = self._clock() if watched_at is None else float(watched_at)
         clamped_score: float | None = None
@@ -2373,6 +2388,7 @@ class WatchStore:
             except (TypeError, ValueError):
                 clamped_score = None
         cleaned_reason = " ".join(str(taste_reason or "").split()).strip()[:120]
+        norm_affinity = normalize_persona_affinity(persona_affinity)
 
         async with self._lock:
             conn = self._require_conn()
@@ -2380,8 +2396,8 @@ class WatchStore:
                 """
                 INSERT INTO watch_taste (
                     media_key, platform, tname, up_mid, up_name, title,
-                    self_score, source_tag, taste_reason, watched_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    self_score, source_tag, taste_reason, persona_affinity, watched_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     mkey,
@@ -2393,6 +2409,7 @@ class WatchStore:
                     clamped_score,
                     str(source_tag or "").strip()[:80],
                     cleaned_reason,
+                    norm_affinity,
                     ts,
                 ),
             )
@@ -2400,14 +2417,14 @@ class WatchStore:
             return int(cur.lastrowid or 0)
 
     async def get_recent_taste_summary(self, days: int = 7) -> dict[str, Any]:
-        """Summarize recent watch zones, average scores, liked/disliked zones, taste reasons, and items."""
+        """Summarize recent watch zones, average scores, persona affinities, liked/disliked zones, taste reasons, and items."""
         now = self._clock()
         cutoff = now - max(1, int(days)) * 86_400.0
         conn = self._require_conn()
         cur = await conn.execute(
             """
             SELECT media_key, platform, tname, up_mid, up_name, title,
-                   self_score, source_tag, taste_reason, watched_at
+                   self_score, source_tag, taste_reason, persona_affinity, watched_at
             FROM watch_taste
             WHERE watched_at >= ?
             ORDER BY watched_at DESC
@@ -2421,18 +2438,38 @@ class WatchStore:
         recent_items: list[dict[str, Any]] = []
         recent_reasons: list[str] = []
         seen_reasons: set[str] = set()
+        affinity_counts: dict[str, int] = {
+            "love": 0,
+            "like": 0,
+            "neutral": 0,
+            "dislike": 0,
+        }
+        persona_aligned_count = 0
 
         for r in rows:
             score = float(r["self_score"]) if r["self_score"] is not None else None
             if score is not None:
                 all_scores.append(score)
+            aff = normalize_persona_affinity(r["persona_affinity"])
+            if aff:
+                affinity_counts[aff] += 1
+                persona_aligned_count += 1
             zone = str(r["tname"] or "").strip() or (
                 "抖音" if str(r["platform"] or "") == "douyin" else "未分区"
             )
-            bucket = zone_buckets.setdefault(zone, {"count": 0, "scores": []})
+            bucket = zone_buckets.setdefault(
+                zone,
+                {
+                    "count": 0,
+                    "scores": [],
+                    "affinities": {"love": 0, "like": 0, "neutral": 0, "dislike": 0},
+                },
+            )
             bucket["count"] += 1
             if score is not None:
                 bucket["scores"].append(score)
+            if aff:
+                bucket["affinities"][aff] += 1
             t_reason = str(r["taste_reason"] or "").strip()[:120]
             if t_reason and t_reason not in seen_reasons and len(recent_reasons) < 10:
                 seen_reasons.add(t_reason)
@@ -2450,6 +2487,7 @@ class WatchStore:
                         "self_score": score,
                         "source_tag": str(r["source_tag"] or ""),
                         "taste_reason": t_reason,
+                        "persona_affinity": aff,
                         "watched_at": float(r["watched_at"]),
                     }
                 )
@@ -2459,6 +2497,7 @@ class WatchStore:
         disliked: list[str] = []
         for tname, info in zone_buckets.items():
             scores = info["scores"]
+            aff_map = info["affinities"]
             avg = round(sum(scores) / len(scores), 2) if scores else None
             zones.append(
                 {
@@ -2466,9 +2505,31 @@ class WatchStore:
                     "count": int(info["count"]),
                     "scored_count": len(scores),
                     "avg_score": avg,
+                    "affinity_counts": dict(aff_map),
                 }
             )
-            if avg is not None:
+            aff_total = sum(aff_map.values())
+            pos_aff = aff_map["love"] + aff_map["like"]
+            neg_aff = aff_map["dislike"]
+            if aff_total > 0:
+                if (
+                    pos_aff > neg_aff
+                    and pos_aff * 2 >= aff_total
+                    and (avg is None or avg >= 5.5)
+                ):
+                    liked.append(tname)
+                elif (
+                    neg_aff > pos_aff
+                    and neg_aff * 2 >= aff_total
+                    and (avg is None or avg <= 7.0)
+                ):
+                    disliked.append(tname)
+                elif avg is not None and pos_aff == 0 and neg_aff == 0:
+                    if avg >= 7.5:
+                        liked.append(tname)
+                    elif avg <= 4.5:
+                        disliked.append(tname)
+            elif avg is not None:
                 if avg >= 7.5:
                     liked.append(tname)
                 elif avg <= 4.5:
@@ -2493,14 +2554,22 @@ class WatchStore:
             parts = [head]
             if liked:
                 liked_bits = [
-                    f"{z['tname']}({z['avg_score']:.1f}分/{z['count']}条)"
+                    (
+                        f"{z['tname']}({z['avg_score']:.1f}分/{z['count']}条)"
+                        if z["avg_score"] is not None
+                        else f"{z['tname']}({z['count']}条)"
+                    )
                     for z in zones
                     if z["tname"] in liked
                 ][:4]
                 parts.append("偏爱：" + "、".join(liked_bits))
             if disliked:
                 disliked_bits = [
-                    f"{z['tname']}({z['avg_score']:.1f}分/{z['count']}条)"
+                    (
+                        f"{z['tname']}({z['avg_score']:.1f}分/{z['count']}条)"
+                        if z["avg_score"] is not None
+                        else f"{z['tname']}({z['count']}条)"
+                    )
                     for z in zones
                     if z["tname"] in disliked
                 ][:3]
@@ -2515,9 +2584,13 @@ class WatchStore:
             "total_count": len(rows),
             "scored_count": len(all_scores),
             "avg_score": overall_avg,
+            "affinity_counts": affinity_counts,
+            "persona_aligned_count": persona_aligned_count,
             "zones": zones,
             "liked": liked,
             "disliked": disliked,
+            "liked_zones": list(liked),
+            "disliked_zones": list(disliked),
             "recent_items": recent_items,
             "recent_reasons": recent_reasons,
             "summary_text": summary_text,
@@ -2531,7 +2604,7 @@ class WatchStore:
         max_avg: float = 4.0,
         skip_days: int = 30,
     ) -> dict[str, dict[str, Any]]:
-        """Identify UPs to temporarily skip based purely on self-browsed low scores.
+        """Identify UPs to temporarily skip based on self-browsed low scores or high persona dislike ratio.
 
         Only counts self-browsed sources (`rcmd`/`popular`/`zone`/`search`/`feed`/`hot_search`),
         NEVER `watchlist`/`reactive`/`frequent_up`/`manual`.
@@ -2546,10 +2619,10 @@ class WatchStore:
         conn = self._require_conn()
         cur = await conn.execute(
             """
-            SELECT up_mid, up_name, self_score, source_tag, watched_at
+            SELECT up_mid, up_name, self_score, persona_affinity, source_tag, watched_at
             FROM watch_taste
             WHERE up_mid != ''
-              AND self_score IS NOT NULL
+              AND (self_score IS NOT NULL OR persona_affinity != '')
               AND watched_at >= ?
             ORDER BY watched_at DESC
             """,
@@ -2568,7 +2641,10 @@ class WatchStore:
             by_up.setdefault(mid, []).append(
                 {
                     "up_name": str(r["up_name"] or ""),
-                    "self_score": float(r["self_score"]),
+                    "self_score": (
+                        float(r["self_score"]) if r["self_score"] is not None else None
+                    ),
+                    "persona_affinity": normalize_persona_affinity(r["persona_affinity"]),
                     "watched_at": float(r["watched_at"]),
                 }
             )
@@ -2584,13 +2660,33 @@ class WatchStore:
             in_window = [e for e in entries if e["watched_at"] >= window_start]
             if len(in_window) < min_v:
                 continue
-            avg_score = sum(e["self_score"] for e in in_window) / len(in_window)
-            if avg_score <= float(max_avg):
+            scored_vals = [e["self_score"] for e in in_window if e["self_score"] is not None]
+            avg_score: float | None = (
+                (sum(scored_vals) / len(scored_vals)) if scored_vals else None
+            )
+            dislike_count = sum(1 for e in in_window if e["persona_affinity"] == "dislike")
+            dislike_ratio = round(dislike_count / len(in_window), 4)
+            score_triggered = (
+                len(scored_vals) >= min_v
+                and avg_score is not None
+                and avg_score <= float(max_avg)
+            )
+            dislike_triggered = dislike_count * 3 >= len(in_window) * 2
+            if score_triggered or dislike_triggered:
+                if score_triggered and dislike_triggered:
+                    skip_reason = "low_score_and_persona_dislike"
+                elif score_triggered:
+                    skip_reason = "low_score"
+                else:
+                    skip_reason = "persona_dislike"
                 skipped[mid] = {
                     "up_mid": mid,
                     "up_name": next((e["up_name"] for e in in_window if e["up_name"]), ""),
                     "count": len(in_window),
-                    "avg_score": round(avg_score, 2),
+                    "avg_score": round(avg_score, 2) if avg_score is not None else None,
+                    "dislike_count": dislike_count,
+                    "dislike_ratio": dislike_ratio,
+                    "skip_reason": skip_reason,
                     "last_watched_at": latest_ts,
                     "skip_until": skip_until,
                 }
@@ -2756,6 +2852,9 @@ class WatchStore:
         reply_text: str = "",
         decision: str = "reply",
         reason: str = "",
+        companion_umo: str = "",
+        bound_user_label: str = "",
+        provider_used: str = "",
         created_at: float | None = None,
     ) -> bool:
         """Persist a handled Bilibili comment interaction keyed by unique `rpid`."""
@@ -2768,18 +2867,25 @@ class WatchStore:
         ts = self._clock() if created_at is None else float(created_at)
         norm_kind = "reply" if str(feed_kind or "").strip().lower() == "reply" else "at"
         norm_dec = str(decision or "reply").strip().lower()[:32] or "reply"
+        cleaned_umo = str(companion_umo or "").strip()[:160]
+        cleaned_label = str(bound_user_label or "").strip()[:80]
+        cleaned_prov = str(provider_used or "").strip()[:160]
         async with self._lock:
             conn = self._require_conn()
             await conn.execute(
                 """
                 INSERT INTO replied_comments (
                     rpid, feed_kind, oid, bvid, sender_mid, sender_name,
-                    incoming_text, reply_text, decision, reason, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    incoming_text, reply_text, decision, reason,
+                    companion_umo, bound_user_label, provider_used, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(rpid) DO UPDATE SET
                     reply_text = CASE WHEN excluded.reply_text != '' THEN excluded.reply_text ELSE replied_comments.reply_text END,
                     decision = excluded.decision,
-                    reason = excluded.reason
+                    reason = excluded.reason,
+                    companion_umo = CASE WHEN excluded.companion_umo != '' THEN excluded.companion_umo ELSE replied_comments.companion_umo END,
+                    bound_user_label = CASE WHEN excluded.bound_user_label != '' THEN excluded.bound_user_label ELSE replied_comments.bound_user_label END,
+                    provider_used = CASE WHEN excluded.provider_used != '' THEN excluded.provider_used ELSE replied_comments.provider_used END
                 """,
                 (
                     rpid_int,
@@ -2792,11 +2898,16 @@ class WatchStore:
                     str(reply_text or "").strip()[:400],
                     norm_dec,
                     str(reason or "").strip()[:240],
+                    cleaned_umo,
+                    cleaned_label,
+                    cleaned_prov,
                     ts,
                 ),
             )
             await conn.commit()
         return True
+
+    record_replied_comment = record_comment_interaction
 
     async def count_comment_replies_today(self, *, date_str: str | None = None) -> int:
         """Count actually posted comment replies (`decision = 'reply'`) for today (local Asia/Shanghai day)."""
@@ -2830,7 +2941,8 @@ class WatchStore:
         cur = await conn.execute(
             """
             SELECT rpid, feed_kind, oid, bvid, sender_mid, sender_name,
-                   incoming_text, reply_text, decision, reason, created_at
+                   incoming_text, reply_text, decision, reason,
+                   companion_umo, bound_user_label, provider_used, created_at
             FROM replied_comments
             ORDER BY created_at DESC, rpid DESC
             LIMIT ?
@@ -2850,10 +2962,15 @@ class WatchStore:
                 "reply_text": str(r["reply_text"]),
                 "decision": str(r["decision"]),
                 "reason": str(r["reason"]),
+                "companion_umo": str(r["companion_umo"] or ""),
+                "bound_user_label": str(r["bound_user_label"] or ""),
+                "provider_used": str(r["provider_used"] or ""),
                 "created_at": float(r["created_at"]),
             }
             for r in rows
         ]
+
+    list_replied_comments = list_comment_interactions
 
     # ------------------------------------------------------------------
     # Dual-Gate Audit Log & Rejected Video Retention / Restore (Issue #2)
