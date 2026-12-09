@@ -4005,6 +4005,184 @@ class CompanionBridge:
             )
         return 0
 
+    async def _resolve_role_timezone_name(
+        self,
+        *,
+        api: Any = None,
+        application: Any = None,
+        target_ctx: Any = None,
+        user_id: str | None = None,
+        at: datetime | None = None,
+    ) -> str:
+        """Resolve the active role's real IANA timezone, falling back to Asia/Shanghai only if absent."""
+        # 1. Direct attributes on target_ctx / role object
+        role_obj = getattr(getattr(target_ctx, "role_binding", None), "role", None)
+        for obj in (target_ctx, role_obj):
+            if obj is None:
+                continue
+            for attr in ("timezone", "role_timezone", "timezone_name", "quiet_timezone"):
+                cand = getattr(obj, attr, None)
+                if isinstance(cand, str) and cand.strip():
+                    return cand.strip()
+
+        # 2. Official companion.readonly-context.v1 snapshot when available
+        if api is not None and self._supports_readonly_context_api(api):
+            get_snap_fn = getattr(api, "get_role_context_snapshot", None)
+            chosen_uid = str(user_id or "").strip()
+            if not chosen_uid and target_ctx is not None:
+                chosen_uid = str(getattr(target_ctx, "user_id", "") or "").strip()
+            if chosen_uid and callable(get_snap_fn):
+                try:
+                    raw_snap = await get_snap_fn(
+                        chosen_uid,
+                        purpose=self.config.contact_purpose or "chat",
+                        now=at,
+                    )
+                    if isinstance(raw_snap, Mapping):
+                        tz_val = str(raw_snap.get("timezone") or "").strip()
+                        if tz_val:
+                            return tz_val
+                except Exception as exc:
+                    logger.debug("Timezone probe via official snapshot skipped: %s", exc)
+
+        # 3. Lightweight proactive preferences / runtime state probe
+        if application is not None and target_ctx is not None:
+            def _probe_sync() -> str:
+                proactive_svc = getattr(application, "proactive", None)
+                prefs_svc = getattr(proactive_svc, "preferences", None)
+                if prefs_svc is not None and callable(getattr(prefs_svc, "read", None)):
+                    try:
+                        prefs_out = prefs_svc.read(target_ctx, observed_at=at or datetime.now(timezone.utc))
+                        prefs = (
+                            prefs_out.unwrap()
+                            if getattr(prefs_out, "is_success", False)
+                            else (prefs_out if not hasattr(prefs_out, "is_success") else None)
+                        )
+                        pvals = getattr(prefs, "values", {}) if prefs is not None else {}
+                        if isinstance(pvals, Mapping):
+                            for key in ("role_timezone", "quiet_timezone", "timezone"):
+                                cand = str(pvals.get(key) or "").strip()
+                                if cand:
+                                    return cand
+                    except Exception:
+                        pass
+                runtime = getattr(application, "runtime", None)
+                if runtime is not None and callable(getattr(runtime, "read_role_state", None)):
+                    try:
+                        raw_state = runtime.read_role_state(target_ctx)
+                        if isinstance(raw_state, Mapping):
+                            sleep_exec = raw_state.get("sleep_execution")
+                            if isinstance(sleep_exec, Mapping):
+                                cand = str(sleep_exec.get("timezone") or "").strip()
+                                if cand:
+                                    return cand
+                            cand = str(raw_state.get("timezone") or "").strip()
+                            if cand:
+                                return cand
+                    except Exception:
+                        pass
+                return ""
+
+            try:
+                found = await asyncio.to_thread(_probe_sync)
+                if found:
+                    return found
+            except Exception:
+                pass
+
+        return "Asia/Shanghai"
+
+    def discover_memory_companion_bridge(self) -> Any | None:
+        """Discover active `astrbot_plugin_memory_companion` bridge for standalone fallback writes."""
+        getter = getattr(self.context, "get_registered_star", None)
+        if callable(getter):
+            for name in ("astrbot_plugin_memory_companion", "memory_companion"):
+                try:
+                    meta = getter(name)
+                except Exception:
+                    continue
+                star = getattr(meta, "star_cls", None) if meta is not None else None
+                for cand in (getattr(star, "memory_companion", None), star):
+                    if cand is not None and callable(getattr(cand, "record_persona_life", None)):
+                        return cand
+
+        list_stars = getattr(self.context, "get_all_stars", None)
+        if callable(list_stars):
+            try:
+                for meta in list_stars() or ():
+                    star = getattr(meta, "star_cls", None)
+                    for cand in (getattr(star, "memory_companion", None), star):
+                        if cand is not None and callable(getattr(cand, "record_persona_life", None)):
+                            return cand
+            except Exception:
+                pass
+        return None
+
+    async def _fallback_record_to_memory_companion(
+        self,
+        *,
+        content: str,
+        external_event_id: str,
+        activity_id: str,
+        platform: str,
+        tags: list[str],
+        importance: float,
+        metadata: dict[str, Any],
+        cap: int,
+        at: datetime,
+        user_id: str | None = None,
+    ) -> tuple[bool, str | None, str]:
+        """Fallback direct write to `memory_companion.record_persona_life` when private_companion is absent.
+
+        Enforces local-day daily cap and passes idempotent ``external_event_id`` so repeated
+        calls never create duplicate entries.
+        Returns ``(pushed, memory_id, status)``.
+        """
+        mc_bridge = self.discover_memory_companion_bridge()
+        if mc_bridge is None:
+            return False, None, "companion_unavailable"
+
+        _tz_label, zone = self._safe_tzinfo("Asia/Shanghai")
+        local_day_iso = at.astimezone(zone).date().isoformat()
+        ctx_key = "standalone_memory_companion"
+
+        stale_keys = [k for k in self._daily_companion_writes if k[1] != local_day_iso]
+        for k in stale_keys:
+            self._daily_companion_writes.pop(k, None)
+        in_proc_ids = self._daily_companion_writes.get((ctx_key, local_day_iso), set())
+        if activity_id in in_proc_ids:
+            return False, None, "already_recorded"
+        if len(in_proc_ids) >= cap:
+            return False, None, "daily_cap_reached"
+
+        meta_out = dict(metadata)
+        meta_out["external_event_id"] = external_event_id
+        meta_out["idempotency_key"] = external_event_id
+        try:
+            pushed_id = await mc_bridge.record_persona_life(
+                content=content[:1000],
+                scope="private" if user_id else "unknown",
+                visibility="bot_self",
+                user_id=str(user_id or "").strip(),
+                platform=platform,
+                session_id="video_watch:standalone",
+                occurred_at=at.isoformat(timespec="seconds"),
+                tags=list(tags),
+                importance=float(importance),
+                confidence=0.85,
+                external_event_id=external_event_id,
+                idempotency_key=external_event_id,
+                source_plugin="astrbot_plugin_video_watch",
+                metadata=meta_out,
+            )
+            if pushed_id:
+                self._record_unified_companion_write(ctx_key, local_day_iso, activity_id)
+                return True, str(pushed_id), "memory_companion_direct"
+            return False, None, "memory_companion_empty"
+        except Exception as exc:
+            logger.debug("Standalone memory_companion direct write failed softly: %s", exc)
+            return False, None, f"memory_companion_error:{type(exc).__name__}"
+
     async def _check_unified_companion_write_cap(
         self,
         *,
@@ -4014,6 +4192,7 @@ class CompanionBridge:
         activity_id: str,
         cap: int,
         at: datetime,
+        timezone_name: str = "",
     ) -> tuple[str, str, str]:
         """Enforce one unified local-day cap across W2 (`MemoryPushPort`) AND W3 (`role_life`).
 
@@ -4026,7 +4205,13 @@ class CompanionBridge:
         role_obj = getattr(getattr(target_ctx, "role_binding", None), "role", None)
         role_id = str(getattr(role_obj, "subject_id", "") or "")
         ctx_key = str(getattr(target_ctx, "key", "") or role_id or "default")
-        _tz_label, zone = self._safe_tzinfo("Asia/Shanghai")
+        eff_tz = timezone_name or await self._resolve_role_timezone_name(
+            api=api,
+            application=application,
+            target_ctx=target_ctx,
+            at=at,
+        )
+        _tz_label, zone = self._safe_tzinfo(eff_tz)
         local_day = at.astimezone(zone).date()
         local_day_iso = local_day.isoformat()
 
@@ -4192,42 +4377,8 @@ class CompanionBridge:
             result["w3_status"] = "cap_disabled"
             return result
 
-        api, _source, _version = self.discover_api()
-        if api is None:
-            result["w3_status"] = "companion_unavailable"
-            return result
-
-        resolved = self._resolve_primary_target(api, user_id=user_id, prefer_platform="aiocqhttp")
-        if resolved is None:
-            result["w3_status"] = "target_unavailable"
-            return result
-
-        _uid, _session, application, target_ctx = resolved
-        at = self._resolve_timestamp(application, now)
-
         platform_cn = _platform_cn_name(platform)
         media_key = f"{platform}:{media_id}" if media_id else f"{platform}:unknown"
-
-        role_obj_pre = getattr(getattr(target_ctx, "role_binding", None), "role", None)
-        role_id_pre = str(getattr(role_obj_pre, "subject_id", "") or "")
-        ctx_key_pre = str(getattr(target_ctx, "key", "") or role_id_pre or "default")
-        activity_id = f"video-watch-{_sha256_hex(f'{ctx_key_pre}:{media_key}')[:24]}"
-        result["w3_activity_id"] = activity_id
-
-        # Unified W2 + W3 daily cap & idempotency check BEFORE pushing W2 or W3
-        cap_status, cap_ctx_key, local_day_iso = await self._check_unified_companion_write_cap(
-            api=api,
-            application=application,
-            target_ctx=target_ctx,
-            activity_id=activity_id,
-            cap=cap,
-            at=at,
-        )
-        if cap_status != "allowed":
-            result["w3_status"] = cap_status
-            result["ok"] = cap_status == "already_recorded"
-            return result
-
         author = " ".join(str(getattr(digest, "author_name", "") or "").split())[:60]
         title = " ".join(str(getattr(digest, "title_or_desc", "") or "").split())[:90]
         summary = " ".join(str(getattr(digest, "summary", "") or "").split())[:260]
@@ -4247,6 +4398,88 @@ class CompanionBridge:
         if canonical_url:
             checkpoint_parts.append(f"链接：{canonical_url}")
         checkpoint = "；".join(checkpoint_parts)[:800] or description
+        w2_importance = 0.22 if is_soft_promoted else (0.38 if silent else 0.44)
+        result["w2_importance"] = w2_importance
+
+        api, _source, _version = self.discover_api()
+        resolved = (
+            self._resolve_primary_target(api, user_id=user_id, prefer_platform="aiocqhttp")
+            if api is not None
+            else None
+        )
+        if api is None or resolved is None:
+            # Standalone fallback: direct idempotent write to memory_companion when private_companion is absent
+            fallback_at = _ensure_utc(now) if isinstance(now, datetime) else datetime.now(timezone.utc)
+            ext_id = f"video_watch:{media_key}"
+            fb_activity_id = f"video-watch-{_sha256_hex(f'standalone:{media_key}')[:24]}"
+            fb_meta: dict[str, Any] = {
+                "event_type": "video_watch",
+                "action_label": "刷视频",
+                "video_platform": platform,
+                "media_key": media_key,
+                "silent_browse": bool(silent),
+            }
+            if is_soft_promoted:
+                fb_meta["soft_promoted"] = True
+            if taste_reason:
+                fb_meta["taste_reason"] = taste_reason
+            if author:
+                fb_meta["author"] = author
+            pushed, mem_id, fb_status = await self._fallback_record_to_memory_companion(
+                content=f"{description}。{checkpoint}",
+                external_event_id=ext_id,
+                activity_id=fb_activity_id,
+                platform=platform,
+                tags=["video_watch", platform, "persona_life"],
+                importance=w2_importance,
+                metadata=fb_meta,
+                cap=cap,
+                at=fallback_at,
+                user_id=user_id,
+            )
+            if pushed:
+                result["w2_pushed"] = True
+                result["w2_memory_id"] = mem_id
+                result["w2_backend"] = "memory_companion_direct"
+                result["w3_status"] = "companion_unavailable" if api is None else "target_unavailable"
+                result["ok"] = True
+            elif fb_status in ("already_recorded", "daily_cap_reached"):
+                result["w3_status"] = fb_status
+                result["ok"] = fb_status == "already_recorded"
+            else:
+                result["w3_status"] = "companion_unavailable" if api is None else "target_unavailable"
+            return result
+
+        _uid, _session, application, target_ctx = resolved
+        at = self._resolve_timestamp(application, now)
+        role_tz_name = await self._resolve_role_timezone_name(
+            api=api,
+            application=application,
+            target_ctx=target_ctx,
+            user_id=_uid,
+            at=at,
+        )
+
+        role_obj_pre = getattr(getattr(target_ctx, "role_binding", None), "role", None)
+        role_id_pre = str(getattr(role_obj_pre, "subject_id", "") or "")
+        ctx_key_pre = str(getattr(target_ctx, "key", "") or role_id_pre or "default")
+        activity_id = f"video-watch-{_sha256_hex(f'{ctx_key_pre}:{media_key}')[:24]}"
+        result["w3_activity_id"] = activity_id
+
+        # Unified W2 + W3 daily cap & idempotency check BEFORE pushing W2 or W3
+        cap_status, cap_ctx_key, local_day_iso = await self._check_unified_companion_write_cap(
+            api=api,
+            application=application,
+            target_ctx=target_ctx,
+            activity_id=activity_id,
+            cap=cap,
+            at=at,
+            timezone_name=role_tz_name,
+        )
+        if cap_status != "allowed":
+            result["w3_status"] = cap_status
+            result["ok"] = cap_status == "already_recorded"
+            return result
 
         # ---- W2: MemoryPushPort (PUSH_PERSONA_LIFE, fail-open) ----
         mem_push_port = getattr(application, "memory_push", None)
@@ -4257,9 +4490,6 @@ class CompanionBridge:
                 if callable(getattr(cand, "push", None)):
                     mem_push_port = cand
                     break
-
-        w2_importance = 0.22 if is_soft_promoted else (0.38 if silent else 0.44)
-        result["w2_importance"] = w2_importance
 
         if mem_push_port is not None and callable(getattr(mem_push_port, "push", None)):
             mp_mod = self._import_v2_module(api, "capabilities.memory_push")
@@ -4347,7 +4577,7 @@ class CompanionBridge:
                 if activity_cls is None or state_enum is None or owner_cls is None or scope is None or not role_id:
                     result["w3_status"] = "role_identity_unavailable"
                 else:
-                    _tz_label, zone = self._safe_tzinfo("Asia/Shanghai")
+                    _tz_label, zone = self._safe_tzinfo(role_tz_name)
                     local_day = at.astimezone(zone).date()
                     day_start_utc = datetime(
                         local_day.year, local_day.month, local_day.day, tzinfo=zone
@@ -4473,28 +4703,76 @@ class CompanionBridge:
             result["w3_status"] = "cap_disabled"
             return result
 
-        api, _source, _version = self.discover_api()
-        if api is None:
-            result["w3_status"] = "companion_unavailable"
-            return result
+        rpid = str(getattr(item, "rpid", "") or "")
+        feed_kind = str(getattr(item, "feed_kind", "at") or "at")
+        sender_name = " ".join(str(getattr(item, "sender_name", "") or "网友").split())[:40]
+        title = " ".join(str(getattr(item, "title", "") or "").split())[:80]
+        incoming = " ".join(str(getattr(item, "content", "") or "").split())[:180]
+        reply_clean = " ".join(str(reply_text or "").split())[:180]
+        action_word = "@了自己" if feed_kind == "at" else "回复了自己"
+        where = f"《{title}》评论区" if title else "B站评论区"
+        description = f"在{where}回复了{sender_name}的互动"[:160]
+        checkpoint = f"{sender_name}在{where}{action_word}：“{incoming}”，我回复了：“{reply_clean}”"[:800]
 
+        api, _source, _version = self.discover_api()
         cleaned_umo = str(umo or "").strip()
         cleaned_label = " ".join(str(bound_user_label or "").split()).strip()[:48]
         eff_uid = str(user_id or "").strip()
         if not eff_uid and cleaned_umo:
             eff_uid = cleaned_umo.rsplit(":", 1)[-1].strip() if ":" in cleaned_umo else cleaned_umo
 
-        resolved = self._resolve_primary_target(
-            api,
-            user_id=eff_uid or None,
-            prefer_platform="aiocqhttp",
+        resolved = (
+            self._resolve_primary_target(
+                api,
+                user_id=eff_uid or None,
+                prefer_platform="aiocqhttp",
+            )
+            if api is not None
+            else None
         )
-        if resolved is None:
-            result["w3_status"] = "target_unavailable"
+        if api is None or resolved is None:
+            fallback_at = _ensure_utc(now) if isinstance(now, datetime) else datetime.now(timezone.utc)
+            ext_id = f"video_watch:bili_comment:{rpid or 'unknown'}"
+            fb_activity_id = f"video-comment-{_sha256_hex(f'standalone:{rpid}')[:24]}"
+            pushed, mem_id, fb_status = await self._fallback_record_to_memory_companion(
+                content=f"{description}。{checkpoint}",
+                external_event_id=ext_id,
+                activity_id=fb_activity_id,
+                platform="bilibili",
+                tags=["video_watch", "bilibili", "comment_interact", "persona_life"],
+                importance=0.40,
+                metadata={
+                    "event_type": "bili_comment_reply",
+                    "action_label": "B站评论互动",
+                    "rpid": rpid,
+                    "feed_kind": feed_kind,
+                },
+                cap=cap,
+                at=fallback_at,
+                user_id=eff_uid or user_id,
+            )
+            if pushed:
+                result["w2_pushed"] = True
+                result["w2_memory_id"] = mem_id
+                result["w2_backend"] = "memory_companion_direct"
+                result["w3_status"] = "companion_unavailable" if api is None else "target_unavailable"
+                result["ok"] = True
+            elif fb_status in ("already_recorded", "daily_cap_reached"):
+                result["w3_status"] = fb_status
+                result["ok"] = fb_status == "already_recorded"
+            else:
+                result["w3_status"] = "companion_unavailable" if api is None else "target_unavailable"
             return result
 
         resolved_uid, _session, application, target_ctx = resolved
         at = self._resolve_timestamp(application, now)
+        role_tz_name = await self._resolve_role_timezone_name(
+            api=api,
+            application=application,
+            target_ctx=target_ctx,
+            user_id=resolved_uid,
+            at=at,
+        )
 
         is_bound_private = bool(cleaned_umo or cleaned_label)
         resolved_umo = cleaned_umo or (
@@ -4506,8 +4784,6 @@ class CompanionBridge:
         result["w2_scope"] = w2_scope
         result["w2_session_id"] = w2_session_id
         result["w2_visibility"] = w2_visibility
-
-        rpid = str(getattr(item, "rpid", "") or "")
         role_obj_pre = getattr(getattr(target_ctx, "role_binding", None), "role", None)
         role_id_pre = str(getattr(role_obj_pre, "subject_id", "") or "")
         ctx_key_pre = str(getattr(target_ctx, "key", "") or role_id_pre or "default")
@@ -4522,27 +4798,20 @@ class CompanionBridge:
             activity_id=activity_id,
             cap=cap,
             at=at,
+            timezone_name=role_tz_name,
         )
         if cap_status != "allowed":
             result["w3_status"] = cap_status
             result["ok"] = cap_status == "already_recorded"
             return result
 
-        feed_kind = str(getattr(item, "feed_kind", "at") or "at")
-        sender_name = " ".join(str(getattr(item, "sender_name", "") or "网友").split())[:40]
         actor_label = (
             f"{cleaned_label}（B站：{sender_name}）"
             if cleaned_label and cleaned_label != sender_name
             else (cleaned_label or sender_name)
         )
-        title = " ".join(str(getattr(item, "title", "") or "").split())[:80]
-        incoming = " ".join(str(getattr(item, "content", "") or "").split())[:180]
-        reply_clean = " ".join(str(reply_text or "").split())[:180]
-        action_word = "@了自己" if feed_kind == "at" else "回复了自己"
-        where = f"《{title}》评论区" if title else "B站评论区"
         description = f"在{where}回复了{actor_label}的互动"[:160]
         checkpoint = f"{actor_label}在{where}{action_word}：“{incoming}”，我回复了：“{reply_clean}”"[:800]
-
         # ---- W2: MemoryPushPort (fail-open) ----
         mem_push_port = getattr(application, "memory_push", None)
         if mem_push_port is None:
@@ -4630,7 +4899,7 @@ class CompanionBridge:
                 role_id = str(getattr(role_obj, "subject_id", "") or "")
                 ctx_key = str(getattr(target_ctx, "key", "") or role_id or "default")
                 if activity_cls and state_enum and owner_cls and scope is not None and role_id:
-                    _tz_label, zone = self._safe_tzinfo("Asia/Shanghai")
+                    _tz_label, zone = self._safe_tzinfo(role_tz_name)
                     local_day = at.astimezone(zone).date()
                     day_start_utc = datetime(
                         local_day.year, local_day.month, local_day.day, tzinfo=zone

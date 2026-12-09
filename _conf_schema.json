@@ -86,6 +86,11 @@
           "standard",
           "deep"
         ],
+        "labels": [
+          "极速省流 (lean)",
+          "标准均衡 · 推荐 (standard)",
+          "深度细看 (deep)"
+        ],
         "default": "standard"
       },
       "frames_target": {
@@ -238,6 +243,12 @@
           "msedge",
           "chrome",
           "chromium"
+        ],
+        "labels": [
+          "自动检测 Edge → Chrome → Chromium (auto)",
+          "Microsoft Edge · 推荐 (msedge)",
+          "Google Chrome (chrome)",
+          "Playwright 内置 Chromium (chromium)"
         ],
         "default": "msedge"
       },
@@ -403,6 +414,12 @@
           "video_only",
           "video_and_message"
         ],
+        "labels": [
+          "关闭 QQ 主动发送 (off)",
+          "只发角色感想与链接 · 默认 (message_only)",
+          "仅直发 MP4 或图文 (video_only)",
+          "先发角色感想再发 MP4 (video_and_message)"
+        ],
         "default": "message_only"
       },
       "bilibili_qq_share_mode": {
@@ -414,6 +431,12 @@
           "smart_video_or_link",
           "link_only",
           "off"
+        ],
+        "labels": [
+          "智能三级：短 MP4 → 小程序卡片 → 链接 · 推荐 (smart_video_miniapp_link)",
+          "短 MP4 或纯净链接，跳过小程序卡片 (smart_video_or_link)",
+          "始终只发纯净链接 + 角色消息 (link_only)",
+          "关闭 B 站自动发 QQ (off)"
         ],
         "default": "smart_video_miniapp_link"
       },
@@ -474,6 +497,12 @@
           "card_only",
           "message_only",
           "card_and_message"
+        ],
+        "labels": [
+          "关闭抖音私信分享 · 默认 (off)",
+          "仅发抖音原生视频卡片 (card_only)",
+          "私信发陪伴文案与链接 (message_only)",
+          "原生视频卡片 + 私信陪伴评价 (card_and_message)"
         ],
         "default": "off"
       },
@@ -609,6 +638,11 @@
           "auto",
           "llm",
           "off"
+        ],
+        "labels": [
+          "自动智能门禁 · 推荐 (auto)",
+          "始终由轻量模型判断 (llm)",
+          "关闭状态门禁 (off)"
         ],
         "default": "auto"
       },
@@ -817,6 +851,11 @@
           "owner_only",
           "whitelist"
         ],
+        "labels": [
+          "所有人（带防垃圾与人设保护）(all)",
+          "仅回复主人 UID (owner_only)",
+          "仅回复白名单 UID (whitelist)"
+        ],
         "default": "all"
       },
       "owner_mid": {
@@ -901,7 +940,7 @@
       },
       "contact_purpose": {
         "description": "主动联系意图类型",
-        "hint": "需为 private_companion 支持的合法意图，推荐 chat。",
+        "hint": "向 private_companion 上报的主动分享场景：chat（日常闲聊，推荐）/ news（资讯速览）/ life（生活分享）/ play（趣味娱乐）/ creation（创作灵感）。",
         "type": "string",
         "options": [
           "chat",
@@ -909,6 +948,13 @@
           "life",
           "play",
           "creation"
+        ],
+        "labels": [
+          "日常闲聊分享 · 推荐 (chat)",
+          "热点资讯速览 (news)",
+          "生活日常点滴 (life)",
+          "趣味娱乐推荐 (play)",
+          "创作与灵感讨论 (creation)"
         ],
         "default": "chat"
       },

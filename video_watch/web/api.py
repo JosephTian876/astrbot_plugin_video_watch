@@ -1449,14 +1449,64 @@ class VideoWatchWebAPI:
         # Bilibili account snapshot (never exposes SESSDATA/bili_jct!)
         bili_auth = getattr(self.plugin, "bili_auth", None)
         bili_info = bili_auth.get_account_info() if (bili_auth is not None and callable(getattr(bili_auth, "get_account_info", None))) else None
+        if (
+            bili_auth is not None
+            and bili_info is not None
+            and bool(getattr(bili_info, "is_logged_in", False))
+            and bool(getattr(bili_info, "need_refresh", False))
+            and callable(getattr(bili_auth, "has_refresh_token", None))
+            and bili_auth.has_refresh_token()
+            and callable(getattr(bili_auth, "maybe_auto_refresh", None))
+        ):
+            try:
+                await asyncio.wait_for(
+                    bili_auth.maybe_auto_refresh(force_probe=False),
+                    timeout=8.0,
+                )
+            except Exception as exc:
+                logger.debug(
+                    "[%s] Overview Bilibili silent cookie refresh skipped softly: %s",
+                    PLUGIN_NAME,
+                    type(exc).__name__,
+                )
+            bili_info = bili_auth.get_account_info()
         bili_logged = bool(getattr(bili_info, "is_logged_in", False)) if bili_info is not None else False
         bili_uid = str(getattr(bili_info, "mid", "") or "") if bili_logged else ""
         bili_nick = str(getattr(bili_info, "uname", "") or "") if bili_logged else ""
         bili_avatar = str(getattr(bili_info, "face", "") or "") if bili_logged else ""
         bili_level = _safe_int(getattr(bili_info, "level", 0), 0, lo=0) if bili_logged else 0
         bili_need_refresh = bool(getattr(bili_info, "need_refresh", False)) if bili_logged else False
+        bili_auto_refresh_fn = getattr(bili_auth, "get_auto_refresh_status", None) if bili_auth is not None else None
+        if callable(bili_auto_refresh_fn):
+            bili_ar = dict(bili_auto_refresh_fn() or {})
+        else:
+            has_rt = bool(
+                bili_auth is not None
+                and callable(getattr(bili_auth, "has_refresh_token", None))
+                and bili_auth.has_refresh_token()
+            )
+            bili_ar = {
+                "auto_refresh_supported": bili_auth is not None,
+                "has_refresh_token": has_rt,
+                "auto_refresh_ready": bool(bili_logged and has_rt),
+                "last_refreshed_at": 0.0,
+                "status_code": (
+                    "logged_out"
+                    if not bili_logged
+                    else ("missing_refresh_token" if not has_rt else ("pending_refresh" if bili_need_refresh else "ready"))
+                ),
+                "status_label": (
+                    "扫码登录后自动开启"
+                    if not bili_logged
+                    else ("旧登录缺续期凭证 · 建议重扫开启" if not has_rt else ("待静默续期 · 自动续期就绪" if bili_need_refresh else "自动续期正常"))
+                ),
+            }
         bili_status_text = (
-            "登录即将过期，建议重新扫码（用于高清视频 / AI 字幕与防风控）"
+            (
+                "登录即将过期，已开启自动静默续期（若持续提示可重新扫码）"
+                if bili_ar.get("auto_refresh_ready")
+                else "登录即将过期，建议重新扫码（用于高清视频 / AI 字幕与防风控）"
+            )
             if (bili_logged and bili_need_refresh)
             else (
                 "已登录 · 用于高清视频 / AI 字幕 / 热门刷片与防风控（分享均在 QQ 进行）"
@@ -1673,6 +1723,12 @@ class VideoWatchWebAPI:
                         "level": bili_level,
                         "status_text": bili_status_text,
                         "need_refresh": bili_need_refresh,
+                        "auto_refresh_supported": bool(bili_ar.get("auto_refresh_supported", True)),
+                        "has_refresh_token": bool(bili_ar.get("has_refresh_token", False)),
+                        "auto_refresh_ready": bool(bili_ar.get("auto_refresh_ready", False)),
+                        "last_refreshed_at": _safe_float(bili_ar.get("last_refreshed_at", 0.0), 0.0, lo=0.0),
+                        "auto_refresh_status": str(bili_ar.get("status_code") or "logged_out"),
+                        "auto_refresh_label": str(bili_ar.get("status_label") or ""),
                     },
                 },
                 "platforms": {
@@ -2743,19 +2799,35 @@ class VideoWatchWebAPI:
         sort_raw = self._query_param("sort", "recent").strip().lower() or "recent"
         sort_mode = "ranked" if sort_raw == "ranked" else "recent"
         try:
-            limit = max(1, min(100, int(self._query_param("limit", "30") or "30")))
+            limit = max(1, min(1000, int(self._query_param("limit", "30") or "30")))
         except ValueError:
             limit = 30
 
         store = getattr(self.plugin, "store", None)
         if store is None or not callable(getattr(store, "list_history", None)):
-            return _ok({"items": [], "sort": sort_mode})
+            return _ok({"items": [], "sort": sort_mode, "total": 0, "all_total": 0, "limit": limit, "has_more": False})
 
         try:
             items = await store.list_history(platform=plat_filter, limit=limit, order_by=sort_mode)
         except TypeError:
             items = await store.list_history(platform=plat_filter, limit=limit)
-        return _ok({"items": items, "sort": sort_mode})
+        count_fn = getattr(store, "count_history", None)
+        if callable(count_fn):
+            total_count = int(await count_fn(platform=plat_filter))
+            all_total_count = total_count if plat_filter is None else int(await count_fn(platform=None))
+        else:
+            total_count = len(items)
+            all_total_count = len(items)
+        return _ok(
+            {
+                "items": items,
+                "sort": sort_mode,
+                "total": total_count,
+                "all_total": all_total_count,
+                "limit": limit,
+                "has_more": total_count > len(items),
+            }
+        )
 
     # ------------------------------------------------------------------
     # 19a–19i. v1.3.0 Memory Search, Pin, Refresh, Rejected/Audit, Archive & Topics
@@ -2770,13 +2842,15 @@ class VideoWatchWebAPI:
         q = self._query_param("q", "").strip()
         platform = self._query_param("platform", "all").strip().lower() or "all"
         plat_filter = platform if platform in ("douyin", "bilibili") else None
-        top_k = _safe_int(self._query_param("top_k", "10"), 10, lo=1, hi=50)
+        top_k = _safe_int(self._query_param("top_k", "50"), 50, lo=1, hi=200)
 
         store = getattr(self.plugin, "store", None)
         fts5_enabled = bool(getattr(store, "_fts5_enabled", False)) if store is not None else False
         cfg = self._build_full_config_view()
         mem_cfg = cfg.get("memory", {})
         use_embedding = bool(mem_cfg.get("enable_embedding_search", False))
+        count_fn = getattr(store, "count_history", None) if store is not None else None
+        library_total = int(await count_fn(platform=plat_filter)) if callable(count_fn) else 0
 
         if not q or store is None or not callable(getattr(store, "search_watched", None)):
             return _ok(
@@ -2784,6 +2858,8 @@ class VideoWatchWebAPI:
                     "query": q,
                     "items": [],
                     "total": 0,
+                    "library_total": library_total,
+                    "top_k": top_k,
                     "fts5_enabled": fts5_enabled,
                     "embedding_enabled": use_embedding,
                 }
@@ -2816,6 +2892,8 @@ class VideoWatchWebAPI:
                 "query": q,
                 "items": items,
                 "total": len(items),
+                "library_total": max(library_total, len(items)),
+                "top_k": top_k,
                 "fts5_enabled": fts5_enabled,
                 "embedding_enabled": use_embedding,
             }

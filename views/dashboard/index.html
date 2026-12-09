@@ -271,6 +271,14 @@
               </div>
             </div>
 
+            <div class="dm-strip" id="bili-auto-refresh-strip">
+              <div class="dm-strip-info">
+                <span class="dm-strip-title">登录态自动续期</span>
+                <span id="bili-auto-refresh-badge" class="mini-badge">检测中</span>
+              </div>
+              <span id="bili-auto-refresh-meta" class="muted-text text-xs">免重扫静默续期</span>
+            </div>
+
             <div class="dm-strip">
               <div class="dm-strip-info">
                 <span class="dm-strip-title">QQ 智能分享</span>
@@ -1420,7 +1428,10 @@
             <div class="section-title-wrap">
               <span class="section-index">02</span>
               <div>
-                <h2>观看与分享记录</h2>
+                <div class="history-title-row">
+                  <h2>观看与分享记录</h2>
+                  <span id="history-total-pill" class="chip tabular">共 0 条</span>
+                </div>
                 <p class="panel-sub">支持中文全文 / 语义检索、按重要度置顶排序、查看喜欢理由，聊起时直接记起细节</p>
               </div>
             </div>
@@ -1434,8 +1445,14 @@
                 <button type="button" class="filter-btn is-active" data-history-sort="recent">最近观看</button>
                 <button type="button" class="filter-btn" data-history-sort="ranked">重要度 / 置顶</button>
               </div>
+              <select id="history-limit-select" class="select select-sm history-limit-select" aria-label="每页展示条数">
+                <option value="30" selected>展示 30 条</option>
+                <option value="60">展示 60 条</option>
+                <option value="120">展示 120 条</option>
+                <option value="1000">查看全部</option>
+              </select>
               <div class="history-search-group">
-                <input id="history-search" type="search" class="input input-sm history-search" placeholder="输入关键词或主题，回车语义检索…">
+                <input id="history-search" type="search" class="input input-sm history-search" placeholder="输入关键词或主题，回车语义检索全库…">
                 <button id="btn-history-search" type="button" class="btn btn-primary btn-sm">检索记忆</button>
                 <button id="btn-history-search-clear" type="button" class="btn btn-ghost btn-sm" hidden>清空检索</button>
               </div>
@@ -1447,6 +1464,14 @@
 
           <div id="history-list" class="history-grid">
             <div class="empty-state">正在读取历史记录…</div>
+          </div>
+
+          <div id="history-footer-bar" class="history-footer-bar" hidden>
+            <span id="history-footer-summary" class="muted-text text-sm"></span>
+            <div class="history-footer-actions">
+              <button id="btn-history-load-more" type="button" class="btn btn-secondary btn-sm">加载更多</button>
+              <button id="btn-history-show-all" type="button" class="btn btn-ghost btn-sm">查看全部</button>
+            </div>
           </div>
         </article>
 
@@ -1580,7 +1605,6 @@
             <button type="button" class="search-quick-chip" data-settings-q="归档">归档</button>
           </div>
         </div>
-
         <form id="settings-form" class="settings-layout" novalidate>
           <!-- 顶部 4 组 7 分区配置子导航（模型 / 双平台通用 / 哔哩哔哩 / 抖音，跨子页修改统一保存） -->
           <div id="settings-subnav" class="settings-subnav" role="tablist" aria-label="详细设置分区">
