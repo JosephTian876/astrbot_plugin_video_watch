@@ -155,6 +155,19 @@
         "_special": "select_provider",
         "default": ""
       },
+      "long_video_provider_id": {
+        "description": "长视频专用解析模型（独立通道，可选）",
+        "hint": "当视频时长达到或超过下方「长视频分流阈值」时，自动改用该独立通道解析，并放宽原生视频直传、全片音轨与关键帧采样上限；非常适合搭配按次计费的大上下文多模态模型，一条 10~30 分钟长视频同样仅算 1 次调用。留空则所有视频统一走看视频主大脑；独立通道失败时会自动回退主大脑。",
+        "type": "string",
+        "_special": "select_provider",
+        "default": ""
+      },
+      "long_video_threshold_s": {
+        "description": "长视频独立通道分流阈值（秒）",
+        "hint": "仅在指定「长视频专用解析模型」后生效：视频时长 ≥ 该秒数（默认 180 秒 / 3 分钟，范围 30~3600 秒）自动切入长视频独立通道，短片仍走主大脑快速解析。",
+        "type": "int",
+        "default": 180
+      },
       "fallback_provider_ids": {
         "description": "回退模型列表",
         "hint": "主模型不可用或报错（如超时/不支持视频 MIME）时按顺序尝试的备用视觉/对话模型。",

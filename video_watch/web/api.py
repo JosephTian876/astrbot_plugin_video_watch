@@ -268,6 +268,7 @@ def _load_schema_defaults() -> tuple[
 
 _CONFIG_NUMERIC_BOUNDS: dict[tuple[str, str], tuple[int | float | None, int | float | None]] = {
     ("extract", "max_ffmpeg_concurrency"): (1, 8),
+    ("understanding", "long_video_threshold_s"): (30, 3600),
     ("memory", "digest_refresh_ttl_hours"): (1, 8760),
     ("memory", "refresh_candidate_min_age_days"): (0, 3650),
     ("memory", "topic_digest_every_n"): (1, 500),
@@ -1781,6 +1782,13 @@ class VideoWatchWebAPI:
                 "comment_interact": comment_interact_summary,
                 "model": {
                     "vision_provider_id": vision_provider_id,
+                    "long_video_provider_id": str(und.get("long_video_provider_id") or "").strip(),
+                    "long_video_threshold_s": _safe_int(
+                        und.get("long_video_threshold_s", 180),
+                        180,
+                        lo=30,
+                        hi=3600,
+                    ),
                     "active_provider_id": active_provider_id,
                     "understanding_timeout_s": _safe_int(und.get("understanding_timeout_s", 60), 60, lo=5),
                     "stt_available": stt_info["available"],
@@ -1975,6 +1983,15 @@ class VideoWatchWebAPI:
         stt_info = self._inspect_stt_status()
         stt_providers = list(stt_info["providers"])
         cfg = self._build_full_config_view()
+        und_cfg = cfg.get("understanding", {}) if isinstance(cfg.get("understanding"), Mapping) else {}
+        configured_vision_id = str(und_cfg.get("vision_provider_id") or "").strip()
+        configured_long_video_id = str(und_cfg.get("long_video_provider_id") or "").strip()
+        long_video_threshold_s = _safe_int(
+            und_cfg.get("long_video_threshold_s", 180),
+            180,
+            lo=30,
+            hi=3600,
+        )
         configured_emb_id = str(cfg.get("memory", {}).get("embedding_provider_id") or "").strip()
         emb_info = await self._inspect_embedding_status(configured_embedding_id=configured_emb_id)
         return _ok(
@@ -1984,6 +2001,9 @@ class VideoWatchWebAPI:
                 "active_stt_provider_id": stt_info["active_id"],
                 "active_chat_provider_id": effective_chat_id,
                 "active_chat_provider_name": effective_chat_name,
+                "configured_vision_provider_id": configured_vision_id,
+                "configured_long_video_provider_id": configured_long_video_id,
+                "long_video_threshold_s": long_video_threshold_s,
                 "embedding_providers": list(emb_info["items"]),
                 "active_embedding_provider_id": emb_info["active_id"],
                 "effective_embedding_provider_id": emb_info["effective_id"],

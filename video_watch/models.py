@@ -1017,6 +1017,8 @@ class WatchConfig:
     browser_xhr_wait_s: float = 12.0
     provider_id: str = ""
     native_video_provider_id: str = ""
+    long_video_provider_id: str = ""
+    long_video_threshold_s: int = 180
     fallback_provider_ids: list[str] = field(default_factory=list)
     stt_provider_id: str = ""
     taste_provider_id: str = ""
@@ -1176,6 +1178,8 @@ class WatchConfig:
         # Understanding
         for src_k, dst_k in (
             ("vision_provider_id", "provider_id"),
+            ("long_video_provider_id", "long_video_provider_id"),
+            ("long_video_threshold_s", "long_video_threshold_s"),
             ("fallback_provider_ids", "fallback_provider_ids"),
             ("try_native_video", "enable_native_video"),
             ("try_native_audio", "enable_native_audio"),
@@ -1452,6 +1456,20 @@ class WatchConfig:
                 cfg.get("native_video_provider_id", defaults.native_video_provider_id)
                 or ""
             ).strip(),
+            long_video_provider_id=str(
+                cfg.get("long_video_provider_id", defaults.long_video_provider_id)
+                or ""
+            ).strip(),
+            long_video_threshold_s=min(
+                3600,
+                max(
+                    30,
+                    _safe_int(
+                        cfg.get("long_video_threshold_s"),
+                        defaults.long_video_threshold_s,
+                    ),
+                ),
+            ),
             fallback_provider_ids=fallbacks,
             stt_provider_id=str(
                 cfg.get("stt_provider_id", defaults.stt_provider_id) or ""

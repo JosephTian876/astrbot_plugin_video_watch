@@ -447,6 +447,8 @@
       },
       understanding: {
         vision_provider_id: "gemini-flash-vision",
+        long_video_provider_id: "",
+        long_video_threshold_s: 180,
         fallback_provider_ids: [],
         stt_provider_id: "",
         taste_provider_id: "",
@@ -1957,10 +1959,13 @@
           effective_embedding_provider_id: String(providersData.effective_embedding_provider_id || ""),
           active_chat_provider_id: String(providersData.active_chat_provider_id || ""),
           active_chat_provider_name: String(providersData.active_chat_provider_name || ""),
+          configured_long_video_provider_id: String(providersData.configured_long_video_provider_id || ""),
+          long_video_threshold_s: Number(providersData.long_video_threshold_s || 180),
         };
       }
       populateJudgeProviderSelects();
       populateVisionProviderSelect();
+      populateLongVideoProviderSelect();
       populateSttProviderSelect();
       populateEmbeddingProviderSelect();
       populateSmartLlmSlotSelects();
@@ -2257,6 +2262,51 @@
     sel.value = currentVal;
     sel.dataset.hydrated = "1";
     updateVisionAvailabilityHint(currentVal);
+  }
+
+  function updateLongVideoAvailabilityHint(selectedId, thresholdVal) {
+    const hint = $("long-video-availability-hint");
+    if (!hint) return;
+    const providers = Array.isArray(state.providers.chat_providers) ? state.providers.chat_providers : [];
+    const picked = String(selectedId ?? $("cfg-long-video-provider")?.value ?? "").trim();
+    const rawThresh = thresholdVal
+      ?? $("cfg-long-video-threshold")?.value
+      ?? getNested(state.config, "understanding.long_video_threshold_s", 180);
+    const parsedThresh = parseInt(String(rawThresh), 10);
+    const threshSec = Number.isFinite(parsedThresh) ? Math.max(30, Math.min(3600, parsedThresh)) : 180;
+    const approxMin = threshSec % 60 === 0 ? `${threshSec / 60}` : (threshSec / 60).toFixed(1);
+
+    if (!picked) {
+      hint.textContent = "未启用独立通道：所有视频统一走「看视频主大脑」；若有按次计费大上下文模型，选这里看长视频更省更稳。";
+      return;
+    }
+    const targetObj = providers.find((p) => p.id === picked) || null;
+    const label = targetObj ? formatProviderLabel(targetObj) : picked;
+    hint.textContent = `已指定长视频独立通道（${label}），≥ ${threshSec} 秒（约 ${approxMin} 分钟）的视频自动切入，失败自动回退主大脑。`;
+  }
+
+  function populateLongVideoProviderSelect(forceFromConfig = false) {
+    const sel = $("cfg-long-video-provider");
+    if (!sel) return;
+    const cfgVal = String(
+      getNested(
+        state.config,
+        "understanding.long_video_provider_id",
+        state.providers.configured_long_video_provider_id || ""
+      )
+    ).trim();
+    const preserveCurrent = !forceFromConfig && state.settingsDirty && sel.dataset.hydrated === "1";
+    const currentVal = preserveCurrent ? String(sel.value || "").trim() : cfgVal;
+
+    sel.innerHTML = buildGroupedVisionOptionsHtml(currentVal, "未启用（所有视频统一走看视频主大脑）", true);
+    sel.value = currentVal;
+    sel.dataset.hydrated = "1";
+
+    const threshInput = $("cfg-long-video-threshold");
+    const threshVal = (!forceFromConfig && state.settingsDirty && threshInput && threshInput.value !== "")
+      ? threshInput.value
+      : getNested(state.config, "understanding.long_video_threshold_s", state.providers.long_video_threshold_s || 180);
+    updateLongVideoAvailabilityHint(currentVal, threshVal);
   }
 
   function renderFallbackProviderPills() {
@@ -5686,6 +5736,7 @@
 
     populateJudgeProviderSelects(true);
     populateVisionProviderSelect(true);
+    populateLongVideoProviderSelect(true);
     populateSttProviderSelect(true);
     populateEmbeddingProviderSelect(true);
     populateSmartLlmSlotSelects(true);
@@ -6704,8 +6755,11 @@
         state.providers.effective_embedding_provider_id = String(data?.effective_embedding_provider_id || "");
         state.providers.active_chat_provider_id = String(data?.active_chat_provider_id || "");
         state.providers.active_chat_provider_name = String(data?.active_chat_provider_name || "");
+        state.providers.configured_long_video_provider_id = String(data?.configured_long_video_provider_id || "");
+        state.providers.long_video_threshold_s = Number(data?.long_video_threshold_s || 180);
         populateJudgeProviderSelects();
         populateVisionProviderSelect();
+        populateLongVideoProviderSelect();
         populateSttProviderSelect();
         populateEmbeddingProviderSelect();
         populateSmartLlmSlotSelects();
@@ -7059,6 +7113,18 @@
       cfgVisionSel.addEventListener("change", () => {
         updateVisionAvailabilityHint(cfgVisionSel.value);
       });
+    }
+    const cfgLongVideoSel = $("cfg-long-video-provider");
+    const cfgLongVideoThresh = $("cfg-long-video-threshold");
+    if (cfgLongVideoSel) {
+      cfgLongVideoSel.addEventListener("change", () => {
+        updateLongVideoAvailabilityHint(cfgLongVideoSel.value, cfgLongVideoThresh?.value);
+      });
+    }
+    if (cfgLongVideoThresh) {
+      const syncLvHint = () => updateLongVideoAvailabilityHint(cfgLongVideoSel?.value, cfgLongVideoThresh.value);
+      cfgLongVideoThresh.addEventListener("input", syncLvHint);
+      cfgLongVideoThresh.addEventListener("change", syncLvHint);
     }
     const cfgBiliReplySel = $("cfg-bili-reply-provider");
     if (cfgBiliReplySel) {

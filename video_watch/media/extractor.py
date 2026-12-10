@@ -348,27 +348,59 @@ async def compress_for_native_video(
     else:
         eff_duration = probe.duration_s if probe.duration_s > 0 else 60.0
     eff_duration = max(1.0, eff_duration)
-    audio_bps = 48_000 if probe.has_audio else 0
+    is_long_encode = eff_duration > 300.0
+    if not probe.has_audio:
+        audio_bps = 0
+        audio_ar = "24000"
+        audio_kbps = "48k"
+    elif eff_duration > 900.0:
+        audio_bps = 24_000
+        audio_ar = "16000"
+        audio_kbps = "24k"
+    elif is_long_encode:
+        audio_bps = 32_000
+        audio_ar = "16000"
+        audio_kbps = "32k"
+    else:
+        audio_bps = 48_000
+        audio_ar = "24000"
+        audio_kbps = "48k"
 
-    passes = [
-        (0.84, 720, "28"),
-        (0.68, 480, "32"),
-    ]
+    if is_long_encode:
+        passes: list[tuple[float, int, str, int | None]] = [
+            (0.84, 360, "32", 4 if eff_duration <= 900.0 else 2),
+            (0.68, 288, "35", 2 if eff_duration <= 900.0 else 1),
+        ]
+        eff_timeout_s = max(float(timeout_s), 180.0)
+    else:
+        passes = [
+            (0.84, 720, "28", None),
+            (0.68, 480, "32", None),
+        ]
+        eff_timeout_s = float(timeout_s)
+
     last_stderr = ""
     best_valid: tuple[int, Path] | None = None
     temp_paths: list[Path] = []
     suffix = dst.suffix or ".mp4"
     try:
-        for pass_idx, (safety_factor, max_dim, crf) in enumerate(passes, start=1):
+        for pass_idx, (safety_factor, max_dim, crf, target_fps) in enumerate(
+            passes, start=1
+        ):
             pass_tmp = dst.with_name(f"{dst.stem}.pass{pass_idx}{suffix}")
             temp_paths.append(pass_tmp)
             target_total_bps = int((target_bytes * 8 * safety_factor) / eff_duration)
-            video_bps = max(140_000, min(1_800_000, target_total_bps - audio_bps))
-            max_edge = max_dim if video_bps >= 420_000 else min(max_dim, 540)
+            if is_long_encode:
+                video_bps = max(24_000, min(900_000, target_total_bps - audio_bps))
+                max_edge = max_dim if video_bps >= 80_000 else min(max_dim, 288)
+            else:
+                video_bps = max(140_000, min(1_800_000, target_total_bps - audio_bps))
+                max_edge = max_dim if video_bps >= 420_000 else min(max_dim, 540)
             scale_filter = (
                 f"scale='if(gt(iw,ih),min(iw,{max_edge}),-2)':"
                 f"'if(gt(iw,ih),-2,min(ih,{max_edge}))'"
             )
+            vf_expr = f"fps={target_fps},{scale_filter}" if target_fps else scale_filter
             cmd: list[str] = [
                 binary,
                 "-y",
@@ -380,7 +412,7 @@ async def compress_for_native_video(
             cmd.extend(
                 [
                     "-vf",
-                    scale_filter,
+                    vf_expr,
                     "-c:v",
                     "libx264",
                     "-preset",
@@ -398,12 +430,12 @@ async def compress_for_native_video(
                 ]
             )
             if probe.has_audio:
-                cmd.extend(["-c:a", "aac", "-ac", "1", "-ar", "24000", "-b:a", "48k"])
+                cmd.extend(["-c:a", "aac", "-ac", "1", "-ar", audio_ar, "-b:a", audio_kbps])
             else:
                 cmd.append("-an")
             cmd.append(str(pass_tmp))
 
-            rc, _stdout, stderr = await _run_subprocess(cmd, timeout_s=timeout_s)
+            rc, _stdout, stderr = await _run_subprocess(cmd, timeout_s=eff_timeout_s)
             last_stderr = stderr.decode("utf-8", errors="replace").strip()
             if rc != 0 or not pass_tmp.is_file() or pass_tmp.stat().st_size == 0:
                 pass_tmp.unlink(missing_ok=True)

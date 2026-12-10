@@ -1253,8 +1253,8 @@ def test_v1_3_3_settings_6_scoped_pages_compact_picker_and_non_streaming_contrac
     all_dups = {k: c for k, c in Counter(all_keys).items() if c > 1}
     assert dups == {}, f"Duplicate data-cfg inside #settings-form: {dups}"
     assert all_dups == {}, f"Duplicate data-cfg across index.html: {all_dups}"
-    assert len(form_keys) == 105
-    assert len(all_keys) == 106
+    assert len(form_keys) == 107
+    assert len(all_keys) == 108
 
     # 2b. Verify ALL 9 model controls live in dedicated `models` sub-page, and other sub-pages stay clean
     m_models = re.search(r'<div id="settings-page-models"[\s\S]*?(?=<div id="settings-page-general-basic")', form_html)
@@ -1269,6 +1269,9 @@ def test_v1_3_3_settings_6_scoped_pages_compact_picker_and_non_streaming_contrac
         "btn-settings-refresh-providers",
         "cfg-vision-provider",
         "vision-availability-hint",
+        "cfg-long-video-provider",
+        "cfg-long-video-threshold",
+        "long-video-availability-hint",
         "cfg-stt-provider",
         "stt-availability-hint",
         "cfg-rg-judge-provider",
@@ -1287,6 +1290,8 @@ def test_v1_3_3_settings_6_scoped_pages_compact_picker_and_non_streaming_contrac
     ):
         assert f'id="{model_id}"' in models_html, f"Expected #{model_id} inside #settings-page-models"
     assert 'data-cfg="comment_interact.reply_provider_id"' not in models_html
+    assert 'data-cfg="understanding.long_video_provider_id"' in models_html
+    assert 'data-cfg="understanding.long_video_threshold_s"' in models_html
 
     assert 'id="cfg-vision-provider"' not in m_gen_basic.group(0)
     assert 'id="cfg-stt-provider"' not in m_gen_basic.group(0)
@@ -1338,6 +1343,7 @@ def test_v1_3_3_settings_6_scoped_pages_compact_picker_and_non_streaming_contrac
         ".modal-dialog.qr-dialog",
         ".qr-status-bar.is-danger",
         ".qr-status-bar.is-warning",
+        ".llm-slot-subrow",
         "overflow-wrap: anywhere",
         "max-width: 100%",
     ):
@@ -1378,6 +1384,8 @@ def test_v1_3_3_settings_6_scoped_pages_compact_picker_and_non_streaming_contrac
         "loadingInFlight",
         "openDouyinEmergencyImportIfAvailable",
         "formatCapDisplay",
+        "populateLongVideoProviderSelect",
+        "updateLongVideoAvailabilityHint",
     ):
         assert js_tok in js, f"Missing JS helper: {js_tok}"
 

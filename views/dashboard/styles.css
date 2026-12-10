@@ -4368,6 +4368,48 @@ button.kpi-card:hover {
   grid-column: 1 / -1;
 }
 
+.llm-slot-subrow {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: var(--r-sm);
+  background: var(--surface);
+  border: 1px solid var(--line);
+}
+
+.llm-slot-sublabel {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink);
+  white-space: nowrap;
+}
+
+.llm-slot-threshold-wrap {
+  width: 118px;
+  flex: 0 0 auto;
+}
+
+.llm-slot-threshold-wrap .input {
+  min-height: 30px;
+  padding: 4px 8px;
+  font-size: 12.5px;
+}
+
+.llm-slot-threshold-wrap .input-unit {
+  min-width: 34px;
+  padding: 0 8px;
+  font-size: 12px;
+}
+
+.llm-slot-subnote {
+  font-size: 12px;
+  color: var(--ink-soft);
+  margin-left: auto;
+  white-space: nowrap;
+}
+
 .fallback-slot-card {
   gap: 9px;
 }

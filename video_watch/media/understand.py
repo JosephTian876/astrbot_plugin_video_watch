@@ -1638,9 +1638,21 @@ class VideoUnderstandingEngine:
 
         return result
 
-    def select_native_video_providers(self) -> list[tuple[str, Any, str]]:
-        """Select eligible native-video providers: Gemini first, then OpenAI-compat relay."""
-        pref = (self.config.native_video_provider_id, self.config.provider_id)
+    def select_native_video_providers(
+        self, *, preferred_provider_id: str = ""
+    ) -> list[tuple[str, Any, str]]:
+        """Select eligible native-video providers: Gemini first, then OpenAI-compat relay.
+
+        When `preferred_provider_id` is supplied (e.g., dedicated long-video channel), it is
+        always placed at the very front regardless of Gemini vs OpenAI-compat transport,
+        followed by the normal fallback chain.
+        """
+        clean_pref = str(preferred_provider_id or "").strip()
+        pref = (
+            (clean_pref, self.config.native_video_provider_id, self.config.provider_id)
+            if clean_pref
+            else (self.config.native_video_provider_id, self.config.provider_id)
+        )
         gemini = [
             (pid, prov, "native_video_gemini")
             for pid, prov in self._ordered_candidate_providers(
@@ -1653,13 +1665,28 @@ class VideoUnderstandingEngine:
                 preferred_ids=pref, predicate=is_openai_compat_video_provider
             )
         ]
-        return [*gemini, *openai_compat]
+        routes = [*gemini, *openai_compat]
+        if clean_pref:
+            for idx, entry in enumerate(routes):
+                if entry[0] == clean_pref:
+                    if idx > 0:
+                        routes.insert(0, routes.pop(idx))
+                    break
+        return routes
 
     def select_vision_providers(
-        self, *, require_audio: bool = False
+        self,
+        *,
+        require_audio: bool = False,
+        preferred_provider_id: str = "",
     ) -> list[tuple[str, Any]]:
         """Select image-capable providers (optionally requiring audio modality)."""
-        pref = (self.config.provider_id, self.config.native_video_provider_id)
+        clean_pref = str(preferred_provider_id or "").strip()
+        pref = (
+            (clean_pref, self.config.provider_id, self.config.native_video_provider_id)
+            if clean_pref
+            else (self.config.provider_id, self.config.native_video_provider_id)
+        )
 
         def _ok(prov: Any) -> bool:
             if not provider_supports_image(prov):
@@ -1682,6 +1709,7 @@ class VideoUnderstandingEngine:
         *,
         max_output_tokens: int,
         system_prompt: str = _SYSTEM_PROMPT,
+        timeout_override_s: float | None = None,
     ) -> tuple[str, int]:
         from google.genai import types  # type: ignore[import-not-found]
 
@@ -1732,13 +1760,18 @@ class VideoUnderstandingEngine:
             )
         ]
 
+        eff_timeout = (
+            float(timeout_override_s)
+            if timeout_override_s is not None
+            else float(self.config.llm_timeout_s)
+        )
         result = await asyncio.wait_for(
             provider.client.models.generate_content(
                 model=model,
                 contents=contents,
                 config=config,
             ),
-            timeout=self.config.llm_timeout_s,
+            timeout=eff_timeout,
         )
         text, finish_reason, tokens = _extract_gemini_result_text(result)
         if not text:
@@ -1755,6 +1788,7 @@ class VideoUnderstandingEngine:
         *,
         max_output_tokens: int,
         system_prompt: str = _SYSTEM_PROMPT,
+        timeout_override_s: float | None = None,
     ) -> tuple[str, int]:
         model = _get_provider_model(provider)
         eff_max_tokens = max(2048, int(max_output_tokens))
@@ -1771,6 +1805,11 @@ class VideoUnderstandingEngine:
             },
         ]
 
+        eff_timeout = (
+            float(timeout_override_s)
+            if timeout_override_s is not None
+            else float(self.config.llm_timeout_s)
+        )
         resp = await asyncio.wait_for(
             provider.client.chat.completions.create(
                 model=model,
@@ -1779,7 +1818,7 @@ class VideoUnderstandingEngine:
                 temperature=0.4,
                 stream=False,
             ),
-            timeout=self.config.llm_timeout_s,
+            timeout=eff_timeout,
         )
         choices = getattr(resp, "choices", None) or ()
         if not choices:
@@ -1801,6 +1840,7 @@ class VideoUnderstandingEngine:
         audio_path: Path | None = None,
         max_output_tokens: int = 4096,
         system_prompt: str = _SYSTEM_PROMPT,
+        timeout_override_s: float | None = None,
     ) -> tuple[str, int]:
         """Send JPEG/PNG keyframes (+ optional MP3 audio) directly via non-streaming Gemini generate_content.
 
@@ -1877,9 +1917,14 @@ class VideoUnderstandingEngine:
         _clamp_gemini_thinking_for_digest(config)
 
         contents = [types.UserContent(parts=parts)]
+        eff_timeout = (
+            float(timeout_override_s)
+            if timeout_override_s is not None
+            else float(self.config.llm_timeout_s)
+        )
         result = await asyncio.wait_for(
             gen_fn(model=model, contents=contents, config=config),
-            timeout=self.config.llm_timeout_s,
+            timeout=eff_timeout,
         )
         text, finish_reason, tokens = _extract_gemini_result_text(result)
         if not text:
@@ -1899,6 +1944,7 @@ class VideoUnderstandingEngine:
         audio_path: Path | None = None,
         max_output_tokens: int = 4096,
         system_prompt: str = _SYSTEM_PROMPT,
+        timeout_override_s: float | None = None,
     ) -> tuple[str, int]:
         """Prefer direct non-streaming Gemini generate_content for local keyframes/audio; fall back to AstrBot llm_generate."""
         all_local_images = bool(image_urls) and all(
@@ -1914,6 +1960,7 @@ class VideoUnderstandingEngine:
                     audio_path=audio_path,
                     max_output_tokens=max_output_tokens,
                     system_prompt=system_prompt,
+                    timeout_override_s=timeout_override_s,
                 )
             except (TimeoutError, asyncio.TimeoutError):
                 raise
@@ -1933,6 +1980,7 @@ class VideoUnderstandingEngine:
             audio_urls=[str(audio_path)] if audio_path is not None else None,
             max_output_tokens=max_output_tokens,
             system_prompt=system_prompt,
+            timeout_override_s=timeout_override_s,
         )
 
     async def _call_astrbot_vlm(
@@ -1944,6 +1992,7 @@ class VideoUnderstandingEngine:
         audio_urls: list[str] | None = None,
         max_output_tokens: int = 4096,
         system_prompt: str = _SYSTEM_PROMPT,
+        timeout_override_s: float | None = None,
     ) -> tuple[str, int]:
         kwargs: dict[str, Any] = {
             "chat_provider_id": provider_id,
@@ -1954,9 +2003,14 @@ class VideoUnderstandingEngine:
         }
         if audio_urls:
             kwargs["audio_urls"] = audio_urls
+        eff_timeout = (
+            float(timeout_override_s)
+            if timeout_override_s is not None
+            else float(self.config.llm_timeout_s)
+        )
         resp = await asyncio.wait_for(
             self.context.llm_generate(**kwargs),
-            timeout=self.config.llm_timeout_s,
+            timeout=eff_timeout,
         )
         text, tokens = _extract_llm_response_text(resp)
         if image_urls and not (text or "").strip():
@@ -2216,6 +2270,27 @@ class VideoUnderstandingEngine:
 
             rescued_fallback: VideoDigest | None = None
 
+            # Dedicated Long-Video Channel routing (ideal for per-request multimodal models)
+            lv_pid = str(getattr(self.config, "long_video_provider_id", "") or "").strip()
+            lv_thresh = max(30, int(getattr(self.config, "long_video_threshold_s", 180) or 180))
+            is_long_video_route = bool(
+                lv_pid and duration_s > 0 and duration_s >= float(lv_thresh)
+            )
+            if is_long_video_route:
+                logger.info(
+                    "Routing long video %s (%.0fs >= %ds) to dedicated long-video channel: %s",
+                    media.media_key,
+                    duration_s,
+                    lv_thresh,
+                    lv_pid,
+                )
+            route_preferred_pid = lv_pid if is_long_video_route else ""
+            route_timeout_override_s: float | None = (
+                max(float(self.config.llm_timeout_s), 120.0)
+                if is_long_video_route
+                else None
+            )
+
             # Tier 1: Native MP4 Video (non-streaming, bounded by llm_timeout_s)
             if self.config.native_video_max_duration_s <= 0:
                 native_limit_s = -1.0
@@ -2224,6 +2299,13 @@ class VideoUnderstandingEngine:
                     self.config.native_video_max_duration_s,
                     preset.native_video_max_duration_s,
                 )
+                if is_long_video_route:
+                    native_limit_s = max(native_limit_s, 1800.0)
+            native_target_bytes_override: int | None = (
+                min(18_000_000, max(int(self.config.native_video_target_bytes), 14_000_000))
+                if is_long_video_route
+                else None
+            )
             can_try_native = self.config.enable_native_video and (
                 native_limit_s <= 0 or duration_s <= 0 or duration_s <= native_limit_s
             )
@@ -2236,6 +2318,9 @@ class VideoUnderstandingEngine:
                     max_output_tokens=max_out_tokens,
                     native_limit_s=native_limit_s,
                     persona_taste_profile=persona_taste_profile,
+                    preferred_provider_id=route_preferred_pid,
+                    timeout_override_s=route_timeout_override_s,
+                    target_bytes_override=native_target_bytes_override,
                 )
                 if native_digest is not None:
                     if (
@@ -2265,6 +2350,8 @@ class VideoUnderstandingEngine:
                 if self.config.frames_target > 0
                 else preset.target_frames
             )
+            if is_long_video_route and self.config.frames_target <= 0:
+                effective_target_frames = max(effective_target_frames, 12)
             effective_max_edge = (
                 self.config.frame_max_edge
                 if self.config.frame_max_edge > 0
@@ -2301,11 +2388,12 @@ class VideoUnderstandingEngine:
             audio_path: Path | None = None
             if self.config.enable_native_audio or self.config.use_stt_fallback:
                 try:
-                    audio_max_dur = (
-                        -1.0
-                        if self.config.max_video_duration_s <= 0
-                        else min(180.0, self.config.max_video_duration_s)
-                    )
+                    if self.config.max_video_duration_s <= 0:
+                        audio_max_dur = -1.0
+                    elif is_long_video_route:
+                        audio_max_dur = max(180.0, min(1800.0, float(duration_s)))
+                    else:
+                        audio_max_dur = min(180.0, self.config.max_video_duration_s)
                     audio_path = await extract_audio_track(
                         video_path,
                         workdir / "audio.mp3",
@@ -2334,6 +2422,8 @@ class VideoUnderstandingEngine:
                     preset=preset,
                     max_output_tokens=max_out_tokens,
                     persona_taste_profile=persona_taste_profile,
+                    preferred_provider_id=route_preferred_pid,
+                    timeout_override_s=route_timeout_override_s,
                 )
                 if tier2_digest is not None:
                     if (
@@ -2368,6 +2458,8 @@ class VideoUnderstandingEngine:
                 max_output_tokens=max_out_tokens,
                 require_stt=bool(rescued_fallback is not None),
                 persona_taste_profile=persona_taste_profile,
+                preferred_provider_id=route_preferred_pid,
+                timeout_override_s=route_timeout_override_s,
             )
             if tier3_digest is not None:
                 if (
@@ -2696,17 +2788,27 @@ class VideoUnderstandingEngine:
         max_output_tokens: int,
         native_limit_s: float,
         persona_taste_profile: str = "",
+        preferred_provider_id: str = "",
+        timeout_override_s: float | None = None,
+        target_bytes_override: int | None = None,
     ) -> VideoDigest | None:
-        routes = self.select_native_video_providers()
+        routes = self.select_native_video_providers(
+            preferred_provider_id=preferred_provider_id
+        )
         if not routes:
             return None
 
+        eff_target_bytes = (
+            int(target_bytes_override)
+            if target_bytes_override is not None
+            else int(self.config.native_video_target_bytes)
+        )
         safe_stem = re.sub(r"[^A-Za-z0-9_-]", "_", media.media_id or "video")
         try:
             compressed_path = await compress_for_native_video(
                 video_path,
                 workdir / f"{safe_stem}_native.mp4",
-                target_bytes=self.config.native_video_target_bytes,
+                target_bytes=eff_target_bytes,
                 max_duration_s=native_limit_s,
                 ffmpeg_bin=self.config.ffmpeg_path,
                 ffprobe_bin=self.config.ffprobe_path,
@@ -2720,10 +2822,12 @@ class VideoUnderstandingEngine:
             )
             return None
 
-        if not mp4_bytes or (
-            self.config.max_download_bytes > 0
-            and len(mp4_bytes) > self.config.max_download_bytes
-        ):
+        eff_max_inline = (
+            max(int(self.config.max_download_bytes), eff_target_bytes)
+            if self.config.max_download_bytes > 0
+            else -1
+        )
+        if not mp4_bytes or (eff_max_inline > 0 and len(mp4_bytes) > eff_max_inline):
             return None
 
         prompt = _build_user_prompt(
@@ -2738,11 +2842,19 @@ class VideoUnderstandingEngine:
             try:
                 if mode_name == "native_video_gemini":
                     text, tokens = await self._call_gemini_native_video(
-                        prov, mp4_bytes, prompt, max_output_tokens=max_output_tokens
+                        prov,
+                        mp4_bytes,
+                        prompt,
+                        max_output_tokens=max_output_tokens,
+                        timeout_override_s=timeout_override_s,
                     )
                 else:
                     text, tokens = await self._call_openai_compat_video(
-                        prov, mp4_bytes, prompt, max_output_tokens=max_output_tokens
+                        prov,
+                        mp4_bytes,
+                        prompt,
+                        max_output_tokens=max_output_tokens,
+                        timeout_override_s=timeout_override_s,
                     )
             except Exception as exc:
                 if is_model_not_found_error(exc):
@@ -2782,8 +2894,13 @@ class VideoUnderstandingEngine:
         preset: AnalysisDepthPreset,
         max_output_tokens: int,
         persona_taste_profile: str = "",
+        preferred_provider_id: str = "",
+        timeout_override_s: float | None = None,
     ) -> VideoDigest | None:
-        providers = self.select_vision_providers(require_audio=True)
+        providers = self.select_vision_providers(
+            require_audio=True,
+            preferred_provider_id=preferred_provider_id,
+        )
         if not providers:
             return None
 
@@ -2805,6 +2922,7 @@ class VideoUnderstandingEngine:
                     image_urls=frame_strs,
                     audio_path=audio_path,
                     max_output_tokens=max_output_tokens,
+                    timeout_override_s=timeout_override_s,
                 )
             except Exception as exc:
                 if is_model_not_found_error(exc):
@@ -2848,8 +2966,13 @@ class VideoUnderstandingEngine:
         workdir: Path | None = None,
         require_stt: bool = False,
         persona_taste_profile: str = "",
+        preferred_provider_id: str = "",
+        timeout_override_s: float | None = None,
     ) -> VideoDigest | None:
-        providers = self.select_vision_providers(require_audio=False)
+        providers = self.select_vision_providers(
+            require_audio=False,
+            preferred_provider_id=preferred_provider_id,
+        )
         if not providers:
             return None
 
@@ -2927,6 +3050,7 @@ class VideoUnderstandingEngine:
                     prompt=prompt,
                     image_urls=frame_strs,
                     max_output_tokens=max_output_tokens,
+                    timeout_override_s=timeout_override_s,
                 )
             except Exception as exc:
                 if is_model_not_found_error(exc):

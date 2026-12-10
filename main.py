@@ -300,6 +300,8 @@ def build_watch_config(
         "browser_nav_timeout_s": float(_int(brw, "page_timeout_s", 25, lo=5)),
         "browser_xhr_wait_s": float(min(20, _int(brw, "page_timeout_s", 25, lo=5))),
         "provider_id": str(und.get("vision_provider_id") or "").strip(),
+        "long_video_provider_id": str(und.get("long_video_provider_id") or "").strip(),
+        "long_video_threshold_s": min(3600, _int(und, "long_video_threshold_s", 180, lo=30)),
         "fallback_provider_ids": und.get("fallback_provider_ids") or [],
         "max_output_tokens": max(2048, _int(und, "max_output_tokens", 4096, lo=2048)),
         "llm_timeout_s": float(min(300, _int(und, "understanding_timeout_s", 60, lo=10))),

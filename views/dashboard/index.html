@@ -1675,6 +1675,26 @@
                   <small id="vision-availability-hint" class="field-hint">正在检测当前可用看视频模型…</small>
                 </label>
 
+                <div class="field llm-slot-card">
+                  <label for="cfg-long-video-provider" class="field-label">长视频专用解析模型（独立通道）</label>
+                  <select id="cfg-long-video-provider" class="select" data-cfg="understanding.long_video_provider_id">
+                    <option value="">未启用（所有视频统一走看视频主大脑）</option>
+                  </select>
+                  <div class="llm-slot-subrow">
+                    <label for="cfg-long-video-threshold" class="llm-slot-sublabel">分流阈值（≥ 时走独立通道）</label>
+                    <div class="input-unit-wrap llm-slot-threshold-wrap">
+                      <input id="cfg-long-video-threshold" type="number" class="input input-sm" min="30" max="3600" data-cfg="understanding.long_video_threshold_s" data-type="int">
+                      <span class="input-unit">秒</span>
+                    </div>
+                    <span class="llm-slot-subnote">默认 180 秒 = 3 分钟</span>
+                  </div>
+                  <small id="long-video-availability-hint" class="field-hint">未启用独立通道：所有视频统一走「看视频主大脑」；若有按次计费大上下文模型，选这里看长视频更省更稳。</small>
+                  <small class="field-hint">
+                    <span class="hint-line hint-role"><em>作用</em>超过阈值自动走独立通道并放宽原生直传与全片音画上限，失败自动回退主大脑</span>
+                    <span class="hint-line hint-def"><em>省钱</em>适合配按次计费多模态模型，10~30 分钟长视频同样仅算 1 次调用</span>
+                  </small>
+                </div>
+
                 <label class="field llm-slot-card">
                   <span class="field-label">语音转写模型（STT）</span>
                   <select id="cfg-stt-provider" class="select" data-cfg="understanding.stt_provider_id">
@@ -1702,7 +1722,7 @@
                   <small id="cfg-bili-reply-provider-hint" class="field-hint">留空最省心：已绑定熟人自动沿用对应私聊的 AstrBot 对话模型，未绑定网友使用默认对话模型；与「03 口味、待看与 @ 互动」双向同步。</small>
                 </label>
 
-                <label class="field llm-slot-card llm-slot-span-2">
+                <label class="field llm-slot-card">
                   <span class="field-label">向量语义检索模型（可选）</span>
                   <select id="cfg-embedding-provider" class="select" data-cfg="memory.embedding_provider_id">
                     <option value="">自动使用 AstrBot 默认向量模型</option>

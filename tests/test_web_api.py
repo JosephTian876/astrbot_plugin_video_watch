@@ -501,3 +501,103 @@ async def test_douyin_qr_start_timeout_and_auto_browser_channel_config(
         assert save_res["data"]["config"]["browser"]["channel"] == "auto"
     finally:
         await store.close()
+
+
+@pytest.mark.asyncio
+async def test_long_video_channel_config_providers_roundtrip_and_validation(
+    tmp_path: Path,
+) -> None:
+    """Verify POST /config, GET /config, GET /providers, WatchConfig, and build_watch_config for long-video channel."""
+    from main import build_watch_config
+
+    store = WatchStore(tmp_path / "web_long_video.sqlite3")
+    await store.initialize()
+    ctx = _FakeAstrBotContext()
+
+    class _LongVideoPlugin:
+        PLUGIN_VERSION = "1.3.3"
+
+        def __init__(self) -> None:
+            self.context = ctx
+            self.config = _FakeSaveableDict()
+            self.watch_config = WatchConfig()
+            self.store = store
+
+        async def apply_config_update(self) -> None:
+            self.watch_config = build_watch_config(self.config, data_dir=tmp_path)
+
+    plugin = _LongVideoPlugin()
+    req_holder: dict[str, Any] = {"req": _FakeReq(username="admin", body={})}
+    api = VideoWatchWebAPI(plugin, request_getter=lambda: req_holder["req"])
+
+    try:
+        assert len(api.route_specs()) == 35
+
+        # 1. Defaults in GET /config & GET /providers
+        cfg_default = await api.api_get_config()
+        assert cfg_default["data"]["understanding"]["long_video_provider_id"] == ""
+        assert cfg_default["data"]["understanding"]["long_video_threshold_s"] == 180
+
+        prov_default = await api.api_providers()
+        assert prov_default["data"]["configured_vision_provider_id"] == ""
+        assert prov_default["data"]["configured_long_video_provider_id"] == ""
+        assert prov_default["data"]["long_video_threshold_s"] == 180
+
+        # 2. Valid POST /config round-trip updates GET /config, GET /providers, and WatchConfig
+        req_holder["req"] = _FakeReq(
+            username="admin",
+            body={
+                "understanding": {
+                    "vision_provider_id": "gemini_main",
+                    "long_video_provider_id": "per_call_long_video",
+                    "long_video_threshold_s": 240,
+                }
+            },
+        )
+        r_save = await api.api_save_config()
+        assert r_save["status"] == "ok"
+        assert r_save["data"]["config"]["understanding"]["long_video_provider_id"] == "per_call_long_video"
+        assert r_save["data"]["config"]["understanding"]["long_video_threshold_s"] == 240
+        assert plugin.watch_config.provider_id == "gemini_main"
+        assert plugin.watch_config.long_video_provider_id == "per_call_long_video"
+        assert plugin.watch_config.long_video_threshold_s == 240
+
+        r_get = await api.api_get_config()
+        assert r_get["data"]["understanding"]["long_video_provider_id"] == "per_call_long_video"
+        assert r_get["data"]["understanding"]["long_video_threshold_s"] == 240
+
+        r_prov = await api.api_providers()
+        assert r_prov["data"]["configured_vision_provider_id"] == "gemini_main"
+        assert r_prov["data"]["configured_long_video_provider_id"] == "per_call_long_video"
+        assert r_prov["data"]["long_video_threshold_s"] == 240
+
+        # WatchConfig.from_mapping supports both nested understanding and flat keys with 30..3600 clamp
+        wc_nested = WatchConfig.from_mapping(
+            {"understanding": {"long_video_provider_id": "lv_nested", "long_video_threshold_s": 10}}
+        )
+        assert wc_nested.long_video_provider_id == "lv_nested"
+        assert wc_nested.long_video_threshold_s == 30
+        wc_flat = WatchConfig.from_mapping(
+            {"long_video_provider_id": "lv_flat", "long_video_threshold_s": 9999}
+        )
+        assert wc_flat.long_video_provider_id == "lv_flat"
+        assert wc_flat.long_video_threshold_s == 3600
+
+        # 3. Validation rejects out-of-range thresholds (< 30 or > 3600) and non-string provider IDs
+        for bad_patch in (
+            {"understanding": {"long_video_threshold_s": 29}},
+            {"understanding": {"long_video_threshold_s": 0}},
+            {"understanding": {"long_video_threshold_s": -1}},
+            {"understanding": {"long_video_threshold_s": 3601}},
+            {"understanding": {"long_video_threshold_s": True}},
+            {"understanding": {"long_video_provider_id": 123}},
+        ):
+            req_holder["req"] = _FakeReq(username="admin", body=bad_patch)
+            with pytest.raises(ValueError):
+                await api.api_save_config()
+
+        # Rejected writes must not mutate saved config
+        assert plugin.config["understanding"]["long_video_provider_id"] == "per_call_long_video"
+        assert plugin.config["understanding"]["long_video_threshold_s"] == 240
+    finally:
+        await store.close()
