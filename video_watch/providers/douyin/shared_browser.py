@@ -151,8 +151,8 @@ _SAMESITE_MAP: dict[str, str] = {
 }
 
 
-def parse_cookies(raw_cookie_str: str) -> list[dict[str, Any]]:
-    """Parse DevTools JSON cookie array OR `k=v; k=v` header string for Patchright."""
+def _parse_cookies_fallback(raw_cookie_str: str) -> list[dict[str, Any]]:
+    """Fallback parser (JSON / Netscape / simple cURL / `k=v`) if `cookie_import` is unavailable."""
     text = (raw_cookie_str or "").strip()
     if not text:
         return []
@@ -199,6 +199,59 @@ def parse_cookies(raw_cookie_str: str) -> list[dict[str, Any]]:
                 parsed_list.append(cookie)
             return parsed_list
 
+    # Netscape cookies.txt fallback (7 tab-separated columns, supporting #HttpOnly_ prefix)
+    netscape_rows: list[dict[str, Any]] = []
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        http_only = False
+        if line.startswith("#HttpOnly_"):
+            http_only = True
+            line = line[len("#HttpOnly_") :]
+        elif line.startswith("#"):
+            continue
+        cols = line.split("\t")
+        if len(cols) >= 7:
+            domain = cols[0].strip() or ".douyin.com"
+            path = cols[2].strip() or "/"
+            secure = cols[3].strip().upper() == "TRUE"
+            name = cols[5].strip()
+            value = cols[6].strip()
+            if not name:
+                continue
+            item: dict[str, Any] = {
+                "name": name,
+                "value": value,
+                "domain": domain,
+                "path": path,
+                "httpOnly": http_only,
+                "secure": secure,
+            }
+            try:
+                exp_f = float(cols[4].strip())
+                if exp_f > 0:
+                    item["expires"] = exp_f
+            except ValueError:
+                pass
+            netscape_rows.append(item)
+    if netscape_rows:
+        return netscape_rows
+
+    # Simple cURL `-H 'Cookie: ...'` / `-b '...'` / `--cookie '...'` extraction fallback
+    if re.match(r"^\s*curl(?:\.exe)?\b", text, re.IGNORECASE):
+        collapsed = re.sub(r"\\\r?\n|\^\r?\n", " ", text)
+        collapsed = collapsed.replace('^"', '"')
+        chunks: list[str] = []
+        for pat in (
+            r"(?:-H|--header)\s+['\"]cookie\s*:\s*([^'\"]+)['\"]",
+            r"(?:-b|--cookie)\s+['\"]([^'\"]+)['\"]",
+        ):
+            for match in re.finditer(pat, collapsed, re.IGNORECASE):
+                chunks.append(match.group(1))
+        if chunks:
+            text = "; ".join(chunks)
+
     if text.lower().startswith("cookie:"):
         text = text.split(":", 1)[1].strip()
     for part in text.split(";"):
@@ -218,6 +271,20 @@ def parse_cookies(raw_cookie_str: str) -> list[dict[str, Any]]:
             }
         )
     return parsed_list
+
+
+def parse_cookies(raw_cookie_str: str) -> list[dict[str, Any]]:
+    """Parse universal cookie formats (cURL / Netscape / JSON / header) for Patchright."""
+    try:
+        from ..cookie_import import parse_universal_cookies
+
+        return parse_universal_cookies(
+            raw_cookie_str,
+            default_domain=".douyin.com",
+            domain_suffixes=("douyin.com", "bytedance.com", "iesdouyin.com"),
+        )
+    except ImportError:
+        return _parse_cookies_fallback(raw_cookie_str)
 
 
 @dataclass(frozen=True)
@@ -759,6 +826,53 @@ def extract_data_uri_png(src: str, *, min_bytes: int = 500) -> bytes | None:
     return None
 
 
+def _is_douyin_qrcode_response_url(url: str) -> bool:
+    """Return True when a response URL matches Douyin's QR code generation endpoint."""
+    lower = str(url or "").strip().lower()
+    if not lower:
+        return False
+    if "check_qrconnect" in lower or "check_qrcode" in lower or "poll" in lower:
+        return False
+    if "/get_qrcode" in lower:
+        return True
+    if ("sso.douyin.com" in lower or "passport.douyin.com" in lower) and "qrcode" in lower:
+        return True
+    return False
+
+
+def _extract_douyin_qr_payload(payload: Any) -> tuple[str, bytes | None]:
+    """Extract `(qr_url, qr_png_bytes)` from a Douyin `/get_qrcode` JSON payload."""
+    if not isinstance(payload, Mapping):
+        return "", None
+    data = payload.get("data")
+    section = data if isinstance(data, Mapping) else payload
+
+    qr_url = ""
+    for src in (section, payload):
+        if not isinstance(src, Mapping):
+            continue
+        for key in ("qrcode_index_url", "app_url", "qrcode_url"):
+            val = str(src.get(key) or "").strip()
+            if val and val.lower().startswith(("http://", "https://", "snssdk", "aweme://")):
+                qr_url = val
+                break
+        if qr_url:
+            break
+
+    qr_png: bytes | None = None
+    raw_qr = str(section.get("qrcode") or "").strip()
+    if not raw_qr and section is not payload:
+        raw_qr = str(payload.get("qrcode") or "").strip()
+    if raw_qr:
+        if raw_qr.lower().startswith("data:image/"):
+            qr_png = extract_data_uri_png(raw_qr, min_bytes=500)
+        else:
+            qr_png = extract_data_uri_png(
+                f"data:image/png;base64,{raw_qr}", min_bytes=500
+            )
+    return qr_url, qr_png
+
+
 def _downscale_png_bytes(png_bytes: bytes, *, max_width: int = 640) -> bytes:
     """Downscale oversized fallback full-page PNGs cleanly via Pillow (fail-open if unavailable)."""
     try:
@@ -1280,6 +1394,100 @@ class SharedBrowserManager:
             / "browser_profile"
         )
 
+    def _cookie_cache_path(self) -> Path:
+        return self._profile_dir_path().parent / "douyin_cookies.json"
+
+    def _save_cookie_cache(self, cookies: list[dict[str, Any]]) -> None:
+        """Persist validated Douyin cookies atomically (UTF-8 no-BOM, 0o600 POSIX)."""
+        if not cookies:
+            return
+        cache_path = self._cookie_cache_path()
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = cache_path.with_suffix(".json.tmp")
+        payload = {
+            "version": 1,
+            "saved_at": round(time.time(), 3),
+            "cookies": [dict(c) for c in cookies if isinstance(c, Mapping)],
+        }
+        try:
+            tmp_path.write_text(
+                json.dumps(payload, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+            if os.name != "nt":
+                try:
+                    os.chmod(tmp_path, 0o600)
+                except OSError:
+                    pass
+            os.replace(tmp_path, cache_path)
+            if os.name != "nt":
+                try:
+                    os.chmod(cache_path, 0o600)
+                except OSError:
+                    pass
+            logger.debug("Saved %d Douyin cookie(s) to offline cache.", len(payload["cookies"]))
+        except OSError as exc:
+            logger.debug("Failed to save Douyin offline cookie cache: %s", exc)
+            try:
+                if tmp_path.exists():
+                    tmp_path.unlink()
+            except OSError:
+                pass
+
+    def _load_cookie_cache(self) -> list[dict[str, Any]]:
+        """Load cached Douyin cookies from `douyin_cookies.json` (fail-open to empty list)."""
+        cache_path = self._cookie_cache_path()
+        if not cache_path.is_file():
+            return []
+        try:
+            raw = json.loads(cache_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            logger.debug("Could not read Douyin offline cookie cache: %s", exc)
+            return []
+        entries = raw.get("cookies") if isinstance(raw, Mapping) else raw
+        if not isinstance(entries, list):
+            return []
+        sanitized: list[dict[str, Any]] = []
+        for entry in entries:
+            if not isinstance(entry, Mapping):
+                continue
+            name = str(entry.get("name") or "").strip()
+            if not name:
+                continue
+            item: dict[str, Any] = {
+                "name": name,
+                "value": str(entry.get("value") if entry.get("value") is not None else ""),
+                "domain": str(entry.get("domain") or ".douyin.com").strip() or ".douyin.com",
+                "path": str(entry.get("path") or "/").strip() or "/",
+            }
+            if "httpOnly" in entry:
+                item["httpOnly"] = bool(entry["httpOnly"])
+            if "secure" in entry:
+                item["secure"] = bool(entry["secure"])
+            raw_ss = str(entry.get("sameSite") or "").strip().lower()
+            if raw_ss in _SAMESITE_MAP:
+                item["sameSite"] = _SAMESITE_MAP[raw_ss]
+            exp = entry.get("expires", entry.get("expirationDate"))
+            if exp is not None:
+                try:
+                    exp_f = float(exp)
+                    if exp_f > 0:
+                        item["expires"] = exp_f
+                except (TypeError, ValueError):
+                    pass
+            sanitized.append(item)
+        return sanitized
+
+    def _clear_cookie_cache(self) -> None:
+        """Delete offline Douyin cookie cache file safely."""
+        cache_path = self._cookie_cache_path()
+        for target in (cache_path, cache_path.with_suffix(".json.tmp")):
+            try:
+                if target.exists():
+                    target.unlink()
+            except OSError as exc:
+                logger.debug("Failed to remove Douyin cookie cache file: %s", exc)
+
     def _has_persisted_profile(self) -> bool:
         profile_dir = self._profile_dir_path()
         if not profile_dir.is_dir():
@@ -1553,6 +1761,22 @@ class SharedBrowserManager:
             if self._browser_pid is not None
             else None
         )
+
+        # Auto-inject offline cached Douyin cookies into a freshly launched context when not logged in
+        cached_cookies = self._load_cookie_cache()
+        if cached_cookies and _has_valid_sessionid(cached_cookies):
+            try:
+                if not await self._check_login_cookies_locked():
+                    add_fn = getattr(ctx, "add_cookies", None)
+                    if callable(add_fn):
+                        await add_fn(cached_cookies)
+                        await self._check_login_cookies_locked()
+                        logger.info(
+                            "Auto-injected %d cached Douyin cookie(s) into fresh browser context.",
+                            len(cached_cookies),
+                        )
+            except Exception as exc:
+                logger.debug("Failed to auto-inject cached Douyin cookies: %s", exc)
         return ctx
 
     @asynccontextmanager
@@ -1643,24 +1867,29 @@ class SharedBrowserManager:
         return logged_in
 
     async def check_login_session(self, *, launch_if_needed: bool = False) -> bool:
-        """Check whether persistent Edge context holds non-empty `sessionid` cookie."""
+        """Check whether persistent Edge context (or offline cache) holds non-empty `sessionid` cookie."""
         async with self.lock:
             if self._context is None:
+                cached_logged_in = _has_valid_sessionid(self._load_cookie_cache())
                 if (
                     not launch_if_needed
                     or not self.config.browser_enabled
                     or self.is_shutting_down
                     or self.captcha_tripped
-                    or not self._has_persisted_profile()
+                    or not (self._has_persisted_profile() or cached_logged_in)
                 ):
-                    self.is_logged_in = False
-                    return False
+                    self.is_logged_in = bool(
+                        cached_logged_in
+                        and not self.is_shutting_down
+                        and not self.captcha_tripped
+                    )
+                    return self.is_logged_in
                 try:
                     await self._ensure_context_locked()
                 except Exception as exc:
                     logger.debug("Cold-start login session check could not launch browser: %s", exc)
-                    self.is_logged_in = False
-                    return False
+                    self.is_logged_in = cached_logged_in
+                    return self.is_logged_in
                 logged_in = await self._check_login_cookies_locked()
                 if not logged_in:
                     self._schedule_idle_close()
@@ -1751,6 +1980,76 @@ class SharedBrowserManager:
 
         page = await ctx.new_page()
         self._login_page = page
+
+        captured_qr_url = ""
+        captured_qr_png: bytes | None = None
+        qr_resp_tasks: set[asyncio.Task[Any]] = set()
+        listener_attached = False
+
+        async def _consume_qr_response(resp: Any) -> None:
+            nonlocal captured_qr_url, captured_qr_png
+            try:
+                status_attr = getattr(resp, "status", 200)
+                status = status_attr() if callable(status_attr) else status_attr
+                if isinstance(status, int) and status >= 400:
+                    return
+                payload: Any = None
+                json_fn = getattr(resp, "json", None)
+                if callable(json_fn):
+                    res = json_fn()
+                    payload = await res if inspect.isawaitable(res) else res
+                else:
+                    text_fn = getattr(resp, "text", None)
+                    if callable(text_fn):
+                        res = text_fn()
+                        raw_txt = await res if inspect.isawaitable(res) else res
+                        if isinstance(raw_txt, str) and raw_txt.strip():
+                            payload = json.loads(raw_txt)
+                url_found, png_found = _extract_douyin_qr_payload(payload)
+                if url_found:
+                    captured_qr_url = url_found
+                if png_found is not None and len(png_found) > 500:
+                    captured_qr_png = png_found
+                if url_found or png_found is not None:
+                    logger.debug(
+                        "Intercepted Douyin /get_qrcode response (has_url=%s, png_bytes=%d).",
+                        bool(url_found),
+                        len(png_found) if png_found is not None else 0,
+                    )
+            except Exception as exc:
+                logger.debug("Failed to parse intercepted Douyin QR response: %s", exc)
+
+        def _on_qr_response(resp: Any) -> None:
+            try:
+                resp_url = str(getattr(resp, "url", "") or "")
+            except Exception:
+                return
+            if not _is_douyin_qrcode_response_url(resp_url):
+                return
+            try:
+                task = asyncio.create_task(_consume_qr_response(resp))
+            except RuntimeError:
+                return
+            qr_resp_tasks.add(task)
+            task.add_done_callback(qr_resp_tasks.discard)
+
+        async def _drain_qr_resp_tasks(timeout_s: float = 0.25) -> None:
+            pending = [t for t in list(qr_resp_tasks) if not t.done()]
+            if not pending:
+                return
+            try:
+                await asyncio.wait(pending, timeout=max(0.02, float(timeout_s)))
+            except Exception:
+                pass
+
+        on_fn = getattr(page, "on", None)
+        if callable(on_fn):
+            try:
+                on_fn("response", _on_qr_response)
+                listener_attached = True
+            except Exception as exc:
+                logger.debug("Could not attach Douyin QR response listener: %s", exc)
+
         try:
             nav_timeout_ms = min(
                 20_000,
@@ -1802,6 +2101,14 @@ class SharedBrowserManager:
                         avatar=self.self_avatar,
                         reason="already_logged_in",
                     )
+
+                if qr_resp_tasks:
+                    await _drain_qr_resp_tasks(0.15)
+                if captured_qr_png is not None and len(captured_qr_png) > 500:
+                    png_bytes = captured_qr_png
+                    if out_png_path is not None:
+                        out_png_path.write_bytes(png_bytes)
+                    break
 
                 locator_fn = getattr(page, "locator", None)
                 if callable(locator_fn):
@@ -1876,6 +2183,13 @@ class SharedBrowserManager:
 
                 await asyncio.sleep(max(0.02, float(self._qr_poll_interval_s)))
 
+            if qr_resp_tasks and (not png_bytes or not captured_qr_url):
+                await _drain_qr_resp_tasks(0.35)
+            if not png_bytes and captured_qr_png is not None and len(captured_qr_png) > 500:
+                png_bytes = captured_qr_png
+                if out_png_path is not None:
+                    out_png_path.write_bytes(png_bytes)
+
             if not png_bytes:
                 try:
                     png_bytes = await _safe_screenshot(
@@ -1910,6 +2224,7 @@ class SharedBrowserManager:
                 platform="douyin",
                 reason="qr_captured",
                 qr_path=str(out_png_path) if out_png_path is not None else "",
+                qr_url=captured_qr_url,
             )
         except BaseException:
             lp = self._login_page
@@ -1920,6 +2235,18 @@ class SharedBrowserManager:
                 except Exception:
                     pass
             raise
+        finally:
+            if listener_attached:
+                remove_fn = getattr(page, "remove_listener", None) or getattr(page, "off", None)
+                if callable(remove_fn):
+                    try:
+                        remove_fn("response", _on_qr_response)
+                    except Exception:
+                        pass
+            for task in list(qr_resp_tasks):
+                if not task.done():
+                    task.cancel()
+            qr_resp_tasks.clear()
 
     async def capture_login_qr_bytes(self) -> tuple[bytes | None, DmLoginResult]:
         """Capture Douyin login QR as in-memory PNG bytes for WebUI base64 rendering."""
@@ -2024,10 +2351,30 @@ class SharedBrowserManager:
             return DmLoginResult(
                 ok=False, platform="douyin", reason="no_valid_cookies_parsed"
             )
+        if not _has_valid_sessionid(cookies):
+            return DmLoginResult(
+                ok=False,
+                platform="douyin",
+                reason="missing_non_empty_sessionid_cookie",
+            )
 
         async with self.lock:
             self._cancel_idle_timer()
-            ctx = await self._ensure_context_locked()
+            self._save_cookie_cache(cookies)
+            try:
+                ctx = await self._ensure_context_locked()
+            except BrowserUnavailableError as exc:
+                logger.info(
+                    "Douyin cookies cached offline while browser is unavailable: %s",
+                    str(exc)[:160],
+                )
+                self.is_logged_in = True
+                self.clear_captcha()
+                return DmLoginResult(
+                    ok=True,
+                    platform="douyin",
+                    reason="cookies_cached_browser_unavailable",
+                )
             await ctx.add_cookies(cookies)
             if not await self._check_login_cookies_locked():
                 return DmLoginResult(
@@ -2056,6 +2403,7 @@ class SharedBrowserManager:
             self.self_uid = ""
             self.self_nickname = ""
             self.self_avatar = ""
+            self._clear_cookie_cache()
             if self._context is not None:
                 clear_fn = getattr(self._context, "clear_cookies", None)
                 if callable(clear_fn):

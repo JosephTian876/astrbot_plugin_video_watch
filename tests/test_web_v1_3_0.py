@@ -202,8 +202,8 @@ async def test_v1_3_0_all_9_new_routes_end_to_end(tmp_path: Path) -> None:
     api = VideoWatchWebAPI(plugin, request_getter=lambda: req_holder["req"])
 
     try:
-        # 1. Exact 35 routes registered
-        assert api.register() == 35
+        # 1. Exact 37 routes registered
+        assert api.register() == 37
 
         # Seed aged low-quality video (eligible for refresh & archive)
         now_holder["ts"] = 1_750_000_000.0 - 200 * 86_400
@@ -412,7 +412,7 @@ async def test_v1_3_0_all_9_new_routes_end_to_end(tmp_path: Path) -> None:
         assert r_taste["data"]["recent_items"][0]["taste_reason"] == "橘猫反差萌太治愈"
         assert "橘猫反差萌太治愈" in r_taste["data"]["recent_reasons"]
 
-        assert api.unregister() == 35
+        assert api.unregister() == 37
     finally:
         await store.close()
 
@@ -673,7 +673,7 @@ async def test_v1_3_1_config_validation_bindings_and_5_llm_slots(tmp_path: Path)
     api = VideoWatchWebAPI(plugin, request_getter=lambda: req_holder["req"])
 
     try:
-        assert api.register() == 35
+        assert api.register() == 37
 
         # 1. Save whitelist_bindings as list[dict] with space.bilibili.com URL + dedup + 5 LLM slots
         patch_dict = {
@@ -1090,8 +1090,8 @@ async def test_v1_3_3_embedding_provider_discovery_config_and_search_forwarding(
 
         req_holder: dict[str, Any] = {"req": _FakeReq(username="admin")}
         web_api = VideoWatchWebAPI(plugin, request_getter=lambda: req_holder["req"])
-        assert web_api.register() == 35
-        assert len(ctx.registered_web_apis) == 35
+        assert web_api.register() == 37
+        assert len(ctx.registered_web_apis) == 37
 
         # 1. GET /providers exposes embedding_providers + active/effective IDs
         prov_resp = await web_api.api_providers()
@@ -1343,6 +1343,8 @@ def test_v1_3_3_settings_6_scoped_pages_compact_picker_and_non_streaming_contrac
         ".modal-dialog.qr-dialog",
         ".qr-status-bar.is-danger",
         ".qr-status-bar.is-warning",
+        ".qr-link-box",
+        ".qr-import-dropzone",
         ".llm-slot-subrow",
         "overflow-wrap: anywhere",
         "max-width: 100%",
@@ -1357,6 +1359,13 @@ def test_v1_3_3_settings_6_scoped_pages_compact_picker_and_non_streaming_contrac
         'id="settings-search-empty"',
         'id="qr-loading-text"',
         'id="qr-status-bar"',
+        'id="qr-link-box"',
+        'id="btn-qr-copy-link"',
+        'id="btn-qr-copy-deeplink"',
+        'id="btn-qr-download"',
+        'id="btn-qr-push-qq"',
+        'id="qr-import-file"',
+        'id="qr-bili-refresh-input"',
         '<option value="auto">自动检测（Edge → Chrome → 内置 Chromium）</option>',
         'class="input-unit"',
         'class="hint-line hint-on"',
@@ -1386,6 +1395,10 @@ def test_v1_3_3_settings_6_scoped_pages_compact_picker_and_non_streaming_contrac
         "formatCapDisplay",
         "populateLongVideoProviderSelect",
         "updateLongVideoAvailabilityHint",
+        "copyTextInSandbox",
+        "handleQrEmergencyImport",
+        '"auth/bilibili/cookie"',
+        '"auth/qr/push-qq"',
     ):
         assert js_tok in js, f"Missing JS helper: {js_tok}"
 

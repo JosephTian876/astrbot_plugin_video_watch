@@ -936,6 +936,7 @@ class DmLoginResult:
     level: int = 0
     reason: str = ""
     qr_path: str = ""
+    qr_url: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

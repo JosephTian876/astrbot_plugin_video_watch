@@ -625,7 +625,7 @@ async def test_web_api_unlimited_caps_validation_status_and_routes(tmp_path: Pat
     req_holder: dict[str, Any] = {"req": _FakeReq(username="admin", body={})}
     api = VideoWatchWebAPI(plugin, request_getter=lambda: req_holder["req"])
     try:
-        assert len(api.route_specs()) == 35
+        assert len(api.route_specs()) == 37
 
         # 1. Save -1 on ALL 15 unlimited cap keys + watchlist -1 -> 0 normalization
         patch: dict[str, dict[str, Any]] = {}

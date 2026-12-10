@@ -416,6 +416,30 @@ def _is_event_admin(event: AstrMessageEvent) -> bool:
     return False
 
 
+def _is_event_private_chat(event: AstrMessageEvent) -> bool:
+    """Return True only when the message event comes from a private/direct chat (never group)."""
+    priv_fn = getattr(event, "is_private_chat", None)
+    if callable(priv_fn):
+        try:
+            return bool(priv_fn())
+        except Exception:
+            pass
+    grp_fn = getattr(event, "get_group_id", None)
+    if callable(grp_fn):
+        try:
+            gid = str(grp_fn() or "").strip()
+            if gid:
+                return False
+        except Exception:
+            pass
+    umo = str(getattr(event, "unified_msg_origin", "") or "").lower()
+    if "groupmessage" in umo or ":group:" in umo:
+        return False
+    if "friendmessage" in umo or "private" in umo:
+        return True
+    return callable(grp_fn)
+
+
 _TS_COLON_RE = re.compile(r"^(\d{1,2})[:：](\d{1,2})(?:[:：](\d{1,2}))?$")
 _TS_CN_RE = re.compile(r"^(?:(\d+)\s*时)?\s*(?:(\d+)\s*分)?\s*(?:(\d+(?:\.\d+)?)\s*(?:秒|s)?)?$", re.IGNORECASE)
 
@@ -2149,6 +2173,11 @@ class VideoWatchPlugin(Star):
             yield event.plain_result(f"生成 B 站登录二维码失败：{exc}")
             return
 
+        qr_url = str(qr_data.get("url") or "").strip()
+        caption = "请使用【B站专用小号】哔哩哔哩 App 扫码并确认登录（有效期 180 秒，单手机可长按保存/识别下方二维码）："
+        if qr_url:
+            caption += f"\n授权链接（可复制到手机系统浏览器打开）：\n{qr_url}"
+
         qr_dir = (self.data_dir or (Path("data") / "plugin_data" / PLUGIN_NAME)) / "tmp"
         qr_dir.mkdir(parents=True, exist_ok=True)
         qr_path = qr_dir / f"bili_login_qr_{id(event)}.png"
@@ -2157,7 +2186,7 @@ class VideoWatchPlugin(Star):
             await event.send(
                 MessageChain(
                     [
-                        Plain("请使用【B站专用小号】哔哩哔哩 App 扫码并确认登录（有效期 180 秒）："),
+                        Plain(caption),
                         Image.fromFileSystem(str(qr_path)),
                     ]
                 )
@@ -2185,6 +2214,39 @@ class VideoWatchPlugin(Star):
                 yield event.plain_result(f"B 站扫码登录异常：{poll.get('message')}")
                 return
         yield event.plain_result("B 站扫码等待超时，请重试 /video bili_login。")
+
+    async def _exec_bili_cookie(self, event: AstrMessageEvent, raw_cookie: str) -> str:
+        if not _is_event_admin(event):
+            return "仅管理员可执行 B 站凭证导入指令。"
+        if not _is_event_private_chat(event):
+            return "为防凭证泄露，请在【私聊】中发送 /video bili_cookie，切勿在群聊粘贴！"
+        await self._ensure_initialized()
+        assert self.bili_auth is not None
+        cleaned = (raw_cookie or "").strip()
+        if not cleaned:
+            return "请在私聊中传入 B 站网页登录凭证（支持 Cookie / cURL / Netscape / JSON），或直接在「我会陪你刷视频」面板导入。"
+        try:
+            res = await self.bili_auth.import_cookies(cleaned)
+        except Exception as exc:
+            return f"导入失败：{type(exc).__name__}"
+        if isinstance(res, Mapping) and res.get("ok"):
+            self.reset_all_runtime_breakers()
+            if self.store is not None:
+                for ck in ("bilibili_auth_expired", "bilibili_rate_limit"):
+                    try:
+                        await self.store.reset_circuit(ck)
+                    except Exception:
+                        pass
+            nick = str(res.get("nickname") or "已验证B站账号")
+            auto_hint = (
+                "已开启自动续期"
+                if res.get("auto_refresh_ready")
+                else "未附带续期令牌，后续可在面板重新扫码或补充续期令牌"
+            )
+            return f"B 站登录凭证导入并核验成功（账号：{nick}，{auto_hint}，已隐藏敏感值）。"
+        msg = str(res.get("message") if isinstance(res, Mapping) else "")
+        reason = str(res.get("reason") if isinstance(res, Mapping) else "unknown")
+        return msg or f"导入未生效（{reason}）。"
 
     async def _exec_reset_breaker(self, event: AstrMessageEvent) -> str:
         if not _is_event_admin(event):
@@ -2263,6 +2325,13 @@ class VideoWatchPlugin(Star):
         """[管理员] 扫码登录 B 站专用小号。"""
         async for out in self._exec_bili_login(event):
             yield out
+
+    @filter.permission_type(filter.PermissionType.ADMIN)
+    @video.command("bili_cookie")
+    async def cmd_video_bili_cookie(self, event: AstrMessageEvent, cookie_str: str = ""):
+        """[管理员·仅私聊] 导入 B 站网页登录凭证（不回显敏感值）。"""
+        raw_cookie = _extract_command_tail(event, ("video",), ("bili_cookie",), fallback=cookie_str)
+        yield event.plain_result(await self._exec_bili_cookie(event, raw_cookie))
 
     @video.command("dm_status")
     async def cmd_video_dm_status(self, event: AstrMessageEvent):
@@ -2425,6 +2494,13 @@ class VideoWatchPlugin(Star):
     async def cmd_bili_login(self, event: AstrMessageEvent):
         async for out in self._exec_bili_login(event):
             yield out
+
+    @filter.permission_type(filter.PermissionType.ADMIN)
+    @bili.command("cookie")
+    async def cmd_bili_cookie(self, event: AstrMessageEvent, cookie_str: str = ""):
+        """[管理员·仅私聊] 导入 B 站网页登录凭证（不回显敏感值）。"""
+        raw_cookie = _extract_command_tail(event, ("bili",), ("cookie",), fallback=cookie_str)
+        yield event.plain_result(await self._exec_bili_cookie(event, raw_cookie))
 
     @bili.command("status")
     async def cmd_bili_status(self, event: AstrMessageEvent):

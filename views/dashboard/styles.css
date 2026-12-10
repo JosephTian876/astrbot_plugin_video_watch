@@ -3784,7 +3784,16 @@ button.kpi-card:hover {
   box-shadow: var(--shadow-lift);
   overflow: hidden;
 }
-.modal-dialog.qr-dialog { max-width: 460px; }
+.modal-dialog.qr-dialog {
+  max-width: 496px;
+  max-height: calc(100vh - 36px);
+  display: flex;
+  flex-direction: column;
+}
+.modal-dialog.qr-dialog .modal-body.qr-body {
+  overflow-y: auto;
+  flex: 1 1 auto;
+}
 .confirm-dialog { max-width: 380px; }
 .modal-header { display: flex; align-items: center; justify-content: space-between; padding: 15px 18px; border-bottom: 1px solid var(--line); }
 .modal-title-group { display: flex; align-items: center; gap: 8px; }
@@ -3899,6 +3908,67 @@ button.kpi-card:hover {
 .qr-countdown-wrap { width: 100%; max-width: 250px; display: flex; flex-direction: column; align-items: center; gap: 5px; }
 .qr-countdown-track { width: 100%; height: 5px; border-radius: var(--r-pill); background: var(--surface-sunken); overflow: hidden; }
 .qr-countdown-bar { height: 100%; border-radius: var(--r-pill); background: var(--accent-solid); transition: width 0.6s linear; }
+.qr-actions {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  width: 100%;
+}
+.qr-link-box {
+  width: 100%;
+  padding: 10px 12px;
+  border-radius: var(--r-md);
+  background: var(--surface-muted);
+  border: 1px solid var(--line);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.qr-link-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  width: 100%;
+}
+.qr-link-input {
+  flex: 1 1 180px;
+  min-width: 0;
+  font-size: 12px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+.qr-import-dropzone {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 9px 11px;
+  border-radius: var(--r-sm);
+  border: 1.5px dashed var(--line-strong);
+  background: var(--surface);
+  transition: border-color 0.16s var(--ease-out), background 0.16s var(--ease-out);
+}
+.qr-import-dropzone.is-dragover {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+.qr-import-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.qr-import-meta:has(> [hidden]) {
+  display: none;
+}
+.qr-bili-refresh-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
 .qr-body .advanced-accordion { width: 100%; }
 
 /* Skeletons & Toasts */

@@ -19,7 +19,7 @@ import pytest
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from PIL import Image
 
-from video_watch.models import MediaRef, WatchConfig
+from video_watch.models import DmLoginResult, MediaRef, WatchConfig
 from video_watch.providers.base import BrowserUnavailableError, CaptchaError
 from video_watch.providers.douyin.browser_xhr import BrowserXhrTransport
 from video_watch.providers.douyin.dm_client import (
@@ -42,10 +42,13 @@ from video_watch.providers.douyin.shared_browser import (
     CAPTCHA_DOM_SELECTORS,
     FRIENDLY_BROWSER_NOT_FOUND_MSG,
     SharedBrowserManager,
+    _extract_douyin_qr_payload,
     _import_patchright_async,
+    _is_douyin_qrcode_response_url,
     build_browser_launch_candidates,
     extract_data_uri_png,
     launch_persistent_browser_context,
+    parse_cookies,
 )
 
 
@@ -807,3 +810,303 @@ def test_import_patchright_async_playwright_fallback(monkeypatch: pytest.MonkeyP
         _import_patchright_async()
     assert "应急导入" in str(exc_info.value)
     assert sys.modules is not None
+
+
+# ---------------------------------------------------------------------------
+# Tier 1 Login: /get_qrcode interception, universal parser & offline cache
+# ---------------------------------------------------------------------------
+
+
+def _make_valid_qr_png_bytes() -> bytes:
+    img = Image.new("RGB", (200, 200), (255, 255, 255))
+    for x in range(0, 200, 5):
+        for y in range(0, 200, 5):
+            if (x * 11 + y * 7) % 9 < 4:
+                img.putpixel((x, y), (10, 10, 10))
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    raw = buf.getvalue()
+    assert len(raw) > 500
+    return raw
+
+
+def test_dm_login_result_qr_url_and_payload_helpers() -> None:
+    empty_res = DmLoginResult(ok=True, platform="douyin")
+    assert empty_res.qr_url == ""
+    assert empty_res.to_dict()["qr_url"] == ""
+
+    pop_res = DmLoginResult(
+        ok=True,
+        platform="douyin",
+        reason="qr_captured",
+        qr_url="https://aweme.snssdk.com/mock/qr?token=abc",
+    )
+    assert pop_res.to_dict()["qr_url"] == "https://aweme.snssdk.com/mock/qr?token=abc"
+
+    # Endpoint URL matcher accepts get_qrcode / passport qrcode and rejects check_qrconnect
+    assert _is_douyin_qrcode_response_url("https://sso.douyin.com/get_qrcode/?aid=6383")
+    assert _is_douyin_qrcode_response_url("https://passport.douyin.com/web/get_qrcode/")
+    assert not _is_douyin_qrcode_response_url("https://sso.douyin.com/check_qrconnect/?token=123")
+    assert not _is_douyin_qrcode_response_url("https://www.douyin.com/aweme/v1/web/feed/")
+
+    # Tiny PNG rejected while valid raw base64 PNG + URL extracted
+    valid_png = _make_valid_qr_png_bytes()
+    url, png = _extract_douyin_qr_payload(
+        {
+            "error_code": 0,
+            "data": {
+                "qrcode_index_url": "https://aweme.snssdk.com/qr/index?token=tok1",
+                "qrcode": base64.b64encode(valid_png).decode("ascii"),
+            },
+        }
+    )
+    assert url == "https://aweme.snssdk.com/qr/index?token=tok1"
+    assert png is not None and png.startswith(b"\x89PNG\r\n\x1a\n")
+
+    url2, png2 = _extract_douyin_qr_payload(
+        {
+            "data": {
+                "app_url": "snssdk1128://qrcode/confirm?token=tok2",
+                "qrcode": base64.b64encode(b"\x89PNG\r\n\x1a\ntiny").decode("ascii"),
+            }
+        }
+    )
+    assert url2 == "snssdk1128://qrcode/confirm?token=tok2"
+    assert png2 is None
+
+
+@pytest.mark.asyncio
+async def test_douyin_qr_response_interception_fastpath_and_listener_cleanup(
+    tmp_path: Path,
+) -> None:
+    valid_png = _make_valid_qr_png_bytes()
+    expected_url = "https://aweme.snssdk.com/passport/qr?token=fake_tok_1"
+    screenshot_calls = {"count": 0}
+    listener_events: list[str] = []
+
+    class _FakeResponse:
+        def __init__(self, url: str, payload: dict[str, Any], status: int = 200) -> None:
+            self.url = url
+            self.status = status
+            self._payload = payload
+
+        async def json(self) -> dict[str, Any]:
+            return self._payload
+
+    class _InterceptPage(_FakePage):
+        def __init__(self, responses: list[_FakeResponse]) -> None:
+            super().__init__(url="https://www.douyin.com/")
+            self._responses = list(responses)
+            self._handlers: dict[str, list[Any]] = {}
+
+        def on(self, event: str, handler: Any) -> None:
+            listener_events.append(f"on:{event}")
+            self._handlers.setdefault(event, []).append(handler)
+
+        def remove_listener(self, event: str, handler: Any) -> None:
+            listener_events.append(f"remove:{event}")
+            if event in self._handlers and handler in self._handlers[event]:
+                self._handlers[event].remove(handler)
+
+        async def goto(self, url: str, **_kwargs: Any) -> None:
+            self.url = url
+            for resp in list(self._responses):
+                for cb in list(self._handlers.get("response", ())):
+                    cb(resp)
+
+        def locator(self, _sel: str) -> Any:
+            class _NoMatchLoc:
+                first: Any
+
+                def __init__(self) -> None:
+                    self.first = self
+
+                async def count(self) -> int:
+                    return 0
+
+                async def is_visible(self) -> bool:
+                    return False
+
+            return _NoMatchLoc()
+
+        async def screenshot(self, path: str | None = None, **_kwargs: Any) -> bytes:
+            screenshot_calls["count"] += 1
+            return await super().screenshot(path=path)
+
+    # 1. Fast-path: /get_qrcode delivers valid PNG + qrcode_index_url; check_qrconnect ignored!
+    fast_resps = [
+        _FakeResponse(
+            "https://sso.douyin.com/check_qrconnect/?token=ignore_me",
+            {"data": {"qrcode_index_url": "https://wrong.example.test/poll"}},
+        ),
+        _FakeResponse(
+            "https://sso.douyin.com/get_qrcode/?aid=6383",
+            {
+                "error_code": 0,
+                "data": {
+                    "qrcode_index_url": expected_url,
+                    "qrcode": base64.b64encode(valid_png).decode("ascii"),
+                },
+            },
+        ),
+    ]
+
+    class _InterceptCtx(_FakeContext):
+        def __init__(self, responses: list[_FakeResponse]) -> None:
+            super().__init__(cookies=[])
+            self._responses = responses
+
+        async def new_page(self) -> Any:
+            p = _InterceptPage(self._responses)
+            self.pages.append(p)
+            return p
+
+    cfg = WatchConfig(browser_user_data_dir=str(tmp_path / "profile_intercept"), browser_enabled=True)
+    mgr = SharedBrowserManager(cfg)
+    mgr._context = _InterceptCtx(fast_resps)  # type: ignore[assignment]
+
+    out_png = tmp_path / "saved_qr.png"
+    res = await mgr.capture_login_qr(out_png)
+    assert res.ok and res.reason == "qr_captured"
+    assert res.qr_url == expected_url
+    assert res.qr_path == str(out_png)
+    assert out_png.read_bytes() == valid_png
+    assert screenshot_calls["count"] == 0
+    assert "on:response" in listener_events and "remove:response" in listener_events
+
+    # 2. URL-only interception (passport app_url without valid qrcode image) -> DOM fallback still keeps qr_url!
+    app_url = "https://aweme.snssdk.com/passport/app_confirm?token=fake_tok_2"
+    url_only_resps = [
+        _FakeResponse(
+            "https://passport.douyin.com/web/get_qrcode/",
+            {"data": {"app_url": app_url, "qrcode": "bad_short"}},
+        )
+    ]
+    mgr2 = SharedBrowserManager(cfg)
+    mgr2._qr_capture_budget_s = 0.08
+    mgr2._qr_poll_interval_s = 0.02
+    mgr2._context = _InterceptCtx(url_only_resps)  # type: ignore[assignment]
+
+    png2, res2 = await mgr2.capture_login_qr_bytes()
+    assert res2.ok and res2.reason == "qr_captured"
+    assert res2.qr_url == app_url
+    assert png2 is not None and png2.startswith(b"\x89PNG")
+    assert screenshot_calls["count"] == 1
+
+
+@pytest.mark.asyncio
+async def test_douyin_offline_cookie_cache_autoinject_and_logout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    profile_dir = tmp_path / "plugin_data" / "browser_profile"
+    expected_cache = profile_dir.parent / "douyin_cookies.json"
+
+    # 1. browser_enabled=False -> invalid cookie missing sessionid MUST fail BEFORE writing cache
+    cfg_disabled = WatchConfig(browser_user_data_dir=str(profile_dir), browser_enabled=False)
+    mgr = SharedBrowserManager(cfg_disabled)
+    bad_res = await mgr.import_cookies("ttwid=abc123; odin_tt=xyz")
+    assert bad_res.ok is False and bad_res.reason == "missing_non_empty_sessionid_cookie"
+    assert not expected_cache.exists()
+    assert mgr.is_logged_in is False
+
+    # 2. Valid cURL / cookie import when browser_enabled=False -> caches offline cleanly!
+    curl_input = (
+        "curl 'https://www.douyin.com/aweme/v1/web/im/user/info/' "
+        "-H 'Cookie: ttwid=mock_ttwid_1; sessionid=mock_offline_sess_99'"
+    )
+    ok_res = await mgr.import_cookies(curl_input)
+    assert ok_res.ok is True
+    assert ok_res.reason == "cookies_cached_browser_unavailable"
+    assert mgr.is_logged_in is True
+    assert mgr._cookie_cache_path() == expected_cache
+    assert expected_cache.is_file()
+    assert await mgr.check_login_session(launch_if_needed=False) is True
+
+    # 3. Later when browser_enabled=True and a fresh context launches, cached cookies auto-inject!
+    monkeypatch.setattr(
+        "video_watch.providers.douyin.shared_browser.detect_browser_executables",
+        lambda *_a, **_kw: [],
+    )
+    fresh_ctx = _FakeContext(cookies=[])
+
+    async def _launch_fresh(**_kwargs: Any) -> Any:
+        return fresh_ctx
+
+    cfg_enabled = WatchConfig(
+        browser_user_data_dir=str(profile_dir),
+        browser_enabled=True,
+        browser_headless=True,
+    )
+    mgr_live = SharedBrowserManager(
+        cfg_enabled,
+        playwright_factory=_make_fake_playwright_factory(_launch_fresh),
+    )
+    logged_in = await mgr_live.check_login_session(launch_if_needed=True)
+    assert logged_in is True
+    assert mgr_live.is_logged_in is True
+    injected_map = {c["name"]: c["value"] for c in fresh_ctx._cookies}
+    assert injected_map.get("sessionid") == "mock_offline_sess_99"
+    assert injected_map.get("ttwid") == "mock_ttwid_1"
+
+    # 4. If a fresh context ALREADY has a newer sessionid, cached cookies must NOT overwrite it
+    existing_ctx = _FakeContext(cookies=[{"name": "sessionid", "value": "newer_live_sess"}])
+
+    async def _launch_existing(**_kwargs: Any) -> Any:
+        return existing_ctx
+
+    mgr_existing = SharedBrowserManager(
+        cfg_enabled,
+        playwright_factory=_make_fake_playwright_factory(_launch_existing),
+    )
+    async with mgr_existing.temp_tab():
+        pass
+    assert existing_ctx._cookies == [{"name": "sessionid", "value": "newer_live_sess"}]
+    await mgr_existing.close()
+
+    # 5. Logout MUST clear browser cookies AND remove douyin_cookies.json
+    await mgr_live.logout()
+    assert fresh_ctx.cleared is True
+    assert not expected_cache.exists()
+    assert mgr_live.is_logged_in is False
+    assert await mgr_live.check_login_session(launch_if_needed=False) is False
+    await mgr_live.close()
+
+
+def test_douyin_parse_cookies_universal_netscape_and_curl() -> None:
+    # Netscape cookies.txt with #HttpOnly_ prefix and multi-site domain filtering
+    netscape_txt = "\n".join(
+        [
+            "# Netscape HTTP Cookie File",
+            "#HttpOnly_.douyin.com\tTRUE\t/\tTRUE\t1893456000\tsessionid\tnetscape_sess_42",
+            ".bytedance.com\tTRUE\t/\tFALSE\t1893456000\tttwid\tnetscape_ttwid_7",
+            ".example-other.org\tTRUE\t/\tTRUE\t1893456000\tunrelated\tshould_drop",
+        ]
+    )
+    ns_cookies = parse_cookies(netscape_txt)
+    ns_map = {c["name"]: c for c in ns_cookies}
+    assert "sessionid" in ns_map and ns_map["sessionid"]["value"] == "netscape_sess_42"
+    assert ns_map["sessionid"].get("httpOnly") is True
+    assert ns_map["sessionid"]["domain"] == ".douyin.com"
+    assert "ttwid" in ns_map and ns_map["ttwid"]["value"] == "netscape_ttwid_7"
+    assert "unrelated" not in ns_map
+
+    # Copy as cURL (bash multiline)
+    curl_bash = (
+        "curl 'https://www.douyin.com/chat' \\\n"
+        "  -H 'accept: application/json' \\\n"
+        "  -H 'cookie: sessionid=bash_sess_1; s_v_web_id=verify_abc' \\\n"
+        "  -b 'ttwid=bash_ttwid_2'"
+    )
+    bash_map = {c["name"]: c["value"] for c in parse_cookies(curl_bash)}
+    assert bash_map["sessionid"] == "bash_sess_1"
+    assert bash_map["s_v_web_id"] == "verify_abc"
+    assert bash_map["ttwid"] == "bash_ttwid_2"
+
+    # Copy as cURL (Windows cmd with ^ line continuations and ^" escapes)
+    curl_cmd = (
+        'curl ^"https://www.douyin.com/^" ^\n'
+        '  -H ^"cookie: sessionid=cmd_sess_9; odin_tt=cmd_odin^"'
+    )
+    cmd_map = {c["name"]: c["value"] for c in parse_cookies(curl_cmd)}
+    assert cmd_map["sessionid"] == "cmd_sess_9"
+    assert cmd_map["odin_tt"] == "cmd_odin"

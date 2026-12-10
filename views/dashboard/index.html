@@ -3112,15 +3112,38 @@
             <span id="qr-countdown-text" class="muted-text text-xs tabular">剩余 180 秒</span>
           </div>
 
-          <div class="qr-actions">
+          <div id="qr-actions" class="qr-actions">
             <button id="btn-qr-refresh" type="button" class="btn btn-secondary btn-sm">重新获取二维码</button>
+            <button id="btn-qr-download" type="button" class="btn btn-secondary btn-sm" hidden>保存二维码图</button>
+            <button id="btn-qr-push-qq" type="button" class="btn btn-primary btn-sm" hidden>发到我的 QQ</button>
           </div>
 
-          <details id="qr-emergency-details" class="advanced-accordion" hidden>
-            <summary>扫码遇到问题？应急导入（高级）</summary>
+          <div id="qr-link-box" class="qr-link-box" hidden>
+            <div class="qr-link-row">
+              <input id="qr-link-input" type="text" class="input input-sm qr-link-input" readonly aria-label="登录授权链接">
+              <button id="btn-qr-copy-link" type="button" class="btn btn-primary btn-xs">复制登录链接</button>
+              <button id="btn-qr-copy-deeplink" type="button" class="btn btn-secondary btn-xs" hidden>复制 App 唤起链接</button>
+            </div>
+            <small id="qr-link-hint" class="muted-text text-xs">支持远程与单手机：复制到手机系统浏览器打开，或点「发到我的 QQ」长按识别</small>
+          </div>
+
+          <details id="qr-emergency-details" class="advanced-accordion">
+            <summary id="qr-import-summary">不想扫码？凭证 / 文件一键导入（cURL / .txt / .json）</summary>
             <div class="accordion-body">
-              <p class="muted-text text-xs">若连续触发平台安全验证，可从已登录抖音网页版的浏览器复制登录凭证粘贴到此处导入。</p>
-              <textarea id="qr-emergency-input" class="input textarea-sm" rows="3" placeholder="在此粘贴浏览器登录凭证…"></textarea>
+              <p id="qr-import-guide" class="muted-text text-xs">支持直接拖入浏览器凭证文件（.txt / .json）、粘贴 F12 复制为 cURL，或粘贴网页登录凭证，导入前会自动在线验活。</p>
+              <div id="qr-import-dropzone" class="qr-import-dropzone">
+                <input id="qr-import-file" type="file" accept=".txt,.json,.curl,text/plain,application/json" hidden>
+                <button id="btn-qr-pick-file" type="button" class="btn btn-secondary btn-xs">选择凭证文件（.txt / .json）</button>
+                <span class="muted-text text-xs">或直接将文件拖到这里</span>
+              </div>
+              <div class="qr-import-meta">
+                <span id="qr-import-format-pill" class="mini-badge" hidden></span>
+              </div>
+              <textarea id="qr-emergency-input" class="input textarea-sm" rows="3" placeholder="粘贴网页登录凭证、F12 复制为 cURL，或直接拖入导出的 .txt / .json 文件…"></textarea>
+              <div id="qr-bili-refresh-wrap" class="qr-bili-refresh-wrap" hidden>
+                <label for="qr-bili-refresh-input" class="field-label text-xs">续期令牌（选填）</label>
+                <input id="qr-bili-refresh-input" type="password" class="input input-sm" placeholder="选填：B 站续期令牌（留空也可正常登录，填写后支持自动续期）" autocomplete="off">
+              </div>
               <div class="accordion-actions">
                 <button id="btn-qr-emergency-submit" type="button" class="btn btn-secondary btn-sm">验证并导入</button>
               </div>

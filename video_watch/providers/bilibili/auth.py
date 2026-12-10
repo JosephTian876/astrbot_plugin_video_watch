@@ -30,6 +30,11 @@ from astrbot.api import logger
 from ...models import BiliAccountInfo, WatchConfig
 from ...network import build_httpx_client
 from ..base import BilibiliTransportError, RateLimitError
+from ..cookie_import import (
+    detect_import_format,
+    extract_cookie_map,
+    extract_refresh_token,
+)
 
 BILI_SPI_URL = "https://api.bilibili.com/x/frontend/finger/spi"
 BILI_QR_GENERATE_URL = (
@@ -681,6 +686,197 @@ class BilibiliAuthManager:
             "status": "error",
             "code": code,
             "message": str(data.get("message") or f"扫码异常（code={code}）"),
+        }
+
+    # ------------------------------------------------------------------
+    # Universal Credential Import (Zero-Browser, Online Nav Verification)
+    # ------------------------------------------------------------------
+
+    async def import_cookies(
+        self,
+        raw_cookie_str: str,
+        *,
+        refresh_token: str = "",
+    ) -> dict[str, Any]:
+        """Import Bilibili credentials from cURL / Netscape / JSON / Cookie header and verify online.
+
+        Verifies via `/x/web-interface/nav` BEFORE mutating in-memory state or `bili_session.json`.
+        Never logs or returns raw secret values (`SESSDATA`, `bili_jct`, `refresh_token`).
+        """
+        detected_fmt = detect_import_format(raw_cookie_str)
+        cookie_map = extract_cookie_map(
+            raw_cookie_str,
+            default_domain=".bilibili.com",
+            domain_suffixes=("bilibili.com",),
+        )
+        lower_lookup = {k.lower(): v for k, v in cookie_map.items()}
+
+        sessdata = (cookie_map.get("SESSDATA") or lower_lookup.get("sessdata") or "").strip()
+        bili_jct = (cookie_map.get("bili_jct") or lower_lookup.get("bili_jct") or "").strip()
+        if not sessdata or not bili_jct:
+            return {
+                "ok": False,
+                "reason": "missing_required_fields",
+                "format": detected_fmt,
+                "message": "未识别到必需的登录凭证字段，请确认导出自已登录的哔哩哔哩网页",
+            }
+
+        dede_uid = (cookie_map.get("DedeUserID") or lower_lookup.get("dedeuserid") or "").strip()
+        dede_ckmd5 = (
+            cookie_map.get("DedeUserID__ckMd5") or lower_lookup.get("dedeuserid__ckmd5") or ""
+        ).strip()
+        sid = (cookie_map.get("sid") or lower_lookup.get("sid") or "").strip()
+        cand_buvid3 = (cookie_map.get("buvid3") or lower_lookup.get("buvid3") or "").strip()
+        cand_buvid4 = (cookie_map.get("buvid4") or lower_lookup.get("buvid4") or "").strip()
+        eff_refresh = str(refresh_token or "").strip() or extract_refresh_token(raw_cookie_str)
+
+        if not cand_buvid3 and not self.buvid3:
+            try:
+                await self.ensure_buvid()
+            except Exception as exc:
+                logger.debug("Non-fatal buvid fetch before cookie import verify: %s", exc)
+
+        cand_cookies: dict[str, str] = {}
+        eff_b3 = cand_buvid3 or self.buvid3
+        eff_b4 = cand_buvid4 or self.buvid4
+        if eff_b3:
+            cand_cookies["buvid3"] = eff_b3
+        if eff_b4:
+            cand_cookies["buvid4"] = eff_b4
+        cand_cookies["SESSDATA"] = sessdata
+        cand_cookies["bili_jct"] = bili_jct
+        if dede_uid:
+            cand_cookies["DedeUserID"] = dede_uid
+        if dede_ckmd5:
+            cand_cookies["DedeUserID__ckMd5"] = dede_ckmd5
+        if sid:
+            cand_cookies["sid"] = sid
+
+        client = self._get_client()
+        headers = dict(BILI_DEFAULT_HEADERS)
+        headers["Cookie"] = "; ".join(f"{k}={v}" for k, v in cand_cookies.items())
+
+        try:
+            resp = await client.get(BILI_NAV_URL, headers=headers, timeout=self.timeout_s)
+        except httpx.HTTPError as exc:
+            return {
+                "ok": False,
+                "reason": "network_error",
+                "format": detected_fmt,
+                "message": f"核验 B 站凭证时网络异常（{type(exc).__name__}），原登录态未改动",
+            }
+
+        if resp.status_code == 412:
+            return {
+                "ok": False,
+                "reason": "rate_limited",
+                "format": detected_fmt,
+                "message": "B 站风控暂限（HTTP 412），请稍后再试，原登录态未改动",
+            }
+        if resp.status_code != 200:
+            return {
+                "ok": False,
+                "reason": "http_error",
+                "format": detected_fmt,
+                "message": f"核验 B 站凭证返回 HTTP {resp.status_code}，原登录态未改动",
+            }
+
+        try:
+            payload = resp.json()
+        except ValueError:
+            return {
+                "ok": False,
+                "reason": "invalid_response",
+                "format": detected_fmt,
+                "message": "B 站核验响应格式异常，原登录态未改动",
+            }
+
+        code = int(payload.get("code", -1)) if isinstance(payload, Mapping) else -1
+        data = payload.get("data") if isinstance(payload, Mapping) else None
+        if code in (-352, -412):
+            return {
+                "ok": False,
+                "reason": "rate_limited",
+                "format": detected_fmt,
+                "message": f"B 站风控暂限（code={code}），请稍后再试，原登录态未改动",
+            }
+        if code != 0 or not isinstance(data, Mapping) or not bool(data.get("isLogin")):
+            return {
+                "ok": False,
+                "reason": "invalid_or_expired",
+                "format": detected_fmt,
+                "message": "登录凭证无效或已过期，请确认已在浏览器登录哔哩哔哩后重新导出",
+            }
+
+        try:
+            new_mid = int(data.get("mid") or (int(dede_uid) if dede_uid.isdigit() else 0))
+        except (TypeError, ValueError):
+            new_mid = int(dede_uid) if dede_uid.isdigit() else 0
+        new_uname = str(data.get("uname") or "").strip()
+        new_face = str(data.get("face") or "").strip()
+        new_level = 0
+        level_info = data.get("level_info")
+        if isinstance(level_info, Mapping):
+            try:
+                new_level = int(level_info.get("current_level") or 0)
+            except (TypeError, ValueError):
+                new_level = 0
+
+        wbi_img = data.get("wbi_img")
+        if isinstance(wbi_img, Mapping):
+            iu = str(wbi_img.get("img_url") or "").strip()
+            su = str(wbi_img.get("sub_url") or "").strip()
+            if iu and su:
+                self.last_wbi_urls = (iu, su)
+
+        # Preserve existing refresh_token only when re-importing the same UID without a new token
+        prev_mid = self.self_mid
+        if eff_refresh:
+            final_refresh = eff_refresh
+        elif prev_mid > 0 and new_mid == prev_mid and self._refresh_token:
+            final_refresh = self._refresh_token
+        else:
+            final_refresh = ""
+
+        self._sessdata = sessdata
+        self._bili_jct = bili_jct
+        self._dede_user_id = dede_uid or (str(new_mid) if new_mid > 0 else "")
+        self._dede_user_id_ckmd5 = dede_ckmd5
+        self._sid = sid
+        self._refresh_token = final_refresh
+        if cand_buvid3:
+            self.buvid3 = cand_buvid3
+            self.buvid_fetched_at = time.time()
+        if cand_buvid4:
+            self.buvid4 = cand_buvid4
+        self._mid = new_mid
+        self._uname = new_uname
+        self._face = new_face
+        self._level = new_level
+        self._need_refresh = False
+        self._save_session()
+
+        logger.info(
+            "Bilibili session imported via %s for uid=%s (auto_refresh_ready=%s)",
+            detected_fmt,
+            _mask_uid(self.self_mid),
+            bool(self._refresh_token),
+        )
+        info = self.get_account_info()
+        return {
+            "ok": True,
+            "uid": str(info.uid or ""),
+            "nickname": info.nickname,
+            "avatar": info.avatar,
+            "level": info.level,
+            "auto_refresh_ready": bool(self._refresh_token),
+            "format": detected_fmt,
+            "account": info.to_dict(),
+            "message": (
+                "B 站登录凭证已导入并核验成功（已开启自动续期）"
+                if self._refresh_token
+                else "B 站登录凭证已导入并核验成功（未附带续期令牌，后续可重新扫码或补充续期令牌开启自动续期）"
+            ),
         }
 
     # ------------------------------------------------------------------

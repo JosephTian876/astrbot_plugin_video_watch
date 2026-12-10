@@ -1194,9 +1194,29 @@
           mockConfig.proactive.auto_browse_enabled = chosen.auto;
           return { preset: body.preset, summary: chosen.summary, config: deepClone(mockConfig) };
         }
-        if (clean === "auth/bilibili/qr/start" || clean === "auth/douyin/qr/start") {
+        if (clean === "auth/bilibili/qr/start") {
           mockState.pollCount = 0;
-          return { session_id: "demo-session-" + Date.now(), qr_data_uri: demoQrUri, expires_in_s: 180, status: "waiting", message: "请使用手机扫码" };
+          const mockUrl = "https://passport.bilibili.com/h5-app/passport/login/scan?navhide=1&qrcode_key=demo_preview_key";
+          return {
+            session_id: "demo-bili-" + Date.now(),
+            qr_data_uri: demoQrUri,
+            qr_url: mockUrl,
+            app_deep_link: `bilibili://browser/?url=${encodeURIComponent(mockUrl)}`,
+            expires_in_s: 180,
+            status: "waiting",
+            message: "请使用手机扫码、复制登录链接，或发到我的 QQ",
+          };
+        }
+        if (clean === "auth/douyin/qr/start") {
+          mockState.pollCount = 0;
+          return {
+            session_id: "demo-dy-" + Date.now(),
+            qr_data_uri: demoQrUri,
+            qr_url: "https://aweme.snssdk.com/passport/web/login/qrcode/?token=demo_preview_token",
+            expires_in_s: 180,
+            status: "waiting",
+            message: "请使用手机抖音扫码，或点击「发到我的 QQ」相册识码",
+          };
         }
         if (clean === "auth/bilibili/logout") {
           mockState.biliLoggedIn = false;
@@ -1206,10 +1226,30 @@
           mockState.douyinLoggedIn = false;
           return { logged_out: true };
         }
+        if (clean === "auth/bilibili/cookie") {
+          const rawStr = String(body.cookie_str || body.raw_cookie || "").trim();
+          if (!rawStr) throw new Error("请先粘贴登录凭证或拖入凭证文件");
+          mockState.biliLoggedIn = true;
+          return {
+            ok: true,
+            auto_refresh_ready: Boolean(String(body.refresh_token || "").trim()),
+            format: "header",
+            message: "B 站账号导入成功（预览演示）",
+            account: { uid: "demo_bili", nickname: "演示B站小号", avatar: "" },
+          };
+        }
         if (clean === "auth/douyin/cookie") {
-          if (!String(body.raw_cookie || "").trim()) throw new Error("请先粘贴登录凭证");
+          const rawStr = String(body.cookie_str || body.raw_cookie || "").trim();
+          if (!rawStr) throw new Error("请先粘贴登录凭证或拖入凭证文件");
           mockState.douyinLoggedIn = true;
-          return { ok: true, message: "应急导入成功（预览演示）", account: { uid: "demo_dy", nickname: "演示抖音小号", avatar: "" } };
+          return { ok: true, message: "抖音账号导入成功（预览演示）", account: { uid: "demo_dy", nickname: "演示抖音小号", avatar: "" } };
+        }
+        if (clean === "auth/qr/push-qq") {
+          return {
+            ok: true,
+            platform: String(body.platform || "bilibili"),
+            message: "已将登录二维码与授权链接发送到你的 QQ（预览演示）",
+          };
         }
         if (clean === "platform/toggle") {
           if (body.platform === "bilibili") {
@@ -1497,12 +1537,16 @@
       open: false,
       platform: "douyin",
       sessionId: "",
+      qrDataUri: "",
+      qrUrl: "",
+      appDeepLink: "",
       expiresAt: 0,
       totalSeconds: 180,
       pollTimer: null,
       countdownTimer: null,
       loadingTimer: null,
       loadingInFlight: false,
+      pushInFlight: false,
       autoRefreshCount: 0,
       runToken: 0,
     },
@@ -5878,8 +5922,193 @@
     }
   }
 
-  function openDouyinEmergencyImportIfAvailable(platform) {
-    if (platform !== "douyin") return;
+  function copyTextInSandbox(text, sourceInputEl = null) {
+    const val = String(text || "");
+    if (!val) return false;
+    let copied = false;
+    // Synchronous selection + execCommand('copy') works reliably inside AstrBot's sandboxed iframe
+    if (sourceInputEl && typeof sourceInputEl.select === "function" && sourceInputEl.value === val) {
+      try {
+        sourceInputEl.focus();
+        sourceInputEl.select();
+        if (typeof sourceInputEl.setSelectionRange === "function") {
+          sourceInputEl.setSelectionRange(0, val.length);
+        }
+        copied = Boolean(document.execCommand("copy"));
+      } catch (_err) {
+        copied = false;
+      }
+    }
+    if (!copied) {
+      let tempEl = null;
+      try {
+        tempEl = document.createElement("textarea");
+        tempEl.value = val;
+        tempEl.setAttribute("readonly", "");
+        tempEl.style.position = "fixed";
+        tempEl.style.top = "-9999px";
+        tempEl.style.left = "-9999px";
+        tempEl.style.opacity = "0";
+        document.body.appendChild(tempEl);
+        tempEl.focus();
+        tempEl.select();
+        tempEl.setSelectionRange(0, val.length);
+        copied = Boolean(document.execCommand("copy"));
+      } catch (_err) {
+        copied = false;
+      } finally {
+        if (tempEl && tempEl.parentNode) tempEl.parentNode.removeChild(tempEl);
+      }
+    }
+    if (copied) return true;
+    // Fallback to async Clipboard API only when execCommand returns false
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+      navigator.clipboard.writeText(val).catch(() => {});
+    }
+    if (sourceInputEl && typeof sourceInputEl.select === "function") {
+      try {
+        sourceInputEl.focus();
+        sourceInputEl.select();
+        if (typeof sourceInputEl.setSelectionRange === "function") {
+          sourceInputEl.setSelectionRange(0, val.length);
+        }
+      } catch (_err) {
+        // ignore selection errors
+      }
+    }
+    return false;
+  }
+
+  function dataUriToBlob(dataUri) {
+    const raw = String(dataUri || "");
+    const m = raw.match(/^data:([^;,]+);base64,(.+)$/i);
+    if (!m) return null;
+    try {
+      const mime = m[1] || "image/png";
+      const bin = atob(m[2]);
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i += 1) {
+        bytes[i] = bin.charCodeAt(i);
+      }
+      return new Blob([bytes], { type: mime });
+    } catch (_err) {
+      return null;
+    }
+  }
+
+  function detectImportFormatLabel(rawText) {
+    const text = String(rawText || "").trim();
+    if (!text) return "";
+    if (/^\s*curl\b/i.test(text) || /Invoke-WebRequest\b/i.test(text) || /System\.Net\.Cookie/i.test(text)) {
+      return "已识别：cURL 命令";
+    }
+    if (/^#\s*(?:Netscape|HTTP Cookie)/im.test(text) || /^#HttpOnly_/im.test(text) || /^[^\s#]+\t(?:TRUE|FALSE)\t\/[^\t]*\t(?:TRUE|FALSE)\t/im.test(text)) {
+      return "已识别：浏览器凭证文件 (.txt)";
+    }
+    if ((text.startsWith("[") && text.endsWith("]")) || (text.startsWith("{") && text.endsWith("}"))) {
+      try {
+        const parsed = JSON.parse(text);
+        if (Array.isArray(parsed) || (parsed && typeof parsed === "object")) {
+          return "已识别：JSON 凭证";
+        }
+      } catch (_err) {
+        // fall through
+      }
+    }
+    if (text.includes("=")) {
+      return "已识别：凭证文本";
+    }
+    return "";
+  }
+
+  function updateQrImportFormatBadge(rawText) {
+    const pill = $("qr-import-format-pill");
+    if (!pill) return;
+    const label = detectImportFormatLabel(rawText);
+    if (!label) {
+      pill.hidden = true;
+      pill.textContent = "";
+      pill.className = "mini-badge";
+      return;
+    }
+    pill.textContent = label;
+    pill.className = "mini-badge is-running";
+    pill.hidden = false;
+  }
+
+  function handleDownloadQrImage() {
+    if (!state.qr.qrDataUri) {
+      showToast("二维码尚未生成，请稍候", "warning");
+      return;
+    }
+    const blob = dataUriToBlob(state.qr.qrDataUri);
+    if (!blob) {
+      showToast("无法导出二维码图片，请尝试截图或发到 QQ", "warning");
+      return;
+    }
+    const ext = blob.type.includes("svg") ? "svg" : "png";
+    const filename = `${state.qr.platform || "video"}-login-qr.${ext}`;
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = filename;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1500);
+    showToast("已开始保存二维码图片，可在手机相册中扫一扫登录", "success", 2800);
+  }
+
+  async function handlePushQrToQq() {
+    if (state.qr.pushInFlight) return;
+    if (!state.qr.sessionId) {
+      showToast("当前没有有效的登录二维码，请先等待生成或刷新", "warning");
+      return;
+    }
+    const btn = $("btn-qr-push-qq");
+    state.qr.pushInFlight = true;
+    const origText = btn ? btn.textContent : "发到我的 QQ";
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = "发送中…";
+    }
+    try {
+      const res = await apiPost(
+        "auth/qr/push-qq",
+        { platform: state.qr.platform, session_id: state.qr.sessionId },
+        20000
+      );
+      showToast(res?.message || "已发送登录二维码到你的 QQ，请在手机上长按识别或点链接登录", "success", 4200);
+    } catch (err) {
+      showToast(extractErrorMessage(err, "发送到 QQ 失败，请检查 QQ 绑定状态后重试"), "error", 4500);
+    } finally {
+      state.qr.pushInFlight = false;
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = origText;
+      }
+    }
+  }
+
+  function handleQrImportFileObject(file) {
+    if (!file) return;
+    if (file.size > 2 * 1024 * 1024) {
+      showToast("文件过大（超过 2 MB），请确认选择的是导出的凭证文件", "warning");
+      return;
+    }
+    file.text().then((content) => {
+      const input = $("qr-emergency-input");
+      if (input) {
+        input.value = String(content || "").trim();
+        updateQrImportFormatBadge(input.value);
+      }
+      showToast(`已读取「${file.name}」，点击「验证并导入」即可登录`, "info", 2800);
+    }).catch((err) => {
+      showToast(extractErrorMessage(err, "读取凭证文件失败，请尝试复制内容直接粘贴"), "error");
+    });
+  }
+
+  function openDouyinEmergencyImportIfAvailable(_platform) {
     const emDetails = $("qr-emergency-details");
     if (emDetails && !emDetails.hidden) {
       emDetails.open = true;
@@ -5905,10 +6134,31 @@
     }
   }
 
+  function resetQrActionExtras() {
+    state.qr.qrDataUri = "";
+    state.qr.qrUrl = "";
+    state.qr.appDeepLink = "";
+    const dlBtn = $("btn-qr-download");
+    if (dlBtn) dlBtn.hidden = true;
+    const qqBtn = $("btn-qr-push-qq");
+    if (qqBtn) {
+      qqBtn.hidden = true;
+      qqBtn.disabled = false;
+      qqBtn.textContent = "发到我的 QQ";
+    }
+    const linkBox = $("qr-link-box");
+    if (linkBox) linkBox.hidden = true;
+    const linkInput = $("qr-link-input");
+    if (linkInput) linkInput.value = "";
+    const deepBtn = $("btn-qr-copy-deeplink");
+    if (deepBtn) deepBtn.hidden = true;
+  }
+
   function openQrModal(platform) {
     const isDy = platform === "douyin";
     clearQrTimers();
     setQrRefreshBusy(false);
+    resetQrActionExtras();
     state.qr.open = true;
     state.qr.platform = isDy ? "douyin" : "bilibili";
     state.qr.autoRefreshCount = 0;
@@ -5917,16 +6167,27 @@
     const tag = $("qr-platform-tag");
     tag.className = `platform-tag ${isDy ? "tag-douyin" : "tag-bilibili"}`;
     tag.textContent = isDy ? "抖音" : "哔哩哔哩";
-    $("qr-modal-title").textContent = isDy ? "抖音扫码登录" : "哔哩哔哩扫码登录";
+    $("qr-modal-title").textContent = isDy ? "抖音登录" : "哔哩哔哩登录";
     $("qr-guide-text").textContent = isDy
-      ? "打开手机抖音 App（建议使用专用小号）→ 扫一扫下方二维码并在手机上确认登录"
-      : "打开手机哔哩哔哩 App → 点击右上角扫一扫 → 扫描下方二维码并确认登录";
+      ? "打开手机抖音 App（建议使用专用小号）扫一扫，或点「发到我的 QQ」/ 下方凭证导入"
+      : "打开手机哔哩哔哩 App 扫一扫，或复制登录链接 / 发到我的 QQ，也可直接导入网页凭证";
 
-    // Emergency import accordion ONLY shown for Douyin, always collapsed by default
+    // Unified credential / file import is now available for BOTH Bilibili and Douyin
     const emDetails = $("qr-emergency-details");
-    emDetails.hidden = !isDy;
+    emDetails.hidden = false;
     emDetails.open = false;
+    const guideEl = $("qr-import-guide");
+    if (guideEl) {
+      guideEl.textContent = isDy
+        ? "支持拖入抖音网页版导出的凭证文件（.txt / .json）、粘贴 F12 复制为 cURL 或网页登录凭证，免扫码免验证码。"
+        : "支持拖入 B 站网页版导出的凭证文件（.txt / .json）、粘贴 F12 复制为 cURL 或网页登录凭证，导入前会自动在线验活。";
+    }
+    const biliRefWrap = $("qr-bili-refresh-wrap");
+    if (biliRefWrap) biliRefWrap.hidden = isDy;
+    const biliRefInput = $("qr-bili-refresh-input");
+    if (biliRefInput) biliRefInput.value = "";
     $("qr-emergency-input").value = "";
+    updateQrImportFormatBadge("");
 
     $("qr-modal").hidden = false;
     startQrSession(false);
@@ -5937,6 +6198,7 @@
     state.qr.runToken += 1;
     clearQrTimers();
     setQrRefreshBusy(false);
+    resetQrActionExtras();
     $("qr-modal").hidden = true;
   }
 
@@ -5947,6 +6209,7 @@
     const isDy = platform === "douyin";
 
     setQrRefreshBusy(true);
+    resetQrActionExtras();
     $("qr-loading").hidden = false;
     $("qr-image-frame").hidden = true;
     $("qr-overlay").hidden = true;
@@ -5994,7 +6257,7 @@
 
       if (res?.status === "captcha") {
         $("qr-loading").hidden = true;
-        setQrStatus(res.message || "触发了安全验证，建议稍后重试或展开下方应急导入", "warning");
+        setQrStatus(res.message || "触发了安全验证，建议稍后重试或展开下方凭证导入", "warning");
         openDouyinEmergencyImportIfAvailable(platform);
         return;
       }
@@ -6005,6 +6268,9 @@
       }
 
       state.qr.sessionId = String(res.session_id || "");
+      state.qr.qrDataUri = qrSrc;
+      state.qr.qrUrl = String(res.qr_url || "").trim();
+      state.qr.appDeepLink = String(res.app_deep_link || "").trim();
       state.qr.totalSeconds = Math.max(30, Number(res.expires_in_s || 180));
       state.qr.expiresAt = Date.now() + state.qr.totalSeconds * 1000;
 
@@ -6014,6 +6280,26 @@
       $("qr-overlay").hidden = true;
       $("qr-countdown-wrap").hidden = false;
 
+      const dlBtn = $("btn-qr-download");
+      if (dlBtn) dlBtn.hidden = false;
+      const qqBtn = $("btn-qr-push-qq");
+      if (qqBtn) qqBtn.hidden = false;
+
+      const linkBox = $("qr-link-box");
+      const linkInput = $("qr-link-input");
+      const deepBtn = $("btn-qr-copy-deeplink");
+      const linkHint = $("qr-link-hint");
+      if (state.qr.qrUrl && linkBox && linkInput) {
+        linkInput.value = state.qr.qrUrl;
+        linkBox.hidden = false;
+        if (deepBtn) deepBtn.hidden = !(!isDy && state.qr.appDeepLink);
+        if (linkHint) {
+          linkHint.textContent = isDy
+            ? "支持远程与单手机：点「发到我的 QQ」或「保存二维码图」到相册用抖音扫一扫，也可复制授权链接"
+            : "支持远程与单手机：复制到手机系统浏览器打开确认，或点「发到我的 QQ」长按识别";
+        }
+      }
+
       setQrStatus(res.message || "等待手机扫码…", "waiting");
       startQrCountdown(token);
       scheduleQrPoll(token);
@@ -6021,7 +6307,7 @@
       if (!state.qr.open || state.qr.runToken !== token) return;
       clearQrTimers();
       $("qr-loading").hidden = true;
-      setQrStatus(extractErrorMessage(err, "生成二维码失败，请点击下方重试"), "danger");
+      setQrStatus(extractErrorMessage(err, "生成二维码失败，请点击下方重试或使用凭证导入"), "danger");
       openDouyinEmergencyImportIfAvailable(platform);
     } finally {
       if (state.qr.runToken === token || !state.qr.open) {
@@ -6149,32 +6435,47 @@
     }
   }
 
-  async function handleEmergencyImport(textareaEl, btnEl) {
-    const raw = String(textareaEl.value || "").trim();
+  async function handleEmergencyImport(textareaEl, btnEl, platform = "douyin", refreshInputEl = null) {
+    const raw = String(textareaEl?.value || "").trim();
     if (!raw) {
-      showToast("请先粘贴浏览器登录凭证", "warning");
+      showToast("请先粘贴网页登录凭证或选择凭证文件", "warning");
       return;
     }
+    const isBili = platform === "bilibili";
+    const refreshVal = isBili ? String(refreshInputEl?.value || "").trim() : "";
     btnEl.disabled = true;
     const orig = btnEl.textContent;
     btnEl.textContent = "正在验证…";
     try {
-      const res = await apiPost("auth/douyin/cookie", { raw_cookie: raw }, 30000);
+      const res = isBili
+        ? await apiPost("auth/bilibili/cookie", { cookie_str: raw, refresh_token: refreshVal }, 25000)
+        : await apiPost("auth/douyin/cookie", { cookie_str: raw, raw_cookie: raw }, 30000);
       if (!res || res.ok === false) {
-        showToast(res?.message || "未能核验有效登录状态，请确认粘贴内容完整", "warning");
+        showToast(res?.message || "未能核验有效登录状态，请确认导入内容完整且未过期", "warning", 4200);
         return;
       }
       textareaEl.value = "";
-      showToast(res.message || "抖音账号导入成功", "success");
+      if (refreshInputEl) refreshInputEl.value = "";
+      updateQrImportFormatBadge("");
+      showToast(res.message || `${isBili ? "B 站" : "抖音"}账号导入成功`, "success", 3600);
       if (state.qr.open) closeQrModal();
       await refreshAll(true);
       loadFriends();
     } catch (err) {
-      showToast(err.message || "导入未通过，请核对粘贴内容是否完整", "error");
+      showToast(extractErrorMessage(err, "导入未通过，请核对凭证内容是否完整且仍处于登录状态"), "error", 4500);
     } finally {
       btnEl.disabled = false;
       btnEl.textContent = orig;
     }
+  }
+
+  function handleQrEmergencyImport() {
+    return handleEmergencyImport(
+      $("qr-emergency-input"),
+      $("btn-qr-emergency-submit"),
+      state.qr.platform,
+      $("qr-bili-refresh-input")
+    );
   }
 
   async function handleToggleDm(platform, enable, checkboxEl) {
@@ -7221,8 +7522,59 @@
       state.qr.autoRefreshCount = 0;
       startQrSession(false);
     });
+    $("btn-qr-download").addEventListener("click", handleDownloadQrImage);
+    $("btn-qr-push-qq").addEventListener("click", handlePushQrToQq);
+    $("qr-link-input").addEventListener("click", (ev) => {
+      ev.currentTarget.select();
+    });
+    $("btn-qr-copy-link").addEventListener("click", () => {
+      const ok = copyTextInSandbox(state.qr.qrUrl, $("qr-link-input"));
+      showToast(
+        ok ? "已复制登录链接，粘贴到手机浏览器打开即可确认登录" : "复制受限，已为你全选链接请按 Ctrl+C",
+        ok ? "success" : "info",
+        3000
+      );
+    });
+    $("btn-qr-copy-deeplink").addEventListener("click", () => {
+      const ok = copyTextInSandbox(state.qr.appDeepLink, null);
+      showToast(
+        ok ? "已复制 App 唤起链接，在手机浏览器地址栏打开可直接唤起 B 站" : "复制受限，请改用上方「复制登录链接」",
+        ok ? "success" : "info",
+        3200
+      );
+    });
+    const qrFileInput = $("qr-import-file");
+    const qrDropzone = $("qr-import-dropzone");
+    $("btn-qr-pick-file").addEventListener("click", () => {
+      if (qrFileInput) qrFileInput.click();
+    });
+    if (qrFileInput) {
+      qrFileInput.addEventListener("change", () => {
+        const f = qrFileInput.files && qrFileInput.files[0];
+        if (f) handleQrImportFileObject(f);
+        qrFileInput.value = "";
+      });
+    }
+    if (qrDropzone) {
+      qrDropzone.addEventListener("dragover", (ev) => {
+        ev.preventDefault();
+        qrDropzone.classList.add("is-dragover");
+      });
+      qrDropzone.addEventListener("dragleave", () => {
+        qrDropzone.classList.remove("is-dragover");
+      });
+      qrDropzone.addEventListener("drop", (ev) => {
+        ev.preventDefault();
+        qrDropzone.classList.remove("is-dragover");
+        const f = ev.dataTransfer?.files && ev.dataTransfer.files[0];
+        if (f) handleQrImportFileObject(f);
+      });
+    }
+    $("qr-emergency-input").addEventListener("input", (ev) => {
+      updateQrImportFormatBadge(ev.currentTarget.value);
+    });
     $("btn-qr-emergency-submit").addEventListener("click", () => {
-      handleEmergencyImport($("qr-emergency-input"), $("btn-qr-emergency-submit"));
+      handleQrEmergencyImport();
     });
     $("qr-modal").addEventListener("click", (ev) => {
       if (ev.target === $("qr-modal")) closeQrModal();

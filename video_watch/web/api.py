@@ -1,6 +1,6 @@
 """AstrBot built-in Dashboard Web API backend for astrbot_plugin_video_watch.
 
-Implements all 35 REST routes under `/astrbot_plugin_video_watch/<subpath>` matching the
+Implements all 37 REST routes under `/astrbot_plugin_video_watch/<subpath>` matching the
 AstrBot 4.29.4 PluginView iframe bridge (`window.AstrBotPluginView.apiGet/apiPost`) contract:
 - Every route verifies an authenticated AstrBot Dashboard operator (`request.username`).
 - Every route returns the standard JSON envelope `{"status": "ok"|"error", "message": ..., "data": ...}`.
@@ -19,6 +19,7 @@ import json
 import math
 import re
 import time
+import urllib.parse
 from collections.abc import Callable, Mapping
 from datetime import datetime, timezone
 from pathlib import Path
@@ -758,10 +759,12 @@ class VideoWatchWebAPI:
             (f"{API_PREFIX}/auth/bilibili/qr/start", self.api_bili_qr_start, ["POST"], "Start Bilibili QR login"),
             (f"{API_PREFIX}/auth/bilibili/qr/poll", self.api_bili_qr_poll, ["GET"], "Poll Bilibili QR login"),
             (f"{API_PREFIX}/auth/bilibili/logout", self.api_bili_logout, ["POST"], "Logout Bilibili account"),
+            (f"{API_PREFIX}/auth/bilibili/cookie", self.api_bili_cookie_import, ["POST"], "Import Bilibili credentials"),
             (f"{API_PREFIX}/auth/douyin/qr/start", self.api_douyin_qr_start, ["POST"], "Start Douyin QR login"),
             (f"{API_PREFIX}/auth/douyin/qr/poll", self.api_douyin_qr_poll, ["GET"], "Poll Douyin QR login"),
             (f"{API_PREFIX}/auth/douyin/logout", self.api_douyin_logout, ["POST"], "Logout Douyin account"),
             (f"{API_PREFIX}/auth/douyin/cookie", self.api_douyin_cookie, ["POST"], "Emergency Douyin cookie import"),
+            (f"{API_PREFIX}/auth/qr/push-qq", self.api_qr_push_to_qq, ["POST"], "Push active login QR and link to paired QQ"),
             (f"{API_PREFIX}/friends", self.api_friends, ["GET"], "List Douyin recent friends and companion targets"),
             (f"{API_PREFIX}/platform/toggle", self.api_platform_toggle, ["POST"], "Create or toggle Douyin DM platform instance"),
             (f"{API_PREFIX}/test/watch", self.api_test_watch, ["POST"], "Live video watch sandbox"),
@@ -788,7 +791,7 @@ class VideoWatchWebAPI:
         ]
 
     def register(self) -> int:
-        """Register all 35 routes on `plugin.context.register_web_api()`."""
+        """Register all 37 routes on `plugin.context.register_web_api()`."""
         ctx = getattr(self.plugin, "context", None)
         register_fn = getattr(ctx, "register_web_api", None) if ctx is not None else None
         if not callable(register_fn):
@@ -2066,6 +2069,12 @@ class VideoWatchWebAPI:
         qr_data = await bili_auth.start_qr_login()
         qrcode_key = str(qr_data.get("qrcode_key") or "")
         qr_png_bytes = qr_data.get("qr_png_bytes") or b""
+        qr_url = str(qr_data.get("url") or "").strip()
+        app_deep_link = (
+            f"bilibili://browser/?url={urllib.parse.quote(qr_url, safe='')}"
+            if qr_url
+            else ""
+        )
         expires_at = float(qr_data.get("expires_at") or (time.time() + QR_SESSION_TTL_S))
         if not qrcode_key or not qr_png_bytes:
             return _err("未能生成 B 站登录二维码，请稍后重试", code="bili_qr_failed")
@@ -2074,6 +2083,9 @@ class VideoWatchWebAPI:
         self._prune_qr_sessions(self._bili_qr_sessions)
         self._bili_qr_sessions[session_id] = {
             "qrcode_key": qrcode_key,
+            "qr_png_bytes": bytes(qr_png_bytes),
+            "qr_url": qr_url,
+            "app_deep_link": app_deep_link,
             "created_at": time.time(),
             "expires_at": expires_at,
         }
@@ -2082,6 +2094,8 @@ class VideoWatchWebAPI:
             {
                 "session_id": session_id,
                 "qr_data_uri": f"data:image/png;base64,{b64_png}",
+                "qr_url": qr_url,
+                "app_deep_link": app_deep_link,
                 "expires_in_s": max(10, int(expires_at - time.time())),
                 "status": "waiting",
             }
@@ -2135,6 +2149,66 @@ class VideoWatchWebAPI:
                 await res
         self._bili_qr_sessions.clear()
         return _ok({"logged_out": True}, message="已退出 B 站登录")
+
+    async def api_bili_cookie_import(self) -> dict[str, Any]:
+        self._require_operator()
+        ensure = getattr(self.plugin, "_ensure_initialized", None)
+        if callable(ensure):
+            await ensure()
+        body = await self._read_json_body()
+        raw_cookie = str(body.get("cookie_str") or body.get("raw_cookie") or "").strip()
+        refresh_token = str(body.get("refresh_token") or body.get("ac_time_value") or "").strip()
+        if not raw_cookie:
+            raise ValueError("导入内容不能为空")
+
+        bili_auth = getattr(self.plugin, "bili_auth", None)
+        if bili_auth is None:
+            return _err("B 站登录模块尚未初始化", code="bili_auth_unavailable")
+
+        import_fn = getattr(bili_auth, "import_cookies", None)
+        if not callable(import_fn):
+            return _err("当前版本暂不支持 B 站凭证导入", code="bili_import_unavailable")
+
+        try:
+            res = await import_fn(raw_cookie, refresh_token=refresh_token)
+        except Exception as exc:
+            return _err(f"导入失败：{type(exc).__name__}", code="cookie_import_failed")
+
+        if isinstance(res, Mapping) and res.get("ok"):
+            self._bili_qr_sessions.clear()
+            self._reset_bili_runtime_breakers()
+            store = getattr(self.plugin, "store", None)
+            if store is not None and callable(getattr(store, "reset_circuit", None)):
+                for ck in ("bilibili_auth_expired", "bilibili_rate_limit"):
+                    try:
+                        await store.reset_circuit(ck)
+                    except Exception:
+                        pass
+            acct = res.get("account") if isinstance(res.get("account"), Mapping) else {}
+            account_out = {
+                "uid": str(res.get("uid") or acct.get("uid") or ""),
+                "nickname": str(res.get("nickname") or acct.get("nickname") or "已验证B站账号"),
+                "avatar": str(res.get("avatar") or acct.get("avatar") or ""),
+                "level": _safe_int(res.get("level", acct.get("level", 0)), 0, lo=0),
+            }
+            return _ok(
+                {
+                    "ok": True,
+                    "account": account_out,
+                    "auto_refresh_ready": bool(res.get("auto_refresh_ready", False)),
+                    "format": str(res.get("format") or ""),
+                    "message": str(
+                        res.get("message") or "B 站登录凭证已导入并核验成功（已隐藏敏感信息）"
+                    ),
+                }
+            )
+
+        err_reason = str(res.get("reason") if isinstance(res, Mapping) else "") or "cookie_import_failed"
+        err_msg = (
+            str(res.get("message") if isinstance(res, Mapping) else "")
+            or "未能核验有效 B 站登录凭证，请确认导出自已登录的哔哩哔哩网页"
+        )
+        return _err(err_msg, code=err_reason)
 
     # ------------------------------------------------------------------
     # 9, 10, 11, 12. Douyin QR Auth, Logout & Emergency Cookie Import
@@ -2219,7 +2293,10 @@ class VideoWatchWebAPI:
         session_id = f"dy_{uuid4().hex[:16]}"
         self._prune_qr_sessions(self._douyin_qr_sessions)
         expires_at = time.time() + QR_SESSION_TTL_S
+        qr_url = str(getattr(login_res, "qr_url", "") or "").strip()
         self._douyin_qr_sessions[session_id] = {
+            "qr_png_bytes": bytes(qr_bytes),
+            "qr_url": qr_url,
             "created_at": time.time(),
             "expires_at": expires_at,
         }
@@ -2228,6 +2305,7 @@ class VideoWatchWebAPI:
             {
                 "session_id": session_id,
                 "qr_data_uri": f"data:image/png;base64,{b64_png}",
+                "qr_url": qr_url,
                 "expires_in_s": int(QR_SESSION_TTL_S),
                 "status": "waiting",
                 "message": "请使用抖音专用小号 App 扫描二维码",
@@ -2349,7 +2427,7 @@ class VideoWatchWebAPI:
         if callable(ensure):
             await ensure()
         body = await self._read_json_body()
-        raw_cookie = str(body.get("raw_cookie") or "").strip()
+        raw_cookie = str(body.get("cookie_str") or body.get("raw_cookie") or "").strip()
         if not raw_cookie:
             raise ValueError("导入内容不能为空")
         shared_browser = getattr(self.plugin, "shared_browser", None)
@@ -2363,6 +2441,20 @@ class VideoWatchWebAPI:
 
         ok = bool(getattr(res, "ok", False))
         if ok:
+            reason = str(getattr(res, "reason", "") or "")
+            if reason == "cookies_cached_browser_unavailable":
+                return _ok(
+                    {
+                        "ok": True,
+                        "cached_offline": True,
+                        "message": "抖音登录凭证已校验并安全缓存；待开启或安装内置浏览器后将自动加载生效（已隐藏敏感信息）",
+                        "account": {
+                            "uid": str(getattr(res, "self_uid", "") or ""),
+                            "nickname": str(getattr(res, "self_nickname", "") or "已缓存抖音凭证"),
+                            "avatar": str(getattr(res, "avatar", "") or ""),
+                        },
+                    }
+                )
             dm_client = getattr(self.plugin, "dm_client", None)
             if dm_client is not None:
                 try:
@@ -2404,6 +2496,165 @@ class VideoWatchWebAPI:
             {
                 "ok": False,
                 "message": f"未能核验有效登录态（{getattr(res, 'reason', '请确认登录状态完整')}）",
+            }
+        )
+
+    def _resolve_owner_qq_umo(self) -> str:
+        """Resolve primary paired QQ private chat UMO for owner QR push (returns '' if none)."""
+        bridge = getattr(self.plugin, "bridge", None)
+        if bridge is not None:
+            resolve_fn = getattr(bridge, "resolve_qq_target_umos", None)
+            if callable(resolve_fn):
+                try:
+                    umos = [str(u).strip() for u in (resolve_fn() or ()) if str(u).strip()]
+                    if umos:
+                        return umos[0]
+                except Exception:
+                    pass
+
+        cfg = self._build_full_config_view()
+        pro = cfg.get("proactive", {}) if isinstance(cfg.get("proactive"), Mapping) else {}
+        comp = cfg.get("companion", {}) if isinstance(cfg.get("companion"), Mapping) else {}
+
+        fallback_umos = pro.get("standalone_fallback_umos")
+        if isinstance(fallback_umos, list):
+            for raw_u in fallback_umos:
+                u = str(raw_u or "").strip()
+                if not u:
+                    continue
+                low = u.lower()
+                if any(bad in low for bad in ("douyin", "bilibili")):
+                    continue
+                if "friendmessage" in low or "aiocqhttp" in low or "qq" in low or ":" in u:
+                    return u
+
+        target_ids = comp.get("target_user_ids")
+        if isinstance(target_ids, list):
+            qq_plat_id = "default"
+            ctx = getattr(self.plugin, "context", None)
+            pm = getattr(ctx, "platform_manager", None) if ctx is not None else None
+            get_insts = getattr(pm, "get_insts", None) if pm is not None else None
+            if callable(get_insts):
+                try:
+                    for inst in get_insts() or ():
+                        meta = inst.meta() if callable(getattr(inst, "meta", None)) else None
+                        if getattr(meta, "name", "") == "aiocqhttp":
+                            pid = str(getattr(meta, "id", "") or "").strip()
+                            if pid:
+                                qq_plat_id = pid
+                                break
+                except Exception:
+                    pass
+            for raw_id in target_ids:
+                uid = str(raw_id or "").strip()
+                if not uid:
+                    continue
+                if ":" in uid:
+                    low = uid.lower()
+                    if "douyin" not in low and "bilibili" not in low:
+                        return uid
+                elif uid.isdigit():
+                    return f"{qq_plat_id}:FriendMessage:{uid}"
+
+        return ""
+
+    async def api_qr_push_to_qq(self) -> dict[str, Any]:
+        """Push active Bilibili/Douyin login QR PNG (+ auth link when available) to paired QQ private chat."""
+        self._require_operator()
+        ensure = getattr(self.plugin, "_ensure_initialized", None)
+        if callable(ensure):
+            await ensure()
+
+        body = await self._read_json_body()
+        platform = str(body.get("platform") or "").strip().lower()
+        session_id = str(body.get("session_id") or "").strip()
+        if platform not in ("bilibili", "douyin"):
+            raise ValueError("platform 必须为 bilibili 或 douyin")
+
+        bucket = self._bili_qr_sessions if platform == "bilibili" else self._douyin_qr_sessions
+        self._prune_qr_sessions(bucket)
+
+        sess: dict[str, Any] | None = None
+        if session_id:
+            sess = bucket.get(session_id)
+        elif bucket:
+            sess = max(bucket.values(), key=lambda item: float(item.get("created_at", 0.0)))
+
+        now = time.time()
+        qr_png = bytes(sess.get("qr_png_bytes") or b"") if isinstance(sess, Mapping) else b""
+        if not sess or now > float(sess.get("expires_at", 0.0)) or not qr_png:
+            return _err(
+                "当前没有有效的登录二维码，请先刷新二维码后再发送到 QQ",
+                code="qr_session_missing",
+            )
+
+        target_umo = self._resolve_owner_qq_umo()
+        if not target_umo:
+            return _err(
+                "未找到已绑定的 QQ 私聊目标，请先在「02 引导配置向导」关联 QQ，或直接在 QQ 里发送 /video bili_login",
+                code="qq_target_unavailable",
+            )
+
+        ctx = getattr(self.plugin, "context", None)
+        send_fn = getattr(ctx, "send_message", None) if ctx is not None else None
+        if not callable(send_fn):
+            return _err("当前运行环境暂不支持主动推送 QQ 消息", code="qq_send_unavailable")
+
+        qr_url = str(sess.get("qr_url") or "").strip()
+        remain_s = max(10, int(float(sess.get("expires_at", now)) - now))
+        if platform == "bilibili":
+            lines = [
+                f"【哔哩哔哩登录】请在手机上长按保存/识别下方二维码确认登录（剩余约 {remain_s} 秒）："
+            ]
+            if qr_url:
+                lines.append(f"也可复制以下授权链接到手机系统浏览器打开：\n{qr_url}")
+        else:
+            lines = [
+                f"【抖音登录】请使用抖音专用小号长按保存/识别下方二维码确认登录（剩余约 {remain_s} 秒）："
+            ]
+            if qr_url:
+                lines.append(f"授权链接：\n{qr_url}")
+        msg_text = "\n".join(lines)
+
+        qr_base = (
+            getattr(self.plugin, "data_dir", None)
+            or (Path("data") / "plugin_data" / PLUGIN_NAME)
+        ) / "tmp"
+        qr_base.mkdir(parents=True, exist_ok=True)
+        tmp_png = qr_base / f"vw_qr_push_{uuid4().hex[:10]}.png"
+        try:
+            tmp_png.write_bytes(qr_png)
+            try:
+                from astrbot.api.event import MessageChain as _AstrMessageChain
+                from astrbot.api.message_components import Image as _AstrImage
+                from astrbot.api.message_components import Plain as _AstrPlain
+
+                chain: Any = _AstrMessageChain(
+                    [_AstrPlain(msg_text), _AstrImage.fromFileSystem(str(tmp_png))]
+                )
+            except ImportError:
+                chain = [
+                    {"type": "plain", "text": msg_text},
+                    {"type": "image", "file": str(tmp_png)},
+                ]
+
+            res = send_fn(target_umo, chain)
+            if inspect.isawaitable(res):
+                res = await res
+            if res is False:
+                return _err("推送到 QQ 未成功，请确认 QQ 机器人在线后重试", code="qq_send_failed")
+        except Exception as exc:
+            logger.warning("[%s] Push login QR to QQ failed: %s", PLUGIN_NAME, type(exc).__name__)
+            return _err(f"推送到 QQ 失败：{type(exc).__name__}", code="qq_send_failed")
+        finally:
+            tmp_png.unlink(missing_ok=True)
+
+        return _ok(
+            {
+                "pushed": True,
+                "platform": platform,
+                "has_link": bool(qr_url),
+                "message": "已将登录二维码与说明发送到你的 QQ 私聊，请在手机 QQ 中查看并确认登录",
             }
         )
 
