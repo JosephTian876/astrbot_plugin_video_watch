@@ -1685,6 +1685,7 @@ class WatchStore:
             title = str(row.get("title") or row.get("desc") or "")
             share_url = str(row.get("share_url") or "")
             mode_used = str(row.get("mode_used") or "")
+            duration_s = 0.0
             digest_raw = row.get("digest_json")
             if digest_raw:
                 try:
@@ -1698,6 +1699,13 @@ class WatchStore:
                                 self_score = float(d_obj["self_score"])
                             except (TypeError, ValueError):
                                 self_score = None
+                        if d_obj.get("duration_s") is not None:
+                            try:
+                                dur_val = float(d_obj["duration_s"])
+                                if dur_val > 0 and dur_val == dur_val:
+                                    duration_s = round(dur_val, 1)
+                            except (TypeError, ValueError):
+                                duration_s = 0.0
                         author = author or str(d_obj.get("author_name") or "")
                         title = title or str(d_obj.get("title_or_desc") or "")
                         share_url = share_url or str(d_obj.get("share_url") or "")
@@ -1711,6 +1719,7 @@ class WatchStore:
                     "media_id": str(row["media_id"]),
                     "title": title,
                     "author": author,
+                    "duration_s": duration_s,
                     "summary": summary,
                     "impression": impression,
                     "self_score": self_score,
@@ -3340,6 +3349,7 @@ class WatchStore:
         impression = ""
         taste_reason = ""
         self_score: float | None = None
+        duration_s = 0.0
         tags: list[str] = []
         notable_comments: list[str] = []
 
@@ -3359,6 +3369,13 @@ class WatchStore:
                             self_score = float(d_obj["self_score"])
                         except (TypeError, ValueError):
                             self_score = None
+                    if d_obj.get("duration_s") is not None:
+                        try:
+                            dur_val = float(d_obj["duration_s"])
+                            if dur_val > 0 and dur_val == dur_val:
+                                duration_s = round(dur_val, 1)
+                        except (TypeError, ValueError):
+                            duration_s = 0.0
                     if isinstance(d_obj.get("tags"), list):
                         tags = [str(t) for t in d_obj["tags"] if t]
                     if isinstance(d_obj.get("notable_comments"), list):
@@ -3373,6 +3390,7 @@ class WatchStore:
             "state": str(row["state"]),
             "title": title,
             "author_name": author,
+            "duration_s": duration_s,
             "share_url": share_url,
             "summary": summary,
             "impression": impression,

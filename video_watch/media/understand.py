@@ -2265,6 +2265,11 @@ class VideoUnderstandingEngine:
                         video_path, ffprobe_bin=self.config.ffprobe_path
                     )
                     duration_s = info.duration_s
+                    if duration_s > 0 and getattr(media, "duration_ms", 0) <= 0:
+                        try:
+                            media.duration_ms = int(round(duration_s * 1000))
+                        except Exception:
+                            pass
                 except MediaExtractionError:
                     duration_s = 0.0
 

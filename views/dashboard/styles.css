@@ -3096,7 +3096,13 @@ button.kpi-card:hover {
 .history-item-title { font-size: 14px; font-weight: 700; color: var(--ink-strong); line-height: 1.4; }
 .history-item-summary { font-size: 12.5px; color: var(--muted); display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
 .history-item-foot { margin-top: auto; padding-top: 8px; border-top: 1px solid var(--line); display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px; color: var(--ink-soft); }
-.history-item-actions { display: flex; align-items: center; gap: 8px; }
+.history-item-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; justify-content: flex-end; }
+.duration-badge { font-variant-numeric: tabular-nums; white-space: nowrap; }
+.btn-copy-url.is-copied {
+  color: var(--ok-ink);
+  background: var(--ok-soft);
+  border-color: var(--ok-border);
+}
 
 .empty-state {
   grid-column: 1 / -1;
