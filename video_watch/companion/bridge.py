@@ -251,6 +251,38 @@ def _extract_task_id(outcome: Any) -> str:
     return ""
 
 
+def _extract_field(obj: Any, *names: str) -> Any:
+    """Extract the first non-blank field from a Mapping, sqlite3.Row (.keys()), or object."""
+    if obj is None:
+        return None
+    if isinstance(obj, Mapping):
+        for name in names:
+            if name in obj:
+                val = obj[name]
+                if val is not None and (not isinstance(val, str) or val.strip()):
+                    return val
+        return None
+    keys_fn = getattr(obj, "keys", None)
+    if callable(keys_fn):
+        try:
+            keys = set(keys_fn())
+        except Exception:
+            keys = set()
+        for name in names:
+            if name in keys:
+                try:
+                    val = obj[name]
+                except Exception:
+                    val = None
+                if val is not None and (not isinstance(val, str) or val.strip()):
+                    return val
+    for name in names:
+        val = getattr(obj, name, None)
+        if val is not None and (not isinstance(val, str) or val.strip()):
+            return val
+    return None
+
+
 @dataclass(slots=True)
 class CompanionBridgeConfig:
     """Configuration subset governing private_companion integration and standalone fallback."""
@@ -1972,10 +2004,20 @@ class CompanionBridge:
                 )
                 intent = v2_types.ContactIntent(purpose, thought)
 
+                auto_origin: dict[str, Any] | None = None
+                eff_role_instruction = role_instruction
+                if not administrator_test:
+                    auto_origin, eff_role_instruction = await self._resolve_automatic_origin(
+                        application=application,
+                        target_ctx=target_ctx,
+                        at=at,
+                        fallback_role_instruction=role_instruction,
+                    )
+
                 contact_kwargs: dict[str, Any] = {
-                    "role_instruction": role_instruction,
+                    "role_instruction": eff_role_instruction,
                     "selection_seed": opportunity.opportunity_id,
-                    "automatic_origin": None,
+                    "automatic_origin": auto_origin,
                 }
                 if administrator_test:
                     contact_kwargs["administrator_test"] = True
@@ -2022,6 +2064,9 @@ class CompanionBridge:
                                 "skipped",
                                 "concurrency",
                                 "lane_full",
+                                "conversation_active",
+                                "unanswered_paused",
+                                "persona_review",
                             )
                         )
                         if is_policy_skip:
@@ -2102,6 +2147,9 @@ class CompanionBridge:
                             "cooldown",
                             "preference",
                             "no_feasible",
+                            "conversation_active",
+                            "unanswered_paused",
+                            "persona_review",
                         )
                     )
                     if is_policy_skip:
@@ -2360,14 +2408,84 @@ class CompanionBridge:
                 latest = latest_fn(target_ctx)
                 if inspect.isawaitable(latest):
                     latest = await latest
-                if isinstance(latest, Mapping):
-                    prompt = str(latest.get("role_instruction") or "").strip()
-                    if prompt:
-                        return prompt
+                raw_prompt = _extract_field(latest, "role_instruction")
+                if isinstance(raw_prompt, str) and raw_prompt.strip():
+                    return raw_prompt.strip()
             except Exception as exc:
                 logger.warning("contact_schedule.latest_conversation() fallback failed: %s", exc)
 
         return ""
+
+    @staticmethod
+    async def _resolve_automatic_origin(
+        *,
+        application: Any,
+        target_ctx: Any,
+        at: Any,
+        fallback_role_instruction: str,
+    ) -> tuple[dict[str, Any] | None, str]:
+        """Resolve conversation-anchored `automatic_origin` and exact accepted `role_instruction`.
+
+        Stock `private_companion v7.5.8+` requires an anchored `origin` with `batch_id` when
+        `enable_llm_proactive_persona_judge` is enabled, and verifies
+        `automatic_origin["role_hash"] == digest(role_instruction)`. Returns
+        `(None, fallback_role_instruction)` gracefully whenever schedule APIs are absent,
+        the conversation has 0 turns, or the accepted persona exceeds `MAX_ROLE_INSTRUCTION_CHARS`.
+        """
+        schedule = getattr(application, "contact_schedule", None) or getattr(
+            getattr(application, "proactive", None), "schedule", None
+        )
+        if schedule is None:
+            return None, fallback_role_instruction
+
+        latest_fn = getattr(schedule, "latest_conversation", None)
+        origin_fn = getattr(schedule, "_origin", None)
+        if not callable(latest_fn) or not callable(origin_fn):
+            return None, fallback_role_instruction
+
+        try:
+            latest = latest_fn(target_ctx)
+            if inspect.isawaitable(latest):
+                latest = await latest
+            if latest is None:
+                return None, fallback_role_instruction
+
+            batch_id = _extract_field(latest, "batch_id", "turn_id")
+            if batch_id is None or not str(batch_id).strip():
+                return None, fallback_role_instruction
+
+            origin_res = origin_fn(target_ctx, batch_id, at)
+            if inspect.isawaitable(origin_res):
+                origin_res = await origin_res
+            if not isinstance(origin_res, (tuple, list)) or len(origin_res) < 2:
+                return None, fallback_role_instruction
+
+            origin_obj, latest_batch = origin_res[0], origin_res[1]
+            if not isinstance(origin_obj, Mapping):
+                return None, fallback_role_instruction
+            origin_batch_id = origin_obj.get("batch_id")
+            if origin_batch_id is None or not str(origin_batch_id).strip():
+                return None, fallback_role_instruction
+
+            accepted_role = _extract_field(latest_batch, "role_instruction")
+            if not isinstance(accepted_role, str) or not accepted_role.strip():
+                return None, fallback_role_instruction
+            if len(accepted_role) > MAX_ROLE_INSTRUCTION_CHARS:
+                logger.debug(
+                    "Accepted batch role_instruction (%d chars) exceeds %d; falling back to unanchored contact.",
+                    len(accepted_role),
+                    MAX_ROLE_INSTRUCTION_CHARS,
+                )
+                return None, fallback_role_instruction
+
+            # Preserve exact unmodified string so digest(role_instruction) == origin["role_hash"].
+            return dict(origin_obj), accepted_role
+        except Exception as exc:
+            logger.debug(
+                "Could not resolve private_companion automatic_origin (falling back to None): %s",
+                exc,
+            )
+            return None, fallback_role_instruction
 
     async def _submit_via_path_1b(
         self,

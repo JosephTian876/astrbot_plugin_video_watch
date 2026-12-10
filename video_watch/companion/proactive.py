@@ -593,6 +593,49 @@ def score_browse_candidate(
     return True, round(score, 3), reason
 
 
+def _has_nonempty_urls(values: Any) -> bool:
+    if not values or isinstance(values, (str, bytes)):
+        return False
+    try:
+        return any(str(item or "").strip() for item in values)
+    except TypeError:
+        return False
+
+
+def _is_media_hydrated(media: Any) -> bool:
+    """Return True only when `media` carries actual downloadable media URLs (not a skeleton stub)."""
+    if media is None:
+        return False
+    if str(getattr(media, "media_type", "") or "").strip().lower() == "note":
+        return _has_nonempty_urls(getattr(media, "image_urls", None))
+    pref_fn = getattr(media, "preferred_download_urls", None)
+    if callable(pref_fn):
+        for prefer_lowbr in (True, False):
+            try:
+                urls = pref_fn(prefer_lowbr=prefer_lowbr)
+            except TypeError:
+                try:
+                    urls = pref_fn()
+                except Exception:
+                    urls = None
+            except Exception:
+                urls = None
+            if _has_nonempty_urls(urls):
+                return True
+    for attr in (
+        "video_urls",
+        "lowbr_video_urls",
+        "lowbr_urls",
+        "h264_urls",
+        "dash_video_urls",
+        "play_urls",
+        "play_urls_lowbr",
+    ):
+        if _has_nonempty_urls(getattr(media, attr, None)):
+            return True
+    return False
+
+
 async def _invoke_download_video(
     provider: Any,
     media: VideoMedia,
@@ -4502,20 +4545,48 @@ class ProactiveBrowseOrchestrator:
                 share_url=cand.share_url,
             )
         try:
-            if cand.media is not None:
-                return await self._invoke_watch_service_media(
+            target_ref = cand.share_url or cand.media_id
+            has_watch_ref = callable(getattr(self.watch_service, "watch_ref", None))
+            if cand.media is not None and (
+                _is_media_hydrated(cand.media) or not target_ref or not has_watch_ref
+            ):
+                watch_res = await self._invoke_watch_service_media(
                     cand.media,
                     source_channel=eff_source,
                     collect_thumbs=False,
                     persona_taste_profile=persona_taste_profile,
                 )
-            target_ref = cand.share_url or cand.media_id
-            return await self._invoke_watch_service_ref(
-                target_ref,
-                source_channel=eff_source,
-                collect_thumbs=False,
-                persona_taste_profile=persona_taste_profile,
-            )
+            else:
+                watch_res = await self._invoke_watch_service_ref(
+                    target_ref,
+                    source_channel=eff_source,
+                    collect_thumbs=False,
+                    persona_taste_profile=persona_taste_profile,
+                )
+            digest = getattr(watch_res, "digest", None)
+            if (
+                digest is not None
+                and getattr(digest, "self_score", None) is None
+                and not getattr(digest, "is_pure_ad", False)
+                and (
+                    getattr(digest, "cacheable", True) is False
+                    or str(getattr(digest, "mode_used", "") or "").strip().lower() == "metadata_only"
+                )
+            ):
+                mark_failed_fn = getattr(self.store, "mark_failed", None)
+                if callable(mark_failed_fn):
+                    await mark_failed_fn(
+                        cand.media_key,
+                        platform=cand.platform,
+                        error="metadata_only_uncacheable",
+                        media_type=cand.media_type,
+                        source_channel=cand.source_channel,
+                    )
+                logger.info(
+                    "Marked uncacheable metadata_only watch %s for retry backoff",
+                    cand.media_key,
+                )
+            return watch_res
         except Exception as exc:
             await self.store.mark_failed(
                 cand.media_key,
