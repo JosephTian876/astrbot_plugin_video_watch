@@ -1346,6 +1346,8 @@ class VideoWatchService:
             digest.up_mid = media.author.uid
         if not digest.source_tag and source_channel:
             digest.source_tag = source_channel
+        if not getattr(digest, "cover_url", "") and media.cover_url:
+            digest.cover_url = media.cover_url
 
         content_hash = make_content_hash(
             media.author.nickname,
@@ -1370,6 +1372,7 @@ class VideoWatchService:
                     author_id=media.author.uid,
                     keep_rejected=keep_rejected,
                     reject_reason=reject_reason,
+                    cover_url=media.cover_url,
                 )
             )
         except TypeError:

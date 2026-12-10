@@ -268,10 +268,10 @@ async def test_web_api_all_18_routes_auth_guard_secrets_and_unregister(tmp_path:
     api = VideoWatchWebAPI(_FakePlugin(), request_getter=lambda: req_holder["req"])
 
     try:
-        # 1. Registration & exact 37 routes under /astrbot_plugin_video_watch/...
+        # 1. Registration & exact 41 routes under /astrbot_plugin_video_watch/...
         count = api.register()
-        assert count == 37
-        assert len(ctx.registered_web_apis) == 38  # 1 unrelated + 37 ours
+        assert count == 41
+        assert len(ctx.registered_web_apis) == 42  # 1 unrelated + 41 ours
         for route, _h, _m, _d in ctx.registered_web_apis[1:]:
             assert route.startswith(f"{API_PREFIX}/")
 
@@ -444,7 +444,7 @@ async def test_web_api_all_18_routes_auth_guard_secrets_and_unregister(tmp_path:
 
         # 16. Clean unregister preserves unrelated plugin routes
         removed = api.unregister()
-        assert removed == 37
+        assert removed == 41
         assert len(ctx.registered_web_apis) == 1
         assert ctx.registered_web_apis[0][0] == "/other_plugin/ping"
     finally:
@@ -489,7 +489,7 @@ async def test_douyin_qr_start_timeout_and_auto_browser_channel_config(
     monkeypatch.setattr(web_api_mod, "DOUYIN_QR_START_TIMEOUT_S", 0.05)
 
     try:
-        assert len(api.route_specs()) == 37
+        assert len(api.route_specs()) == 41
 
         # 1. Hanging Douyin QR capture returns clean timeout envelope with code=douyin_qr_timeout & cancels task
         res = await api.api_douyin_qr_start()
@@ -539,7 +539,7 @@ async def test_long_video_channel_config_providers_roundtrip_and_validation(
     api = VideoWatchWebAPI(plugin, request_getter=lambda: req_holder["req"])
 
     try:
-        assert len(api.route_specs()) == 37
+        assert len(api.route_specs()) == 41
 
         # 1. Defaults in GET /config & GET /providers
         cfg_default = await api.api_get_config()
