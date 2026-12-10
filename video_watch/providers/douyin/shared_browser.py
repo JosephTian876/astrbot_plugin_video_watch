@@ -873,6 +873,34 @@ def _extract_douyin_qr_payload(payload: Any) -> tuple[str, bytes | None]:
     return qr_url, qr_png
 
 
+def _render_qr_url_png(url: str) -> bytes | None:
+    """Synthesize PNG bytes from a Douyin auth URL via `qrcode` (fail-open if unavailable)."""
+    cleaned = str(url or "").strip()
+    if not cleaned:
+        return None
+    try:
+        import qrcode  # type: ignore[import-not-found]
+    except ImportError:
+        return None
+    try:
+        qr = qrcode.QRCode(
+            version=None,
+            error_correction=qrcode.constants.ERROR_CORRECT_M,
+            box_size=8,
+            border=2,
+        )
+        qr.add_data(cleaned)
+        qr.make(fit=True)
+        img = qr.make_image(fill_color="black", back_color="white")
+        buf = io.BytesIO()
+        img.save(buf, format="PNG")
+        out = buf.getvalue()
+        return out if out and out.startswith(b"\x89PNG") else None
+    except Exception as exc:
+        logger.debug("Failed to synthesize QR PNG from Douyin auth URL: %s", exc)
+        return None
+
+
 def _downscale_png_bytes(png_bytes: bytes, *, max_width: int = 640) -> bytes:
     """Downscale oversized fallback full-page PNGs cleanly via Pillow (fail-open if unavailable)."""
     try:
@@ -2074,6 +2102,7 @@ class SharedBrowserManager:
             start_mono = time.monotonic()
             deadline = start_mono + float(self._qr_capture_budget_s)
             png_bytes: bytes | None = None
+            tried_synth_url = ""
             tried_login_trigger = False
             tried_qr_tab = False
             tried_chat_fallback = False
@@ -2109,6 +2138,14 @@ class SharedBrowserManager:
                     if out_png_path is not None:
                         out_png_path.write_bytes(png_bytes)
                     break
+                if not png_bytes and captured_qr_url and captured_qr_url != tried_synth_url:
+                    tried_synth_url = captured_qr_url
+                    synth_png = await asyncio.to_thread(_render_qr_url_png, captured_qr_url)
+                    if synth_png:
+                        png_bytes = synth_png
+                        if out_png_path is not None:
+                            out_png_path.write_bytes(png_bytes)
+                        break
 
                 locator_fn = getattr(page, "locator", None)
                 if callable(locator_fn):
@@ -2189,6 +2226,13 @@ class SharedBrowserManager:
                 png_bytes = captured_qr_png
                 if out_png_path is not None:
                     out_png_path.write_bytes(png_bytes)
+            if not png_bytes and captured_qr_url and captured_qr_url != tried_synth_url:
+                tried_synth_url = captured_qr_url
+                synth_png = await asyncio.to_thread(_render_qr_url_png, captured_qr_url)
+                if synth_png:
+                    png_bytes = synth_png
+                    if out_png_path is not None:
+                        out_png_path.write_bytes(png_bytes)
 
             if not png_bytes:
                 try:

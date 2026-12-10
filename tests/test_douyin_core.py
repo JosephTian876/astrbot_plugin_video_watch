@@ -45,6 +45,7 @@ from video_watch.providers.douyin.shared_browser import (
     _extract_douyin_qr_payload,
     _import_patchright_async,
     _is_douyin_qrcode_response_url,
+    _render_qr_url_png,
     build_browser_launch_candidates,
     extract_data_uri_png,
     launch_persistent_browser_context,
@@ -874,10 +875,14 @@ def test_dm_login_result_qr_url_and_payload_helpers() -> None:
     assert url2 == "snssdk1128://qrcode/confirm?token=tok2"
     assert png2 is None
 
+    assert _render_qr_url_png("") is None
+    rendered = _render_qr_url_png("https://aweme.snssdk.com/qr/index?token=tok_synth")
+    assert rendered is not None and rendered.startswith(b"\x89PNG\r\n\x1a\n")
+
 
 @pytest.mark.asyncio
 async def test_douyin_qr_response_interception_fastpath_and_listener_cleanup(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     valid_png = _make_valid_qr_png_bytes()
     expected_url = "https://aweme.snssdk.com/passport/qr?token=fake_tok_1"
@@ -974,7 +979,8 @@ async def test_douyin_qr_response_interception_fastpath_and_listener_cleanup(
     assert screenshot_calls["count"] == 0
     assert "on:response" in listener_events and "remove:response" in listener_events
 
-    # 2. URL-only interception (passport app_url without valid qrcode image) -> DOM fallback still keeps qr_url!
+    # 2. Instant URL short-circuit: /get_qrcode delivers qrcode_index_url/app_url without valid qrcode
+    # -> synthesizes PNG immediately via _render_qr_url_png and breaks WITHOUT DOM screenshot or budget wait!
     app_url = "https://aweme.snssdk.com/passport/app_confirm?token=fake_tok_2"
     url_only_resps = [
         _FakeResponse(
@@ -983,14 +989,32 @@ async def test_douyin_qr_response_interception_fastpath_and_listener_cleanup(
         )
     ]
     mgr2 = SharedBrowserManager(cfg)
-    mgr2._qr_capture_budget_s = 0.08
+    mgr2._qr_capture_budget_s = 15.0
     mgr2._qr_poll_interval_s = 0.02
     mgr2._context = _InterceptCtx(url_only_resps)  # type: ignore[assignment]
 
-    png2, res2 = await mgr2.capture_login_qr_bytes()
+    out_synth_png = tmp_path / "synth_qr.png"
+    res2 = await mgr2.capture_login_qr(out_synth_png)
     assert res2.ok and res2.reason == "qr_captured"
     assert res2.qr_url == app_url
-    assert png2 is not None and png2.startswith(b"\x89PNG")
+    assert res2.qr_path == str(out_synth_png)
+    assert out_synth_png.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+    assert screenshot_calls["count"] == 0
+
+    # 3. Graceful fallback when qrcode renderer is unavailable -> DOM/page screenshot still returns qr_url!
+    monkeypatch.setattr(
+        "video_watch.providers.douyin.shared_browser._render_qr_url_png",
+        lambda _url: None,
+    )
+    mgr3 = SharedBrowserManager(cfg)
+    mgr3._qr_capture_budget_s = 0.08
+    mgr3._qr_poll_interval_s = 0.02
+    mgr3._context = _InterceptCtx(url_only_resps)  # type: ignore[assignment]
+
+    png3, res3 = await mgr3.capture_login_qr_bytes()
+    assert res3.ok and res3.reason == "qr_captured"
+    assert res3.qr_url == app_url
+    assert png3 is not None and png3.startswith(b"\x89PNG")
     assert screenshot_calls["count"] == 1
 
 

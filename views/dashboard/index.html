@@ -3086,9 +3086,35 @@
         </div>
 
         <div class="modal-body qr-body">
-          <p id="qr-guide-text" class="qr-guide-text">请打开手机 App 扫一扫下方二维码并在手机上确认登录</p>
+          <div id="qr-mode-tabs" class="qr-mode-tabs" role="tablist" aria-label="登录方式选择">
+            <button type="button" class="qr-mode-tab is-active" data-qr-mode="link" role="tab" aria-selected="true">
+              <span>复制链接登录</span>
+              <span class="qr-mode-rec">推荐</span>
+            </button>
+            <button type="button" class="qr-mode-tab" data-qr-mode="qr" role="tab" aria-selected="false">二维码扫码</button>
+            <button type="button" class="qr-mode-tab" data-qr-mode="import" role="tab" aria-selected="false">凭证 / 文件导入</button>
+          </div>
 
-          <div class="qr-stage">
+          <p id="qr-guide-text" class="qr-guide-text">默认推荐：复制登录链接到手机浏览器打开即可确认登录（支持远程服务器与单手机）</p>
+
+          <div id="qr-link-loading" class="qr-link-loading" hidden>
+            <span class="spinner" aria-hidden="true"></span>
+            <span id="qr-link-loading-text">正在获取登录链接…</span>
+          </div>
+
+          <div id="qr-link-box" class="qr-link-box" hidden>
+            <div class="qr-link-primary-row">
+              <input id="qr-link-input" type="text" class="input qr-link-input" readonly aria-label="登录授权链接">
+            </div>
+            <div class="qr-link-btn-row">
+              <button id="btn-qr-copy-link" type="button" class="btn btn-primary btn-sm qr-copy-hero-btn">一键复制登录链接</button>
+              <button id="btn-qr-copy-deeplink" type="button" class="btn btn-secondary btn-sm" hidden>复制 App 唤起链接</button>
+            </div>
+            <p id="qr-link-steps" class="qr-link-steps">① 点「一键复制登录链接」 → ② 粘贴到手机自带浏览器打开（自动唤起 B 站 App）点「确认登录」，支持远程服务器与单手机</p>
+            <small id="qr-link-hint" class="muted-text text-xs">支持远程与单手机：复制到手机系统浏览器打开，或点「发到我的 QQ」长按识别</small>
+          </div>
+
+          <div id="qr-stage" class="qr-stage" hidden>
             <div id="qr-loading" class="qr-placeholder">
               <span class="spinner" aria-hidden="true"></span>
               <span id="qr-loading-text">正在生成二维码…</span>
@@ -3104,7 +3130,7 @@
 
           <div id="qr-status-bar" class="qr-status-bar">
             <span id="qr-status-dot" class="pulse-dot"></span>
-            <span id="qr-status-text">等待生成二维码…</span>
+            <span id="qr-status-text">等待获取登录链接…</span>
           </div>
 
           <div id="qr-countdown-wrap" class="qr-countdown-wrap" hidden>
@@ -3113,21 +3139,12 @@
           </div>
 
           <div id="qr-actions" class="qr-actions">
-            <button id="btn-qr-refresh" type="button" class="btn btn-secondary btn-sm">重新获取二维码</button>
+            <button id="btn-qr-push-qq" type="button" class="btn btn-secondary btn-sm" hidden>发到我的 QQ</button>
             <button id="btn-qr-download" type="button" class="btn btn-secondary btn-sm" hidden>保存二维码图</button>
-            <button id="btn-qr-push-qq" type="button" class="btn btn-primary btn-sm" hidden>发到我的 QQ</button>
+            <button id="btn-qr-refresh" type="button" class="btn btn-ghost btn-sm">重新获取链接</button>
           </div>
 
-          <div id="qr-link-box" class="qr-link-box" hidden>
-            <div class="qr-link-row">
-              <input id="qr-link-input" type="text" class="input input-sm qr-link-input" readonly aria-label="登录授权链接">
-              <button id="btn-qr-copy-link" type="button" class="btn btn-primary btn-xs">复制登录链接</button>
-              <button id="btn-qr-copy-deeplink" type="button" class="btn btn-secondary btn-xs" hidden>复制 App 唤起链接</button>
-            </div>
-            <small id="qr-link-hint" class="muted-text text-xs">支持远程与单手机：复制到手机系统浏览器打开，或点「发到我的 QQ」长按识别</small>
-          </div>
-
-          <details id="qr-emergency-details" class="advanced-accordion">
+          <details id="qr-emergency-details" class="advanced-accordion" hidden>
             <summary id="qr-import-summary">不想扫码？凭证 / 文件一键导入（cURL / .txt / .json）</summary>
             <div class="accordion-body">
               <p id="qr-import-guide" class="muted-text text-xs">支持直接拖入浏览器凭证文件（.txt / .json）、粘贴 F12 复制为 cURL，或粘贴网页登录凭证，导入前会自动在线验活。</p>
@@ -3145,7 +3162,7 @@
                 <input id="qr-bili-refresh-input" type="password" class="input input-sm" placeholder="选填：B 站续期令牌（留空也可正常登录，填写后支持自动续期）" autocomplete="off">
               </div>
               <div class="accordion-actions">
-                <button id="btn-qr-emergency-submit" type="button" class="btn btn-secondary btn-sm">验证并导入</button>
+                <button id="btn-qr-emergency-submit" type="button" class="btn btn-primary btn-sm">验证并导入</button>
               </div>
             </div>
           </details>
