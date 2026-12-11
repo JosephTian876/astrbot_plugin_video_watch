@@ -5274,7 +5274,7 @@
     const dyList = $("friends-list-douyin");
     const dyFriends = state.friends.douyin || [];
     if (dyFriends.length === 0) {
-      dyList.innerHTML = `<div class="muted-text text-xs">暂无最近私信好友（先扫码登录，或直接在下方输入互关好友抖音昵称）</div>`;
+      dyList.innerHTML = `<div class="muted-text text-xs">暂无最近私信好友（先扫码登录，或直接在下方输入互关好友昵称、抖音数字 ID 或抖音号）</div>`;
     } else {
       dyList.innerHTML = dyFriends.map((f) => {
         const name = f.nickname || f.id || "好友";
@@ -7323,7 +7323,7 @@
     $("btn-set-manual-dy").addEventListener("click", () => {
       const name = $("manual-dy-friend").value.trim();
       if (!name) {
-        showToast("请先输入好友抖音昵称", "warning");
+        showToast("请先输入互关好友昵称、抖音数字 ID 或抖音号", "warning");
         return;
       }
       handleSelectFriend("douyin", name, name);

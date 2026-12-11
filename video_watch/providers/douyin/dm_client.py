@@ -44,6 +44,8 @@ SEL_CONV_ITEMS: tuple[str, ...] = (
     '[data-e2e="conversation-item"]',
     'div[class*="conversationConversationItemwrapper"]',
     '[class*="ConversationItemwrapper"]',
+    '[class*="conversationItem"]',
+    '[class*="ConversationItem"]',
 )
 
 SEL_CONV_TITLES: tuple[str, ...] = (
@@ -88,6 +90,26 @@ _TIME_LINE_RE = re.compile(
 _UNREAD_NUM_RE = re.compile(r"^\d{1,3}\+?$")
 _TRAILING_SHARE_RE = re.compile(r"\s*(?:分享|捎句话)\s*$")
 _TRAILING_BADGE_RE = re.compile(r"\s+\d{1,3}\+?\s*$")
+_CONV_ID_STRICT_RE = re.compile(r"^\d+:\d+:\d+:\d+$")
+
+
+def _validate_conv_pair(raw_conv_id: Any, raw_short_id: Any) -> tuple[str, int] | None:
+    """Validate `(real_conv_id, short_id)` extracted from page Fiber/Store/IndexedDB."""
+    conv_id = str(raw_conv_id or "").strip()
+    if not conv_id or ":" not in conv_id or any(ch.isspace() for ch in conv_id):
+        return None
+    if not _CONV_ID_STRICT_RE.match(conv_id) and len(conv_id) < 5:
+        return None
+    short_str = str(raw_short_id or "").strip()
+    if not short_str:
+        return None
+    try:
+        short_id = int(short_str, 10)
+    except ValueError:
+        return None
+    if short_id <= 0:
+        return None
+    return conv_id, short_id
 
 
 def clean_conversation_title(raw: str) -> str:
@@ -209,7 +231,9 @@ class DouyinDmClient:
         self.self_nickname: str = ""
         self.self_avatar: str = ""
         self.conv_cache: dict[str, tuple[str, int]] = {}
+        self._peer_nick_cache: dict[str, str] = {}
         self._last_bubble_sent_at: float = 0.0
+        self._conv_list_wait_s: float = 5.0
 
     def _get_http_client(self) -> httpx.AsyncClient:
         if self._http_client is None:
@@ -234,6 +258,7 @@ class DouyinDmClient:
         self.self_nickname = ""
         self.self_avatar = ""
         self.conv_cache.clear()
+        self._peer_nick_cache.clear()
 
     @property
     def is_ready(self) -> bool:
@@ -377,10 +402,7 @@ class DouyinDmClient:
                 break
         return contacts
 
-    async def _list_and_click_conversation_locked(
-        self, page: Any, friend_name: str
-    ) -> str:
-        """Find target conversation in DOM with strict match guard and click it."""
+    async def _read_conversation_titles_locked(self, page: Any) -> list[dict[str, Any]]:
         titles_result = await page.evaluate(
             """(args) => {
                 const itemSels = args.itemSels;
@@ -402,17 +424,34 @@ class DouyinDmClient:
             }""",
             {"itemSels": list(SEL_CONV_ITEMS), "titleSels": list(SEL_CONV_TITLES)},
         )
-        entries = list(titles_result or [])
-        candidates = [
-            str(e.get("title") or "") for e in entries if isinstance(e, Mapping)
-        ]
-        matched_idx = match_conversation_title(candidates, friend_name)
-        if matched_idx is None:
-            raise DouyinNotFoundError(
-                f"Conversation {friend_name!r} not found in visible /chat list "
-                f"(candidates={len(candidates)})"
-            )
+        return [dict(e) for e in (titles_result or ()) if isinstance(e, Mapping)]
 
+    async def _wait_for_conversation_list_locked(
+        self,
+        page: Any,
+        *,
+        timeout_s: float | None = None,
+        poll_interval_s: float = 0.25,
+    ) -> list[dict[str, Any]]:
+        """Read visible `/chat` conversation list immediately; only poll if empty (DOM hydrating)."""
+        entries = await self._read_conversation_titles_locked(page)
+        if entries:
+            return entries
+        eff_timeout = (
+            float(self._conv_list_wait_s) if timeout_s is None else max(0.0, float(timeout_s))
+        )
+        if eff_timeout <= 0.0:
+            return entries
+        deadline = time.monotonic() + eff_timeout
+        interval = max(0.02, float(poll_interval_s))
+        while time.monotonic() < deadline:
+            await asyncio.sleep(min(interval, max(0.01, deadline - time.monotonic())))
+            entries = await self._read_conversation_titles_locked(page)
+            if entries:
+                return entries
+        return entries
+
+    async def _click_conversation_index_locked(self, page: Any, idx: int) -> bool:
         clicked = await page.evaluate(
             """(args) => {
                 for (const sel of args.itemSels) {
@@ -424,13 +463,615 @@ class DouyinDmClient:
                 }
                 return false;
             }""",
-            {"itemSels": list(SEL_CONV_ITEMS), "index": matched_idx},
+            {"itemSels": list(SEL_CONV_ITEMS), "index": int(idx)},
         )
-        if not clicked:
+        return bool(clicked)
+
+    async def _match_conversation_by_identifier_locked(
+        self,
+        page: Any,
+        identifier: str,
+        candidates: list[str],
+    ) -> int | None:
+        """Locate a `/chat` row by numeric UID or Douyin handle (`unique_id` / `short_id`)."""
+        raw_target = str(identifier or "").strip()
+        if not raw_target:
+            return None
+        is_numeric_uid = raw_target.isdigit() and len(raw_target) >= 5
+        try:
+            res = await page.evaluate(
+                """(args) => {
+                    const target = String(args.target || '').trim();
+                    const targetLower = target.toLowerCase();
+                    const isNumUid = Boolean(args.isNumericUid);
+                    if (!target) return { matchedIdx: -1, resolvedNames: [] };
+
+                    const resolvedNames = new Set();
+                    const resolvedUids = new Set();
+
+                    const eqId = (val) => {
+                        const s = String(val === null || val === undefined ? '' : val).trim();
+                        return Boolean(s && s.toLowerCase() === targetLower);
+                    };
+
+                    // (a) Lookup exact key / uid / short_id / unique_id in window.userInfoStore.usersInfoMap
+                    try {
+                        const ustore = window.userInfoStore && window.userInfoStore.usersInfoMap;
+                        const udata = ustore && (ustore.data_ || ustore);
+                        const inspectUser = (rawVal, k) => {
+                            if (!rawVal || typeof rawVal !== 'object') return;
+                            const v = (rawVal.value && typeof rawVal.value === 'object') ? rawVal.value : rawVal;
+                            const matched = (
+                                eqId(k)
+                                || eqId(v.uid) || eqId(v.userId) || eqId(v.id)
+                                || eqId(v.short_id) || eqId(v.shortId)
+                                || eqId(v.unique_id) || eqId(v.uniqueId)
+                            );
+                            if (!matched) return;
+                            for (const nf of [v.remarkName, v.remark_name, v.nickname, v.nickName, rawVal.nickname]) {
+                                const ns = String(nf || '').trim();
+                                if (ns) resolvedNames.add(ns);
+                            }
+                            for (const uf of [v.uid, v.userId, v.id, k]) {
+                                const us = String(uf === null || uf === undefined ? '' : uf).trim();
+                                if (us && /^\\d+$/.test(us)) resolvedUids.add(us);
+                            }
+                        };
+                        if (udata && typeof udata.forEach === 'function') {
+                            udata.forEach((v, k) => inspectUser(v, k));
+                        } else if (udata && typeof udata === 'object') {
+                            for (const [k, v] of Object.entries(udata)) inspectUser(v, k);
+                        }
+                    } catch (_e) {}
+
+                    // (b) Inspect each visible conversation DOM node's own React Props / Fiber (hop <= 2, ZERO array traversal!)
+                    const nodeMatchesTarget = (root) => {
+                        if (!root || typeof root !== 'object' || Array.isArray(root)) return false;
+                        const seen = new WeakSet();
+                        const queue = [[root, 0]];
+                        let visited = 0;
+                        while (queue.length > 0 && visited < 120) {
+                            const [cur, depth] = queue.shift();
+                            if (!cur || typeof cur !== 'object' || Array.isArray(cur) || seen.has(cur)) continue;
+                            seen.add(cur);
+                            visited += 1;
+
+                            const rawCid = cur.conversationId || cur.conversation_id || cur.convId || cur.conv_id || cur.id;
+                            if (typeof rawCid === 'string' && rawCid.includes(':')) {
+                                const parts = rawCid.trim().split(':');
+                                for (const p of parts) {
+                                    if ((isNumUid && p === target) || resolvedUids.has(p)) {
+                                        return true;
+                                    }
+                                }
+                            }
+                            const userNodes = [cur, cur.otherUser, cur.user, cur.peer, cur.toUser, cur.member];
+                            for (const u of userNodes) {
+                                if (!u || typeof u !== 'object' || Array.isArray(u)) continue;
+                                if (
+                                    eqId(u.uid) || eqId(u.userId) || eqId(u.id)
+                                    || eqId(u.short_id) || eqId(u.shortId)
+                                    || eqId(u.unique_id) || eqId(u.uniqueId)
+                                ) {
+                                    return true;
+                                }
+                                for (const uf of [u.uid, u.userId, u.id]) {
+                                    const us = String(uf === null || uf === undefined ? '' : uf).trim();
+                                    if (us && resolvedUids.has(us)) return true;
+                                }
+                            }
+                            if (depth >= 3) continue;
+                            let keys;
+                            try { keys = Object.keys(cur); } catch (_e) { continue; }
+                            for (let j = 0; j < Math.min(keys.length, 32); j++) {
+                                const k = keys[j];
+                                if (k.startsWith('_owner') || k === 'children' || k === 'stateNode' || k === 'window' || k === 'document') continue;
+                                let v;
+                                try { v = cur[k]; } catch (_e) { continue; }
+                                if (v && typeof v === 'object' && !Array.isArray(v)) {
+                                    queue.push([v, depth + 1]);
+                                }
+                            }
+                        }
+                        return false;
+                    };
+
+                    try {
+                        let items = [];
+                        for (const sel of args.itemSels) {
+                            const found = Array.from(document.querySelectorAll(sel));
+                            if (found.length > 0) { items = found; break; }
+                        }
+                        for (let i = 0; i < items.length; i++) {
+                            const el = items[i];
+                            if (!el || typeof el !== 'object') continue;
+                            const keys = Object.keys(el);
+                            for (const k of keys) {
+                                if (k.startsWith('__reactProps$') && nodeMatchesTarget(el[k])) {
+                                    return { matchedIdx: i, resolvedNames: Array.from(resolvedNames) };
+                                }
+                            }
+                            for (const k of keys) {
+                                if (k.startsWith('__reactFiber$') || k.startsWith('__reactInternalInstance$')) {
+                                    let fiber = el[k];
+                                    for (let hop = 0; hop <= 2 && fiber; hop++) {
+                                        for (const slot of [fiber.memoizedProps, fiber.pendingProps, fiber.memoizedState]) {
+                                            if (nodeMatchesTarget(slot)) {
+                                                return { matchedIdx: i, resolvedNames: Array.from(resolvedNames) };
+                                            }
+                                        }
+                                        fiber = fiber.return;
+                                    }
+                                }
+                            }
+                        }
+                    } catch (_e) {}
+
+                    return { matchedIdx: -1, resolvedNames: Array.from(resolvedNames) };
+                }""",
+                {
+                    "itemSels": list(SEL_CONV_ITEMS),
+                    "target": raw_target,
+                    "isNumericUid": is_numeric_uid,
+                },
+            )
+            if isinstance(res, Mapping):
+                idx = res.get("matchedIdx")
+                if isinstance(idx, int) and 0 <= idx < len(candidates):
+                    return idx
+                for rname in res.get("resolvedNames") or ():
+                    rn = str(rname or "").strip()
+                    if not rn:
+                        continue
+                    idx2 = match_conversation_title(candidates, rn)
+                    if idx2 is not None:
+                        return idx2
+        except Exception as exc:
+            logger.debug("Douyin identifier match fallback skipped for %r: %s", raw_target, exc)
+        return None
+
+    async def _locate_and_click_conversation_locked(
+        self, page: Any, friend_name: str
+    ) -> tuple[str, int, list[str]]:
+        """Wait for `/chat` list mount, locate target conversation (nickname/UID/handle), and click it."""
+        entries = await self._wait_for_conversation_list_locked(page)
+        candidates = [
+            str(e.get("title") or "") for e in entries if isinstance(e, Mapping)
+        ]
+        key = friend_name.strip()
+        matched_idx = match_conversation_title(candidates, key)
+        if matched_idx is None and candidates:
+            matched_idx = await self._match_conversation_by_identifier_locked(
+                page, key, candidates
+            )
+        if matched_idx is None:
+            raise DouyinNotFoundError(
+                f"Conversation {friend_name!r} not found in visible /chat list "
+                f"(candidates={len(candidates)})"
+            )
+        if not await self._click_conversation_index_locked(page, matched_idx):
             raise DouyinNotFoundError(
                 f"Failed to click matched conversation index {matched_idx} for {friend_name!r}"
             )
-        return clean_conversation_title(candidates[matched_idx])
+        cleaned_title = clean_conversation_title(candidates[matched_idx])
+        if cleaned_title and key:
+            self._peer_nick_cache[key] = cleaned_title
+        return cleaned_title, matched_idx, candidates
+
+    async def _list_and_click_conversation_locked(
+        self, page: Any, friend_name: str
+    ) -> str:
+        """Find target conversation in DOM with strict match guard and click it."""
+        cleaned, _idx, _cands = await self._locate_and_click_conversation_locked(
+            page, friend_name
+        )
+        return cleaned
+
+    async def _extract_conv_from_page_locked(
+        self,
+        page: Any,
+        friend_name: str,
+        matched_idx: int,
+    ) -> tuple[str, int] | None:
+        """Zero-network extraction of `(real_conv_id, short_id)` via React Fiber, IM store, or IndexedDB."""
+        raw_target = friend_name.strip()
+        clean_name = clean_conversation_title(raw_target).strip().lower()
+        cached_nick = self._peer_nick_cache.get(raw_target, "")
+        cached_clean = clean_conversation_title(cached_nick).strip().lower() if cached_nick else ""
+        is_numeric_uid = raw_target.isdigit() and len(raw_target) >= 5
+        try:
+            res = await page.evaluate(
+                """async (args) => {
+                    const cleanTarget = String(args.cleanName || '').trim().toLowerCase();
+                    const cachedTarget = String(args.cachedName || '').trim().toLowerCase();
+                    const rawTarget = String(args.rawTarget || '').trim();
+                    const rawTargetLower = rawTarget.toLowerCase();
+                    const isNumericUid = Boolean(args.isNumericUid);
+                    const targetNames = [];
+                    if (cleanTarget) targetNames.push(cleanTarget);
+                    if (cachedTarget && cachedTarget !== cleanTarget) targetNames.push(cachedTarget);
+                    const convIdRe = /^\\d+:\\d+:\\d+:\\d+$/;
+
+                    const eqId = (val) => {
+                        if (!rawTargetLower) return false;
+                        const s = String(val === null || val === undefined ? '' : val).trim();
+                        return Boolean(s && s.toLowerCase() === rawTargetLower);
+                    };
+
+                    const toIdStr = (val) => {
+                        if (val === null || val === undefined) return '';
+                        if (typeof val === 'bigint') return val.toString();
+                        if (typeof val === 'string') return val.trim();
+                        if (typeof val === 'number' && Number.isFinite(val) && val > 0) {
+                            return String(Math.trunc(val));
+                        }
+                        if (typeof val === 'object') {
+                            if (typeof val.toString === 'function') {
+                                const s = String(val.toString()).trim();
+                                if (/^\\d+$/.test(s)) return s;
+                            }
+                            if (typeof val.low === 'number' && typeof val.high === 'number') {
+                                try {
+                                    const bi = (BigInt(val.high >>> 0) << 32n) | BigInt(val.low >>> 0);
+                                    if (bi > 0n) return bi.toString();
+                                } catch (_e) {}
+                            }
+                        }
+                        return '';
+                    };
+
+                    const pickPair = (obj) => {
+                        if (!obj || typeof obj !== 'object') return null;
+                        const rawCid = obj.conversationId || obj.conversation_id || obj.convId || obj.conv_id || obj.id;
+                        const rawSid = obj.shortId || obj.conversationShortId || obj.conversation_short_id || obj.short_id;
+                        const cid = typeof rawCid === 'string' ? rawCid.trim() : '';
+                        const sid = toIdStr(rawSid);
+                        if (cid && cid.includes(':') && !/\\s/.test(cid) && (convIdRe.test(cid) || cid.length >= 5) && /^\\d+$/.test(sid) && sid !== '0') {
+                            return { conv_id: cid, short_id: sid };
+                        }
+                        return null;
+                    };
+
+                    const scanObj = (root, maxDepth, maxNodes, requirePositive) => {
+                        if (!root || typeof root !== 'object') return null;
+                        const seen = new WeakSet();
+                        const queue = [[root, 0, Array.isArray(root)]];
+                        let visited = 0;
+                        let bestHit = null;
+                        let bestScore = -1;
+                        while (queue.length > 0 && visited < maxNodes) {
+                            const [cur, depth, inArr] = queue.shift();
+                            if (!cur || typeof cur !== 'object' || seen.has(cur)) continue;
+                            seen.add(cur);
+                            visited += 1;
+                            const hit = pickPair(cur);
+                            if (hit) {
+                                const sc = scorePeerMatch(cur, hit.conv_id);
+                                const needPos = Boolean(requirePositive || inArr);
+                                if (sc >= 0 && (!needPos || sc > 0)) {
+                                    if (sc > bestScore) {
+                                        bestScore = sc;
+                                        bestHit = { ...hit, _score: sc };
+                                        if (sc >= 3) return bestHit;
+                                    }
+                                }
+                            }
+                            if (depth >= maxDepth) continue;
+                            if (Array.isArray(cur)) {
+                                for (let i = 0; i < Math.min(cur.length, 40); i++) {
+                                    const v = cur[i];
+                                    if (v && typeof v === 'object') queue.push([v, depth + 1, true]);
+                                }
+                                continue;
+                            }
+                            let keys;
+                            try { keys = Object.keys(cur); } catch (_e) { continue; }
+                            for (let i = 0; i < Math.min(keys.length, 40); i++) {
+                                const k = keys[i];
+                                if (k.startsWith('_owner') || k === 'children' || k === 'stateNode' || k === 'window' || k === 'document') continue;
+                                let v;
+                                try { v = cur[k]; } catch (_e) { continue; }
+                                if (v && typeof v === 'object') {
+                                    queue.push([v, depth + 1, Boolean(inArr || Array.isArray(v))]);
+                                }
+                            }
+                        }
+                        return bestHit;
+                    };
+
+                    // Collect tiered peer UIDs (exact > prefix > substring) from window.userInfoStore.usersInfoMap
+                    const exactPeerUids = new Set();
+                    const prefixPeerUids = new Set();
+                    const subPeerUids = new Set();
+                    try {
+                        const ustore = window.userInfoStore && window.userInfoStore.usersInfoMap;
+                        const udata = ustore && (ustore.data_ || ustore);
+                        const checkUser = (rawVal, k) => {
+                            if (!rawVal || typeof rawVal !== 'object') return;
+                            const v = (rawVal.value && typeof rawVal.value === 'object') ? rawVal.value : rawVal;
+                            const uid = String(v.uid || v.userId || v.id || k || '').trim();
+                            if (!uid || !/^\\d+$/.test(uid)) return;
+                            if (
+                                eqId(k)
+                                || eqId(v.uid) || eqId(v.userId) || eqId(v.id)
+                                || eqId(v.short_id) || eqId(v.shortId)
+                                || eqId(v.unique_id) || eqId(v.uniqueId)
+                            ) {
+                                exactPeerUids.add(uid);
+                                return;
+                            }
+                            const nick = String(v.nickname || v.nickName || v.remarkName || v.remark_name || '').trim().toLowerCase();
+                            if (!nick || targetNames.length === 0) return;
+                            for (const tn of targetNames) {
+                                if (nick === tn) {
+                                    exactPeerUids.add(uid);
+                                    return;
+                                }
+                            }
+                            for (const tn of targetNames) {
+                                if (nick.startsWith(tn) || tn.startsWith(nick)) {
+                                    prefixPeerUids.add(uid);
+                                    return;
+                                }
+                            }
+                            for (const tn of targetNames) {
+                                if (nick.includes(tn) || tn.includes(nick)) {
+                                    subPeerUids.add(uid);
+                                    return;
+                                }
+                            }
+                        };
+                        if (udata && typeof udata.forEach === 'function') {
+                            udata.forEach((v, k) => checkUser(v, k));
+                        } else if (udata && typeof udata === 'object') {
+                            for (const [k, v] of Object.entries(udata)) checkUser(v, k);
+                        }
+                    } catch (_e) {}
+
+                    // Score candidate match: 3=exact, 2=prefix, 1=substring, 0=neutral (anonymous), -1=conflict
+                    const scorePeerMatch = (rec, cid) => {
+                        let best = 0;
+                        let sawExplicitName = false;
+                        let directIdHit = false;
+
+                        if (rec && typeof rec === 'object') {
+                            const userNodes = [rec, rec.otherUser, rec.user, rec.peer, rec.toUser, rec.member];
+                            for (const u of userNodes) {
+                                if (!u || typeof u !== 'object' || Array.isArray(u)) continue;
+                                if (
+                                    eqId(u.uid) || eqId(u.userId) || eqId(u.id)
+                                    || eqId(u.short_id) || eqId(u.shortId)
+                                    || eqId(u.unique_id) || eqId(u.uniqueId)
+                                ) {
+                                    directIdHit = true;
+                                    best = 3;
+                                    break;
+                                }
+                            }
+                            if (targetNames.length > 0) {
+                                const nameFields = [
+                                    rec.name, rec.title, rec.nickname, rec.nickName, rec.convName,
+                                    rec.remarkName, rec.remark_name,
+                                    rec.coreInfo && rec.coreInfo.name,
+                                    rec.coreInfo && rec.coreInfo.ext && rec.coreInfo.ext.name,
+                                    rec.otherUser && rec.otherUser.nickname,
+                                    rec.user && rec.user.nickname,
+                                ];
+                                for (const nf of nameFields) {
+                                    const s = String(nf || '').trim().toLowerCase();
+                                    if (!s) continue;
+                                    sawExplicitName = true;
+                                    for (const tn of targetNames) {
+                                        if (s === tn) {
+                                            best = Math.max(best, 3);
+                                        } else if (s.startsWith(tn) || tn.startsWith(s)) {
+                                            best = Math.max(best, 2);
+                                        } else if (s.includes(tn) || tn.includes(s)) {
+                                            best = Math.max(best, 1);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        let uidScore = 0;
+                        let exactUidHit = false;
+                        if (cid) {
+                            const parts = String(cid).split(':');
+                            for (const p of parts) {
+                                if (isNumericUid && p === rawTarget) {
+                                    directIdHit = true;
+                                    exactUidHit = true;
+                                    uidScore = Math.max(uidScore, 3);
+                                } else if (exactPeerUids.has(p)) {
+                                    exactUidHit = true;
+                                    uidScore = Math.max(uidScore, 3);
+                                } else if (exactPeerUids.size === 0 && prefixPeerUids.has(p)) {
+                                    uidScore = Math.max(uidScore, 2);
+                                } else if (exactPeerUids.size === 0 && prefixPeerUids.size === 0 && subPeerUids.has(p)) {
+                                    uidScore = Math.max(uidScore, 1);
+                                }
+                            }
+                        }
+                        if (directIdHit) {
+                            return 3;
+                        }
+                        if (exactPeerUids.size > 0 && cid && !exactUidHit && best < 3) {
+                            return -1;
+                        }
+                        const combined = Math.max(best, uidScore);
+                        if (sawExplicitName && best === 0) {
+                            return -1;
+                        }
+                        return combined;
+                    };
+
+                    // (a) React Fiber / Props on matched conversation DOM item
+                    try {
+                        let targetEl = null;
+                        for (const sel of args.itemSels) {
+                            const found = Array.from(document.querySelectorAll(sel));
+                            if (found.length > args.matchedIdx) {
+                                targetEl = found[args.matchedIdx];
+                                break;
+                            }
+                        }
+                        if (targetEl) {
+                            let bestReact = null;
+                            let bestReactScore = -1;
+                            const considerReact = (cand) => {
+                                if (!cand) return false;
+                                const sc = typeof cand._score === 'number' ? cand._score : 0;
+                                if (sc > bestReactScore) {
+                                    bestReactScore = sc;
+                                    bestReact = { conv_id: cand.conv_id, short_id: cand.short_id, source: 'react' };
+                                }
+                                return bestReactScore >= 3;
+                            };
+                            const keys = Object.keys(targetEl);
+                            for (const k of keys) {
+                                if (k.startsWith('__reactProps$')) {
+                                    if (considerReact(scanObj(targetEl[k], 5, 200, false))) {
+                                        return bestReact;
+                                    }
+                                }
+                            }
+                            for (const k of keys) {
+                                if (k.startsWith('__reactFiber$') || k.startsWith('__reactInternalInstance$')) {
+                                    let fiber = targetEl[k];
+                                    for (let hop = 0; hop < 15 && fiber; hop++) {
+                                        const reqPos = hop > 2;
+                                        for (const slot of [fiber.memoizedProps, fiber.pendingProps, fiber.memoizedState]) {
+                                            if (considerReact(scanObj(slot, 4, 150, reqPos))) {
+                                                return bestReact;
+                                            }
+                                        }
+                                        fiber = fiber.return;
+                                    }
+                                }
+                            }
+                            if (bestReact) return bestReact;
+                        }
+                    } catch (_e) {}
+
+                    // (b) In-page IM store / window globals (best score wins; exact=3 early-exits)
+                    try {
+                        let bestStore = null;
+                        let bestStoreScore = 0;
+                        const storeCandidates = [
+                            window.imStore,
+                            window.__IM_STORE__,
+                            window.conversationStore,
+                            window.userInfoStore && window.userInfoStore.conversationMap,
+                            window.userInfoStore && window.userInfoStore.conversations,
+                        ];
+                        for (const st of storeCandidates) {
+                            if (!st || typeof st !== 'object') continue;
+                            const entries = [];
+                            const rawMap = st.conversationMap || st.conversations || st.convMap || st;
+                            if (rawMap && typeof rawMap.forEach === 'function') {
+                                rawMap.forEach((v) => entries.push(v));
+                            } else if (Array.isArray(rawMap)) {
+                                for (const v of rawMap) entries.push(v);
+                            } else if (rawMap && typeof rawMap === 'object') {
+                                for (const v of Object.values(rawMap)) entries.push(v);
+                            }
+                            for (const rec of entries.slice(0, 150)) {
+                                const hit = pickPair(rec);
+                                if (!hit) continue;
+                                const sc = scorePeerMatch(rec, hit.conv_id);
+                                if (sc > bestStoreScore) {
+                                    bestStoreScore = sc;
+                                    bestStore = { conv_id: hit.conv_id, short_id: hit.short_id, source: 'store' };
+                                    if (sc >= 3) return bestStore;
+                                }
+                            }
+                        }
+                        if (bestStore) return bestStore;
+                    } catch (_e) {}
+
+                    // (c) Browser IndexedDB read-only scan bounded by idbTimeoutMs (best score wins; exact=3 early-exits)
+                    if (typeof indexedDB !== 'undefined' && typeof indexedDB.databases === 'function') {
+                        const idbScan = async () => {
+                            let bestIdb = null;
+                            let bestIdbScore = 0;
+                            const dbs = await indexedDB.databases();
+                            for (const dbInfo of (dbs || [])) {
+                                const dbName = String((dbInfo && dbInfo.name) || '');
+                                if (!dbName || !/(im|conv|chat|byted|douyin)/i.test(dbName)) continue;
+                                const db = await new Promise((resolve) => {
+                                    try {
+                                        const req = indexedDB.open(dbName);
+                                        req.onsuccess = () => resolve(req.result);
+                                        req.onerror = () => resolve(null);
+                                        req.onblocked = () => resolve(null);
+                                    } catch (_e) { resolve(null); }
+                                });
+                                if (!db) continue;
+                                try {
+                                    const storeNames = Array.from(db.objectStoreNames || []).filter((n) =>
+                                        /(conv|session|chat|dialog|thread)/i.test(String(n))
+                                    );
+                                    for (const sName of storeNames) {
+                                        const rows = await new Promise((resolve) => {
+                                            try {
+                                                const tx = db.transaction(sName, 'readonly');
+                                                const os = tx.objectStore(sName);
+                                                const req = os.getAll(null, 200);
+                                                req.onsuccess = () => resolve(req.result || []);
+                                                req.onerror = () => resolve([]);
+                                            } catch (_e) { resolve([]); }
+                                        });
+                                        for (const rec of (rows || [])) {
+                                            const hit = pickPair(rec) || scanObj(rec, 2, 30, true);
+                                            if (!hit) continue;
+                                            const sc = typeof hit._score === 'number' ? hit._score : scorePeerMatch(rec, hit.conv_id);
+                                            if (sc > bestIdbScore) {
+                                                bestIdbScore = sc;
+                                                bestIdb = { conv_id: hit.conv_id, short_id: hit.short_id, source: 'idb' };
+                                                if (sc >= 3) return bestIdb;
+                                            }
+                                        }
+                                    }
+                                } finally {
+                                    try { db.close(); } catch (_e) {}
+                                }
+                            }
+                            return bestIdb;
+                        };
+                        try {
+                            const idbHit = await Promise.race([
+                                idbScan(),
+                                new Promise((resolve) => setTimeout(() => resolve(null), args.idbTimeoutMs || 1500)),
+                            ]);
+                            if (idbHit) return idbHit;
+                        } catch (_e) {}
+                    }
+
+                    return null;
+                }""",
+                {
+                    "itemSels": list(SEL_CONV_ITEMS),
+                    "cleanName": clean_name,
+                    "cachedName": cached_clean,
+                    "rawTarget": raw_target,
+                    "isNumericUid": is_numeric_uid,
+                    "matchedIdx": int(matched_idx),
+                    "idbTimeoutMs": 1500,
+                },
+            )
+            if isinstance(res, Mapping):
+                pair = _validate_conv_pair(res.get("conv_id"), res.get("short_id"))
+                if pair is not None:
+                    logger.debug(
+                        "Resolved Douyin conversation %r via in-page %s extraction.",
+                        friend_name,
+                        str(res.get("source") or "page"),
+                    )
+                    return pair
+        except Exception as exc:
+            logger.debug("In-page Douyin conversation extraction skipped: %s", exc)
+        return None
 
     async def resolve_conversation(
         self,
@@ -439,7 +1080,7 @@ class DouyinDmClient:
         force_refresh: bool = False,
         capture_timeout_s: float = 6.0,
     ) -> tuple[str, int]:
-        """Resolve and cache `(real_conv_id, short_id)` by clicking the conversation once."""
+        """Resolve and cache `(real_conv_id, short_id)` via page Fiber/Store/IDB or XHR capture."""
         key = friend_name.strip()
         if not key:
             raise InvalidDouyinRefError("Conversation friend_name must not be empty.")
@@ -454,8 +1095,11 @@ class DouyinDmClient:
             for attempt in range(2):
                 captured: list[tuple[str, int]] = []
                 got_event = asyncio.Event()
+                listener_active = False
 
                 def _on_request(req: Any) -> None:
+                    if not listener_active:
+                        return
                     try:
                         method = str(getattr(req, "method", "") or "").upper()
                         url = str(getattr(req, "url", "") or "")
@@ -470,26 +1114,100 @@ class DouyinDmClient:
                     except Exception:
                         return
 
-                page.on("request", _on_request)
+                on_fn = getattr(page, "on", None)
+                rem_fn = getattr(page, "remove_listener", None) or getattr(page, "off", None)
+                if callable(on_fn):
+                    on_fn("request", _on_request)
+                    listener_active = True
+
                 try:
-                    await self._list_and_click_conversation_locked(page, key)
-                    try:
-                        await asyncio.wait_for(
-                            got_event.wait(), timeout=capture_timeout_s
-                        )
-                    except asyncio.TimeoutError:
-                        pass
-                finally:
-                    rem = getattr(page, "remove_listener", None)
-                    if callable(rem):
+                    _cleaned, matched_idx, candidates = (
+                        await self._locate_and_click_conversation_locked(page, key)
+                    )
+
+                    # Fast path 1: zero-network extraction (React Fiber / IM store / IndexedDB)
+                    extracted = await self._extract_conv_from_page_locked(
+                        page, key, matched_idx
+                    )
+                    if extracted is not None:
+                        self.conv_cache[key] = extracted
+                        return extracted
+
+                    # Fast path 2: XHR triggered directly by first click
+                    if not captured:
                         try:
-                            rem("request", _on_request)
+                            await asyncio.wait_for(
+                                got_event.wait(),
+                                timeout=min(float(capture_timeout_s), 3.0),
+                            )
+                        except asyncio.TimeoutError:
+                            pass
+                    if captured:
+                        self.conv_cache[key] = captured[0]
+                        return captured[0]
+
+                    # Fallback 3: Target may already be selected (React skips duplicate click).
+                    # Pause/detach listener -> switch to a different conversation -> clear -> re-attach -> click target!
+                    listener_active = False
+                    if callable(rem_fn):
+                        try:
+                            rem_fn("request", _on_request)
                         except Exception:
                             pass
 
-                if captured:
-                    self.conv_cache[key] = captured[0]
-                    return captured[0]
+                    other_idx = next(
+                        (i for i in range(len(candidates)) if i != matched_idx), None
+                    )
+                    if other_idx is not None:
+                        await self._click_conversation_index_locked(page, other_idx)
+                        await asyncio.sleep(0.35)
+
+                    captured.clear()
+                    got_event.clear()
+                    if callable(on_fn):
+                        on_fn("request", _on_request)
+                        listener_active = True
+
+                    await self._click_conversation_index_locked(page, matched_idx)
+                    if other_idx is None:
+                        try:
+                            await page.evaluate(
+                                """() => {
+                                    const els = document.querySelectorAll(
+                                        '[class*="messageList"], [class*="MessageList"], [data-e2e="message-list"]'
+                                    );
+                                    for (const el of els) {
+                                        if (el && typeof el.scrollTop === 'number') el.scrollTop = 0;
+                                    }
+                                }"""
+                            )
+                        except Exception:
+                            pass
+
+                    try:
+                        await asyncio.wait_for(
+                            got_event.wait(), timeout=float(capture_timeout_s)
+                        )
+                    except asyncio.TimeoutError:
+                        pass
+
+                    if captured:
+                        self.conv_cache[key] = captured[0]
+                        return captured[0]
+
+                    extracted_retry = await self._extract_conv_from_page_locked(
+                        page, key, matched_idx
+                    )
+                    if extracted_retry is not None:
+                        self.conv_cache[key] = extracted_retry
+                        return extracted_retry
+                finally:
+                    listener_active = False
+                    if callable(rem_fn):
+                        try:
+                            rem_fn("request", _on_request)
+                        except Exception:
+                            pass
 
                 if attempt == 0:
                     await page.goto(
@@ -497,7 +1215,7 @@ class DouyinDmClient:
                         wait_until="domcontentloaded",
                         timeout=int(self.config.browser_nav_timeout_s * 1000),
                     )
-                    await asyncio.sleep(1.0)
+                    await self._wait_for_conversation_list_locked(page)
 
         raise DouyinNotFoundError(
             f"Could not capture get_by_conversation (real_conv_id, short_id) for {friend_name!r}"
@@ -647,7 +1365,9 @@ class DouyinDmClient:
             if msg.server_id <= since_server_id:
                 continue
             if not msg.sender_nickname and msg.sender_uid != self.self_uid:
-                msg.sender_nickname = friend_name.strip()
+                msg.sender_nickname = (
+                    self._peer_nick_cache.get(friend_name.strip()) or friend_name.strip()
+                )
             parsed.append(msg)
 
         parsed.sort(key=lambda m: (m.created_at_ms, m.server_id))
@@ -1026,58 +1746,69 @@ class DouyinDmClient:
                     fallback_recommended=True,
                 )
 
+            cached_nick = self._peer_nick_cache.get(friend, "").strip()
+            share_targets = [friend]
+            if cached_nick and cached_nick.lower() != friend.lower():
+                share_targets.append(cached_nick)
+
             for _ in range(3):
-                click_result = await tab.evaluate(
-                    """(args) => {
-                        const target = args.target.toLowerCase();
-                        const selfNick = args.selfNick.toLowerCase();
-                        const divs = Array.from(document.querySelectorAll('div'));
-                        const panel = divs.find((d) => {
-                            const st = window.getComputedStyle(d);
-                            if (st.position !== 'fixed' && st.position !== 'absolute') return false;
-                            const r = d.getBoundingClientRect();
-                            if (r.width < 150 || r.width > 700 || r.height < 100) return false;
-                            return /分享给朋友|复制链接/.test(d.innerText || '');
-                        });
-                        if (!panel) return {status: 'PANEL_LOST'};
-                        const nodes = Array.from(panel.querySelectorAll('*'));
-                        const leaves = nodes.filter((el) => {
-                            if (el.children && el.children.length > 0) return false;
-                            const txt = (el.innerText || '').trim();
-                            if (txt !== '分享' && txt !== '捎句话') return false;
-                            const r = el.getBoundingClientRect();
-                            return r.width > 0 && r.height > 0;
-                        });
-                        for (const leaf of leaves) {
-                            let cur = leaf.parentElement;
-                            let rowText = '';
-                            for (let depth = 0; depth < 4 && cur; depth++) {
-                                const t = (cur.innerText || '').trim().replace(/\\s+/g, ' ');
-                                if (t.length > 2 && t.length < 40) {
-                                    rowText = t;
-                                    break;
+                active_target = friend
+                click_result: dict[str, Any] = {}
+                for cand_target in share_targets:
+                    active_target = cand_target
+                    click_result = await tab.evaluate(
+                        """(args) => {
+                            const target = args.target.toLowerCase();
+                            const selfNick = args.selfNick.toLowerCase();
+                            const divs = Array.from(document.querySelectorAll('div'));
+                            const panel = divs.find((d) => {
+                                const st = window.getComputedStyle(d);
+                                if (st.position !== 'fixed' && st.position !== 'absolute') return false;
+                                const r = d.getBoundingClientRect();
+                                if (r.width < 150 || r.width > 700 || r.height < 100) return false;
+                                return /分享给朋友|复制链接/.test(d.innerText || '');
+                            });
+                            if (!panel) return {status: 'PANEL_LOST'};
+                            const nodes = Array.from(panel.querySelectorAll('*'));
+                            const leaves = nodes.filter((el) => {
+                                if (el.children && el.children.length > 0) return false;
+                                const txt = (el.innerText || '').trim();
+                                if (txt !== '分享' && txt !== '捎句话') return false;
+                                const r = el.getBoundingClientRect();
+                                return r.width > 0 && r.height > 0;
+                            });
+                            for (const leaf of leaves) {
+                                let cur = leaf.parentElement;
+                                let rowText = '';
+                                for (let depth = 0; depth < 4 && cur; depth++) {
+                                    const t = (cur.innerText || '').trim().replace(/\\s+/g, ' ');
+                                    if (t.length > 2 && t.length < 40) {
+                                        rowText = t;
+                                        break;
+                                    }
+                                    cur = cur.parentElement;
                                 }
-                                cur = cur.parentElement;
-                            }
-                            const cleaned = rowText
-                                .replace(/\\s*(?:分享|捎句话)\\s*$/, '')
-                                .replace(/\\s+\\d{1,3}\\+?\\s*$/, '')
-                                .trim();
-                            if (!cleaned) continue;
-                            if (selfNick && cleaned.toLowerCase() === selfNick) continue;
-                            if (cleaned.toLowerCase() === target) {
-                                const label = (leaf.innerText || '').trim();
-                                if (label === '捎句话') {
-                                    return {status: 'ALREADY_SENT', matched: cleaned};
+                                const cleaned = rowText
+                                    .replace(/\\s*(?:分享|捎句话)\\s*$/, '')
+                                    .replace(/\\s+\\d{1,3}\\+?\\s*$/, '')
+                                    .trim();
+                                if (!cleaned) continue;
+                                if (selfNick && cleaned.toLowerCase() === selfNick) continue;
+                                if (cleaned.toLowerCase() === target) {
+                                    const label = (leaf.innerText || '').trim();
+                                    if (label === '捎句话') {
+                                        return {status: 'ALREADY_SENT', matched: cleaned};
+                                    }
+                                    leaf.click();
+                                    return {status: 'CLICKED', matched: cleaned};
                                 }
-                                leaf.click();
-                                return {status: 'CLICKED', matched: cleaned};
                             }
-                        }
-                        return {status: 'FRIEND_NOT_FOUND'};
-                    }""",
-                    {"target": friend, "selfNick": self_nick},
-                )
+                            return {status: 'FRIEND_NOT_FOUND'};
+                        }""",
+                        {"target": cand_target, "selfNick": self_nick},
+                    )
+                    if str((click_result or {}).get("status") or "") != "FRIEND_NOT_FOUND":
+                        break
                 status = str((click_result or {}).get("status") or "")
                 if status == "ALREADY_SENT":
                     return DmShareCardResult(
@@ -1139,7 +1870,7 @@ class DouyinDmClient:
                             }
                             return false;
                         }""",
-                        {"target": friend, "selfNick": self_nick},
+                        {"target": active_target, "selfNick": self_nick},
                     )
                 )
                 if confirmed:

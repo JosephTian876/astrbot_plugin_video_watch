@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import ctypes
+import hashlib
 import inspect
 import io
 import json
@@ -1526,6 +1527,7 @@ class SharedBrowserManager:
         self._logout_epoch: int = 0
         self._pending_cookie_wipe: bool = False
         self._last_page_profile_status_code: int | None = None
+        self._last_saved_cookie_digest: str = ""
 
         self.is_shutting_down: bool = False
         self.is_logged_in: bool = False
@@ -1618,6 +1620,30 @@ class SharedBrowserManager:
             acc_avatar = str(self.self_avatar or "").strip()
             acc_verified = bool(self.account_verified or acc_uid or acc_nick)
             acc_verified_at = round(time.time(), 3) if acc_verified else 0.0
+
+        cookie_dicts = [dict(c) for c in cookies if isinstance(c, Mapping)]
+        canonical_cookies = sorted(
+            (
+                str(c.get("name") or ""),
+                str(c.get("value") or ""),
+                str(c.get("domain") or ""),
+                str(c.get("path") or ""),
+            )
+            for c in cookie_dicts
+        )
+        digest_basis = {
+            "cookies": canonical_cookies,
+            "uid": acc_uid,
+            "nickname": acc_nick,
+            "avatar": acc_avatar,
+            "verified": acc_verified,
+        }
+        digest = hashlib.sha256(
+            json.dumps(digest_basis, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+        if cache_path.is_file() and digest == self._last_saved_cookie_digest:
+            return
+
         payload = {
             "version": 1,
             "saved_at": round(time.time(), 3),
@@ -1628,7 +1654,7 @@ class SharedBrowserManager:
                 "verified": acc_verified,
                 "verified_at": acc_verified_at,
             },
-            "cookies": [dict(c) for c in cookies if isinstance(c, Mapping)],
+            "cookies": cookie_dicts,
         }
         try:
             tmp_path.write_text(
@@ -1646,6 +1672,7 @@ class SharedBrowserManager:
                     os.chmod(cache_path, 0o600)
                 except OSError:
                     pass
+            self._last_saved_cookie_digest = digest
             logger.debug("Saved %d Douyin cookie(s) to offline cache.", len(payload["cookies"]))
         except OSError as exc:
             logger.debug("Failed to save Douyin offline cookie cache: %s", exc)
@@ -1830,6 +1857,7 @@ class SharedBrowserManager:
 
     def _clear_cookie_cache(self) -> None:
         """Delete offline Douyin cookie cache file safely."""
+        self._last_saved_cookie_digest = ""
         cache_path = self._cookie_cache_path()
         for target in (cache_path, cache_path.with_suffix(".json.tmp")):
             try:

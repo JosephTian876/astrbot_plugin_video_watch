@@ -602,6 +602,9 @@ class DouyinPlatformAdapter(Platform):
         self._last_send_mono: float = 0.0
         self._poll_state: str = "init"
         self._last_error_text: str = ""
+        self._consecutive_poll_errors: int = 0
+        self._last_warn_error_key: str = ""
+        self._same_error_streak: int = 0
 
         self._client_handle = DouyinClientHandle(self)
 
@@ -837,6 +840,12 @@ class DouyinPlatformAdapter(Platform):
                 return 0
             self._cold_start_login_probed = False
 
+        if (
+            self._poll_state in ("waiting_runtime", "waiting_login", "no_watched_conversations")
+            or str(self._poll_state or "").startswith("waiting_")
+        ):
+            self._poll_state = "polling"
+
         if not dm_client.is_ready:
             await dm_client.ensure_chat_ready()
 
@@ -901,11 +910,70 @@ class DouyinPlatformAdapter(Platform):
     def _is_active_chat(self) -> bool:
         return self._last_activity_mono > 0 and (time.monotonic() - self._last_activity_mono) <= 60.0
 
+    @staticmethod
+    def _normalize_poll_error_key(err_text: str) -> str:
+        return " ".join(str(err_text or "").strip().split())
+
+    def _reset_poll_error_state(self) -> None:
+        self._consecutive_poll_errors = 0
+        self._last_warn_error_key = ""
+        self._same_error_streak = 0
+
+    def _record_poll_error(self, exc: BaseException) -> None:
+        raw_text = str(exc)
+        err_text = raw_text.strip() or type(exc).__name__
+        self._last_error_text = raw_text
+        self._consecutive_poll_errors += 1
+
+        error_key = self._normalize_poll_error_key(err_text)
+        if error_key == self._last_warn_error_key:
+            self._same_error_streak += 1
+        else:
+            self._last_warn_error_key = error_key
+            self._same_error_streak = 1
+
+        next_retry = self._next_poll_delay()
+        if self._same_error_streak == 1:
+            lowered = err_text.lower()
+            if "get_by_conversation" in lowered or "not found in visible /chat list" in lowered:
+                logger.warning(
+                    "Douyin DM poll iteration error (next_retry=%.0fs): %s | "
+                    "排查提示：请确认配置中的抖音私信监听好友（支持好友昵称 / 抖音数字 ID / 抖音号）与网页端 /chat 列表一致，且双方近期有过私信对话。",
+                    next_retry,
+                    err_text,
+                )
+            else:
+                logger.warning(
+                    "Douyin DM poll iteration error (next_retry=%.0fs): %s",
+                    next_retry,
+                    err_text,
+                )
+        elif self._same_error_streak % 5 == 0:
+            logger.warning(
+                "Douyin DM poll still failing (streak=%d, next_retry=%.0fs): %s",
+                self._same_error_streak,
+                next_retry,
+                err_text,
+            )
+        else:
+            logger.debug(
+                "Douyin DM poll iteration error (streak=%d, next_retry=%.0fs): %s",
+                self._same_error_streak,
+                next_retry,
+                err_text,
+            )
+
     def _next_poll_delay(self) -> float:
-        if self._poll_state in ("waiting_runtime", "waiting_login", "no_watched_conversations"):
+        if (
+            self._poll_state in ("waiting_runtime", "waiting_login", "no_watched_conversations")
+            or str(self._poll_state or "").startswith("waiting_")
+        ):
             return min(8.0, self._idle_poll_interval())
         if self._poll_state == "captcha_paused":
             return max(30.0, self._idle_poll_interval())
+        if self._consecutive_poll_errors > 0:
+            base = self._idle_poll_interval()
+            return min(180.0, base * (2 ** min(self._consecutive_poll_errors - 1, 3)))
         return self._active_poll_interval() if self._is_active_chat() else self._idle_poll_interval()
 
     async def run(self) -> None:
@@ -920,6 +988,7 @@ class DouyinPlatformAdapter(Platform):
                     self._shared_browser.set_dm_pinned(True)
                 try:
                     await self.poll_once()
+                    self._reset_poll_error_state()
                 except CaptchaError as exc:
                     self._poll_state = "captcha_paused"
                     self._last_error_text = str(exc)
@@ -933,8 +1002,7 @@ class DouyinPlatformAdapter(Platform):
                 except asyncio.CancelledError:
                     raise
                 except (DouyinTransportError, Exception) as exc:
-                    self._last_error_text = str(exc)
-                    logger.warning("Douyin DM poll iteration error: %s", exc)
+                    self._record_poll_error(exc)
 
                 delay = self._next_poll_delay()
                 try:
@@ -1060,4 +1128,5 @@ class DouyinPlatformAdapter(Platform):
             "idle_poll_seconds": self._idle_poll_interval(),
             "mapped_peers_count": len(self._peer_to_friend),
             "last_error": self._last_error_text,
+            "consecutive_poll_errors": self._consecutive_poll_errors,
         }

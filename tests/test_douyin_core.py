@@ -1580,3 +1580,608 @@ async def test_douyin_strict_qr_selectors_ignore_empty_login_modal_and_launch_to
             total_timeout_s=0.15,
         )
     assert "超时" in str(exc_info.value)
+
+
+@pytest.mark.asyncio
+async def test_douyin_dm_resolve_react_fiber_64bit_idb_delayed_list_and_switch_back(
+    tmp_path: Path,
+) -> None:
+    cfg = WatchConfig(browser_user_data_dir=str(tmp_path / "profile_dm_resolve"), browser_enabled=True)
+    mgr = SharedBrowserManager(cfg)
+    ctx = _FakeContext(cookies=[{"name": "sessionid", "value": "dm_sess_ok"}])
+    mgr._context = ctx  # type: ignore[assignment]
+
+    # 1. React Fiber instant 64-bit short_id extraction (> Number.MAX_SAFE_INTEGER) + delayed /chat list mount
+    big_short_id = 7582910482910482913  # > 2^53 (9007199254740991)
+
+    class _FiberDelayedPage(_FakePage):
+        def __init__(self) -> None:
+            super().__init__(url="https://www.douyin.com/chat")
+            self.list_reads = 0
+            self.clicks: list[int] = []
+
+        def on(self, _event: str, _handler: Any) -> None:
+            return None
+
+        def remove_listener(self, _event: str, _handler: Any) -> None:
+            return None
+
+        async def evaluate(self, script: str, *args: Any) -> Any:
+            arg = args[0] if args else {}
+            if isinstance(arg, dict) and "titleSels" in arg:
+                self.list_reads += 1
+                # First 2 reads return empty (DOM hydrating), 3rd read mounts conversation list
+                if self.list_reads < 3:
+                    return []
+                return [{"idx": 0, "title": "猫\n刚刚"}]
+            if isinstance(arg, dict) and "index" in arg:
+                self.clicks.append(int(arg["index"]))
+                return True
+            if isinstance(arg, dict) and "matchedIdx" in arg:
+                return {
+                    "conv_id": "0:1:100:200",
+                    "short_id": str(big_short_id),
+                    "source": "react",
+                }
+            return None
+
+    page1 = _FiberDelayedPage()
+    mgr._chat_page = page1  # type: ignore[assignment]
+    dm1 = DouyinDmClient(mgr, cfg)
+    dm1._conv_list_wait_s = 2.0
+
+    conv_id, short_id = await dm1.resolve_conversation("猫", capture_timeout_s=10.0)
+    assert page1.list_reads == 3
+    assert page1.clicks == [0]
+    assert conv_id == "0:1:100:200"
+    assert short_id == big_short_id  # Exact 64-bit integer precision preserved!
+    assert dm1.conv_cache["猫"] == ("0:1:100:200", big_short_id)
+
+    # 2. IndexedDB extraction path
+    idb_short_id = 7582910482910482999
+
+    class _IdbPage(_FakePage):
+        def on(self, _event: str, _handler: Any) -> None:
+            return None
+
+        def remove_listener(self, _event: str, _handler: Any) -> None:
+            return None
+
+        async def evaluate(self, script: str, *args: Any) -> Any:
+            arg = args[0] if args else {}
+            if isinstance(arg, dict) and "titleSels" in arg:
+                return [{"idx": 0, "title": "好友B"}, {"idx": 1, "title": "猫"}]
+            if isinstance(arg, dict) and "index" in arg:
+                return True
+            if isinstance(arg, dict) and "matchedIdx" in arg:
+                return {
+                    "conv_id": "0:1:100:300",
+                    "short_id": str(idb_short_id),
+                    "source": "idb",
+                }
+            return None
+
+    mgr._chat_page = _IdbPage(url="https://www.douyin.com/chat")  # type: ignore[assignment]
+    dm2 = DouyinDmClient(mgr, cfg)
+    c_idb, s_idb = await dm2.resolve_conversation("猫", capture_timeout_s=1.0)
+    assert (c_idb, s_idb) == ("0:1:100:300", idb_short_id)
+
+    # 3. Already-selected conversation: first click fires no XHR -> switch away to other_idx (MUST NOT
+    #    capture other_idx's conv_id!) -> switch back to matched_idx -> captures exact target conv_id!
+    other_body = build_get_by_conversation_request("0:1:100:999", 999999)
+    target_short_id = 7582910482910482917
+    target_body = build_get_by_conversation_request("0:1:100:200", target_short_id)
+
+    class _FakeReq:
+        method = "POST"
+        url = "https://imapi.snssdk.com/v1/message/get_by_conversation"
+
+        def __init__(self, body: bytes) -> None:
+            self.post_data_buffer = body
+
+    class _SwitchBackPage(_FakePage):
+        def __init__(self) -> None:
+            super().__init__(url="https://www.douyin.com/chat")
+            self._handlers: dict[str, list[Any]] = {}
+            self.selected_idx = 0  # Target '猫' (idx 0) is ALREADY selected!
+            self.clicks: list[int] = []
+
+        def on(self, event: str, handler: Any) -> None:
+            self._handlers.setdefault(event, []).append(handler)
+
+        def remove_listener(self, event: str, handler: Any) -> None:
+            if event in self._handlers and handler in self._handlers[event]:
+                self._handlers[event].remove(handler)
+
+        async def evaluate(self, script: str, *args: Any) -> Any:
+            arg = args[0] if args else {}
+            if isinstance(arg, dict) and "titleSels" in arg:
+                return [{"idx": 0, "title": "猫"}, {"idx": 1, "title": "其他好友"}]
+            if isinstance(arg, dict) and "index" in arg:
+                idx = int(arg["index"])
+                self.clicks.append(idx)
+                if idx != self.selected_idx:
+                    self.selected_idx = idx
+                    req = _FakeReq(other_body if idx == 1 else target_body)
+                    for cb in list(self._handlers.get("request", ())):
+                        cb(req)
+                return True
+            if isinstance(arg, dict) and "matchedIdx" in arg:
+                return None
+            return None
+
+    sw_page = _SwitchBackPage()
+    mgr._chat_page = sw_page  # type: ignore[assignment]
+    dm3 = DouyinDmClient(mgr, cfg)
+    c_sw, s_sw = await dm3.resolve_conversation("猫", capture_timeout_s=0.15)
+    assert sw_page.clicks == [0, 1, 0]
+    assert (c_sw, s_sw) == ("0:1:100:200", target_short_id)
+    assert dm3.conv_cache["猫"] == ("0:1:100:200", target_short_id)
+
+
+def test_douyin_save_cookie_cache_dedup_and_rewrite_after_external_delete(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    profile_dir = tmp_path / "plugin_data" / "browser_profile"
+    cfg = WatchConfig(browser_user_data_dir=str(profile_dir), browser_enabled=True)
+    mgr = SharedBrowserManager(cfg)
+    cache_path = mgr._cookie_cache_path()
+
+    replace_calls = {"count": 0}
+    real_replace = os.replace
+
+    def _counting_replace(src: Any, dst: Any) -> None:
+        replace_calls["count"] += 1
+        real_replace(src, dst)
+
+    monkeypatch.setattr("video_watch.providers.douyin.shared_browser.os.replace", _counting_replace)
+
+    cookies = [
+        {"name": "sessionid", "value": "sess_dedup_1", "domain": ".douyin.com", "path": "/"},
+        {"name": "ttwid", "value": "ttwid_1", "domain": ".douyin.com", "path": "/"},
+    ]
+    # 1. First save writes disk
+    mgr._save_cookie_cache(cookies)
+    assert replace_calls["count"] == 1
+    assert cache_path.is_file()
+
+    # 2. Second save with identical cookies (even in different order) skips disk write!
+    mgr._save_cookie_cache(list(reversed(cookies)))
+    assert replace_calls["count"] == 1
+
+    # 3. Account metadata change (nickname updated) DOES rewrite disk
+    mgr.self_nickname = "新用户名"
+    mgr._save_cookie_cache(cookies)
+    assert replace_calls["count"] == 2
+
+    # 4. External deletion of douyin_cookies.json MUST cause next save to rewrite disk!
+    cache_path.unlink()
+    assert not cache_path.exists()
+    mgr._save_cookie_cache(cookies)
+    assert replace_calls["count"] == 3
+    assert cache_path.is_file()
+
+    # 5. _clear_cookie_cache resets digest cleanly
+    mgr._clear_cookie_cache()
+    assert mgr._last_saved_cookie_digest == ""
+    assert not cache_path.exists()
+    mgr._save_cookie_cache(cookies)
+    assert replace_calls["count"] == 4
+
+
+def test_douyin_dm_page_extract_js_no_fiber_cross_contamination_and_exact_match_priority() -> None:
+    """Execute the real JS inside `_extract_conv_from_page_locked` via Node to prevent regression."""
+    import ast
+    import inspect
+    import shutil
+    import subprocess
+
+    node_bin = shutil.which("node")
+    if not node_bin:
+        pytest.skip("node binary not available")
+
+    src = inspect.getsource(DouyinDmClient._extract_conv_from_page_locked)
+    tree = ast.parse(src.lstrip())
+    js_script = ""
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str) and "async (args) =>" in node.value:
+            js_script = node.value
+            break
+    assert js_script, "Could not locate JS extractor script in _extract_conv_from_page_locked"
+
+    harness = f"""
+const fn = ({js_script});
+
+async function runCase(setup, args) {{
+  globalThis.window = setup.window || {{}};
+  globalThis.document = {{
+    querySelectorAll: (sel) => (setup.dom && setup.dom[sel]) || [],
+  }};
+  globalThis.indexedDB = setup.indexedDB;
+  return await fn(args);
+}}
+
+(async () => {{
+  const results = {{}};
+
+  // Case 1: Parent React Fiber array has wrong peer at index 0 ("抖音小助手") and target ("猫") at index 1
+  const parentFiber1 = {{
+    memoizedProps: {{
+      conversations: [
+        {{ id: "0:1:100:999", shortId: "999999999999999999", name: "抖音小助手" }},
+        {{ id: "0:1:100:200", shortId: "7582910482910482913", name: "猫" }},
+      ],
+    }},
+    return: null,
+  }};
+  const leafEl1 = {{
+    __reactFiber$test: {{ memoizedProps: {{ title: "猫" }}, return: {{ return: {{ return: parentFiber1 }} }} }},
+  }};
+  results.case1_fiber_array = await runCase(
+    {{ dom: {{ '[data-e2e="conversation-item"]': [{{}}, leafEl1] }} }},
+    {{ itemSels: ['[data-e2e="conversation-item"]'], cleanName: "猫", matchedIdx: 1, idbTimeoutMs: 200 }}
+  );
+
+  // Case 2: Ancestor fiber (hop > 2) has ONLY anonymous activeConversation -> MUST reject (null)
+  const parentAnon = {{
+    memoizedProps: {{ activeConversation: {{ id: "0:1:100:999", shortId: "999999" }} }},
+    return: null,
+  }};
+  const leafEl2 = {{
+    __reactFiber$test: {{ return: {{ return: {{ return: {{ return: parentAnon }} }} }} }},
+  }};
+  results.case2_ancestor_anon = await runCase(
+    {{ dom: {{ '[data-e2e="conversation-item"]': [{{}}, leafEl2] }} }},
+    {{ itemSels: ['[data-e2e="conversation-item"]'], cleanName: "猫", matchedIdx: 1, idbTimeoutMs: 200 }}
+  );
+
+  // Case 3: IM store has prefix/substring match ("猫猫头") BEFORE exact match ("猫") -> exact MUST win!
+  results.case3_store_exact = await runCase(
+    {{
+      window: {{
+        imStore: {{
+          conversations: [
+            {{ name: "猫猫头", id: "0:1:100:888", shortId: "888888" }},
+            {{ name: "猫", id: "0:1:100:200", shortId: "7582910482910482913" }},
+          ],
+        }},
+      }},
+    }},
+    {{ itemSels: ['[data-e2e="conversation-item"]'], cleanName: "猫", matchedIdx: 0, idbTimeoutMs: 200 }}
+  );
+
+  // Case 4: userInfoStore exact peer UID beats substring peer UID when store entries lack name
+  results.case4_uid_exact = await runCase(
+    {{
+      window: {{
+        userInfoStore: {{
+          usersInfoMap: {{
+            "888": {{ uid: "888", nickname: "猫猫头" }},
+            "200": {{ uid: "200", nickname: "猫" }},
+          }},
+        }},
+        imStore: {{
+          conversations: [
+            {{ id: "0:1:100:888", shortId: "888888" }},
+            {{ id: "0:1:100:200", shortId: "7582910482910482913" }},
+          ],
+        }},
+      }},
+    }},
+    {{ itemSels: ['[data-e2e="conversation-item"]'], cleanName: "猫", matchedIdx: 0, idbTimeoutMs: 200 }}
+  );
+
+  // Case 5: Direct row prop (hop=0, non-array) with conflicting name MUST reject (null)
+  const leafConflict = {{
+    __reactProps$test: {{ conversation: {{ id: "0:1:100:999", shortId: "999", name: "抖音小助手" }} }},
+  }};
+  results.case5_direct_conflict = await runCase(
+    {{ dom: {{ '[data-e2e="conversation-item"]': [leafConflict] }} }},
+    {{ itemSels: ['[data-e2e="conversation-item"]'], cleanName: "猫", matchedIdx: 0, idbTimeoutMs: 200 }}
+  );
+
+  process.stdout.write(JSON.stringify(results));
+}})().catch((e) => {{ console.error(e); process.exit(1); }});
+"""
+    proc = subprocess.run(
+        [node_bin, "-e", harness],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=15,
+        check=True,
+    )
+    out = json.loads(proc.stdout)
+    assert out["case1_fiber_array"] == {
+        "conv_id": "0:1:100:200",
+        "short_id": "7582910482910482913",
+        "source": "react",
+    }
+    assert out["case2_ancestor_anon"] is None
+    assert out["case3_store_exact"] == {
+        "conv_id": "0:1:100:200",
+        "short_id": "7582910482910482913",
+        "source": "store",
+    }
+    assert out["case4_uid_exact"] == {
+        "conv_id": "0:1:100:200",
+        "short_id": "7582910482910482913",
+        "source": "store",
+    }
+    assert out["case5_direct_conflict"] is None
+
+
+@pytest.mark.asyncio
+async def test_douyin_dm_identifier_uid_and_handle_resolve_poll_nick_and_share_fallback(
+    tmp_path: Path,
+) -> None:
+    cfg = WatchConfig(browser_user_data_dir=str(tmp_path / "profile_dm_uid"), browser_enabled=True)
+    mgr = SharedBrowserManager(cfg)
+    ctx = _FakeContext(cookies=[{"name": "sessionid", "value": "dm_uid_sess"}])
+    mgr._context = ctx  # type: ignore[assignment]
+
+    uid_short_id = 7582910482910482955
+    handle_short_id = 7582910482910482966
+
+    # Build a protobuf DM response with a message from peer 200001 (no nickname in lookup)
+    msg_body = (
+        encode_field_string(1, "0:1:100:200001")
+        + encode_field_varint(3, 888111)
+        + encode_field_varint(4, 1_700_000_000_000_000)
+        + encode_field_varint(6, 7)
+        + encode_field_varint(7, 200001)
+        + encode_field_string(8, '{"text":"哈喽，换了新昵称还能认出我吗"}')
+    )
+    resp_proto = encode_field_bytes(6, encode_field_bytes(301, encode_field_bytes(1, msg_body)))
+    resp_b64 = base64.b64encode(resp_proto).decode("ascii")
+
+    class _IdentifierChatPage(_FakePage):
+        def __init__(self) -> None:
+            super().__init__(url="https://www.douyin.com/chat")
+            self.clicks: list[int] = []
+
+        def on(self, _event: str, _handler: Any) -> None:
+            return None
+
+        def remove_listener(self, _event: str, _handler: Any) -> None:
+            return None
+
+        async def evaluate(self, script: str, *args: Any) -> Any:
+            arg = args[0] if args else {}
+            if isinstance(arg, dict) and "titleSels" in arg:
+                return [
+                    {"idx": 0, "title": "小猫昵称\n昨天"},
+                    {"idx": 1, "title": "改名后的小猫🐱\n刚刚"},
+                ]
+            if isinstance(arg, dict) and "isNumericUid" in arg and "matchedIdx" not in arg:
+                # _match_conversation_by_identifier_locked
+                if arg["target"] == "200001":
+                    return {"matchedIdx": 1, "resolvedNames": []}
+                if arg["target"] == "Cat_Handle_99":
+                    return {"matchedIdx": -1, "resolvedNames": ["小猫昵称"]}
+                return {"matchedIdx": -1, "resolvedNames": []}
+            if isinstance(arg, dict) and "index" in arg:
+                self.clicks.append(int(arg["index"]))
+                return True
+            if isinstance(arg, dict) and "matchedIdx" in arg:
+                if arg.get("rawTarget") == "200001":
+                    return {"conv_id": "0:1:100:200001", "short_id": str(uid_short_id), "source": "react"}
+                if arg.get("rawTarget") == "Cat_Handle_99":
+                    return {"conv_id": "0:1:100:300002", "short_id": str(handle_short_id), "source": "store"}
+                return None
+            if isinstance(arg, dict) and "reqB64" in arg:
+                return resp_b64
+            if "curLoginUserInfo" in script:
+                return {"uid": "100", "nickname": "我自己", "avatar": ""}
+            if "usersInfoMap" in script:
+                return {}
+            return None
+
+    chat_page = _IdentifierChatPage()
+    mgr._chat_page = chat_page  # type: ignore[assignment]
+    dm = DouyinDmClient(mgr, cfg)
+    dm.self_uid = "100"
+
+    # 1. Numeric UID resolves row 1, caches real nickname, and poll_conversation backfills real nickname!
+    cid1, sid1 = await dm.resolve_conversation("200001", capture_timeout_s=1.0)
+    assert (cid1, sid1) == ("0:1:100:200001", uid_short_id)
+    assert dm._peer_nick_cache["200001"] == "改名后的小猫🐱"
+    assert chat_page.clicks[-1] == 1
+
+    msgs = await dm.poll_conversation("200001", decrypt_images=False)
+    assert len(msgs) == 1
+    assert msgs[0].sender_nickname == "改名后的小猫🐱"
+
+    # 2. Douyin handle (unique_id) resolves via resolvedNames -> clicks row 0 & caches real nickname!
+    cid2, sid2 = await dm.resolve_conversation("Cat_Handle_99", capture_timeout_s=1.0)
+    assert (cid2, sid2) == ("0:1:100:300002", handle_short_id)
+    assert dm._peer_nick_cache["Cat_Handle_99"] == "小猫昵称"
+    assert chat_page.clicks[-1] == 0
+
+    # 3. share_video_to_friend with numeric UID falls back to cached real nickname when hover panel misses UID!
+    tried_share_targets: list[str] = []
+    confirmed_targets: list[str] = []
+
+    class _FakeMouse:
+        async def move(self, _x: float, _y: float) -> None:
+            return None
+
+    class _ShareTab(_FakePage):
+        mouse = _FakeMouse()
+
+        async def evaluate(self, script: str, *args: Any) -> Any:
+            arg = args[0] if args else None
+            if isinstance(arg, list):  # share icon box
+                return {"cx": 500.0, "cy": 400.0}
+            if isinstance(arg, dict) and "target" in arg:
+                t = str(arg["target"])
+                if "CLICKED" in script:
+                    tried_share_targets.append(t)
+                    if t == "改名后的小猫🐱":
+                        return {"status": "CLICKED", "matched": t}
+                    return {"status": "FRIEND_NOT_FOUND"}
+                confirmed_targets.append(t)
+                return t == "改名后的小猫🐱"
+            return True  # panel_open
+
+    @asynccontextmanager
+    async def _fake_temp_tab(**_kw: Any):
+        yield _ShareTab(url="https://www.douyin.com/video/7582910482910482910")
+
+    mgr.temp_tab = _fake_temp_tab  # type: ignore[method-assign]
+    share_res = await dm.share_video_card(
+        "7582910482910482910",
+        "200001",
+        hover_wait_s=0.01,
+        confirm_wait_s=0.01,
+        poll_interval_s=0.01,
+    )
+    assert share_res.ok is True and share_res.mode == "card"
+    assert tried_share_targets == ["200001", "改名后的小猫🐱"]
+    assert confirmed_targets == ["改名后的小猫🐱"]
+
+    # 4. reset_session_state clears _peer_nick_cache cleanly
+    dm.reset_session_state()
+    assert dm._peer_nick_cache == {}
+
+
+def test_douyin_dm_identifier_js_match_and_extract_no_cross_contamination() -> None:
+    """Execute real AST-extracted JS for both identifier matching and UID/handle extraction via Node."""
+    import ast
+    import inspect
+    import shutil
+    import subprocess
+
+    node_bin = shutil.which("node")
+    if not node_bin:
+        pytest.skip("node binary not available")
+
+    def _extract_js(method: Any, marker: str) -> str:
+        src = inspect.getsource(method)
+        tree = ast.parse(src.lstrip())
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Constant) and isinstance(node.value, str) and marker in node.value:
+                return node.value
+        raise AssertionError(f"JS with marker {marker!r} not found")
+
+    match_js = _extract_js(DouyinDmClient._match_conversation_by_identifier_locked, "(args) =>")
+    extract_js = _extract_js(DouyinDmClient._extract_conv_from_page_locked, "async (args) =>")
+
+    harness = f"""
+const matchFn = ({match_js});
+const extractFn = ({extract_js});
+
+async function runWith(setup, runner) {{
+  globalThis.window = setup.window || {{}};
+  globalThis.document = {{
+    querySelectorAll: (sel) => (setup.dom && setup.dom[sel]) || [],
+  }};
+  globalThis.indexedDB = setup.indexedDB;
+  return await runner();
+}}
+
+(async () => {{
+  const out = {{}};
+
+  // 1. Numeric UID locates row 1 via own Fiber convId segment, ignoring parent array with wrong peer!
+  const parentList = {{
+    memoizedProps: {{
+      conversations: [
+        {{ id: "0:1:100:200001", shortId: "7582910482910482955" }},
+      ],
+    }},
+    return: null,
+  }};
+  const row0 = {{
+    __reactProps$t: {{ conversation: {{ id: "0:1:100:999999", shortId: "99999" }} }},
+    __reactFiber$t: {{ return: {{ return: {{ return: parentList }} }} }},
+  }};
+  const row1 = {{
+    __reactFiber$t: {{
+      memoizedProps: {{ item: {{ conversationId: "0:1:100:200001", shortId: "7582910482910482955" }} }},
+      return: null,
+    }},
+  }};
+  out.match_uid = await runWith(
+    {{ dom: {{ '[data-e2e="conversation-item"]': [row0, row1] }} }},
+    () => matchFn({{ itemSels: ['[data-e2e="conversation-item"]'], target: "200001", isNumericUid: true }})
+  );
+
+  // 2. Numeric UID not on any row (only inside parent array at hop=3) MUST NOT falsely match row 0!
+  out.match_no_parent_leak = await runWith(
+    {{ dom: {{ '[data-e2e="conversation-item"]': [row0] }} }},
+    () => matchFn({{ itemSels: ['[data-e2e="conversation-item"]'], target: "200001", isNumericUid: true }})
+  );
+
+  // 3. unique_id (case-insensitive) via userInfoStore resolves nickname & extracts exact conv from IM store!
+  const storeSetup = {{
+    window: {{
+      userInfoStore: {{
+        usersInfoMap: {{
+          "999999": {{ uid: "999999", unique_id: "other_user", nickname: "路人甲" }},
+          "300002": {{ uid: "300002", unique_id: "cat_handle_99", short_id: "66554433", nickname: "小猫昵称" }},
+        }},
+      }},
+      imStore: {{
+        conversations: [
+          {{ id: "0:1:100:999999", shortId: "111111" }},
+          {{ id: "0:1:100:300002", shortId: "7582910482910482966" }},
+        ],
+      }},
+    }},
+  }};
+  out.match_handle = await runWith(
+    storeSetup,
+    () => matchFn({{ itemSels: ['[data-e2e="conversation-item"]'], target: "Cat_Handle_99", isNumericUid: false }})
+  );
+  out.extract_handle = await runWith(
+    storeSetup,
+    () => extractFn({{
+      itemSels: ['[data-e2e="conversation-item"]'],
+      cleanName: "cat_handle_99",
+      cachedName: "小猫昵称",
+      rawTarget: "Cat_Handle_99",
+      isNumericUid: false,
+      matchedIdx: 0,
+      idbTimeoutMs: 200,
+    }})
+  );
+  out.extract_short_id = await runWith(
+    storeSetup,
+    () => extractFn({{
+      itemSels: ['[data-e2e="conversation-item"]'],
+      cleanName: "66554433",
+      cachedName: "",
+      rawTarget: "66554433",
+      isNumericUid: true,
+      matchedIdx: 0,
+      idbTimeoutMs: 200,
+    }})
+  );
+
+  process.stdout.write(JSON.stringify(out));
+}})().catch((e) => {{ console.error(e); process.exit(1); }});
+"""
+    proc = subprocess.run(
+        [node_bin, "-e", harness],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=15,
+        check=True,
+    )
+    res = json.loads(proc.stdout)
+    assert res["match_uid"]["matchedIdx"] == 1
+    assert res["match_no_parent_leak"]["matchedIdx"] == -1
+    assert res["match_handle"]["matchedIdx"] == -1
+    assert "小猫昵称" in res["match_handle"]["resolvedNames"]
+    assert res["extract_handle"] == {
+        "conv_id": "0:1:100:300002",
+        "short_id": "7582910482910482966",
+        "source": "store",
+    }
+    assert res["extract_short_id"] == {
+        "conv_id": "0:1:100:300002",
+        "short_id": "7582910482910482966",
+        "source": "store",
+    }

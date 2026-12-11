@@ -1026,9 +1026,10 @@
                   </div>
                   <div id="friends-list-douyin" class="friends-list"></div>
                   <div class="manual-friend-row">
-                    <input id="manual-dy-friend" type="text" class="input input-sm" placeholder="最近没聊过？输入好友抖音昵称">
+                    <input id="manual-dy-friend" type="text" class="input input-sm" placeholder="最近没聊过？输入互关好友昵称、抖音数字 ID 或抖音号">
                     <button id="btn-set-manual-dy" type="button" class="btn btn-secondary btn-sm">设为好友</button>
                   </div>
+                  <small class="field-hint">支持互关好友昵称、抖音数字 ID 或抖音号（填 ID / 抖音号不怕对方改昵称）。</small>
                   <div class="panel-toggle-footer">
                     <div>
                       <strong>开启抖音私信</strong>
@@ -2926,8 +2927,8 @@
                   </select>
                 </label>
                 <label class="field">
-                  <span class="field-label">抖音分享好友昵称（可选）</span>
-                  <input type="text" class="input" placeholder="精确填写互关好友抖音昵称" data-cfg="proactive.douyin_target_friend_name">
+                  <span class="field-label">抖音分享好友（昵称 / 抖音数字 ID / 抖音号，可选）</span>
+                  <input type="text" class="input" placeholder="填写互关好友昵称、抖音数字 ID 或抖音号" data-cfg="proactive.douyin_target_friend_name">
                 </label>
               </div>
 
@@ -2952,7 +2953,7 @@
                   <span class="section-index">02</span>
                   <div>
                     <h3>抖音私信监听白名单好友</h3>
-                    <p class="panel-sub">仅监听与回复此处列出的互关好友昵称，绝不扫描陌生人私信</p>
+                    <p class="panel-sub">支持填写互关好友昵称、抖音数字 ID 或抖音号，仅监听与回复白名单好友，绝不扫描陌生人私信</p>
                   </div>
                 </div>
                 <button id="btn-settings-goto-dy-wizard" type="button" class="btn btn-secondary btn-sm">去向导扫码 / 点选好友 →</button>
@@ -2961,8 +2962,9 @@
               <div class="dm-config-box">
                 <div class="dm-config-head"><span class="platform-tag tag-douyin">抖音私信</span></div>
                 <label class="field">
-                  <span class="field-label">白名单好友昵称（逗号或换行分隔）</span>
-                  <textarea class="input textarea-sm" rows="2" placeholder="填写互关好友昵称" data-cfg="douyin_dm.watched_conversations" data-type="list"></textarea>
+                  <span class="field-label">白名单好友（昵称 / 抖音数字 ID / 抖音号，逗号或换行分隔）</span>
+                  <textarea class="input textarea-sm" rows="2" placeholder="填写互关好友昵称、抖音数字 ID 或抖音号（如：好友昵称 或 1234567890）" data-cfg="douyin_dm.watched_conversations" data-type="list"></textarea>
+                  <small class="field-hint">填抖音数字 ID 或抖音号不怕对方改昵称；请确保已互关且在抖音私信列表中有过对话记录。</small>
                 </label>
               </div>
             </article>

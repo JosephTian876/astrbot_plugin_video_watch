@@ -10,7 +10,14 @@ from typing import Any
 import pytest
 
 from video_watch.models import DmMessage, WatchConfig
-from video_watch.providers.base import AuthExpiredError, BilibiliTransportError, DouyinTransportError, RateLimitError
+from video_watch.providers.base import (
+    AuthExpiredError,
+    BilibiliTransportError,
+    CaptchaError,
+    DouyinTransportError,
+    LoginWallError,
+    RateLimitError,
+)
 from video_watch.providers.bilibili.dm_adapter import (
     BilibiliMessageEvent,
     BilibiliPlatformAdapter,
@@ -21,6 +28,7 @@ from video_watch.providers.bilibili.dm_adapter import (
     build_astrbot_message_from_bili_dm,
     unbind_bilibili_runtime,
 )
+from video_watch.providers.douyin import dm_adapter as douyin_dm_adapter_mod
 from video_watch.providers.douyin.dm_adapter import (
     DouyinPlatformAdapter,
     bind_shared_runtime,
@@ -285,3 +293,251 @@ async def test_douyin_adapter_regression_parity(tmp_path: Path) -> None:
     with pytest.raises(DouyinTransportError):
         await dy_adapter.send_by_session(types.SimpleNamespace(session_id="200"), MessageChain([Plain("hi")]))
     await dy_adapter.terminate()
+
+
+@pytest.mark.asyncio
+async def test_douyin_adapter_poll_error_exponential_backoff_and_recovery(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    unbind_shared_runtime()
+    adapter = DouyinPlatformAdapter(
+        {
+            "id": "douyin_main",
+            "type": "douyin",
+            "enable": True,
+            "watched_conversations": ["测试好友"],
+            "active_poll_seconds": 4,
+            "idle_poll_seconds": 30,
+        },
+        {},
+        asyncio.Queue(),
+    )
+    try:
+        # 1. Direct _next_poll_delay formula checks: 30 -> 60 -> 120 -> 180 -> 180
+        adapter._poll_state = "idle"
+        expected_delays = [30.0, 60.0, 120.0, 180.0, 180.0]
+        for err_count, expected in enumerate(expected_delays, start=1):
+            adapter._consecutive_poll_errors = err_count
+            assert adapter._next_poll_delay() == expected
+
+        # Waiting / captcha states are never overridden by normal error backoff
+        adapter._consecutive_poll_errors = 4
+        for waiting_state in ("waiting_runtime", "waiting_login", "no_watched_conversations", "waiting_custom"):
+            adapter._poll_state = waiting_state
+            assert adapter._next_poll_delay() == 8.0
+        adapter._poll_state = "captcha_paused"
+        assert adapter._next_poll_delay() == 30.0
+
+        # 2. Full run() loop: 5 consecutive failures -> exponential backoff -> 6th success resets to 0
+        adapter._poll_state = "idle"
+        adapter._reset_poll_error_state()
+        outcomes: list[Any] = [
+            DouyinTransportError("transient error"),
+            DouyinTransportError("transient error"),
+            DouyinTransportError("transient error"),
+            DouyinTransportError("transient error"),
+            DouyinTransportError("transient error"),
+            0,
+        ]
+        recorded_delays: list[float] = []
+        poll_idx = 0
+
+        async def _fake_poll_once() -> int:
+            nonlocal poll_idx
+            item = outcomes[poll_idx]
+            poll_idx += 1
+            if isinstance(item, BaseException):
+                raise item
+            adapter._poll_state = "idle"
+            return int(item)
+
+        async def _fake_wait_for(coro: Any, timeout: float) -> Any:
+            coro.close()
+            recorded_delays.append(float(timeout))
+            if poll_idx >= len(outcomes):
+                adapter._stop_event.set()
+                return True
+            raise asyncio.TimeoutError
+
+        monkeypatch.setattr(adapter, "poll_once", _fake_poll_once)
+        monkeypatch.setattr(douyin_dm_adapter_mod.asyncio, "wait_for", _fake_wait_for)
+
+        await adapter.run()
+        assert recorded_delays == [30.0, 60.0, 120.0, 180.0, 180.0, 30.0]
+        assert adapter._consecutive_poll_errors == 0
+        assert adapter._last_warn_error_key == ""
+        assert adapter._same_error_streak == 0
+        assert adapter.status_snapshot()["consecutive_poll_errors"] == 0
+
+        # 3. CaptchaError & LoginWallError keep existing states and do NOT increment _consecutive_poll_errors
+        captcha_marks: list[str] = []
+        fake_mgr = types.SimpleNamespace(
+            is_logged_in=True,
+            is_shutting_down=False,
+            set_dm_pinned=lambda _p: None,
+            mark_captcha=lambda reason: captcha_marks.append(reason),
+        )
+        adapter._shared_browser = fake_mgr  # type: ignore[assignment]
+        special_outcomes: list[BaseException] = [
+            LoginWallError("need login"),
+            CaptchaError("verify slider"),
+        ]
+        special_delays: list[float] = []
+        s_idx = 0
+
+        async def _fake_poll_special() -> int:
+            nonlocal s_idx
+            exc = special_outcomes[s_idx]
+            s_idx += 1
+            raise exc
+
+        async def _fake_wait_special(coro: Any, timeout: float) -> Any:
+            coro.close()
+            special_delays.append(float(timeout))
+            if s_idx >= len(special_outcomes):
+                adapter._stop_event.set()
+                return True
+            raise asyncio.TimeoutError
+
+        monkeypatch.setattr(adapter, "poll_once", _fake_poll_special)
+        monkeypatch.setattr(douyin_dm_adapter_mod.asyncio, "wait_for", _fake_wait_special)
+
+        await adapter.run()
+        assert adapter._consecutive_poll_errors == 0
+        assert adapter._poll_state == "captcha_paused"
+        assert captcha_marks == ["verify slider"]
+        assert special_delays == [8.0, 30.0]
+
+        # 4. Transition from waiting_login -> logged in -> poll_conversation error engages backoff
+        adapter2 = DouyinPlatformAdapter(
+            {
+                "id": "douyin_main",
+                "type": "douyin",
+                "enable": True,
+                "watched_conversations": ["测试好友"],
+                "idle_poll_seconds": 30,
+            },
+            {},
+            asyncio.Queue(),
+        )
+        try:
+            adapter2._poll_state = "waiting_login"
+            adapter2._shared_browser = types.SimpleNamespace(
+                is_logged_in=True,
+                captcha_tripped=False,
+                is_shutting_down=False,
+                set_dm_pinned=lambda _p: None,
+            )  # type: ignore[assignment]
+
+            class _FailingDmClient:
+                is_ready = True
+
+                async def poll_conversation(self, *_a: Any, **_kw: Any) -> list[Any]:
+                    raise DouyinTransportError("Conversation '测试好友' not found in visible /chat list")
+
+            adapter2._dm_client = _FailingDmClient()  # type: ignore[assignment]
+            with pytest.raises(DouyinTransportError):
+                await adapter2.poll_once()
+            assert adapter2._poll_state == "polling"
+            adapter2._record_poll_error(DouyinTransportError("Conversation '测试好友' not found in visible /chat list"))
+            assert adapter2._next_poll_delay() == 30.0
+            adapter2._record_poll_error(DouyinTransportError("Conversation '测试好友' not found in visible /chat list"))
+            assert adapter2._next_poll_delay() == 60.0
+        finally:
+            await adapter2.terminate()
+    finally:
+        await adapter.terminate()
+        unbind_shared_runtime()
+
+
+@pytest.mark.asyncio
+async def test_douyin_adapter_poll_error_warn_throttling_and_chinese_hint(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    unbind_shared_runtime()
+    adapter = DouyinPlatformAdapter(
+        {
+            "id": "douyin_main",
+            "type": "douyin",
+            "enable": True,
+            "watched_conversations": ["测试好友"],
+            "idle_poll_seconds": 30,
+        },
+        {},
+        asyncio.Queue(),
+    )
+    warns: list[str] = []
+    debugs: list[str] = []
+
+    class _CaptureLogger:
+        def info(self, msg: str, *args: Any) -> None:
+            pass
+
+        def warning(self, msg: str, *args: Any) -> None:
+            warns.append(msg % args if args else str(msg))
+
+        def debug(self, msg: str, *args: Any) -> None:
+            debugs.append(msg % args if args else str(msg))
+
+    monkeypatch.setattr(douyin_dm_adapter_mod, "logger", _CaptureLogger())
+    try:
+        adapter._poll_state = "idle"
+        chat_missing_err = "Conversation '测试好友' not found in visible /chat list (seen 3 items)"
+        get_conv_err = "Could not capture get_by_conversation (real_conv_id, short_id) for '测试好友'"
+        generic_err = "temporary network reset"
+
+        # 1st..6th identical errors:
+        # #1 -> WARN + Chinese hint
+        # #2..#4 -> DEBUG only
+        # #5 -> summary WARN ("Douyin DM poll still failing (streak=5, next_retry=180s): ...")
+        # #6 -> DEBUG only
+        for step in range(1, 7):
+            adapter._record_poll_error(DouyinTransportError(chat_missing_err))
+            if step == 1:
+                assert len(warns) == 1
+                assert len(debugs) == 0
+                assert "排查提示" in warns[0]
+                assert "/chat" in warns[0]
+                assert "昵称" in warns[0]
+            elif step in (2, 3, 4):
+                assert len(warns) == 1
+                assert len(debugs) == step - 1
+            elif step == 5:
+                assert len(warns) == 2
+                assert len(debugs) == 3
+                assert "Douyin DM poll still failing (streak=5, next_retry=180s):" in warns[1]
+                assert chat_missing_err in warns[1]
+            elif step == 6:
+                assert len(warns) == 2
+                assert len(debugs) == 4
+
+        # Different error with get_by_conversation -> resets same_error_streak to 1, fresh WARN + Chinese hint
+        adapter._record_poll_error(DouyinTransportError(get_conv_err))
+        assert adapter._same_error_streak == 1
+        assert adapter._consecutive_poll_errors == 7
+        assert len(warns) == 3
+        assert "排查提示" in warns[2]
+        assert "get_by_conversation" in warns[2]
+
+        # Generic error -> resets same_error_streak to 1, fresh WARN without /chat hint
+        adapter._record_poll_error(RuntimeError(generic_err))
+        assert adapter._same_error_streak == 1
+        assert adapter._consecutive_poll_errors == 8
+        assert len(warns) == 4
+        assert "排查提示" not in warns[3]
+        assert generic_err in warns[3]
+
+        # Success resets error state so next identical error logs fresh 1st-occurrence WARN
+        adapter._reset_poll_error_state()
+        assert adapter._consecutive_poll_errors == 0
+        assert adapter._last_warn_error_key == ""
+        assert adapter._same_error_streak == 0
+
+        adapter._record_poll_error(DouyinTransportError(chat_missing_err))
+        assert adapter._consecutive_poll_errors == 1
+        assert adapter._same_error_streak == 1
+        assert len(warns) == 5
+        assert "排查提示" in warns[4]
+    finally:
+        await adapter.terminate()
+        unbind_shared_runtime()
