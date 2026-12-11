@@ -1533,6 +1533,8 @@ class VideoWatchService:
             new_digest.up_mid = media.author.uid
         if not new_digest.source_tag:
             new_digest.source_tag = str(row.get("source_channel") or "refresh")
+        if not getattr(new_digest, "cover_url", "") and media.cover_url:
+            new_digest.cover_url = media.cover_url
 
         content_hash = make_content_hash(
             media.author.nickname,
@@ -1551,13 +1553,23 @@ class VideoWatchService:
             }
 
         try:
-            saved = await save_refreshed(
-                mkey,
-                new_digest,
-                platform=media.platform,
-                content_hash=content_hash,
-                author_id=media.author.uid,
-            )
+            try:
+                saved = await save_refreshed(
+                    mkey,
+                    new_digest,
+                    platform=media.platform,
+                    content_hash=content_hash,
+                    author_id=media.author.uid,
+                    cover_url=media.cover_url,
+                )
+            except TypeError:
+                saved = await save_refreshed(
+                    mkey,
+                    new_digest,
+                    platform=media.platform,
+                    content_hash=content_hash,
+                    author_id=media.author.uid,
+                )
         except Exception as exc:
             logger.warning("save_refreshed_digest failed for %s (old digest preserved): %s", mkey, exc)
             return {

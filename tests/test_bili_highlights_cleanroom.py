@@ -793,3 +793,251 @@ def test_dashboard_6_theme_token_hygiene_and_zero_inline_handlers() -> None:
     new_css = css[idx:]
     raw_hex = re.findall(r"#[0-9a-fA-F]{3,8}\b", new_css)
     assert raw_hex == [], f"Found hardcoded hex colors in new CSS rules (must use theme tokens): {raw_hex}"
+
+
+# =============================================================================
+# 7. Cover Wall URL Normalization, SSRF-Safe Cover Proxy & Lazy Legacy Backfill
+# =============================================================================
+
+
+def test_cover_url_normalization_and_allowlist_ssrf_guard() -> None:
+    from video_watch.web.cover_helper import (
+        extract_bvid_from_item,
+        normalize_cover_url,
+        sniff_raster_image_mime,
+        validate_cover_proxy_url,
+    )
+
+    assert normalize_cover_url("//i0.hdslb.com/bfs/archive/a.jpg") == "https://i0.hdslb.com/bfs/archive/a.jpg"
+    assert normalize_cover_url("http://i1.hdslb.com/bfs/archive/b.jpg") == "https://i1.hdslb.com/bfs/archive/b.jpg"
+    assert normalize_cover_url("http://p3.douyinpic.com/img/c.webp") == "https://p3.douyinpic.com/img/c.webp"
+    assert normalize_cover_url("javascript:alert(1)") == ""
+    assert normalize_cover_url("file:///etc/passwd") == ""
+
+    url_b, plat_b = validate_cover_proxy_url("http://i0.hdslb.com/bfs/archive/demo.jpg")
+    assert url_b == "https://i0.hdslb.com/bfs/archive/demo.jpg"
+    assert plat_b == "bilibili"
+
+    url_d, plat_d = validate_cover_proxy_url("https://p3.douyinpic.com/img/demo.jpeg")
+    assert url_d == "https://p3.douyinpic.com/img/demo.jpeg"
+    assert plat_d == "douyin"
+
+    for bad_url in (
+        "https://evil.example.com/a.jpg",
+        "https://hdslb.com.evil.com/a.jpg",
+        "http://127.0.0.1/secret.jpg",
+        "http://169.254.169.254/latest/meta-data/",
+        "https://user:pass@i0.hdslb.com/a.jpg",
+        "https://i0.hdslb.com:8443/a.jpg",
+        "ftp://i0.hdslb.com/a.jpg",
+    ):
+        with pytest.raises(ValueError):
+            validate_cover_proxy_url(bad_url)
+
+    assert sniff_raster_image_mime(b"\xff\xd8\xff\xe0demo", "application/octet-stream") == "image/jpeg"
+    assert sniff_raster_image_mime(b"<svg onload=alert(1)></svg>", "image/svg+xml") == ""
+    assert sniff_raster_image_mime(b"<html>not image</html>", "text/html") == ""
+
+    assert extract_bvid_from_item({"platform": "bilibili", "media_id": "BV1xx411c7mD"}) == "BV1xx411c7mD"
+    assert extract_bvid_from_item(
+        {"platform": "bilibili", "media_id": "", "share_url": "https://www.bilibili.com/video/BV1A4CuzZEiB"}
+    ) == "BV1A4CuzZEiB"
+    assert extract_bvid_from_item({"platform": "douyin", "media_id": "739000000001"}) == ""
+
+
+@pytest.mark.asyncio
+async def test_bili_http_client_fetch_cover_url_handles_code_zero(tmp_path: Path) -> None:
+    from video_watch.models import WatchConfig
+    from video_watch.providers.bilibili.auth import BilibiliAuthManager
+    from video_watch.providers.bilibili.http_client import BilibiliHttpClient
+
+    cfg = WatchConfig()
+    auth = BilibiliAuthManager(tmp_path, config=cfg)
+    client = BilibiliHttpClient(auth, cfg)
+
+    async def _fake_api_get(url: str, *, params: Any = None, **_kwargs: Any) -> dict[str, Any]:
+        if (params or {}).get("bvid") == "BV1A4CuzZEiB":
+            return {"code": 0, "data": {"pic": "http://i0.hdslb.com/bfs/archive/real0.jpg"}}
+        return {"code": -404, "message": "not found"}
+
+    client._api_get = _fake_api_get  # type: ignore[method-assign]
+    try:
+        assert await client.fetch_cover_url("BV1A4CuzZEiB") == "https://i0.hdslb.com/bfs/archive/real0.jpg"
+        assert await client.fetch_cover_url("BV1FKCLzqER1") == ""
+        assert await client.fetch_cover_url("invalid") == ""
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_cover_proxy_fetcher_referer_cache_ssrf_and_svg_rejection(monkeypatch: pytest.MonkeyPatch) -> None:
+    import httpx
+    from video_watch.web.cover_helper import CoverProxyFetcher, verify_host_public_dns
+
+    # 1. DNS guard blocks private/loopback IPs
+    def _fake_private_dns(*_args: Any, **_kwargs: Any) -> list[Any]:
+        return [(2, 1, 6, "", ("127.0.0.1", 443))]
+
+    monkeypatch.setattr("video_watch.web.cover_helper.socket.getaddrinfo", _fake_private_dns)
+    with pytest.raises(ValueError, match="内网|保留"):
+        await verify_host_public_dns("i0.hdslb.com")
+
+    # 2. Valid JPEG proxy uses Bilibili Referer and caches subsequent calls
+    calls: list[tuple[str, str]] = []
+    jpeg_bytes = b"\xff\xd8\xff\xe0" + b"\x00" * 64
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        calls.append((str(request.url), str(request.headers.get("referer") or "")))
+        if "svg" in str(request.url):
+            return httpx.Response(200, headers={"content-type": "image/svg+xml"}, content=b"<svg/>")
+        if "redir_evil" in str(request.url):
+            return httpx.Response(302, headers={"location": "https://evil.example.com/steal.jpg"})
+        return httpx.Response(200, headers={"content-type": "image/jpeg"}, content=jpeg_bytes)
+
+    transport = httpx.MockTransport(_handler)
+    fetcher = CoverProxyFetcher()
+
+    res1 = await fetcher.fetch_data_uri(
+        "http://i0.hdslb.com/bfs/archive/valid.jpg",
+        transport=transport,
+    )
+    assert res1["cached"] is False
+    assert res1["content_type"] == "image/jpeg"
+    assert res1["data_uri"].startswith("data:image/jpeg;base64,")
+    assert len(calls) == 1
+    assert calls[0][1] == "https://www.bilibili.com/"
+
+    # Second hit comes straight from LRU cache
+    res2 = await fetcher.fetch_data_uri(
+        "https://i0.hdslb.com/bfs/archive/valid.jpg",
+        transport=transport,
+    )
+    assert res2["cached"] is True
+    assert len(calls) == 1
+
+    # SVG and disallowed redirects are strictly rejected
+    with pytest.raises(ValueError):
+        await fetcher.fetch_data_uri("https://i0.hdslb.com/bfs/archive/bad.svg", transport=transport)
+    with pytest.raises(ValueError):
+        await fetcher.fetch_data_uri("https://i0.hdslb.com/bfs/archive/redir_evil.jpg", transport=transport)
+
+
+@pytest.mark.asyncio
+async def test_legacy_history_cover_backfill_persists_once_and_search_returns_covers(tmp_path: Path) -> None:
+    store = WatchStore(tmp_path / "legacy_covers.db")
+    await store.initialize()
+    try:
+        # Seed legacy Bilibili records with empty cover_url (simulating pre-cover-wall DB upgrade)
+        d1 = VideoDigest(
+            platform="bilibili",
+            media_id="BV1A4CuzZEiB",
+            title_or_desc="手冲咖啡入门教学",
+            author_name="咖啡实验室",
+            summary="讲解手冲水温与研磨度",
+            self_score=8.7,
+            persona_affinity="like",
+            duration_s=240,
+            share_url="https://www.bilibili.com/video/BV1A4CuzZEiB",
+            cover_url="",
+        )
+        await store.mark_watched("bilibili:BV1A4CuzZEiB", d1, source_channel="bili_rcmd", cover_url="")
+        row_before = await store.get_video("bilibili:BV1A4CuzZEiB")
+        assert row_before is not None
+        orig_updated_at = float(row_before["updated_at"])
+
+        # Also seed a second legacy video whose upstream returns empty (deleted video -> negative cache)
+        d2 = VideoDigest(
+            platform="bilibili",
+            media_id="BV1FKCLzqER1",
+            title_or_desc="已失效的历史视频",
+            author_name="测试UP",
+            summary="旧摘要",
+            share_url="https://www.bilibili.com/video/BV1FKCLzqER1",
+            cover_url="",
+        )
+        await store.mark_watched("bilibili:BV1FKCLzqER1", d2, source_channel="bili_rcmd", cover_url="")
+
+        fetched_bvids: list[str] = []
+
+        class _FakeBiliHttp:
+            async def fetch_cover_url(self, bvid: str) -> str:
+                fetched_bvids.append(bvid)
+                if bvid == "BV1A4CuzZEiB":
+                    return "http://i0.hdslb.com/bfs/archive/coffee_cover.jpg"
+                return ""
+
+        class _FakePlugin:
+            def __init__(self) -> None:
+                self.store = store
+                self.bili_http_client = _FakeBiliHttp()
+                self.config: dict[str, Any] = {"memory": {}}
+
+        req_holder: dict[str, _FakeReq] = {"req": _FakeReq(username="admin", query={"limit": "10"})}
+        api = VideoWatchWebAPI(_FakePlugin(), request_getter=lambda: req_holder["req"])
+
+        # 1. First GET /history backfills legacy Bilibili covers and normalizes http -> https
+        r1 = await api.api_history()
+        assert r1["status"] == "ok"
+        by_key = {it["media_key"]: it for it in r1["data"]["items"]}
+        assert by_key["bilibili:BV1A4CuzZEiB"]["cover_url"] == "https://i0.hdslb.com/bfs/archive/coffee_cover.jpg"
+        assert by_key["bilibili:BV1FKCLzqER1"]["cover_url"] == ""
+        assert set(fetched_bvids) == {"BV1A4CuzZEiB", "BV1FKCLzqER1"}
+
+        # Persisted in SQLite WITHOUT bumping updated_at (historical timestamps stay intact!)
+        row_after = await store.get_video("bilibili:BV1A4CuzZEiB")
+        assert row_after is not None
+        assert row_after["cover_url"] == "https://i0.hdslb.com/bfs/archive/coffee_cover.jpg"
+        assert float(row_after["updated_at"]) == orig_updated_at
+
+        # 2. Second GET /history makes ZERO upstream API calls (persisted + negative cached)
+        fetched_bvids.clear()
+        r2 = await api.api_history()
+        assert r2["status"] == "ok"
+        assert fetched_bvids == []
+
+        # 3. GET /history/search includes cover_url & cover card metadata
+        req_holder["req"] = _FakeReq(username="admin", query={"q": "手冲咖啡"})
+        r_search = await api.api_history_search()
+        assert r_search["status"] == "ok"
+        assert len(r_search["data"]["items"]) >= 1
+        hit = r_search["data"]["items"][0]
+        assert hit["media_key"] == "bilibili:BV1A4CuzZEiB"
+        assert hit["cover_url"] == "https://i0.hdslb.com/bfs/archive/coffee_cover.jpg"
+        assert hit["persona_affinity"] == "like"
+        assert hit["duration_s"] == 240
+
+        # 4. Cover proxy route enforces operator auth and rejects disallowed hosts
+        req_holder["req"] = _FakeReq(username="", query={"url": "https://i0.hdslb.com/bfs/archive/a.jpg"})
+        with pytest.raises(PermissionError):
+            await api.api_history_cover_proxy()
+
+        req_holder["req"] = _FakeReq(username="admin", query={"url": "https://evil.example.com/a.jpg"})
+        r_bad = await api.api_history_cover_proxy()
+        assert r_bad["status"] == "error"
+        assert r_bad["data"]["code"] == "invalid_cover_url"
+
+        # 5. save_refreshed_digest & mark_skipped persist cover_url cleanly
+        refreshed = VideoDigest(
+            platform="bilibili",
+            media_id="BV1FKCLzqER1",
+            title_or_desc="重刷后的视频",
+            author_name="测试UP",
+            summary="重刷摘要",
+            cover_url="//i2.hdslb.com/bfs/archive/refreshed.jpg",
+        )
+        await store.save_refreshed_digest("bilibili:BV1FKCLzqER1", refreshed)
+        row_ref = await store.get_video("bilibili:BV1FKCLzqER1")
+        assert row_ref is not None
+        assert row_ref["cover_url"] == "https://i2.hdslb.com/bfs/archive/refreshed.jpg"
+
+        await store.mark_skipped(
+            "bilibili:BV1skip00001",
+            platform="bilibili",
+            reason="too_long",
+            cover_url="http://i0.hdslb.com/bfs/archive/skip1.jpg",
+        )
+        row_skip = await store.get_video("bilibili:BV1skip00001")
+        assert row_skip is not None
+        assert row_skip["cover_url"] == "https://i0.hdslb.com/bfs/archive/skip1.jpg"
+    finally:
+        await store.close()

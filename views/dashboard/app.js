@@ -32,6 +32,58 @@
     return "";
   }
 
+  const COVER_HTTPS_UPGRADE_SUFFIXES = [
+    "hdslb.com",
+    "bilibili.com",
+    "bilivideo.com",
+    "bilivideo.cn",
+    "biliimg.com",
+    "douyinpic.com",
+    "byteimg.com",
+    "bytedance.com",
+    "pstatp.com",
+    "snssdk.com",
+    "iesdouyin.com",
+    "amemv.com",
+    "ibytedtos.com",
+    "douyincdn.com",
+    "zjcdn.com",
+  ];
+
+  function normalizeCoverUrl(raw) {
+    if (typeof raw !== "string") return "";
+    let trimmed = raw.trim();
+    if (!trimmed) return "";
+    if (trimmed.startsWith("//")) {
+      trimmed = `https:${trimmed}`;
+    }
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+        return "";
+      }
+      const host = String(parsed.hostname || "").toLowerCase().replace(/\.$/, "");
+      if (
+        parsed.protocol === "http:"
+        && COVER_HTTPS_UPGRADE_SUFFIXES.some((sfx) => host === sfx || host.endsWith(`.${sfx}`))
+      ) {
+        parsed.protocol = "https:";
+      }
+      return parsed.href;
+    } catch (_err) {
+      return "";
+    }
+  }
+
+  function safeCoverDataUri(raw) {
+    if (typeof raw !== "string") return "";
+    const trimmed = raw.trim();
+    if (/^data:image\/(png|jpeg|jpg|webp|gif|avif);base64,[A-Za-z0-9+/=\s]+$/i.test(trimmed)) {
+      return trimmed;
+    }
+    return "";
+  }
+
   function safeQrDataUri(raw) {
     if (typeof raw !== "string") return "";
     const trimmed = raw.trim();
@@ -1224,6 +1276,9 @@
             has_more: total > sliced.length,
           };
         }
+        if (clean === "history/cover-proxy") {
+          return { data_uri: "", content_type: "", bytes: 0, cached: false };
+        }
         if (clean === "history/search") {
           const q = String(params?.q || "").trim().toLowerCase();
           const p = params?.platform || "all";
@@ -1687,6 +1742,9 @@
     historySearchActive: false,
     historySearchMeta: null,
     retryingKeys: new Set(),
+    coverProxyCache: new Map(),
+    coverBackfillTimer: null,
+    coverBackfillRetries: 0,
     activeMemTab: "topics",
     topics: [],
     refreshCandidates: [],
@@ -3966,10 +4024,37 @@
     return {};
   }
 
+  function scheduleCoverBackfillRefresh(pendingCount, isSearch = false) {
+    if (state.coverBackfillTimer) {
+      window.clearTimeout(state.coverBackfillTimer);
+      state.coverBackfillTimer = null;
+    }
+    const pending = Number(pendingCount || 0);
+    if (pending <= 0 || state.coverBackfillRetries >= 2 || state.isStandalone) {
+      return;
+    }
+    state.coverBackfillRetries += 1;
+    state.coverBackfillTimer = window.setTimeout(() => {
+      state.coverBackfillTimer = null;
+      if (isSearch && state.historySearchActive && state.historyQuery.trim()) {
+        runHistorySearch(true);
+      } else if (!isSearch && !state.historySearchActive) {
+        loadHistory(true);
+      }
+    }, 2200);
+  }
+
   async function loadHistory(silent = false) {
     const container = $("history-list");
-    if (!silent && container) {
-      container.innerHTML = `<div class="empty-state">正在读取历史记录…</div>`;
+    if (!silent) {
+      state.coverBackfillRetries = 0;
+      if (state.coverBackfillTimer) {
+        window.clearTimeout(state.coverBackfillTimer);
+        state.coverBackfillTimer = null;
+      }
+      if (container) {
+        container.innerHTML = `<div class="empty-state">正在读取历史记录…</div>`;
+      }
     }
     try {
       const scoreRange = buildHistoryScoreRange(state.historyScoreBand);
@@ -3997,6 +4082,7 @@
       if (clearBtn) clearBtn.hidden = !state.historyQuery.trim();
       updateHistoryMetaUi();
       renderHistory();
+      scheduleCoverBackfillRefresh(data?.cover_backfill_pending, false);
     } catch (err) {
       if (container) {
         container.innerHTML = `<div class="empty-state">${escapeHtml(err.message || "暂时无法读取记录")}</div>`;
@@ -4016,8 +4102,15 @@
     const metaBar = $("history-search-meta");
     const clearBtn = $("btn-history-search-clear");
     if (clearBtn) clearBtn.hidden = false;
-    if (!silent && container) {
-      container.innerHTML = `<div class="empty-state">正在检索全库历史看片记忆…</div>`;
+    if (!silent) {
+      state.coverBackfillRetries = 0;
+      if (state.coverBackfillTimer) {
+        window.clearTimeout(state.coverBackfillTimer);
+        state.coverBackfillTimer = null;
+      }
+      if (container) {
+        container.innerHTML = `<div class="empty-state">正在检索全库历史看片记忆…</div>`;
+      }
     }
     try {
       const data = await apiGet("history/search", {
@@ -4053,6 +4146,7 @@
       }
       updateHistoryMetaUi();
       renderHistory();
+      scheduleCoverBackfillRefresh(data?.cover_backfill_pending, true);
     } catch (err) {
       showToast(err.message || "检索观看记忆失败", "error");
       if (container) {
@@ -5936,17 +6030,100 @@
     `;
   }
 
+  async function fetchProxiedCoverDataUri(rawUrl) {
+    const key = String(rawUrl || "").trim();
+    if (!key || state.isStandalone) return "";
+    if (state.coverProxyCache.has(key)) {
+      return state.coverProxyCache.get(key) || "";
+    }
+    try {
+      const data = await apiGet("history/cover-proxy", { url: key }, 12000);
+      const safeUri = safeCoverDataUri(data?.data_uri);
+      if (state.coverProxyCache.size >= 128) {
+        const firstKey = state.coverProxyCache.keys().next().value;
+        if (firstKey !== undefined) state.coverProxyCache.delete(firstKey);
+      }
+      state.coverProxyCache.set(key, safeUri);
+      return safeUri;
+    } catch (_err) {
+      if (state.coverProxyCache.size >= 128) {
+        const firstKey = state.coverProxyCache.keys().next().value;
+        if (firstKey !== undefined) state.coverProxyCache.delete(firstKey);
+      }
+      state.coverProxyCache.set(key, "");
+      return "";
+    }
+  }
+
   function attachCoverImageFallbacks(container) {
     if (!container) return;
-    container.querySelectorAll("img.cover-card-img").forEach((img) => {
-      img.addEventListener("error", () => {
-        const mediaWrap = img.closest(".cover-card-media");
+    container.querySelectorAll("img.cover-card-img, img.detail-cover-img").forEach((img) => {
+      const mediaWrap = img.closest(".cover-card-media, .detail-cover-wrap");
+      const isDetail = img.classList.contains("detail-cover-img");
+
+      const finishLoaded = () => {
+        img.classList.add("is-loaded");
+        if (mediaWrap) {
+          mediaWrap.classList.remove("is-loading");
+          const skel = mediaWrap.querySelector(".cover-card-skeleton");
+          if (skel) skel.remove();
+        }
+      };
+
+      const renderPlaceholder = () => {
+        if (mediaWrap) {
+          mediaWrap.classList.remove("is-loading");
+          const skel = mediaWrap.querySelector(".cover-card-skeleton");
+          if (skel) skel.remove();
+          mediaWrap.dataset.coverFallback = "1";
+        }
+        if (isDetail && mediaWrap) {
+          mediaWrap.hidden = true;
+          return;
+        }
         const plat = img.dataset.platform === "douyin" ? "douyin" : "bilibili";
         const placeholder = document.createElement("div");
         placeholder.className = `cover-card-placeholder ${plat === "douyin" ? "is-douyin" : "is-bilibili"}`;
         placeholder.textContent = labelPlatform(plat);
         img.replaceWith(placeholder);
-        if (mediaWrap) mediaWrap.dataset.coverFallback = "1";
+      };
+
+      const handleFailure = async () => {
+        const origUrl = String(img.dataset.coverSrc || "").trim();
+        if (!origUrl || img.dataset.proxyTried === "1" || state.isStandalone) {
+          renderPlaceholder();
+          return;
+        }
+        img.dataset.proxyTried = "1";
+        const dataUri = await fetchProxiedCoverDataUri(origUrl);
+        if (!img.isConnected) return;
+        if (!dataUri) {
+          renderPlaceholder();
+          return;
+        }
+        img.addEventListener("load", () => {
+          if (img.naturalWidth > 0) finishLoaded();
+          else renderPlaceholder();
+        }, { once: true });
+        img.addEventListener("error", renderPlaceholder, { once: true });
+        img.src = dataUri;
+      };
+
+      if (img.complete) {
+        if (img.naturalWidth > 0) {
+          finishLoaded();
+          return;
+        }
+        handleFailure();
+        return;
+      }
+
+      img.addEventListener("load", () => {
+        if (img.naturalWidth > 0) finishLoaded();
+        else handleFailure();
+      }, { once: true });
+      img.addEventListener("error", () => {
+        handleFailure();
       }, { once: true });
     });
   }
@@ -6013,7 +6190,7 @@
     const affBadge = renderPersonaAffinityBadge(item.persona_affinity);
     const hasScore = item.self_score !== null && item.self_score !== undefined && Number.isFinite(Number(item.self_score));
     const scoreNum = hasScore ? Number(item.self_score) : 0;
-    const coverUrl = safeHttpUrl(item.cover_url);
+    const coverUrl = normalizeCoverUrl(item.cover_url);
     const href = safeHttpUrl(item.share_url);
     const durText = formatDuration(item.duration_s);
     const sourceLabel = labelSourceChannel(item.source_channel);
@@ -6027,7 +6204,7 @@
     modal.dataset.mediaKey = mk;
 
     bodyEl.innerHTML = `
-      ${coverUrl ? `<div class="detail-cover-wrap"><img src="${escapeHtml(coverUrl)}" alt="${escapeHtml(item.title || "视频封面")}" referrerpolicy="no-referrer" loading="lazy"></div>` : ""}
+      ${coverUrl ? `<div class="detail-cover-wrap is-loading"><div class="cover-card-skeleton" aria-hidden="true"></div><img class="detail-cover-img" src="${escapeHtml(coverUrl)}" data-cover-src="${escapeHtml(coverUrl)}" data-platform="${plat}" alt="${escapeHtml(item.title || "视频封面")}" referrerpolicy="no-referrer" loading="lazy"></div>` : ""}
       <div class="detail-meta-strip">
         <span class="platform-tag ${tagCls}">${escapeHtml(labelPlatform(plat))}</span>
         <span class="status-pill ${stBadge.cls}">${escapeHtml(stBadge.text)}</span>
@@ -6061,6 +6238,7 @@
     `;
 
     modal.hidden = false;
+    attachCoverImageFallbacks(bodyEl);
   }
 
   function closeHistoryDetailModal() {
@@ -6100,7 +6278,7 @@
         const stBadge = labelHistoryState(item.state);
         const isFailed = String(item.state || "").toLowerCase() === "failed";
         const href = safeHttpUrl(item.share_url);
-        const coverUrl = safeHttpUrl(item.cover_url);
+        const coverUrl = normalizeCoverUrl(item.cover_url);
         const timeText = formatRelativeTime(item.updated_at);
         const durText = formatDuration(item.duration_s);
         const isPinned = Boolean(item.pinned);
@@ -6114,12 +6292,12 @@
         const isRetrying = state.retryingKeys.has(mediaKey);
 
         const mediaHtml = coverUrl
-          ? `<img class="cover-card-img" src="${escapeHtml(coverUrl)}" alt="${escapeHtml(item.title || "视频封面")}" data-platform="${plat}" referrerpolicy="no-referrer" loading="lazy">`
+          ? `<div class="cover-card-skeleton" aria-hidden="true"></div><img class="cover-card-img" src="${escapeHtml(coverUrl)}" data-cover-src="${escapeHtml(coverUrl)}" alt="${escapeHtml(item.title || "视频封面")}" data-platform="${plat}" referrerpolicy="no-referrer" loading="lazy">`
           : `<div class="cover-card-placeholder ${plat === "douyin" ? "is-douyin" : "is-bilibili"}">${escapeHtml(labelPlatform(plat))}</div>`;
 
         return `
           <article class="cover-card ${isPinned ? "is-pinned" : ""} ${isFailed ? "is-failed" : ""}">
-            <div class="cover-card-media" data-detail-key="${escapeHtml(mediaKey)}" role="button" tabindex="0" aria-label="查看详情">
+            <div class="cover-card-media ${coverUrl ? "is-loading" : ""}" data-detail-key="${escapeHtml(mediaKey)}" role="button" tabindex="0" aria-label="查看详情">
               ${mediaHtml}
               <div class="cover-card-overlay-top">
                 <div class="cover-card-overlay-top-left">

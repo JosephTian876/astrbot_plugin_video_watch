@@ -30,6 +30,7 @@ from astrbot.api import logger
 
 from ..models import UNLIMITED_CAP, is_unlimited_cap
 from ..network import validate_proxy_url
+from .cover_helper import CoverBackfillManager, CoverProxyFetcher
 
 PLUGIN_NAME = "astrbot_plugin_video_watch"
 API_PREFIX = f"/{PLUGIN_NAME}"
@@ -733,7 +734,7 @@ def _extract_provider_info(prov: Any, *, active_id: str = "") -> dict[str, Any]:
 
 
 class VideoWatchWebAPI:
-    """Owns and registers all 34 Dashboard Web API routes for `astrbot_plugin_video_watch`."""
+    """Owns and registers all 42 Dashboard Web API routes for `astrbot_plugin_video_watch`."""
 
     def __init__(
         self,
@@ -747,6 +748,8 @@ class VideoWatchWebAPI:
         self._bili_qr_sessions: dict[str, dict[str, Any]] = {}
         self._douyin_qr_sessions: dict[str, dict[str, Any]] = {}
         self._ui_theme_fallback: dict[str, str] = {}
+        self._cover_proxy = CoverProxyFetcher()
+        self._cover_backfill = CoverBackfillManager()
         self._schema_defaults, self._allowed_keys, self._schema_meta = _load_schema_defaults()
 
     # ------------------------------------------------------------------
@@ -776,6 +779,7 @@ class VideoWatchWebAPI:
             (f"{API_PREFIX}/test/role-gate", self.api_test_role_gate, ["POST"], "Preview LLM role-state browse gate judgment"),
             (f"{API_PREFIX}/breaker/reset", self.api_breaker_reset, ["POST"], "Reset circuit breaker"),
             (f"{API_PREFIX}/history", self.api_history, ["GET"], "List watched/shared video history"),
+            (f"{API_PREFIX}/history/cover-proxy", self.api_history_cover_proxy, ["GET"], "Fetch allowlisted video cover thumbnail via same-origin proxy"),
             (f"{API_PREFIX}/history/search", self.api_history_search, ["GET"], "Search watched video memory via FTS5 & optional embeddings"),
             (f"{API_PREFIX}/history/pin", self.api_history_pin, ["POST"], "Pin or unpin a watched video memory"),
             (f"{API_PREFIX}/history/refresh-candidates", self.api_history_refresh_candidates, ["GET"], "List aged low-quality video memories eligible for refresh"),
@@ -799,7 +803,7 @@ class VideoWatchWebAPI:
         ]
 
     def register(self) -> int:
-        """Register all 41 routes on `plugin.context.register_web_api()`."""
+        """Register all 42 routes on `plugin.context.register_web_api()`."""
         ctx = getattr(self.plugin, "context", None)
         register_fn = getattr(ctx, "register_web_api", None) if ctx is not None else None
         if not callable(register_fn):
@@ -825,6 +829,7 @@ class VideoWatchWebAPI:
 
     def unregister(self) -> int:
         """Remove owned routes from `context.registered_web_apis` for clean hot-reload."""
+        self._cover_backfill.cancel_all()
         if not self._registered_routes:
             return 0
         ctx = getattr(self.plugin, "context", None)
@@ -3289,6 +3294,18 @@ class VideoWatchWebAPI:
                 items = await store.list_history(platform=plat_filter, limit=limit, order_by=sort_mode)
             except TypeError:
                 items = await store.list_history(platform=plat_filter, limit=limit)
+        bili_client = getattr(self.plugin, "bili_http_client", None)
+        pending_covers = 0
+        if bili_client is not None and items:
+            try:
+                pending_covers = await self._cover_backfill.backfill_items_for_response(
+                    items,
+                    store=store,
+                    bili_http_client=bili_client,
+                )
+            except Exception as exc:
+                logger.debug("[%s] History cover backfill skipped: %s", PLUGIN_NAME, exc)
+
         count_fn = getattr(store, "count_history", None)
         if callable(count_fn):
             total_count = int(await count_fn(platform=plat_filter))
@@ -3304,8 +3321,26 @@ class VideoWatchWebAPI:
                 "all_total": all_total_count,
                 "limit": limit,
                 "has_more": total_count > len(items),
+                "cover_backfill_pending": pending_covers,
             }
         )
+
+    async def api_history_cover_proxy(self) -> dict[str, Any]:
+        """Allowlisted same-origin cover image proxy returning a cached base64 data URI."""
+        self._require_operator()
+        raw_url = self._query_param("url", "").strip()
+        if not raw_url:
+            return _err("缺少封面 URL 参数", code="missing_cover_url")
+        try:
+            payload = await self._cover_proxy.fetch_data_uri(
+                raw_url,
+                config=getattr(self.plugin, "watch_config", None),
+            )
+        except ValueError as exc:
+            return _err(str(exc), code="invalid_cover_url")
+        except Exception as exc:
+            return _err(f"封面拉取失败：{exc}", code="cover_fetch_failed")
+        return _ok(payload)
 
     # ------------------------------------------------------------------
     # 19a–19i. v1.3.0 Memory Search, Pin, Refresh, Rejected/Audit, Archive & Topics
@@ -3365,6 +3400,17 @@ class VideoWatchWebAPI:
             use_embedding=use_embedding,
             embed_fn=embed_fn,
         )
+        bili_client = getattr(self.plugin, "bili_http_client", None)
+        pending_covers = 0
+        if bili_client is not None and items:
+            try:
+                pending_covers = await self._cover_backfill.backfill_items_for_response(
+                    items,
+                    store=store,
+                    bili_http_client=bili_client,
+                )
+            except Exception as exc:
+                logger.debug("[%s] Search cover backfill skipped: %s", PLUGIN_NAME, exc)
         return _ok(
             {
                 "query": q,
@@ -3374,6 +3420,7 @@ class VideoWatchWebAPI:
                 "top_k": top_k,
                 "fts5_enabled": fts5_enabled,
                 "embedding_enabled": use_embedding,
+                "cover_backfill_pending": pending_covers,
             }
         )
 

@@ -31,6 +31,7 @@ from .models import (
     make_media_key,
     normalize_persona_affinity,
 )
+from .web.cover_helper import normalize_cover_url
 
 RETRY_BACKOFF_SECONDS: tuple[int, ...] = (3_600, 21_600, 86_400)  # 1h, 6h, 24h
 MAX_RETRY_ATTEMPTS: int = 3
@@ -1145,7 +1146,7 @@ class WatchStore:
     ) -> bool:
         mkey, plat, mid = _split_media_key(media_key_or_id, platform)
         now = self._clock()
-        clean_cover = str(cover_url or "").strip()[:600]
+        clean_cover = normalize_cover_url(str(cover_url or ""))
         async with self._lock:
             conn = self._require_conn()
             async with conn.execute(
@@ -1175,6 +1176,17 @@ class WatchStore:
                 ),
             ) as cur:
                 _rowcount = int(cur.rowcount or 0)
+            if _rowcount == 0 and clean_cover:
+                async with conn.execute(
+                    """
+                    UPDATE videos
+                    SET cover_url = ?
+                    WHERE media_key = ?
+                      AND (cover_url IS NULL OR cover_url = '')
+                    """,
+                    (clean_cover, mkey),
+                ):
+                    pass
             await conn.commit()
             return _rowcount > 0
 
@@ -1198,7 +1210,7 @@ class WatchStore:
         )
         now = self._clock()
         eff_author_id = str(author_id or getattr(digest, "up_mid", "") or "").strip()
-        eff_cover_url = str(cover_url or getattr(digest, "cover_url", "") or "").strip()[:600]
+        eff_cover_url = normalize_cover_url(str(cover_url or getattr(digest, "cover_url", "") or ""))
         effective_hash = content_hash or make_content_hash(
             digest.author_name,
             digest.title_or_desc,
@@ -1521,6 +1533,34 @@ class WatchStore:
                 )
             await conn.commit()
 
+    async def update_cover_url(
+        self,
+        media_key_or_id: str,
+        cover_url: str,
+        *,
+        platform: str | None = None,
+    ) -> bool:
+        """Persist a normalized cover URL onto an existing video row without bumping `updated_at`."""
+        clean_cover = normalize_cover_url(cover_url)
+        if not clean_cover:
+            return False
+        mkey, _plat, _mid = _split_media_key(media_key_or_id, platform)
+        async with self._lock:
+            conn = self._require_conn()
+            async with conn.execute(
+                """
+                UPDATE videos
+                SET cover_url = ?
+                WHERE media_key = ?
+                  AND (cover_url IS NULL OR cover_url = '' OR cover_url != ?)
+                """,
+                (clean_cover, mkey, clean_cover),
+            ) as cur:
+                updated = int(cur.rowcount or 0) > 0
+            if updated:
+                await conn.commit()
+        return updated
+
     async def mark_skipped(
         self,
         media_key_or_id: str,
@@ -1531,9 +1571,11 @@ class WatchStore:
         source_channel: str = "",
         content_hash: str = "",
         desc: str = "",
+        cover_url: str = "",
     ) -> None:
         mkey, plat, mid = _split_media_key(media_key_or_id, platform)
         now = self._clock()
+        clean_cover = normalize_cover_url(str(cover_url or ""))
         async with self._lock:
             conn = self._require_conn()
             async with conn.execute(
@@ -1542,13 +1584,14 @@ class WatchStore:
                     media_key, platform, media_id, state, media_type, source_channel,
                     content_hash, author_id, author_name, title, desc, share_url,
                     mode_used, digest_json, last_error, attempts,
-                    next_retry_at, shared_at, created_at, updated_at
-                ) VALUES (?, ?, ?, 'skipped', ?, ?, ?, '', '', ?, ?, '', '', NULL, ?, 0, NULL, NULL, ?, ?)
+                    next_retry_at, shared_at, created_at, updated_at, cover_url
+                ) VALUES (?, ?, ?, 'skipped', ?, ?, ?, '', '', ?, ?, '', '', NULL, ?, 0, NULL, NULL, ?, ?, ?)
                 ON CONFLICT(media_key) DO UPDATE SET
                     state = 'skipped',
                     last_error = excluded.last_error,
                     next_retry_at = NULL,
-                    updated_at = excluded.updated_at
+                    updated_at = excluded.updated_at,
+                    cover_url = CASE WHEN excluded.cover_url != '' THEN excluded.cover_url ELSE videos.cover_url END
                 """,
                 (
                     mkey,
@@ -1562,6 +1605,7 @@ class WatchStore:
                     reason[:500],
                     now,
                     now,
+                    clean_cover,
                 ),
             ):
                 pass
@@ -1576,9 +1620,11 @@ class WatchStore:
         max_attempts: int = MAX_RETRY_ATTEMPTS,
         media_type: str = "video",
         source_channel: str = "",
+        cover_url: str = "",
     ) -> tuple[int, float | None, bool]:
         mkey, plat, mid = _split_media_key(media_key_or_id, platform)
         now = self._clock()
+        clean_cover = normalize_cover_url(str(cover_url or ""))
         async with self._lock:
             conn = self._require_conn()
             async with conn.execute(
@@ -1601,14 +1647,15 @@ class WatchStore:
                     media_key, platform, media_id, state, media_type, source_channel,
                     content_hash, author_id, author_name, title, desc, share_url,
                     mode_used, digest_json, last_error, attempts,
-                    next_retry_at, shared_at, created_at, updated_at
-                ) VALUES (?, ?, ?, 'failed', ?, ?, '', '', '', '', '', '', '', NULL, ?, ?, ?, NULL, ?, ?)
+                    next_retry_at, shared_at, created_at, updated_at, cover_url
+                ) VALUES (?, ?, ?, 'failed', ?, ?, '', '', '', '', '', '', '', NULL, ?, ?, ?, NULL, ?, ?, ?)
                 ON CONFLICT(media_key) DO UPDATE SET
                     state = 'failed',
                     last_error = excluded.last_error,
                     attempts = excluded.attempts,
                     next_retry_at = excluded.next_retry_at,
-                    updated_at = excluded.updated_at
+                    updated_at = excluded.updated_at,
+                    cover_url = CASE WHEN excluded.cover_url != '' THEN excluded.cover_url ELSE videos.cover_url END
                 """,
                 (
                     mkey,
@@ -1621,6 +1668,7 @@ class WatchStore:
                     next_retry_at,
                     now,
                     now,
+                    clean_cover,
                 ),
             ):
                 pass
@@ -1811,7 +1859,7 @@ class WatchStore:
                     "self_score": self_score,
                     "taste_reason": taste_reason,
                     "persona_affinity": persona_affinity,
-                    "cover_url": cover_url,
+                    "cover_url": normalize_cover_url(cover_url),
                     "source_channel": source_channel,
                     "tname": tname,
                     "timeline": timeline,
@@ -3438,16 +3486,27 @@ class WatchStore:
         score: float,
         match_backend: str,
     ) -> dict[str, Any]:
+        row_keys = set(row.keys()) if hasattr(row, "keys") else set()
         title = str(row["title"] or row["desc"] or "")
         author = str(row["author_name"] or "")
         share_url = str(row["share_url"] or "")
+        mode_used = str(row["mode_used"] or "") if "mode_used" in row_keys else ""
+        cover_url = str(row["cover_url"] or "") if "cover_url" in row_keys else ""
+        source_channel = str(row["source_channel"] or "") if "source_channel" in row_keys else ""
+        last_error = str(row["last_error"] or "") if "last_error" in row_keys else ""
         summary = ""
         impression = ""
         taste_reason = ""
+        persona_affinity = ""
+        tname = ""
+        duration_s = 0.0
         self_score: float | None = None
         duration_s = 0.0
         tags: list[str] = []
         notable_comments: list[str] = []
+        timeline: list[dict[str, Any]] = []
+        visual_highlights: list[str] = []
+        spoken_points: list[str] = []
 
         raw_d = row["digest_json"]
         if raw_d:
@@ -3457,9 +3516,18 @@ class WatchStore:
                     title = title or str(d_obj.get("title_or_desc") or "")
                     author = author or str(d_obj.get("author_name") or "")
                     share_url = share_url or str(d_obj.get("share_url") or "")
+                    mode_used = mode_used or str(d_obj.get("mode_used") or "")
+                    cover_url = cover_url or str(d_obj.get("cover_url") or "")
+                    source_channel = source_channel or str(d_obj.get("source_tag") or "")
                     summary = str(d_obj.get("summary") or "")
                     impression = str(d_obj.get("impression") or "")
                     taste_reason = str(d_obj.get("taste_reason") or "")
+                    persona_affinity = normalize_persona_affinity(d_obj.get("persona_affinity"))
+                    tname = str(d_obj.get("tname") or "")
+                    try:
+                        duration_s = max(0.0, float(d_obj.get("duration_s") or 0.0))
+                    except (TypeError, ValueError):
+                        duration_s = 0.0
                     if d_obj.get("self_score") is not None:
                         try:
                             self_score = float(d_obj["self_score"])
@@ -3476,6 +3544,12 @@ class WatchStore:
                         tags = [str(t) for t in d_obj["tags"] if t]
                     if isinstance(d_obj.get("notable_comments"), list):
                         notable_comments = [str(c) for c in d_obj["notable_comments"] if c]
+                    if isinstance(d_obj.get("timeline"), list):
+                        timeline = [e for e in d_obj["timeline"][:10] if isinstance(e, dict)]
+                    if isinstance(d_obj.get("visual_highlights"), list):
+                        visual_highlights = [str(v) for v in d_obj["visual_highlights"][:8] if str(v).strip()]
+                    if isinstance(d_obj.get("spoken_points"), list):
+                        spoken_points = [str(v) for v in d_obj["spoken_points"][:8] if str(v).strip()]
             except (json.JSONDecodeError, TypeError, ValueError):
                 pass
 
@@ -3485,17 +3559,29 @@ class WatchStore:
             "media_id": str(row["media_id"]),
             "state": str(row["state"]),
             "title": title,
+            "author": author,
             "author_name": author,
             "duration_s": duration_s,
             "share_url": share_url,
+            "cover_url": normalize_cover_url(cover_url),
+            "source_channel": source_channel,
+            "mode_used": mode_used,
             "summary": summary,
             "impression": impression,
             "tags": tags,
             "notable_comments": notable_comments,
+            "timeline": timeline,
+            "visual_highlights": visual_highlights,
+            "spoken_points": spoken_points,
             "self_score": self_score,
             "taste_reason": taste_reason,
+            "persona_affinity": persona_affinity,
+            "tname": tname,
+            "duration_s": duration_s,
+            "last_error": last_error,
             "importance": float(row["importance"] or 0.0),
             "pinned": bool(row["pinned"] or 0),
+            "share_count": int(row["share_count"] or 0) if "share_count" in row_keys else 0,
             "digest_version": int(row["digest_version"] or 1),
             "digest_checked_at": (
                 float(row["digest_checked_at"])
@@ -3777,6 +3863,7 @@ class WatchStore:
         platform: str | None = None,
         content_hash: str = "",
         author_id: str = "",
+        cover_url: str = "",
     ) -> dict[str, Any]:
         """Atomically persist a refreshed digest: preserves `created_at`, bumps `digest_version`, sets `digest_checked_at`.
 
@@ -3820,6 +3907,9 @@ class WatchStore:
             digest_json = digest.to_json()
 
             eff_author_id = str(author_id or getattr(digest, "up_mid", "") or "").strip()
+            eff_cover_url = normalize_cover_url(
+                str(cover_url or getattr(digest, "cover_url", "") or "")
+            )
             effective_hash = content_hash or make_content_hash(
                 digest.author_name, digest.title_or_desc, author_id=eff_author_id
             )
@@ -3845,6 +3935,7 @@ class WatchStore:
                         title = CASE WHEN ? != '' THEN ? ELSE title END,
                         desc = CASE WHEN ? != '' THEN ? ELSE desc END,
                         share_url = CASE WHEN ? != '' THEN ? ELSE share_url END,
+                        cover_url = CASE WHEN ? != '' THEN ? ELSE cover_url END,
                         mode_used = ?,
                         digest_json = ?,
                         last_error = '',
@@ -3869,6 +3960,8 @@ class WatchStore:
                         digest.title_or_desc[:500],
                         digest.share_url,
                         digest.share_url,
+                        eff_cover_url,
+                        eff_cover_url,
                         digest.mode_used,
                         digest_json,
                         new_version,
@@ -3888,8 +3981,8 @@ class WatchStore:
                         mode_used, digest_json, last_error, attempts,
                         next_retry_at, shared_at, created_at, updated_at,
                         digest_checked_at, digest_version, importance, pinned, share_count,
-                        last_accessed_at
-                    ) VALUES (?, ?, ?, 'watched', ?, 'refresh', ?, ?, ?, ?, ?, ?, ?, ?, '', 0, NULL, NULL, ?, ?, ?, ?, ?, 0, 0, ?)
+                        last_accessed_at, cover_url
+                    ) VALUES (?, ?, ?, 'watched', ?, 'refresh', ?, ?, ?, ?, ?, ?, ?, ?, '', 0, NULL, NULL, ?, ?, ?, ?, ?, 0, 0, ?, ?)
                     """,
                     (
                         mkey,
@@ -3910,6 +4003,7 @@ class WatchStore:
                         new_version,
                         importance,
                         now,
+                        eff_cover_url,
                     ),
                 ):
                     pass

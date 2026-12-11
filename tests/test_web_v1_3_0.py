@@ -202,8 +202,8 @@ async def test_v1_3_0_all_9_new_routes_end_to_end(tmp_path: Path) -> None:
     api = VideoWatchWebAPI(plugin, request_getter=lambda: req_holder["req"])
 
     try:
-        # 1. Exact 41 routes registered
-        assert api.register() == 41
+        # 1. Exact 42 routes registered
+        assert api.register() == 42
 
         # Seed aged low-quality video (eligible for refresh & archive)
         now_holder["ts"] = 1_750_000_000.0 - 200 * 86_400
@@ -412,7 +412,7 @@ async def test_v1_3_0_all_9_new_routes_end_to_end(tmp_path: Path) -> None:
         assert r_taste["data"]["recent_items"][0]["taste_reason"] == "橘猫反差萌太治愈"
         assert "橘猫反差萌太治愈" in r_taste["data"]["recent_reasons"]
 
-        assert api.unregister() == 41
+        assert api.unregister() == 42
     finally:
         await store.close()
 
@@ -673,7 +673,7 @@ async def test_v1_3_1_config_validation_bindings_and_5_llm_slots(tmp_path: Path)
     api = VideoWatchWebAPI(plugin, request_getter=lambda: req_holder["req"])
 
     try:
-        assert api.register() == 41
+        assert api.register() == 42
 
         # 1. Save whitelist_bindings as list[dict] with space.bilibili.com URL + dedup + 5 LLM slots
         patch_dict = {
@@ -1090,8 +1090,8 @@ async def test_v1_3_3_embedding_provider_discovery_config_and_search_forwarding(
 
         req_holder: dict[str, Any] = {"req": _FakeReq(username="admin")}
         web_api = VideoWatchWebAPI(plugin, request_getter=lambda: req_holder["req"])
-        assert web_api.register() == 41
-        assert len(ctx.registered_web_apis) == 41
+        assert web_api.register() == 42
+        assert len(ctx.registered_web_apis) == 42
 
         # 1. GET /providers exposes embedding_providers + active/effective IDs
         prov_resp = await web_api.api_providers()

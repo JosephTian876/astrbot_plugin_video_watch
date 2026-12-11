@@ -1541,6 +1541,25 @@ class BilibiliHttpClient:
         )
         return lowbr_urls, video_urls, dash_audio_urls
 
+    async def fetch_cover_url(self, bvid: str) -> str:
+        """Lightweight metadata lookup returning only the normalized HTTPS cover URL for a BV video."""
+        cleaned = str(bvid or "").strip()
+        if not is_valid_bvid(cleaned):
+            return ""
+        payload = await self._api_get(
+            BILI_VIEW_URL,
+            params={"bvid": cleaned},
+            signed=False,
+            include_auth=False,
+        )
+        code_raw = payload.get("code")
+        if code_raw is None or int(code_raw) != 0:
+            return ""
+        data = payload.get("data")
+        if not isinstance(data, Mapping):
+            return ""
+        return normalize_bili_url(str(data.get("pic") or ""))
+
     async def fetch_media(
         self,
         ref_or_url: MediaRef | str,

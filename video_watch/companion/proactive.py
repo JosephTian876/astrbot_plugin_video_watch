@@ -4368,15 +4368,27 @@ class ProactiveBrowseOrchestrator:
                     interest_profile=interest_profile,
                 )
                 if not ok:
-                    await self.store.mark_skipped(
-                        mkey,
-                        platform=cand.platform,
-                        reason=score_reason,
-                        media_type=cand.media_type,
-                        source_channel=cand.source_channel,
-                        content_hash=chash,
-                        desc=cand.title or cand.desc,
-                    )
+                    try:
+                        await self.store.mark_skipped(
+                            mkey,
+                            platform=cand.platform,
+                            reason=score_reason,
+                            media_type=cand.media_type,
+                            source_channel=cand.source_channel,
+                            content_hash=chash,
+                            desc=cand.title or cand.desc,
+                            cover_url=getattr(cand, "cover_url", ""),
+                        )
+                    except TypeError:
+                        await self.store.mark_skipped(
+                            mkey,
+                            platform=cand.platform,
+                            reason=score_reason,
+                            media_type=cand.media_type,
+                            source_channel=cand.source_channel,
+                            content_hash=chash,
+                            desc=cand.title or cand.desc,
+                        )
                     continue
 
                 cand.triage_score = score
@@ -4929,26 +4941,46 @@ class ProactiveBrowseOrchestrator:
             ):
                 mark_failed_fn = getattr(self.store, "mark_failed", None)
                 if callable(mark_failed_fn):
-                    await mark_failed_fn(
-                        cand.media_key,
-                        platform=cand.platform,
-                        error="metadata_only_uncacheable",
-                        media_type=cand.media_type,
-                        source_channel=cand.source_channel,
-                    )
+                    try:
+                        await mark_failed_fn(
+                            cand.media_key,
+                            platform=cand.platform,
+                            error="metadata_only_uncacheable",
+                            media_type=cand.media_type,
+                            source_channel=cand.source_channel,
+                            cover_url=getattr(cand, "cover_url", ""),
+                        )
+                    except TypeError:
+                        await mark_failed_fn(
+                            cand.media_key,
+                            platform=cand.platform,
+                            error="metadata_only_uncacheable",
+                            media_type=cand.media_type,
+                            source_channel=cand.source_channel,
+                        )
                 logger.info(
                     "Marked uncacheable metadata_only watch %s for retry backoff",
                     cand.media_key,
                 )
             return watch_res
         except Exception as exc:
-            await self.store.mark_failed(
-                cand.media_key,
-                platform=cand.platform,
-                error=str(exc),
-                media_type=cand.media_type,
-                source_channel=cand.source_channel,
-            )
+            try:
+                await self.store.mark_failed(
+                    cand.media_key,
+                    platform=cand.platform,
+                    error=str(exc),
+                    media_type=cand.media_type,
+                    source_channel=cand.source_channel,
+                    cover_url=getattr(cand, "cover_url", ""),
+                )
+            except TypeError:
+                await self.store.mark_failed(
+                    cand.media_key,
+                    platform=cand.platform,
+                    error=str(exc),
+                    media_type=cand.media_type,
+                    source_channel=cand.source_channel,
+                )
             logger.warning("Proactive watch failed for %s: %s", cand.media_key, exc)
             return None
 

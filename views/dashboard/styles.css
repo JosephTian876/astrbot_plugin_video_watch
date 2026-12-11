@@ -4880,11 +4880,41 @@ button.kpi-card:hover {
   background: var(--surface-sunken);
 }
 
+.cover-card-skeleton {
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    90deg,
+    var(--surface-sunken) 25%,
+    var(--surface-raised) 50%,
+    var(--surface-sunken) 75%
+  );
+  background-size: 200% 100%;
+  animation: cover-skeleton-shimmer 1.35s var(--ease-out) infinite;
+  pointer-events: none;
+}
+
+@keyframes cover-skeleton-shimmer {
+  0% { background-position: 200% 0; }
+  100% { background-position: -200% 0; }
+}
+
 .cover-card-img {
+  position: relative;
   width: 100%;
   height: 100%;
   object-fit: cover;
   display: block;
+  opacity: 0;
+  transition: opacity 0.24s var(--ease-out), transform 0.24s var(--ease-out);
+}
+
+.cover-card-img.is-loaded {
+  opacity: 1;
+}
+
+.cover-card:hover .cover-card-img.is-loaded {
+  transform: scale(1.02);
 }
 
 .cover-card-placeholder {
@@ -5029,18 +5059,40 @@ button.kpi-card:hover {
 }
 
 .detail-cover-wrap {
+  position: relative;
   width: 100%;
-  max-height: 240px;
+  aspect-ratio: 16 / 9;
+  max-height: 280px;
   border-radius: var(--r-sm);
   overflow: hidden;
   background: var(--surface-sunken);
 }
 
 .detail-cover-wrap img {
+  position: relative;
   width: 100%;
-  max-height: 240px;
+  height: 100%;
   object-fit: cover;
   display: block;
+  opacity: 0;
+  transition: opacity 0.24s var(--ease-out);
+}
+
+.detail-cover-wrap img.is-loaded {
+  opacity: 1;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cover-card-skeleton {
+    animation: none;
+  }
+  .cover-card-img,
+  .detail-cover-wrap img {
+    transition: none;
+  }
+  .cover-card:hover .cover-card-img.is-loaded {
+    transform: none;
+  }
 }
 
 .detail-meta-strip {
