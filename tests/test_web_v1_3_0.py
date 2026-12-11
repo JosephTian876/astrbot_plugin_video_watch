@@ -1530,3 +1530,91 @@ async def test_v1_3_3_multichannel_astrbot_provider_labels(tmp_path: Path) -> No
         assert ci_resp["data"]["bindings"][0]["resolved_provider_name"] == "gemini1/gemini-4-hydrogen"
     finally:
         await store.close()
+
+
+@pytest.mark.asyncio
+async def test_video_cards_expose_duration_and_replace_external_links_with_copy_buttons(
+    tmp_path: Path,
+) -> None:
+    """Video cards return duration_s end-to-end and replace target=_blank links with sandbox copy buttons."""
+    store = WatchStore(tmp_path / "cards_duration_copy.db")
+    await store.initialize()
+    try:
+        d_bili = VideoDigest(
+            platform="bilibili",
+            media_id="BV1dur000001",
+            title_or_desc="时长展示与复制按钮测试",
+            author_name="测试UP",
+            share_url="https://www.bilibili.com/video/BV1dur000001",
+            duration_s=185.4,
+            summary="验证历史记录与检索结果卡片均透出原视频时长。",
+            mode_used="native_video_stream",
+            confidence="high",
+        )
+        d_no_dur = VideoDigest(
+            platform="douyin",
+            media_id="739000000009",
+            title_or_desc="无时长兜底测试",
+            author_name="测试作者",
+            share_url="https://www.douyin.com/video/739000000009",
+            duration_s=0.0,
+            summary="验证无时长记录安全返回 0.0。",
+            mode_used="keyframes_audio",
+            confidence="medium",
+        )
+        await store.mark_watched(d_bili.media_key, d_bili, source_channel="web_sandbox")
+        await store.mark_watched(d_no_dur.media_key, d_no_dur, source_channel="reactive")
+
+        ctx = _FakeContextV13()
+        plugin = _make_plugin(store, ctx)
+        req_holder: dict[str, Any] = {"req": _FakeReq(username="admin")}
+        api = VideoWatchWebAPI(plugin, request_getter=lambda: req_holder["req"])
+
+        # 1. GET /history exposes duration_s
+        req_holder["req"] = _FakeReq(username="admin", query={"platform": "all", "sort": "recent", "limit": "10"})
+        r_hist = await api.api_history()
+        assert r_hist["status"] == "ok"
+        by_key = {item["media_key"]: item for item in r_hist["data"]["items"]}
+        assert by_key["bilibili:BV1dur000001"]["duration_s"] == pytest.approx(185.4)
+        assert by_key["douyin:739000000009"]["duration_s"] == 0.0
+
+        # 2. GET /history/search exposes duration_s
+        req_holder["req"] = _FakeReq(username="admin", query={"q": "时长展示", "platform": "all", "top_k": "10"})
+        r_search = await api.api_history_search()
+        assert r_search["status"] == "ok"
+        assert r_search["data"]["items"][0]["media_key"] == "bilibili:BV1dur000001"
+        assert r_search["data"]["items"][0]["duration_s"] == pytest.approx(185.4)
+
+        # 3. POST /test/watch exposes duration_s
+        req_holder["req"] = _FakeReq(
+            username="admin",
+            body={"url": "https://www.bilibili.com/video/BV1taste12345"},
+        )
+        r_watch = await api.api_test_watch()
+        assert r_watch["status"] == "ok"
+        assert r_watch["data"]["duration_s"] == pytest.approx(120.0)
+    finally:
+        await store.close()
+
+    # 4. Dashboard static parity: no target=_blank links, copy-url buttons + duration badge wired
+    html = (DASHBOARD_DIR / "index.html").read_text(encoding="utf-8")
+    js = (DASHBOARD_DIR / "app.js").read_text(encoding="utf-8")
+    css = (DASHBOARD_DIR / "styles.css").read_text(encoding="utf-8")
+
+    assert 'target="_blank"' not in html
+    assert 'target="_blank"' not in js
+    assert "打开原视频 ↗" not in js
+    assert "原链接 ↗" not in js
+
+    for tok in (
+        "handleCopyShareUrl",
+        'data-copy-url="',
+        "复制原链接",
+        "duration-badge",
+        "时长 ${escapeHtml(dur)}",
+        '$("sandbox-result"), $("wiz-try-result")',
+    ):
+        assert tok in js, f"Missing JS token for card duration/copy: {tok}"
+
+    for css_tok in (".duration-badge", ".btn-copy-url.is-copied"):
+        assert css_tok in css, f"Missing CSS token for card duration/copy: {css_tok}"

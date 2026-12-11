@@ -85,7 +85,7 @@
   function formatDuration(seconds) {
     const num = Number(seconds);
     if (!Number.isFinite(num) || num <= 0) return "";
-    const total = Math.round(num);
+    const total = Math.max(1, Math.round(num));
     const h = Math.floor(total / 3600);
     const m = Math.floor((total % 3600) / 60);
     const s = total % 60;
@@ -694,6 +694,7 @@
           media_id: "BV1demo001",
           title: "【示例】雨夜猫咖的橘猫偷喝拿铁全过程",
           author: "演示UP主",
+          duration_s: 142,
           summary: "视频记录了雨夜咖啡馆里一只胖橘趁店员转身，悄悄把爪子伸进奶泡杯里舔了一口并被抓包的可爱瞬间，弹幕都在刷“它甚至还擦了擦嘴”。",
           self_score: 8.8,
           taste_reason: "橘猫擦嘴的反差动作太治愈，节奏轻快",
@@ -712,6 +713,7 @@
           media_id: "739000000001",
           title: "【示例】三分钟学会超嫩滑蛋牛肉饭",
           author: "演示美食家",
+          duration_s: 185,
           summary: "主打用低温滑炒和淀粉水勾薄芡保持牛肉嫩度，最后淋上蛋液余温焖 20 秒，热评第一吐槽“我做完只收获了一盘蛋炒黑炭”。",
           self_score: 8.1,
           taste_reason: "步骤清晰不废话，看饿了",
@@ -5346,6 +5348,7 @@
             <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
               <span class="platform-tag ${tagCls}">${escapeHtml(labelPlatform(plat))}</span>
               ${tname ? `<span class="chip">${escapeHtml(tname)}</span>` : ""}
+              ${dur ? `<span class="chip tabular duration-badge">时长 ${escapeHtml(dur)}</span>` : ""}
               ${renderPersonaAffinityBadge(data.persona_affinity)}
               ${hasScore ? `<span class="score-pill ${scoreClass(scoreNum)}">自评 ${scoreNum.toFixed(1)} / 10</span>` : ""}
               ${digestVer > 1 ? `<span class="version-badge">v${digestVer}</span>` : ""}
@@ -5355,13 +5358,12 @@
             <h4 class="result-title">${escapeHtml(data.title || "已解析的视频作品")}</h4>
             <div class="result-meta">
               ${data.author ? `<span>作者：${escapeHtml(data.author)}</span>` : ""}
-              ${dur ? `<span>时长：${escapeHtml(dur)}</span>` : ""}
               <span>方式：${escapeHtml(modeLabel)}</span>
               ${confLabel ? `<span>${escapeHtml(confLabel)}</span>` : ""}
               ${elapsed ? `<span class="tabular">耗时 ${escapeHtml(elapsed)}</span>` : ""}
             </div>
           </div>
-          ${shareHref ? `<a class="btn btn-secondary btn-xs" href="${escapeHtml(shareHref)}" target="_blank" rel="noopener noreferrer">打开原视频 ↗</a>` : ""}
+          ${shareHref ? `<button type="button" class="btn btn-secondary btn-xs btn-copy-url" data-copy-url="${escapeHtml(shareHref)}">复制原链接</button>` : ""}
         </div>
 
         <div class="result-summary-box">
@@ -5441,6 +5443,7 @@
       const tagCls = plat === "douyin" ? "tag-douyin" : "tag-bilibili";
       const stBadge = labelHistoryState(item.state);
       const href = safeHttpUrl(item.share_url);
+      const dur = formatDuration(item.duration_s);
       const timeText = formatRelativeTime(item.updated_at);
       const isPinned = Boolean(item.pinned);
       const digestVer = Number(item.digest_version || 1);
@@ -5455,6 +5458,7 @@
           <div class="history-item-top">
             <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
               <span class="platform-tag ${tagCls}">${escapeHtml(labelPlatform(plat))}</span>
+              ${dur ? `<span class="chip tabular duration-badge">时长 ${escapeHtml(dur)}</span>` : ""}
               ${isPinned ? `<span class="pin-badge">置顶</span>` : ""}
               ${hasScore ? `<span class="score-pill ${scoreClass(scoreNum)}">${scoreNum.toFixed(1)} 分</span>` : ""}
               ${digestVer > 1 ? `<span class="version-badge">v${digestVer}</span>` : ""}
@@ -5472,7 +5476,7 @@
             <span class="history-item-actions">
               ${mediaKey ? `<button type="button" class="btn btn-ghost btn-xs btn-pin ${isPinned ? "is-pinned" : ""}" data-pin-key="${escapeHtml(mediaKey)}" data-pin-next="${isPinned ? "false" : "true"}">${isPinned ? "取消置顶" : "置顶"}</button>` : ""}
               ${href ? `<button type="button" class="btn btn-ghost btn-xs" data-rewatch-url="${escapeHtml(href)}">再次试看</button>` : ""}
-              ${href ? `<a href="${escapeHtml(href)}" target="_blank" rel="noopener noreferrer">原链接 ↗</a>` : ""}
+              ${href ? `<button type="button" class="btn btn-ghost btn-xs btn-copy-url" data-copy-url="${escapeHtml(href)}">复制原链接</button>` : ""}
             </span>
           </div>
         </article>
@@ -5982,6 +5986,30 @@
       }
     }
     return false;
+  }
+
+  function handleCopyShareUrl(rawUrl, btnEl = null) {
+    const url = safeHttpUrl(rawUrl);
+    if (!url) return;
+    const ok = copyTextInSandbox(url, null);
+    if (ok) {
+      showToast("已复制原视频链接，可粘贴到外部浏览器打开", "success", 2600);
+      if (btnEl) {
+        const origLabel = btnEl.dataset.origLabel || btnEl.textContent || "复制原链接";
+        btnEl.dataset.origLabel = origLabel;
+        btnEl.textContent = "已复制";
+        btnEl.classList.add("is-copied");
+        if (btnEl._copyResetTimer) window.clearTimeout(btnEl._copyResetTimer);
+        btnEl._copyResetTimer = window.setTimeout(() => {
+          if (btnEl.isConnected) {
+            btnEl.textContent = origLabel;
+            btnEl.classList.remove("is-copied");
+          }
+        }, 1600);
+      }
+      return;
+    }
+    showToast(`复制受限，请手动复制原链接：${url}`, "info", 4800);
   }
 
   function dataUriToBlob(dataUri) {
@@ -7340,6 +7368,15 @@
         triggerBtn: $("btn-sandbox-watch"),
       });
     });
+    [$("sandbox-result"), $("wiz-try-result")].forEach((mountEl) => {
+      if (!mountEl) return;
+      mountEl.addEventListener("click", (ev) => {
+        const copyBtn = ev.target.closest("[data-copy-url]");
+        if (copyBtn) {
+          handleCopyShareUrl(copyBtn.dataset.copyUrl, copyBtn);
+        }
+      });
+    });
 
     // History filters, sort, semantic search & pin toggle
     document.querySelectorAll("[data-history-platform]").forEach((btn) => {
@@ -7419,6 +7456,11 @@
       const pinBtn = ev.target.closest("[data-pin-key]");
       if (pinBtn) {
         handleTogglePin(pinBtn.dataset.pinKey, pinBtn.dataset.pinNext === "true", pinBtn);
+        return;
+      }
+      const copyBtn = ev.target.closest("[data-copy-url]");
+      if (copyBtn) {
+        handleCopyShareUrl(copyBtn.dataset.copyUrl, copyBtn);
         return;
       }
       const btn = ev.target.closest("[data-rewatch-url]");

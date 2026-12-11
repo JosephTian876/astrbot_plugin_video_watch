@@ -1315,6 +1315,8 @@ class VideoWatchService:
         if not force_refresh and ttl_s > 0:
             cached = await self.store.get_cached_digest(mkey, ttl_seconds=ttl_s)
             if cached is not None:
+                if cached.duration_s <= 0 and media.duration_s > 0:
+                    cached.duration_s = media.duration_s
                 thumbs = (
                     self.thumb_cache.get_for_key(
                         mkey, limit=self.reactive_config.max_chat_keyframes
