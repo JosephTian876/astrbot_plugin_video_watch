@@ -936,10 +936,11 @@
         accounts: {
           douyin: {
             logged_in: mockState.douyinLoggedIn,
+            verified: Boolean(mockState.douyinLoggedIn),
             nickname: mockState.douyinLoggedIn ? "演示抖音小号" : "",
             uid: mockState.douyinLoggedIn ? "demo_dy_01" : "",
             avatar: "",
-            status_text: mockState.douyinLoggedIn ? "登录有效 · 随时可刷片与发卡片" : "未登录，点击扫码登录",
+            status_text: mockState.douyinLoggedIn ? "已在线核验（账号在线，可用于刷抖音与私信）" : "未登录（免登录也可直接看链接）",
             captcha_tripped: false,
           },
           bilibili: {
@@ -1249,6 +1250,7 @@
         }
         if (clean === "auth/douyin/logout") {
           mockState.douyinLoggedIn = false;
+          mockState.dyEnabled = false;
           return { logged_out: true };
         }
         if (clean === "auth/bilibili/cookie") {
@@ -1267,7 +1269,12 @@
           const rawStr = String(body.cookie_str || body.raw_cookie || "").trim();
           if (!rawStr) throw new Error("请先粘贴登录凭证或拖入凭证文件");
           mockState.douyinLoggedIn = true;
-          return { ok: true, message: "抖音账号导入成功（预览演示）", account: { uid: "demo_dy", nickname: "演示抖音小号", avatar: "" } };
+          return {
+            ok: true,
+            cached_offline: false,
+            message: "抖音账号导入成功（预览演示）",
+            account: { uid: "demo_dy_01", nickname: "演示抖音小号", avatar: "", verified: true },
+          };
         }
         if (clean === "auth/qr/push-qq") {
           return {
@@ -1576,6 +1583,10 @@
       hasErrorOrCaptcha: false,
       autoRefreshCount: 0,
       runToken: 0,
+    },
+    logoutInFlight: {
+      douyin: false,
+      bilibili: false,
     },
     confirmResolver: null,
   };
@@ -4023,22 +4034,18 @@
     // 3. Douyin Card
     const dy = st.accounts?.douyin || {};
     const dyPlat = st.platforms?.douyin || {};
+    const dyView = formatDouyinAccountView(dy);
     const dyPill = $("dy-account-pill");
-    if (dy.captcha_tripped) {
-      dyPill.className = "status-pill pill-warning";
-      dyPill.textContent = "安全冷却中";
-    } else if (dy.logged_in) {
-      dyPill.className = "status-pill pill-success";
-      dyPill.textContent = "已连接";
-    } else {
-      dyPill.className = "status-pill pill-neutral";
-      dyPill.textContent = "未登录";
-    }
-    renderAvatar($("dy-avatar"), dy.avatar, dy.nickname || "抖");
-    $("dy-nickname").textContent = dy.logged_in ? (dy.nickname || "抖音已登录账号") : "尚未登录抖音账号";
-    $("dy-status-text").textContent = dy.status_text || (dy.logged_in ? "登录状态正常，可用于看片与私信" : "建议使用专用小号扫码并与自己互关");
-    $("btn-dy-login").textContent = dy.logged_in ? "切换扫码" : "扫码登录";
-    $("btn-dy-logout").hidden = !dy.logged_in;
+    dyPill.className = dyView.pillCls;
+    dyPill.textContent = dyView.pillText;
+    renderAvatar($("dy-avatar"), dy.avatar, dyView.avatarFallback);
+    $("dy-nickname").textContent = dyView.overviewName;
+    $("dy-status-text").textContent = dyView.overviewStatus;
+    $("btn-dy-login").textContent = dyView.loggedIn ? "重新登录" : "扫码登录";
+    const dyLogoutBtn = $("btn-dy-logout");
+    dyLogoutBtn.hidden = !dyView.loggedIn;
+    dyLogoutBtn.disabled = Boolean(state.logoutInFlight.douyin);
+    dyLogoutBtn.textContent = state.logoutInFlight.douyin ? "退出中…" : "退出登录";
 
     const dyDmBadge = $("dy-dm-badge");
     const dyToggle = $("toggle-overview-dy-dm");
@@ -4943,16 +4950,18 @@
     renderWizardIdentityCard();
     populateWizardSlotSelects();
 
+    const dyView = formatDouyinAccountView(dy);
     const dyState = $("wiz-dy-state");
-    dyState.className = `status-pill ${dy.logged_in ? "pill-success" : "pill-neutral"}`;
-    dyState.textContent = dy.logged_in ? "已连接" : "未连接";
-    renderAvatar($("wiz-dy-avatar"), dy.avatar, dy.nickname || "抖");
-    $("wiz-dy-name").textContent = dy.logged_in ? (dy.nickname || "抖音已登录账号") : "暂未登录抖音";
-    $("wiz-dy-desc").textContent = dy.logged_in
-      ? (dy.status_text || "账号在线，可以刷抖音、看视频和收发私信")
-      : "请用专用小号扫码并与自己互关，保护主号且私信更稳定";
-    $("btn-wiz-dy-qr").textContent = dy.logged_in ? "重新扫码" : "用抖音扫码登录";
-    $("btn-wiz-dy-logout").hidden = !dy.logged_in;
+    dyState.className = dyView.pillCls;
+    dyState.textContent = dyView.pillText;
+    renderAvatar($("wiz-dy-avatar"), dy.avatar, dyView.avatarFallback);
+    $("wiz-dy-name").textContent = dyView.wizardName;
+    $("wiz-dy-desc").textContent = dyView.wizardStatus;
+    $("btn-wiz-dy-qr").textContent = dyView.loggedIn ? "重新登录" : "用抖音扫码登录";
+    const wizDyLogoutBtn = $("btn-wiz-dy-logout");
+    wizDyLogoutBtn.hidden = !dyView.loggedIn;
+    wizDyLogoutBtn.disabled = Boolean(state.logoutInFlight.douyin);
+    wizDyLogoutBtn.textContent = state.logoutInFlight.douyin ? "退出中…" : "退出登录";
 
     const biliState = $("wiz-bili-state");
     biliState.className = `status-pill ${bili.logged_in ? "pill-success" : "pill-neutral"}`;
@@ -6407,14 +6416,17 @@
 
       if (res?.status === "logged_in") {
         setQrRefreshBusy(false);
-        setQrStatus("检测到账号已登录，正在同步信息…", "success");
+        const alreadyMsg = isDy
+          ? "检测到抖音账号已登录，如需切换账号请先点击「退出登录」"
+          : "检测到哔哩哔哩账号已登录，如需切换账号请先点击「退出登录」";
+        setQrStatus(alreadyMsg, "success");
         applyQrModeUi();
-        showToast(`${labelPlatform(platform)}账号已处于登录状态`, "success");
+        showToast(alreadyMsg, "info", 4200);
         await refreshAll(true);
         if (state.activeTab === "wizard") loadFriends();
         window.setTimeout(() => {
           if (state.qr.runToken === token) closeQrModal();
-        }, 900);
+        }, 1600);
         return;
       }
 
@@ -6569,22 +6581,77 @@
      13. Interactive Actions (Logout, Toggle DM, Select Model/Friend, Presets, Watch)
      ======================================================================== */
 
+  function formatDouyinAccountView(dy) {
+    const loggedIn = Boolean(dy?.logged_in);
+    const nick = String(dy?.nickname || "").trim();
+    const uid = String(dy?.uid || "").trim();
+    const verified = typeof dy?.verified === "boolean" ? dy.verified : Boolean(nick || uid);
+    let pillCls = "status-pill pill-neutral";
+    let pillText = "未登录";
+    if (dy?.captcha_tripped) {
+      pillCls = "status-pill pill-warning";
+      pillText = "安全冷却中";
+    } else if (loggedIn && verified) {
+      pillCls = "status-pill pill-success";
+      pillText = "已登录 · 已核验";
+    } else if (loggedIn) {
+      pillCls = "status-pill pill-warning";
+      pillText = "已导入 · 待核验";
+    }
+    const loggedName = nick
+      ? (uid && !nick.includes(uid) ? `${nick}（UID ${uid}）` : nick)
+      : "已导入抖音凭证（未获取到用户名）";
+    const defaultLoggedStatus = verified
+      ? "已在线核验（账号在线，可用于刷抖音与私信）"
+      : "已导入登录凭证（尚未在线核验用户名，可点「刷新状态」复核或点「退出登录」清除）";
+    return {
+      loggedIn,
+      verified,
+      avatarFallback: nick || "抖",
+      pillCls,
+      pillText,
+      overviewName: loggedIn ? loggedName : "尚未登录抖音账号",
+      wizardName: loggedIn ? loggedName : "暂未登录抖音",
+      overviewStatus: dy?.status_text || (loggedIn ? defaultLoggedStatus : "建议使用专用小号扫码并与自己互关"),
+      wizardStatus: dy?.status_text || (loggedIn ? defaultLoggedStatus : "请用专用小号扫码并与自己互关，保护主号且私信更稳定"),
+    };
+  }
+
+  function setLogoutButtonsBusy(platform, busy) {
+    const key = platform === "douyin" ? "douyin" : "bilibili";
+    state.logoutInFlight[key] = Boolean(busy);
+    const ids = key === "douyin"
+      ? ["btn-dy-logout", "btn-wiz-dy-logout"]
+      : ["btn-bili-logout", "btn-wiz-bili-logout"];
+    for (const id of ids) {
+      const btn = $(id);
+      if (!btn) continue;
+      btn.disabled = Boolean(busy);
+      btn.textContent = busy ? "退出中…" : "退出登录";
+    }
+  }
+
   async function handleLogout(platform) {
-    const label = labelPlatform(platform);
+    const key = platform === "douyin" ? "douyin" : "bilibili";
+    if (state.logoutInFlight[key]) return;
+    const label = labelPlatform(key);
     const ok = await askConfirm(
       `退出${label}账号`,
-      `确定要退出当前的${label}登录状态吗？退出后私信将暂停，随时可以重新扫码登录。`,
+      `确定要退出当前的${label}登录状态吗？退出后私信将暂停，随时可以重新登录。`,
       "确认退出"
     );
     if (!ok) return;
 
+    setLogoutButtonsBusy(key, true);
     try {
-      await apiPost(platform === "douyin" ? "auth/douyin/logout" : "auth/bilibili/logout", {});
+      await apiPost(key === "douyin" ? "auth/douyin/logout" : "auth/bilibili/logout", {}, 30000);
       showToast(`已退出${label}账号`, "info");
       await refreshAll(true);
-      if (state.friendsLoaded) loadFriends();
+      if (state.activeTab === "wizard") loadFriends();
     } catch (err) {
-      showToast(err.message || "退出失败，请重试", "error");
+      showToast(extractErrorMessage(err, "退出失败，请重试"), "error");
+    } finally {
+      setLogoutButtonsBusy(key, false);
     }
   }
 
@@ -6602,7 +6669,7 @@
     try {
       const res = isBili
         ? await apiPost("auth/bilibili/cookie", { cookie_str: raw, refresh_token: refreshVal }, 25000)
-        : await apiPost("auth/douyin/cookie", { cookie_str: raw, raw_cookie: raw }, 30000);
+        : await apiPost("auth/douyin/cookie", { cookie_str: raw, raw_cookie: raw }, 35000);
       if (!res || res.ok === false) {
         showToast(res?.message || "未能核验有效登录状态，请确认导入内容完整且未过期", "warning", 4200);
         return;
@@ -6610,10 +6677,16 @@
       textareaEl.value = "";
       if (refreshInputEl) refreshInputEl.value = "";
       updateQrImportFormatBadge("");
-      showToast(res.message || `${isBili ? "B 站" : "抖音"}账号导入成功`, "success", 3600);
+      const importedNick = String(res?.account?.nickname || "").trim();
+      const successMsg = !isBili
+        ? (importedNick ? `抖音登录已核验：${importedNick}` : (res.message || "已导入抖音登录凭证，请刷新状态核验用户名"))
+        : (res.message || (importedNick ? `B 站账号导入成功：${importedNick}` : "B 站账号导入成功"));
+      showToast(successMsg, "success", 3800);
       if (state.qr.open) closeQrModal();
       await refreshAll(true);
-      loadFriends();
+      if (state.activeTab === "wizard" && !res?.cached_offline) {
+        loadFriends();
+      }
     } catch (err) {
       showToast(extractErrorMessage(err, "导入未通过，请核对凭证内容是否完整且仍处于登录状态"), "error", 4500);
     } finally {

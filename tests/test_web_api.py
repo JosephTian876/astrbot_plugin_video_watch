@@ -460,9 +460,16 @@ async def test_douyin_qr_start_timeout_and_auto_browser_channel_config(
     ctx = _FakeAstrBotContext()
 
     class _HangingDouyinBrowser(_FakeDouyinBrowserForWeb):
+        def __init__(self) -> None:
+            super().__init__()
+            self.cancel_calls = 0
+
         async def capture_login_qr_bytes(self) -> tuple[bytes | None, DmLoginResult]:
             await asyncio.sleep(5.0)
             return b"\x89PNG\r\n\x1a\nLATE", DmLoginResult(ok=True, platform="douyin")
+
+        async def cancel_active_qr_capture(self) -> None:
+            self.cancel_calls += 1
 
     class _MiniPlugin:
         PLUGIN_VERSION = "1.3.3"
@@ -484,12 +491,13 @@ async def test_douyin_qr_start_timeout_and_auto_browser_channel_config(
     try:
         assert len(api.route_specs()) == 37
 
-        # 1. Hanging Douyin QR capture returns clean timeout envelope with code=douyin_qr_timeout
+        # 1. Hanging Douyin QR capture returns clean timeout envelope with code=douyin_qr_timeout & cancels task
         res = await api.api_douyin_qr_start()
         assert res["status"] == "error"
         assert res["data"]["code"] == "douyin_qr_timeout"
-        assert "35 秒" in res["message"]
+        assert "45 秒" in res["message"]
         assert "应急导入" in res["message"]
+        assert api.plugin.shared_browser.cancel_calls == 1
 
         # 2. Schema default remains "msedge", while "auto" is accepted by POST /config
         cfg_view = await api.api_get_config()
@@ -599,5 +607,230 @@ async def test_long_video_channel_config_providers_roundtrip_and_validation(
         # Rejected writes must not mutate saved config
         assert plugin.config["understanding"]["long_video_provider_id"] == "per_call_long_video"
         assert plugin.config["understanding"]["long_video_threshold_s"] == 240
+    finally:
+        await store.close()
+
+
+@pytest.mark.asyncio
+async def test_douyin_login_web_api_fixes_logout_friends_cookie_and_status(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify logout resets dm_client, api_friends skips cold-launch & bounds timeout,
+    api_douyin_cookie rejects expired & reports honest verified/nickname, and api_status exposes verified."""
+    store = WatchStore(tmp_path / "web_dy_fixes.sqlite3")
+    await store.initialize()
+    ctx = _FakeAstrBotContext()
+
+    class _DouyinBrowserStub:
+        def __init__(self) -> None:
+            self.is_logged_in = True
+            self.account_verified = False
+            self.captcha_tripped = False
+            self.context_open = False
+            self._context: Any = None
+            self.self_uid = ""
+            self.self_nickname = ""
+            self.self_avatar = ""
+            self.logout_calls = 0
+
+        def status_snapshot(self) -> dict[str, Any]:
+            return {
+                "context_open": self.context_open,
+                "is_logged_in": self.is_logged_in,
+                "account_verified": self.account_verified,
+                "captcha_tripped": self.captcha_tripped,
+                "self_uid": self.self_uid,
+                "self_nickname": self.self_nickname,
+                "self_avatar": self.self_avatar,
+            }
+
+        async def logout(self) -> None:
+            self.logout_calls += 1
+            self.is_logged_in = False
+            self.account_verified = False
+            self.self_uid = ""
+            self.self_nickname = ""
+            self.self_avatar = ""
+
+        async def import_cookies(self, raw_cookie: str) -> DmLoginResult:
+            if "EXPIRED" in raw_cookie:
+                return DmLoginResult(ok=False, platform="douyin", reason="cookie_expired_or_invalid")
+            if "OFFLINE_VERIFIED" in raw_cookie:
+                self.is_logged_in = True
+                self.account_verified = True
+                self.self_uid = "998877"
+                self.self_nickname = "真实抖小号"
+                self.self_avatar = "https://example.invalid/real.jpg"
+                return DmLoginResult(
+                    ok=True,
+                    platform="douyin",
+                    self_uid="998877",
+                    self_nickname="真实抖小号",
+                    avatar="https://example.invalid/real.jpg",
+                    reason="cookies_cached_browser_unavailable",
+                )
+            if "OFFLINE_UNVERIFIED" in raw_cookie:
+                self.is_logged_in = True
+                self.account_verified = False
+                self.self_uid = ""
+                self.self_nickname = ""
+                self.self_avatar = ""
+                return DmLoginResult(
+                    ok=True,
+                    platform="douyin",
+                    reason="cookies_cached_browser_unavailable",
+                )
+            # Online browser import without resolved nickname
+            self.is_logged_in = True
+            self.account_verified = False
+            self.self_uid = ""
+            self.self_nickname = ""
+            self.self_avatar = ""
+            return DmLoginResult(ok=True, platform="douyin", reason="cookies_imported")
+
+    class _DmClientWithReset:
+        def __init__(self) -> None:
+            self.self_uid = "777"
+            self.self_nickname = "旧缓存昵称"
+            self.self_avatar = "https://example.invalid/old.jpg"
+            self.conv_cache: dict[str, Any] = {"a": 1}
+            self.reset_calls = 0
+            self.list_calls = 0
+            self.hang_list = False
+
+        def reset_session_state(self) -> None:
+            self.reset_calls += 1
+            self.self_uid = ""
+            self.self_nickname = ""
+            self.self_avatar = ""
+            self.conv_cache.clear()
+
+        async def ensure_chat_ready(self) -> None:
+            return None
+
+        async def list_recent_conversations(self, limit: int = 25) -> list[Any]:
+            self.list_calls += 1
+            if self.hang_list:
+                await asyncio.sleep(5.0)
+            return [types.SimpleNamespace(id="f1", nickname="好友甲", avatar="", subtitle="最近私信好友")]
+
+    dy_browser = _DouyinBrowserStub()
+    dm_client = _DmClientWithReset()
+
+    class _PluginStub:
+        PLUGIN_VERSION = "1.3.4"
+
+        def __init__(self) -> None:
+            self.context = ctx
+            self.config = _FakeSaveableDict({"douyin_dm": {"watched_conversations": ["配置好友A"]}})
+            self.watch_config = WatchConfig()
+            self.store = store
+            self.shared_browser = dy_browser
+            self.dm_client = dm_client
+
+    plugin = _PluginStub()
+    req_holder: dict[str, Any] = {"req": _FakeReq(username="admin", body={})}
+    api = VideoWatchWebAPI(plugin, request_getter=lambda: req_holder["req"])
+
+    try:
+        assert len(api.route_specs()) == 37
+
+        # 1. api_friends MUST NOT cold-launch browser / call list_recent_conversations when context_open=False & DM disabled
+        req_holder["req"] = _FakeReq(username="admin", query={"platform": "douyin"})
+        r_fr_cold = await api.api_friends()
+        assert r_fr_cold["status"] == "ok"
+        assert dm_client.list_calls == 0
+        assert [x["nickname"] for x in r_fr_cold["data"]["douyin"]] == ["配置好友A"]
+
+        # 2. api_friends bounds hanging list_recent_conversations with timeout when context_open=True
+        dy_browser.context_open = True
+        dm_client.hang_list = True
+        orig_wait_for = asyncio.wait_for
+
+        async def _short_wait_for(aw: Any, timeout: float | None = None) -> Any:
+            return await orig_wait_for(aw, timeout=0.05)
+
+        monkeypatch.setattr(asyncio, "wait_for", _short_wait_for)
+        r_fr_hang = await api.api_friends()
+        monkeypatch.setattr(asyncio, "wait_for", orig_wait_for)
+        assert r_fr_hang["status"] == "ok"
+        assert dm_client.list_calls == 1
+        assert [x["nickname"] for x in r_fr_hang["data"]["douyin"]] == ["配置好友A"]
+
+        # 3. api_douyin_logout clears shared_browser, calls dm_client.reset_session_state(), and clears QR sessions
+        api._douyin_qr_sessions["dy_old"] = {"created_at": 1.0, "expires_at": 9_999_999_999.0}
+        req_holder["req"] = _FakeReq(username="admin", body={})
+        r_out = await api.api_douyin_logout()
+        assert r_out["status"] == "ok"
+        assert dy_browser.logout_calls == 1
+        assert dm_client.reset_calls == 1
+        assert dm_client.self_nickname == ""
+        assert dm_client.conv_cache == {}
+        assert api._douyin_qr_sessions == {}
+
+        # Also test fallback clearing when dm_client has no reset_session_state()
+        legacy_dm = types.SimpleNamespace(
+            self_uid="u2", self_nickname="n2", self_avatar="a2", conv_cache={"x": 1}
+        )
+        plugin.dm_client = legacy_dm  # type: ignore[assignment]
+        await api.api_douyin_logout()
+        assert legacy_dm.self_uid == ""
+        assert legacy_dm.self_nickname == ""
+        assert legacy_dm.self_avatar == ""
+        assert legacy_dm.conv_cache == {}
+        plugin.dm_client = dm_client
+
+        # 4. api_douyin_cookie rejects expired cookie with explicit code & Chinese message
+        req_holder["req"] = _FakeReq(username="admin", body={"cookie_str": "sessionid=EXPIRED_TOKEN"})
+        r_exp = await api.api_douyin_cookie()
+        assert r_exp["status"] == "ok"
+        assert r_exp["data"]["ok"] is False
+        assert r_exp["data"]["code"] == "cookie_expired_or_invalid"
+        assert "过期" in r_exp["data"]["message"]
+        assert "EXPIRED_TOKEN" not in json.dumps(r_exp, ensure_ascii=False)
+
+        # 5. Offline cached + verified -> returns real nickname + verified=True + 当前账号 in message
+        req_holder["req"] = _FakeReq(username="admin", body={"cookie_str": "sessionid=OFFLINE_VERIFIED"})
+        r_ov = await api.api_douyin_cookie()
+        assert r_ov["data"]["ok"] is True
+        assert r_ov["data"]["cached_offline"] is True
+        assert r_ov["data"]["account"]["nickname"] == "真实抖小号"
+        assert r_ov["data"]["account"]["uid"] == "998877"
+        assert r_ov["data"]["account"]["verified"] is True
+        assert "当前账号：真实抖小号" in r_ov["data"]["message"]
+
+        # Verify api_status reports verified=True and real nickname
+        r_st_v = await api.api_status()
+        dy_st_v = r_st_v["data"]["accounts"]["douyin"]
+        assert dy_st_v["logged_in"] is True
+        assert dy_st_v["verified"] is True
+        assert dy_st_v["nickname"] == "真实抖小号"
+        assert "已在线核验" in dy_st_v["status_text"]
+
+        # 6. Offline cached + unverified -> honest empty nickname + verified=False (no fake nickname!)
+        req_holder["req"] = _FakeReq(username="admin", body={"cookie_str": "sessionid=OFFLINE_UNVERIFIED"})
+        r_ou = await api.api_douyin_cookie()
+        assert r_ou["data"]["ok"] is True
+        assert r_ou["data"]["cached_offline"] is True
+        assert r_ou["data"]["account"]["nickname"] == ""
+        assert r_ou["data"]["account"]["verified"] is False
+        assert "暂未在线拉取到用户名" in r_ou["data"]["message"]
+
+        # Verify api_status reports verified=False and empty nickname (no fake 已登录抖音小号!)
+        r_st_u = await api.api_status()
+        dy_st_u = r_st_u["data"]["accounts"]["douyin"]
+        assert dy_st_u["logged_in"] is True
+        assert dy_st_u["verified"] is False
+        assert dy_st_u["nickname"] == ""
+        assert "尚未在线核验用户名" in dy_st_u["status_text"]
+
+        # 7. Online import without nickname -> honest empty nickname (no fake 已验证抖音账号!)
+        req_holder["req"] = _FakeReq(username="admin", body={"cookie_str": "sessionid=ONLINE_NONICK"})
+        r_on = await api.api_douyin_cookie()
+        assert r_on["data"]["ok"] is True
+        assert r_on["data"]["account"]["nickname"] == ""
+        assert r_on["data"]["account"]["verified"] is False
+        assert "已验证抖音账号" not in r_on["data"]["account"]["nickname"]
     finally:
         await store.close()

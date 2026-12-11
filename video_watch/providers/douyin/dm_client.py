@@ -228,6 +228,13 @@ class DouyinDmClient:
             await self._http_client.aclose()
             self._http_client = None
 
+    def reset_session_state(self) -> None:
+        """Clear cached Douyin DM account identity and conversation mappings on logout."""
+        self.self_uid = ""
+        self.self_nickname = ""
+        self.self_avatar = ""
+        self.conv_cache.clear()
+
     @property
     def is_ready(self) -> bool:
         return (

@@ -36,7 +36,7 @@ API_PREFIX = f"/{PLUGIN_NAME}"
 
 QR_SESSION_TTL_S = 180.0
 MAX_QR_SESSIONS = 16
-DOUYIN_QR_START_TIMEOUT_S = 35.0
+DOUYIN_QR_START_TIMEOUT_S = 45.0
 
 _SCHEMA_PATH = Path(__file__).resolve().parent.parent.parent / "_conf_schema.json"
 
@@ -1472,22 +1472,35 @@ class VideoWatchWebAPI:
             (getattr(dm_client, "self_uid", "") if dm_client is not None else "")
             or dy_snap.get("self_uid", "")
             or ""
-        )
-        dy_nick = str(
+        ).strip()
+        dy_nick_real = str(
             (getattr(dm_client, "self_nickname", "") if dm_client is not None else "")
             or dy_snap.get("self_nickname", "")
-            or ("已登录抖音小号" if dy_logged else "")
-        )
+            or ""
+        ).strip()
         dy_avatar = str(
             (getattr(dm_client, "self_avatar", "") if dm_client is not None else "")
             or dy_snap.get("self_avatar", "")
             or ""
+        ).strip()
+        dy_verified = bool(
+            dy_logged
+            and (
+                getattr(shared_browser, "account_verified", False)
+                or dy_snap.get("account_verified", False)
+                or dy_uid
+                or dy_nick_real
+            )
         )
-        dy_status_text = (
-            "遇到安全验证，已暂停保护"
-            if dy_captcha
-            else ("已登录" if dy_logged else "未登录（免登录也可直接看链接）")
-        )
+        dy_nick = dy_nick_real if dy_logged else ""
+        if dy_captcha:
+            dy_status_text = "遇到安全验证，已暂停保护"
+        elif dy_logged and dy_verified:
+            dy_status_text = "已在线核验（账号在线，可用于刷抖音与私信）"
+        elif dy_logged:
+            dy_status_text = "已导入登录凭证（尚未在线核验用户名，可点「刷新状态」复核或点「退出登录」清除）"
+        else:
+            dy_status_text = "未登录（免登录也可直接看链接）"
 
         # Bilibili account snapshot (never exposes SESSDATA/bili_jct!)
         bili_auth = getattr(self.plugin, "bili_auth", None)
@@ -1752,9 +1765,10 @@ class VideoWatchWebAPI:
                 "accounts": {
                     "douyin": {
                         "logged_in": dy_logged,
+                        "verified": dy_verified,
                         "nickname": dy_nick,
-                        "uid": dy_uid,
-                        "avatar": dy_avatar,
+                        "uid": dy_uid if dy_logged else "",
+                        "avatar": dy_avatar if dy_logged else "",
                         "status_text": dy_status_text,
                         "captcha_tripped": dy_captcha,
                     },
@@ -2252,8 +2266,20 @@ class VideoWatchWebAPI:
                 finally:
                     tmp_path.unlink(missing_ok=True)
         except asyncio.TimeoutError:
+            cancel_fn = getattr(shared_browser, "cancel_active_qr_capture", None)
+            if callable(cancel_fn):
+                try:
+                    c_res = cancel_fn()
+                    if inspect.isawaitable(c_res):
+                        await c_res
+                except Exception as exc:
+                    logger.debug(
+                        "[%s] cancel_active_qr_capture on QR timeout failed: %s",
+                        PLUGIN_NAME,
+                        exc,
+                    )
             return _err(
-                "获取抖音登录二维码超时（已等待 35 秒），可能因网络缓慢或浏览器初始化受阻。请点击重试，或展开下方「应急导入」粘贴登录凭证。",
+                "获取抖音登录二维码超时（已等待 45 秒），可能因网络缓慢或浏览器初始化受阻。请点击重试，或展开下方「应急导入」粘贴登录凭证。",
                 code="douyin_qr_timeout",
             )
         except Exception as exc:
@@ -2420,6 +2446,29 @@ class VideoWatchWebAPI:
                 res = logout_fn()
                 if inspect.isawaitable(res):
                     await res
+        dm_client = getattr(self.plugin, "dm_client", None)
+        if dm_client is not None:
+            reset_fn = getattr(dm_client, "reset_session_state", None)
+            if callable(reset_fn):
+                try:
+                    r_res = reset_fn()
+                    if inspect.isawaitable(r_res):
+                        await r_res
+                except Exception as exc:
+                    logger.debug("[%s] dm_client.reset_session_state failed: %s", PLUGIN_NAME, exc)
+            else:
+                for attr in ("self_uid", "self_nickname", "self_avatar"):
+                    if hasattr(dm_client, attr):
+                        try:
+                            setattr(dm_client, attr, "")
+                        except Exception:
+                            pass
+                conv_cache = getattr(dm_client, "conv_cache", None)
+                if callable(getattr(conv_cache, "clear", None)):
+                    try:
+                        conv_cache.clear()
+                    except Exception:
+                        pass
         self._douyin_qr_sessions.clear()
         return _ok({"logged_out": True}, message="已退出抖音登录")
 
@@ -2442,62 +2491,113 @@ class VideoWatchWebAPI:
             return _err(f"导入失败：{type(exc).__name__}", code="cookie_import_failed")
 
         ok = bool(getattr(res, "ok", False))
+        reason = str(getattr(res, "reason", "") or "")
         if ok:
-            reason = str(getattr(res, "reason", "") or "")
-            if reason == "cookies_cached_browser_unavailable":
-                return _ok(
-                    {
-                        "ok": True,
-                        "cached_offline": True,
-                        "message": "抖音登录凭证已校验并安全缓存；待开启或安装内置浏览器后将自动加载生效（已隐藏敏感信息）",
-                        "account": {
-                            "uid": str(getattr(res, "self_uid", "") or ""),
-                            "nickname": str(getattr(res, "self_nickname", "") or "已缓存抖音凭证"),
-                            "avatar": str(getattr(res, "avatar", "") or ""),
-                        },
-                    }
-                )
-            dm_client = getattr(self.plugin, "dm_client", None)
-            if dm_client is not None:
-                try:
-                    await dm_client.ensure_chat_ready()
-                except Exception:
-                    pass
             dy_snap = (
                 shared_browser.status_snapshot()
                 if callable(getattr(shared_browser, "status_snapshot", None))
                 else {}
             )
+            if reason == "cookies_cached_browser_unavailable":
+                uid = str(getattr(res, "self_uid", "") or dy_snap.get("self_uid", "") or "").strip()
+                nick = str(
+                    getattr(res, "self_nickname", "") or dy_snap.get("self_nickname", "") or ""
+                ).strip()
+                avatar = str(
+                    getattr(res, "avatar", "") or dy_snap.get("self_avatar", "") or ""
+                ).strip()
+                verified = bool(
+                    getattr(shared_browser, "account_verified", False)
+                    or dy_snap.get("account_verified", False)
+                    or nick
+                    or uid
+                )
+                if nick:
+                    msg = f"抖音登录凭证已核验并安全缓存（当前账号：{nick}）；待开启或安装内置浏览器后将自动加载生效（已隐藏敏感信息）"
+                elif uid:
+                    msg = f"抖音登录凭证已核验并安全缓存（UID：{uid}）；待开启或安装内置浏览器后将自动加载生效（已隐藏敏感信息）"
+                else:
+                    msg = "已缓存抖音登录凭证，当前环境暂未在线拉取到用户名，可刷新状态复核（已隐藏敏感信息）"
+                return _ok(
+                    {
+                        "ok": True,
+                        "cached_offline": True,
+                        "message": msg,
+                        "account": {
+                            "uid": uid,
+                            "nickname": nick,
+                            "avatar": avatar,
+                            "verified": verified,
+                        },
+                    }
+                )
+            dm_client = getattr(self.plugin, "dm_client", None)
+            if dm_client is not None:
+                ensure_chat = getattr(dm_client, "ensure_chat_ready", None)
+                if callable(ensure_chat):
+                    try:
+                        await asyncio.wait_for(ensure_chat(), timeout=6.0)
+                    except Exception:
+                        pass
+            dy_snap = (
+                shared_browser.status_snapshot()
+                if callable(getattr(shared_browser, "status_snapshot", None))
+                else {}
+            )
+            uid = str(
+                getattr(res, "self_uid", "")
+                or (getattr(dm_client, "self_uid", "") if dm_client is not None else "")
+                or dy_snap.get("self_uid", "")
+                or ""
+            ).strip()
+            nick = str(
+                getattr(res, "self_nickname", "")
+                or (getattr(dm_client, "self_nickname", "") if dm_client is not None else "")
+                or dy_snap.get("self_nickname", "")
+                or ""
+            ).strip()
+            avatar = str(
+                getattr(res, "avatar", "")
+                or (getattr(dm_client, "self_avatar", "") if dm_client is not None else "")
+                or dy_snap.get("self_avatar", "")
+                or ""
+            ).strip()
+            verified = bool(
+                getattr(shared_browser, "account_verified", False)
+                or dy_snap.get("account_verified", False)
+                or nick
+                or uid
+            )
+            if nick:
+                msg = f"抖音登录状态已导入并核验成功（当前账号：{nick}，已隐藏敏感信息）"
+            elif verified and uid:
+                msg = f"抖音登录状态已导入并核验成功（UID：{uid}，已隐藏敏感信息）"
+            else:
+                msg = "抖音登录凭证已导入，但暂未拉取到用户名，可点「刷新状态」复核（已隐藏敏感信息）"
             return _ok(
                 {
                     "ok": True,
-                    "message": "抖音登录状态已导入并核验成功（已隐藏敏感信息）",
+                    "message": msg,
                     "account": {
-                        "uid": str(
-                            getattr(res, "self_uid", "")
-                            or (getattr(dm_client, "self_uid", "") if dm_client is not None else "")
-                            or dy_snap.get("self_uid", "")
-                            or ""
-                        ),
-                        "nickname": str(
-                            getattr(res, "self_nickname", "")
-                            or (getattr(dm_client, "self_nickname", "") if dm_client is not None else "")
-                            or dy_snap.get("self_nickname", "")
-                            or "已验证抖音账号"
-                        ),
-                        "avatar": str(
-                            getattr(res, "avatar", "")
-                            or (getattr(dm_client, "self_avatar", "") if dm_client is not None else "")
-                            or dy_snap.get("self_avatar", "")
-                            or ""
-                        ),
+                        "uid": uid,
+                        "nickname": nick,
+                        "avatar": avatar,
+                        "verified": verified,
                     },
+                }
+            )
+        if reason == "cookie_expired_or_invalid":
+            return _ok(
+                {
+                    "ok": False,
+                    "code": "cookie_expired_or_invalid",
+                    "message": "该抖音登录凭证已过期或未处于登录状态，请重新在已登录的抖音网页复制完整凭证后再试",
                 }
             )
         return _ok(
             {
                 "ok": False,
-                "message": f"未能核验有效登录态（{getattr(res, 'reason', '请确认登录状态完整')}）",
+                "message": f"未能核验有效登录态（{reason or '请确认登录状态完整'}）",
             }
         )
 
@@ -2681,16 +2781,34 @@ class VideoWatchWebAPI:
         if platform_req in ("all", "douyin"):
             dm_client = getattr(self.plugin, "dm_client", None)
             shared_browser = getattr(self.plugin, "shared_browser", None)
+            dy_snap = (
+                shared_browser.status_snapshot()
+                if (
+                    shared_browser is not None
+                    and callable(getattr(shared_browser, "status_snapshot", None))
+                )
+                else {}
+            )
+            has_live_ctx = bool(
+                (shared_browser is not None and getattr(shared_browser, "_context", None) is not None)
+                or (isinstance(dy_snap, Mapping) and dy_snap.get("context_open"))
+            )
+            dy_dm_enabled = bool(
+                self._inspect_platform_status("douyin", "douyin_main", "抖音私信").get(
+                    "enabled", False
+                )
+            )
             if (
                 dm_client is not None
                 and shared_browser is not None
                 and getattr(shared_browser, "is_logged_in", False)
                 and not getattr(shared_browser, "captcha_tripped", False)
+                and (has_live_ctx or dy_dm_enabled)
             ):
                 list_fn = getattr(dm_client, "list_recent_conversations", None)
                 if callable(list_fn):
                     try:
-                        contacts = await list_fn(limit=25)
+                        contacts = await asyncio.wait_for(list_fn(limit=25), timeout=8.0)
                         for c in contacts or ():
                             nick = str(getattr(c, "nickname", "") or "").strip()
                             cid = str(getattr(c, "id", "") or nick).strip()

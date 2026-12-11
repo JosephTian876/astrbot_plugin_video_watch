@@ -649,6 +649,14 @@ class VideoWatchPlugin(Star):
         # 1. Douyin stack (HTTP fast-path + ONE shared Patchright/Edge manager)
         self.http_transport = HttpFastTransport(self.watch_config)
         self.shared_browser = SharedBrowserManager(self.watch_config)
+        try:
+            await self.shared_browser.check_login_session(launch_if_needed=False)
+        except Exception as exc:
+            logger.debug(
+                "[%s] Startup silent Douyin cookie cache restore skipped: %s",
+                PLUGIN_NAME,
+                exc,
+            )
         self.dm_client = DouyinDmClient(self.shared_browser, self.watch_config)
         self.browser_transport = BrowserXhrTransport(
             self.watch_config, shared_browser=self.shared_browser

@@ -45,6 +45,7 @@ from video_watch.providers.douyin.shared_browser import (
     _extract_douyin_qr_payload,
     _import_patchright_async,
     _is_douyin_qrcode_response_url,
+    _parse_douyin_profile_probe_json,
     _render_qr_url_png,
     build_browser_launch_candidates,
     extract_data_uri_png,
@@ -451,7 +452,7 @@ async def test_shared_browser_fallback_chain_and_friendly_error(
     assert status.ok is True
     assert mgr.active_browser_channel == "chrome"
     assert status.details["active_browser_channel"] == "chrome"
-    assert calls[0]["channel"] == "msedge" and calls[0]["timeout"] == 20_000
+    assert calls[0]["channel"] == "msedge" and calls[0]["timeout"] == 12_000
     assert calls[1]["channel"] == "chrome"
     await mgr.close()
 
@@ -1028,6 +1029,11 @@ async def test_douyin_offline_cookie_cache_autoinject_and_logout(
     # 1. browser_enabled=False -> invalid cookie missing sessionid MUST fail BEFORE writing cache
     cfg_disabled = WatchConfig(browser_user_data_dir=str(profile_dir), browser_enabled=False)
     mgr = SharedBrowserManager(cfg_disabled)
+
+    async def _offline_probe(_cookies: list[dict[str, Any]]) -> dict[str, Any]:
+        return {"state": "unverified", "uid": "", "nickname": "", "avatar": ""}
+
+    monkeypatch.setattr(mgr, "_probe_douyin_account_http", _offline_probe)
     bad_res = await mgr.import_cookies("ttwid=abc123; odin_tt=xyz")
     assert bad_res.ok is False and bad_res.reason == "missing_non_empty_sessionid_cookie"
     assert not expected_cache.exists()
@@ -1224,3 +1230,353 @@ async def test_douyin_qr_login_and_teardown_persist_cookie_cache_and_health_chec
     assert health_out.details["logged_in"] is False
     assert "logged_in=False" in health_out.message
     await mgr_out.close()
+
+
+@pytest.mark.asyncio
+async def test_douyin_import_http_probe_verified_invalid_and_restart_restore(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 1. Pure parser unit checks
+    assert _parse_douyin_profile_probe_json(
+        {"status_code": 8, "status_msg": "用户未登录"}
+    )["state"] == "invalid"
+    parsed_ok = _parse_douyin_profile_probe_json(
+        {
+            "status_code": 0,
+            "user": {
+                "uid": "889900",
+                "nickname": "小橘同学",
+                "avatar_thumb": {"url_list": ["https://img.example.test/av.jpg"]},
+            },
+        }
+    )
+    assert parsed_ok["state"] == "verified"
+    assert parsed_ok["uid"] == "889900"
+    assert parsed_ok["nickname"] == "小橘同学"
+    assert parsed_ok["avatar"] == "https://img.example.test/av.jpg"
+
+    profile_dir = tmp_path / "plugin_data" / "browser_profile"
+    cache_path = profile_dir.parent / "douyin_cookies.json"
+
+    # 2. HTTP probe returns status_code=8 -> MUST reject expired cookie without writing cache!
+    cfg_off = WatchConfig(browser_user_data_dir=str(profile_dir), browser_enabled=False)
+    mgr_invalid = SharedBrowserManager(cfg_off)
+
+    def _invalid_handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"status_code": 8, "status_msg": "用户未登录"})
+
+    real_async_client = httpx.AsyncClient
+
+    def _mock_invalid_client(**kwargs: Any) -> httpx.AsyncClient:
+        kwargs.pop("proxy", None)
+        return real_async_client(transport=httpx.MockTransport(_invalid_handler), **kwargs)
+
+    monkeypatch.setattr("video_watch.providers.douyin.shared_browser.httpx.AsyncClient", _mock_invalid_client)
+    bad_res = await mgr_invalid.import_cookies("sessionid=expired_sess_001; ttwid=t1")
+    assert bad_res.ok is False and bad_res.reason == "cookie_expired_or_invalid"
+    assert not cache_path.exists()
+    assert mgr_invalid.is_logged_in is False
+    assert mgr_invalid.account_verified is False
+
+    # 3. HTTP probe returns verified nickname/uid -> populates real username & survives cold restart!
+    def _valid_handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "status_code": 0,
+                "user": {
+                    "uid": "889900",
+                    "nickname": "小橘同学",
+                    "avatar_thumb": {"url_list": ["https://img.example.test/av.jpg"]},
+                },
+            },
+        )
+
+    def _mock_valid_client(**kwargs: Any) -> httpx.AsyncClient:
+        kwargs.pop("proxy", None)
+        return real_async_client(transport=httpx.MockTransport(_valid_handler), **kwargs)
+
+    monkeypatch.setattr("video_watch.providers.douyin.shared_browser.httpx.AsyncClient", _mock_valid_client)
+    mgr_ok = SharedBrowserManager(cfg_off)
+    ok_res = await mgr_ok.import_cookies("sessionid=live_sess_8899; ttwid=t2")
+    assert ok_res.ok is True
+    assert ok_res.reason == "cookies_cached_browser_unavailable"
+    assert ok_res.self_uid == "889900"
+    assert ok_res.self_nickname == "小橘同学"
+    assert ok_res.avatar == "https://img.example.test/av.jpg"
+    assert mgr_ok.account_verified is True
+    assert mgr_ok.status_snapshot()["account_verified"] is True
+    assert cache_path.is_file()
+
+    # Cold restart: new manager restores is_logged_in, nickname, uid, avatar, account_verified!
+    mgr_restarted = SharedBrowserManager(cfg_off)
+    assert mgr_restarted.is_logged_in is False
+    assert await mgr_restarted.check_login_session(launch_if_needed=False) is True
+    assert mgr_restarted.self_uid == "889900"
+    assert mgr_restarted.self_nickname == "小橘同学"
+    assert mgr_restarted.self_avatar == "https://img.example.test/av.jpg"
+    assert mgr_restarted.account_verified is True
+
+    # 4. In-page fallback fetch: if HTTP was unverified & page fetch returns status_code=8 -> reject & clean!
+    cfg_on = WatchConfig(browser_user_data_dir=str(tmp_path / "p_inpage" / "browser_profile"), browser_enabled=True)
+    mgr_page = SharedBrowserManager(cfg_on)
+    mgr_page._import_hydrate_wait_s = 0.05
+
+    async def _unverified_probe(_cookies: list[dict[str, Any]]) -> dict[str, Any]:
+        return {"state": "unverified", "uid": "", "nickname": "", "avatar": ""}
+
+    monkeypatch.setattr(mgr_page, "_probe_douyin_account_http", _unverified_probe)
+    chat_p = _FakePage(url="https://www.douyin.com/chat")
+    chat_p.eval_responses = [{}, {"status_code": 8, "status_msg": "用户未登录", "uid": "", "nickname": "", "avatar": ""}]
+    ctx_page = _FakeContext(cookies=[])
+    mgr_page._context = ctx_page  # type: ignore[assignment]
+    mgr_page._chat_page = chat_p  # type: ignore[assignment]
+
+    rej_res = await mgr_page.import_cookies("sessionid=stale_in_page_cookie")
+    assert rej_res.ok is False and rej_res.reason == "cookie_expired_or_invalid"
+    assert ctx_page.cleared is True
+    assert mgr_page.is_logged_in is False
+    assert not mgr_page._cookie_cache_path().exists()
+
+
+@pytest.mark.asyncio
+async def test_douyin_logout_wipes_disk_profile_cookies_and_handles_locked_browser_nonblocking(
+    tmp_path: Path,
+) -> None:
+    profile_dir = tmp_path / "plugin_data" / "browser_profile"
+    net_dir = profile_dir / "Default" / "Network"
+    net_dir.mkdir(parents=True, exist_ok=True)
+    c1 = net_dir / "Cookies"
+    c2 = net_dir / "Cookies-journal"
+    c3 = profile_dir / "Default" / "Cookies"
+    for f in (c1, c2, c3):
+        f.write_bytes(b"sqlite-dummy")
+    cache_path = profile_dir.parent / "douyin_cookies.json"
+    cache_path.write_text('{"cookies":[{"name":"sessionid","value":"s1"}]}', encoding="utf-8")
+
+    cfg = WatchConfig(browser_user_data_dir=str(profile_dir), browser_enabled=True)
+    mgr = SharedBrowserManager(cfg)
+    mgr.is_logged_in = True
+    mgr.account_verified = True
+    mgr.self_uid = "101"
+    mgr.self_nickname = "旧昵称"
+
+    dm = DouyinDmClient(mgr, cfg)
+    dm.self_uid = "101"
+    dm.self_nickname = "旧昵称"
+    dm.self_avatar = "https://img.example.test/old.jpg"
+    dm.conv_cache["好友"] = ("0:1:101:202", 99)
+
+    # 1. Logout with _context=None wipes persisted disk profile Cookies* AND douyin_cookies.json
+    await mgr.logout()
+    dm.reset_session_state()
+    assert not c1.exists() and not c2.exists() and not c3.exists()
+    assert not cache_path.exists()
+    assert mgr.is_logged_in is False and mgr.account_verified is False
+    assert mgr.self_uid == "" and mgr.self_nickname == ""
+    assert dm.self_uid == "" and dm.self_nickname == "" and dm.self_avatar == "" and dm.conv_cache == {}
+
+    # 2. Logout while lock is held -> does NOT deadlock, sets _pending_cookie_wipe=True,
+    #    and next cookie check wipes stale sessionid and returns False!
+    mgr._logout_lock_timeout_s = 0.05
+    mgr.is_logged_in = True
+    mgr.self_nickname = "锁住状态"
+    cache_path.write_text('{"cookies":[{"name":"sessionid","value":"s2"}]}', encoding="utf-8")
+    stale_ctx = _FakeContext(cookies=[{"name": "sessionid", "value": "stale_surviving_sess"}])
+    mgr._context = stale_ctx  # type: ignore[assignment]
+
+    await mgr.lock.acquire()
+    try:
+        await mgr.logout()
+        assert mgr.is_logged_in is False
+        assert mgr.self_nickname == ""
+        assert not cache_path.exists()
+        assert mgr._pending_cookie_wipe is True
+    finally:
+        mgr.lock.release()
+
+    assert await mgr.check_login_session(launch_if_needed=False) is False
+    assert stale_ctx.cleared is True
+    assert mgr._pending_cookie_wipe is False
+    assert mgr.is_logged_in is False
+
+
+@pytest.mark.asyncio
+async def test_douyin_qr_preemption_cancels_active_task_on_retry_import_and_logout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = WatchConfig(browser_user_data_dir=str(tmp_path / "profile_preempt"), browser_enabled=True)
+    mgr = SharedBrowserManager(cfg)
+    mgr._qr_capture_budget_s = 10.0
+    mgr._qr_poll_interval_s = 0.05
+    mgr._qr_lock_timeout_s = 0.5
+    mgr._import_hydrate_wait_s = 0.05
+
+    class _SlowEmptyPage(_FakePage):
+        def locator(self, _sel: str) -> Any:
+            class _NoneLoc:
+                first: Any
+
+                def __init__(self) -> None:
+                    self.first = self
+
+                async def count(self) -> int:
+                    return 0
+
+                async def is_visible(self) -> bool:
+                    return False
+
+            return _NoneLoc()
+
+    class _SwitchableCtx(_FakeContext):
+        def __init__(self) -> None:
+            super().__init__(cookies=[])
+            self.fast_mode = False
+
+        async def new_page(self) -> Any:
+            p = _FakePage(url="https://www.douyin.com/") if self.fast_mode else _SlowEmptyPage(url="https://www.douyin.com/")
+            self.pages.append(p)
+            return p
+
+    ctx = _SwitchableCtx()
+    mgr._context = ctx  # type: ignore[assignment]
+
+    # 1. Start slow QR capture, then retry -> cancels old task cleanly & succeeds without busy error!
+    t1 = asyncio.create_task(mgr.capture_login_qr_bytes())
+    await asyncio.sleep(0.08)
+    assert mgr._active_qr_task is t1
+    assert mgr.status_snapshot()["lock_holder"] == "qr_capture"
+
+    ctx.fast_mode = True
+    png, res = await mgr.capture_login_qr_bytes()
+    assert res.ok and res.reason == "qr_captured" and png is not None
+    assert t1.cancelled() or t1.done()
+
+    # 2. Start slow QR capture, then import_cookies -> preempts QR task cleanly!
+    async def _ok_probe(_cookies: list[dict[str, Any]]) -> dict[str, Any]:
+        return {"state": "verified", "uid": "5566", "nickname": "导入小号", "avatar": ""}
+
+    monkeypatch.setattr(mgr, "_probe_douyin_account_http", _ok_probe)
+    ctx.fast_mode = False
+    t2 = asyncio.create_task(mgr.capture_login_qr_bytes())
+    await asyncio.sleep(0.08)
+    assert mgr._active_qr_task is t2
+
+    imp_res = await mgr.import_cookies("sessionid=preempt_sess_5566")
+    assert imp_res.ok and imp_res.self_nickname == "导入小号"
+    assert t2.cancelled() or t2.done()
+
+    # 3. Reset cookies, start slow QR capture, then logout -> preempts QR task cleanly!
+    await mgr.logout()
+    t3 = asyncio.create_task(mgr.capture_login_qr_bytes())
+    await asyncio.sleep(0.08)
+    assert mgr._active_qr_task is t3
+    await mgr.logout()
+    assert t3.cancelled() or t3.done()
+    assert mgr.is_logged_in is False
+
+
+@pytest.mark.asyncio
+async def test_douyin_strict_qr_selectors_ignore_empty_login_modal_and_launch_total_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    valid_png = _make_valid_qr_png_bytes()
+    expected_url = "https://aweme.snssdk.com/passport/qr?token=delayed_real_qr"
+    broad_shots = {"count": 0}
+
+    class _ModalOnlyLoc:
+        def __init__(self, visible: bool) -> None:
+            self._visible = visible
+            self.first = self
+
+        async def count(self) -> int:
+            return 1 if self._visible else 0
+
+        async def is_visible(self) -> bool:
+            return self._visible
+
+        async def screenshot(self, **_kw: Any) -> bytes:
+            broad_shots["count"] += 1
+            return b"\x89PNG\r\n\x1a\nbroad_empty_modal"
+
+    class _DelayedResp:
+        url = "https://sso.douyin.com/get_qrconnect/?aid=6383"
+        status = 200
+
+        async def json(self) -> dict[str, Any]:
+            return {
+                "error_code": 0,
+                "data": {
+                    "qrcode_index_url": expected_url,
+                    "qrcode": base64.b64encode(valid_png).decode("ascii"),
+                },
+            }
+
+    class _ModalFirstPage(_FakePage):
+        def __init__(self) -> None:
+            super().__init__(url="https://www.douyin.com/")
+            self._handlers: dict[str, list[Any]] = {}
+
+        def on(self, event: str, handler: Any) -> None:
+            self._handlers.setdefault(event, []).append(handler)
+
+        def remove_listener(self, event: str, handler: Any) -> None:
+            if event in self._handlers and handler in self._handlers[event]:
+                self._handlers[event].remove(handler)
+
+        async def goto(self, url: str, **_kwargs: Any) -> None:
+            self.url = url
+
+            async def _emit_later() -> None:
+                await asyncio.sleep(0.06)
+                for cb in list(self._handlers.get("response", ())):
+                    cb(_DelayedResp())
+
+            asyncio.create_task(_emit_later())
+
+        def locator(self, sel: str) -> Any:
+            if sel in ('div[class*="login-modal"]', "#login-pannel"):
+                return _ModalOnlyLoc(visible=True)
+            return _ModalOnlyLoc(visible=False)
+
+    class _ModalFirstCtx(_FakeContext):
+        async def new_page(self) -> Any:
+            p = _ModalFirstPage()
+            self.pages.append(p)
+            return p
+
+    cfg = WatchConfig(browser_user_data_dir=str(tmp_path / "profile_modal"), browser_enabled=True)
+    mgr = SharedBrowserManager(cfg)
+    mgr._qr_capture_budget_s = 2.0
+    mgr._qr_poll_interval_s = 0.02
+    mgr._context = _ModalFirstCtx(cookies=[])  # type: ignore[assignment]
+
+    png, res = await mgr.capture_login_qr_bytes()
+    assert res.ok and res.reason == "qr_captured"
+    assert res.qr_url == expected_url
+    assert png == valid_png
+    # Empty login-modal div MUST NOT be captured during the main loop!
+    assert broad_shots["count"] == 0
+
+    # Verify launch_persistent_browser_context enforces total_timeout_s budget
+    async def _slow_launch(**_kwargs: Any) -> Any:
+        await asyncio.sleep(1.0)
+        return _FakeContext(cookies=[])
+
+    pw_slow = types.SimpleNamespace(
+        chromium=types.SimpleNamespace(launch_persistent_context=_slow_launch)
+    )
+    monkeypatch.setattr(
+        "video_watch.providers.douyin.shared_browser.detect_browser_executables",
+        lambda *_a, **_kw: [],
+    )
+    with pytest.raises(BrowserUnavailableError) as exc_info:
+        await launch_persistent_browser_context(
+            pw_slow,
+            profile_dir=tmp_path / "profile_timeout",
+            preferred_channel="msedge",
+            headless=True,
+            launch_timeout_ms=5_000,
+            total_timeout_s=0.15,
+        )
+    assert "超时" in str(exc_info.value)

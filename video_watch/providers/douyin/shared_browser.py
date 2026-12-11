@@ -30,13 +30,24 @@ from pathlib import Path
 from typing import Any
 
 from ...models import DmLoginResult, HealthStatus, WatchConfig
-from ...network import resolve_playwright_proxy
+from ...network import resolve_httpx_proxy_kwargs, resolve_playwright_proxy
 from ..base import BrowserUnavailableError, CaptchaError
 
+import httpx
 from astrbot.api import logger
 
 DOUYIN_HOME_URL = "https://www.douyin.com/"
 DOUYIN_CHAT_URL = "https://www.douyin.com/chat"
+DOUYIN_SELF_PROFILE_API_URL = (
+    "https://www.douyin.com/aweme/v1/web/user/profile/self/"
+    "?device_platform=webapp&aid=6383&channel=channel_pc_web"
+)
+DOUYIN_CREATOR_USER_INFO_URL = "https://creator.douyin.com/web/api/media/user/info/"
+_DOUYIN_PROBE_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/130.0.0.0 Safari/537.36 Edg/130.0.0.0"
+)
 TRUST_LOGIN_CANCEL_SEL = "button.trust-login-dialog-button-cancel"
 
 CAPTCHA_DOM_SELECTORS: tuple[str, ...] = (
@@ -49,7 +60,7 @@ CAPTCHA_DOM_SELECTORS: tuple[str, ...] = (
     'div[class*="secsdk"]',
 )
 
-QR_CONTAINER_SELECTORS: tuple[str, ...] = (
+_STRICT_QR_IMAGE_SELECTORS: tuple[str, ...] = (
     'img[alt*="二维码"]',
     'img[aria-label*="二维码"]',
     '[class*="qrcode"] img',
@@ -60,6 +71,9 @@ QR_CONTAINER_SELECTORS: tuple[str, ...] = (
     'canvas[class*="qrcode"]',
     '[class*="qrcode"] canvas',
     '[class*="QrCode"] canvas',
+)
+
+_BROAD_QR_CONTAINER_SELECTORS: tuple[str, ...] = (
     'div[class*="qrcode"]',
     'div[class*="QrCode"]',
     'div[class*="login-modal"]',
@@ -67,13 +81,24 @@ QR_CONTAINER_SELECTORS: tuple[str, ...] = (
     "#login-pannel",
 )
 
+QR_CONTAINER_SELECTORS: tuple[str, ...] = (
+    _STRICT_QR_IMAGE_SELECTORS + _BROAD_QR_CONTAINER_SELECTORS
+)
+
 _LOGIN_TRIGGER_SELECTORS: tuple[str, ...] = (
     'button:has-text("登录")',
     '[data-e2e="login-button"]',
+    'header button:has-text("登录")',
+    '#login-pannel button',
+    '[class*="login-btn"]',
 )
 
 _QR_TAB_SELECTORS: tuple[str, ...] = (
     'text="扫码登录"',
+    'text="抖音扫码"',
+    'text="抖音App扫码"',
+    '[aria-label*="扫码"]',
+    '[aria-label*="二维码"]',
     '[class*="qrcode-tab"]',
     '[class*="scan-login"]',
 )
@@ -633,7 +658,7 @@ async def _call_launch_persistent_context(
     chromium_launcher: Any,
     launch_kwargs: dict[str, Any],
     *,
-    timeout_ms: int = 20_000,
+    timeout_ms: int = 12_000,
 ) -> Any:
     current = {**launch_kwargs, "timeout": int(timeout_ms)}
     while True:
@@ -667,10 +692,11 @@ async def launch_persistent_browser_context(
     platform_name: str | None = None,
     env: Mapping[str, str] | None = None,
     candidates: list[BrowserLaunchCandidate] | None = None,
-    launch_timeout_ms: int = 20_000,
+    launch_timeout_ms: int = 12_000,
+    total_timeout_s: float = 24.0,
     proxy: Mapping[str, Any] | None = None,
 ) -> tuple[Any, str, bool]:
-    """Launch Chromium persistent context with multi-channel, OS exe, headless & lock fallbacks."""
+    """Launch Chromium persistent context with multi-channel, OS exe, headless, lock & total-budget guards."""
     effective_headless = _should_force_headless(
         bool(headless), platform_name=platform_name, env=env
     )
@@ -698,11 +724,30 @@ async def launch_persistent_browser_context(
 
     attempts: list[str] = []
     cleaned_stale_lock = False
+    budget_s = float(total_timeout_s) if total_timeout_s is not None else 0.0
+    overall_deadline = (time.monotonic() + budget_s) if budget_s > 0.0 else None
 
     for cand in launch_candidates:
         retried_headless = False
         retried_lock = False
         while True:
+            eff_timeout_ms = max(1_000, int(launch_timeout_ms))
+            wait_limit_s: float | None = None
+            if overall_deadline is not None:
+                rem_s = overall_deadline - time.monotonic()
+                if rem_s <= 0.05:
+                    logger.warning(
+                        "Browser launch exceeded total budget (%.1fs); attempts=%s",
+                        budget_s,
+                        " | ".join(attempts),
+                    )
+                    raise BrowserUnavailableError(
+                        f"内置浏览器启动超时（已超过 {int(round(budget_s))} 秒总预算）。"
+                        "请点击重试，或直接使用「凭证 / 文件导入」登录。"
+                    )
+                eff_timeout_ms = min(eff_timeout_ms, max(1_000, int(rem_s * 1000)))
+                wait_limit_s = max(0.2, rem_s)
+
             kwargs: dict[str, Any] = {
                 "user_data_dir": str(profile_dir),
                 "headless": effective_headless,
@@ -720,10 +765,15 @@ async def launch_persistent_browser_context(
                 kwargs["env"] = _build_direct_browser_env(env)
 
             try:
-                ctx = await _call_launch_persistent_context(
+                coro = _call_launch_persistent_context(
                     pw.chromium,
                     kwargs,
-                    timeout_ms=launch_timeout_ms,
+                    timeout_ms=eff_timeout_ms,
+                )
+                ctx = (
+                    await asyncio.wait_for(coro, timeout=wait_limit_s)
+                    if wait_limit_s is not None
+                    else await coro
                 )
                 if attempts:
                     logger.info(
@@ -735,6 +785,17 @@ async def launch_persistent_browser_context(
                 return ctx, cand.label, effective_headless
             except BrowserUnavailableError:
                 raise
+            except asyncio.TimeoutError as exc:
+                attempts.append(f"{cand.label}: TimeoutError")
+                logger.warning(
+                    "Browser launch timed out on %s (budget=%.1fs); attempts=%s",
+                    cand.label,
+                    budget_s,
+                    " | ".join(attempts),
+                )
+                raise BrowserUnavailableError(
+                    f"内置浏览器启动超时（{cand.label}），请点击重试或直接使用「凭证 / 文件导入」登录。"
+                ) from exc
             except Exception as exc:
                 if (
                     not effective_headless
@@ -833,11 +894,111 @@ def _is_douyin_qrcode_response_url(url: str) -> bool:
         return False
     if "check_qrconnect" in lower or "check_qrcode" in lower or "poll" in lower:
         return False
-    if "/get_qrcode" in lower:
+    if "/get_qrcode" in lower or "/get_qrconnect" in lower:
         return True
-    if ("sso.douyin.com" in lower or "passport.douyin.com" in lower) and "qrcode" in lower:
+    if (
+        "sso.douyin.com" in lower
+        or "passport.douyin.com" in lower
+        or "passport.snssdk.com" in lower
+        or "open.douyin.com" in lower
+    ) and "qrcode" in lower:
         return True
     return False
+
+
+_DOUYIN_INVALID_LOGIN_CUES: tuple[str, ...] = (
+    "未登录",
+    "请先登录",
+    "not login",
+    "expired",
+    "登录失效",
+    "会话过期",
+)
+
+
+def _extract_avatar_from_user_node(user_node: Mapping[str, Any]) -> str:
+    for key in ("avatar_thumb", "avatarThumb", "avatar_larger", "avatarLarger"):
+        sub = user_node.get(key)
+        if isinstance(sub, Mapping):
+            urls = sub.get("url_list") or sub.get("urlList")
+            if isinstance(urls, list) and urls and str(urls[0] or "").strip():
+                return str(urls[0]).strip()
+    for key in ("avatar_url", "avatarUrl", "avatar"):
+        val = user_node.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return ""
+
+
+def _parse_douyin_profile_probe_json(payload: Any) -> dict[str, Any]:
+    """Classify a Douyin self-profile JSON payload as `verified` | `invalid` | `unverified`."""
+    if not isinstance(payload, Mapping):
+        return {"state": "unverified", "uid": "", "nickname": "", "avatar": "", "status_code": None}
+
+    raw_sc = payload.get("status_code")
+    sc_int: int | None = None
+    if raw_sc is not None and not isinstance(raw_sc, bool):
+        try:
+            sc_int = int(raw_sc)
+        except (TypeError, ValueError):
+            sc_int = None
+
+    status_msg = str(payload.get("status_msg") or payload.get("message") or "").strip()
+    low_msg = status_msg.lower()
+    if sc_int == 8 or any(cue in low_msg for cue in _DOUYIN_INVALID_LOGIN_CUES):
+        return {
+            "state": "invalid",
+            "uid": "",
+            "nickname": "",
+            "avatar": "",
+            "status_code": sc_int,
+            "message": status_msg,
+        }
+
+    candidates: list[Mapping[str, Any]] = []
+    for key in ("user", "user_profile"):
+        sub = payload.get(key)
+        if isinstance(sub, Mapping):
+            candidates.append(sub)
+    data_node = payload.get("data")
+    if isinstance(data_node, Mapping):
+        if isinstance(data_node.get("user"), Mapping):
+            candidates.append(data_node["user"])
+        candidates.append(data_node)
+    candidates.append(payload)
+
+    uid = ""
+    nickname = ""
+    avatar = ""
+    for node in candidates:
+        if not uid:
+            uid = str(node.get("uid") or node.get("user_id") or node.get("id") or "").strip()
+        if not nickname:
+            nickname = str(
+                node.get("nickname") or node.get("nick_name") or node.get("name") or ""
+            ).strip()
+        if not avatar:
+            avatar = _extract_avatar_from_user_node(node)
+        if uid and nickname:
+            break
+
+    if (sc_int in (0, None)) and (uid or nickname):
+        return {
+            "state": "verified",
+            "uid": uid,
+            "nickname": nickname,
+            "avatar": avatar,
+            "status_code": 0,
+            "message": "",
+        }
+    return {
+        "state": "unverified",
+        "uid": "",
+        "nickname": "",
+        "avatar": "",
+        "status_code": sc_int,
+        "message": status_msg,
+    }
 
 
 def _extract_douyin_qr_payload(payload: Any) -> tuple[str, bytes | None]:
@@ -1360,9 +1521,15 @@ class SharedBrowserManager:
         self._chat_page: Any = None
         self._login_page: Any = None
         self._idle_task: asyncio.Task[None] | None = None
+        self._active_qr_task: asyncio.Task[Any] | None = None
+        self._lock_holder: str = ""
+        self._logout_epoch: int = 0
+        self._pending_cookie_wipe: bool = False
+        self._last_page_profile_status_code: int | None = None
 
         self.is_shutting_down: bool = False
         self.is_logged_in: bool = False
+        self.account_verified: bool = False
         self.captcha_tripped: bool = False
         self.captcha_reason: str = ""
         self.self_uid: str = ""
@@ -1379,8 +1546,10 @@ class SharedBrowserManager:
         self._qr_lock_timeout_s: float = 10.0
         self._qr_capture_budget_s: float = 18.0
         self._qr_poll_interval_s: float = 0.5
-        self._qr_login_trigger_delay_s: float = 2.5
-        self._qr_chat_fallback_delay_s: float = 7.0
+        self._qr_login_trigger_delay_s: float = 1.5
+        self._qr_chat_fallback_delay_s: float = 6.0
+        self._import_hydrate_wait_s: float = 2.5
+        self._logout_lock_timeout_s: float = 8.0
 
     def is_closed(self) -> bool:
         if self.is_shutting_down or self.captcha_tripped:
@@ -1425,16 +1594,40 @@ class SharedBrowserManager:
     def _cookie_cache_path(self) -> Path:
         return self._profile_dir_path().parent / "douyin_cookies.json"
 
-    def _save_cookie_cache(self, cookies: list[dict[str, Any]]) -> None:
-        """Persist validated Douyin cookies atomically (UTF-8 no-BOM, 0o600 POSIX)."""
+    def _save_cookie_cache(
+        self,
+        cookies: list[dict[str, Any]],
+        *,
+        account: Mapping[str, Any] | None = None,
+    ) -> None:
+        """Persist validated Douyin cookies + account metadata atomically (UTF-8 no-BOM, 0o600 POSIX)."""
         if not cookies:
             return
         cache_path = self._cookie_cache_path()
         cache_path.parent.mkdir(parents=True, exist_ok=True)
         tmp_path = cache_path.with_suffix(".json.tmp")
+        if isinstance(account, Mapping):
+            acc_uid = str(account.get("uid") or "").strip()
+            acc_nick = str(account.get("nickname") or "").strip()
+            acc_avatar = str(account.get("avatar") or "").strip()
+            acc_verified = bool(account.get("verified") or acc_uid or acc_nick)
+            acc_verified_at = float(account.get("verified_at") or (round(time.time(), 3) if acc_verified else 0.0))
+        else:
+            acc_uid = str(self.self_uid or "").strip()
+            acc_nick = str(self.self_nickname or "").strip()
+            acc_avatar = str(self.self_avatar or "").strip()
+            acc_verified = bool(self.account_verified or acc_uid or acc_nick)
+            acc_verified_at = round(time.time(), 3) if acc_verified else 0.0
         payload = {
             "version": 1,
             "saved_at": round(time.time(), 3),
+            "account": {
+                "uid": acc_uid,
+                "nickname": acc_nick,
+                "avatar": acc_avatar,
+                "verified": acc_verified,
+                "verified_at": acc_verified_at,
+            },
             "cookies": [dict(c) for c in cookies if isinstance(c, Mapping)],
         }
         try:
@@ -1461,6 +1654,135 @@ class SharedBrowserManager:
                     tmp_path.unlink()
             except OSError:
                 pass
+
+    def _load_cookie_cache_meta(self) -> dict[str, Any]:
+        """Load cached Douyin account metadata (`uid`/`nickname`/`avatar`/`verified`) if present."""
+        cache_path = self._cookie_cache_path()
+        if not cache_path.is_file():
+            return {}
+        try:
+            raw = json.loads(cache_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return {}
+        if not isinstance(raw, Mapping):
+            return {}
+        acc = raw.get("account")
+        if not isinstance(acc, Mapping):
+            return {}
+        uid = str(acc.get("uid") or "").strip()
+        nick = str(acc.get("nickname") or "").strip()
+        avatar = str(acc.get("avatar") or "").strip()
+        verified = bool(acc.get("verified") or uid or nick)
+        return {
+            "uid": uid,
+            "nickname": nick,
+            "avatar": avatar,
+            "verified": verified,
+        }
+
+    def _wipe_persisted_profile_cookies(self) -> int:
+        """Delete Chromium persisted `Cookies*` files under isolated profile_dir/Default to prevent login resurrection."""
+        profile_dir = self._profile_dir_path()
+        default_dir = profile_dir / "Default"
+        if not default_dir.is_dir():
+            return 0
+        removed = 0
+        for parent in (default_dir / "Network", default_dir):
+            if not parent.is_dir():
+                continue
+            try:
+                for entry in list(parent.iterdir()):
+                    if entry.is_file() and entry.name.startswith("Cookies"):
+                        try:
+                            entry.unlink()
+                            removed += 1
+                        except OSError as exc:
+                            logger.debug("Could not unlink persisted cookie file %s: %s", entry.name, exc)
+            except OSError:
+                continue
+        if removed:
+            logger.debug("Wiped %d persisted Douyin profile cookie file(s).", removed)
+        return removed
+
+    async def cancel_active_qr_capture(self, wait_s: float = 2.5) -> bool:
+        """Cancel any in-flight QR capture task and wait briefly for it to release `self.lock`."""
+        task = self._active_qr_task
+        if task is None or task.done():
+            return False
+        try:
+            current = asyncio.current_task()
+        except RuntimeError:
+            current = None
+        if task is current:
+            return False
+        task.cancel()
+        try:
+            await asyncio.wait({task}, timeout=max(0.05, float(wait_s)))
+        except Exception:
+            pass
+        return True
+
+    async def _probe_douyin_account_http(
+        self,
+        cookies: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        """Pure-HTTP account liveness & profile probe (`verified` | `invalid` | `unverified`)."""
+        cookie_pairs = [
+            f"{str(c.get('name') or '').strip()}={str(c.get('value') or '').strip()}"
+            for c in cookies
+            if isinstance(c, Mapping) and str(c.get("name") or "").strip()
+        ]
+        if not cookie_pairs:
+            return {"state": "unverified", "uid": "", "nickname": "", "avatar": ""}
+        cookie_header = "; ".join(cookie_pairs)
+        proxy_kwargs = resolve_httpx_proxy_kwargs(self.config)
+        endpoints = (
+            (DOUYIN_SELF_PROFILE_API_URL, DOUYIN_HOME_URL),
+            (DOUYIN_CREATOR_USER_INFO_URL, "https://creator.douyin.com/"),
+        )
+        try:
+            async with httpx.AsyncClient(
+                **proxy_kwargs,
+                timeout=6.0,
+                follow_redirects=False,
+            ) as client:
+                for url, referer in endpoints:
+                    try:
+                        resp = await client.get(
+                            url,
+                            headers={
+                                "User-Agent": _DOUYIN_PROBE_UA,
+                                "Accept": "application/json, text/plain, */*",
+                                "Referer": referer,
+                                "Cookie": cookie_header,
+                            },
+                        )
+                    except Exception as exc:
+                        logger.debug("Douyin HTTP account probe network error on %s: %s", referer, exc)
+                        continue
+                    if resp.status_code != 200:
+                        logger.debug(
+                            "Douyin HTTP account probe returned HTTP %d on %s",
+                            resp.status_code,
+                            referer,
+                        )
+                        continue
+                    try:
+                        payload = resp.json()
+                    except ValueError:
+                        continue
+                    parsed = _parse_douyin_profile_probe_json(payload)
+                    state = str(parsed.get("state") or "unverified")
+                    logger.debug(
+                        "Douyin HTTP account probe completed (state=%s, has_nick=%s).",
+                        state,
+                        bool(parsed.get("nickname")),
+                    )
+                    if state in ("verified", "invalid"):
+                        return parsed
+        except Exception as exc:
+            logger.debug("Douyin HTTP account probe failed cleanly: %s", exc)
+        return {"state": "unverified", "uid": "", "nickname": "", "avatar": ""}
 
     def _load_cookie_cache(self) -> list[dict[str, Any]]:
         """Load cached Douyin cookies from `douyin_cookies.json` (fail-open to empty list)."""
@@ -1748,7 +2070,22 @@ class SharedBrowserManager:
             await self._teardown_locked()
 
         if self._context is not None:
+            if self._pending_cookie_wipe:
+                clear_fn = getattr(self._context, "clear_cookies", None)
+                if callable(clear_fn):
+                    try:
+                        await asyncio.wait_for(clear_fn(), timeout=3.0)
+                    except Exception:
+                        pass
+                self._clear_cookie_cache()
+                self._pending_cookie_wipe = False
+                self.is_logged_in = False
+                self.account_verified = False
             return self._context
+
+        if self._pending_cookie_wipe:
+            self._wipe_persisted_profile_cookies()
+            self._clear_cookie_cache()
 
         factory = self._playwright_factory or _import_patchright_async()
         profile_dir = self._resolve_user_data_dir()
@@ -1801,6 +2138,19 @@ class SharedBrowserManager:
             else None
         )
 
+        if self._pending_cookie_wipe:
+            clear_fn = getattr(ctx, "clear_cookies", None)
+            if callable(clear_fn):
+                try:
+                    await asyncio.wait_for(clear_fn(), timeout=3.0)
+                except Exception:
+                    pass
+            self._clear_cookie_cache()
+            self._pending_cookie_wipe = False
+            self.is_logged_in = False
+            self.account_verified = False
+            return ctx
+
         # Auto-inject offline cached Douyin cookies into a freshly launched context when not logged in
         cached_cookies = self._load_cookie_cache()
         if cached_cookies and _has_valid_sessionid(cached_cookies):
@@ -1825,20 +2175,25 @@ class SharedBrowserManager:
         viewport: dict[str, int] | None = None,
     ) -> AsyncIterator[Any]:
         async with self.lock:
-            self._cancel_idle_timer()
-            ctx = await self._ensure_context_locked()
-            self.runs_since_start += 1
-            page = await ctx.new_page()
+            prev_holder = self._lock_holder
+            self._lock_holder = "temp_tab"
             try:
-                if viewport and hasattr(page, "set_viewport_size"):
-                    await page.set_viewport_size(viewport)
-                yield page
-            finally:
+                self._cancel_idle_timer()
+                ctx = await self._ensure_context_locked()
+                self.runs_since_start += 1
+                page = await ctx.new_page()
                 try:
-                    await page.close()
-                except Exception:
-                    pass
-                self._schedule_idle_close()
+                    if viewport and hasattr(page, "set_viewport_size"):
+                        await page.set_viewport_size(viewport)
+                    yield page
+                finally:
+                    try:
+                        await page.close()
+                    except Exception:
+                        pass
+                    self._schedule_idle_close()
+            finally:
+                self._lock_holder = prev_holder
 
     async def _ensure_chat_page_locked(self, *, ensure_url: bool = True) -> Any:
         ctx = await self._ensure_context_locked()
@@ -1882,18 +2237,36 @@ class SharedBrowserManager:
     @asynccontextmanager
     async def chat_tab(self, *, ensure_url: bool = True) -> AsyncIterator[Any]:
         async with self.lock:
-            self._cancel_idle_timer()
-            page = await self._ensure_chat_page_locked(ensure_url=ensure_url)
+            prev_holder = self._lock_holder
+            self._lock_holder = "chat_tab"
             try:
-                yield page
+                self._cancel_idle_timer()
+                page = await self._ensure_chat_page_locked(ensure_url=ensure_url)
+                try:
+                    yield page
+                finally:
+                    self._schedule_idle_close()
             finally:
-                self._schedule_idle_close()
+                self._lock_holder = prev_holder
 
     # ------------------------------------------------------------------
     # Login, In-Memory QR Capture, Logout & Cookie Import
     # ------------------------------------------------------------------
 
     async def _check_login_cookies_locked(self) -> bool:
+        if self._pending_cookie_wipe:
+            if self._context is not None:
+                clear_fn = getattr(self._context, "clear_cookies", None)
+                if callable(clear_fn):
+                    try:
+                        await asyncio.wait_for(clear_fn(), timeout=3.0)
+                    except Exception:
+                        pass
+            self._clear_cookie_cache()
+            self._pending_cookie_wipe = False
+            self.is_logged_in = False
+            self.account_verified = False
+            return False
         if self._context is None:
             self.is_logged_in = False
             return False
@@ -1910,32 +2283,57 @@ class SharedBrowserManager:
     async def check_login_session(self, *, launch_if_needed: bool = False) -> bool:
         """Check whether persistent Edge context (or offline cache) holds non-empty `sessionid` cookie."""
         async with self.lock:
-            if self._context is None:
-                cached_logged_in = _has_valid_sessionid(self._load_cookie_cache())
-                if (
-                    not launch_if_needed
-                    or not self.config.browser_enabled
-                    or self.is_shutting_down
-                    or self.captcha_tripped
-                    or not (self._has_persisted_profile() or cached_logged_in)
-                ):
-                    self.is_logged_in = bool(
-                        cached_logged_in
-                        and not self.is_shutting_down
-                        and not self.captcha_tripped
-                    )
-                    return self.is_logged_in
-                try:
-                    await self._ensure_context_locked()
-                except Exception as exc:
-                    logger.debug("Cold-start login session check could not launch browser: %s", exc)
-                    self.is_logged_in = cached_logged_in
-                    return self.is_logged_in
-                logged_in = await self._check_login_cookies_locked()
-                if not logged_in:
-                    self._schedule_idle_close()
-                return logged_in
-            return await self._check_login_cookies_locked()
+            prev_holder = self._lock_holder
+            self._lock_holder = "check_session"
+            try:
+                if self._pending_cookie_wipe:
+                    if self._context is None:
+                        self._wipe_persisted_profile_cookies()
+                        self._clear_cookie_cache()
+                        self._pending_cookie_wipe = False
+                        self.is_logged_in = False
+                        self.account_verified = False
+                        return False
+                    return await self._check_login_cookies_locked()
+                if self._context is None:
+                    cached_logged_in = _has_valid_sessionid(self._load_cookie_cache())
+                    if cached_logged_in:
+                        meta = self._load_cookie_cache_meta()
+                        if meta:
+                            if meta.get("uid") and not self.self_uid:
+                                self.self_uid = str(meta["uid"])
+                            if meta.get("nickname") and not self.self_nickname:
+                                self.self_nickname = str(meta["nickname"])
+                            if meta.get("avatar") and not self.self_avatar:
+                                self.self_avatar = str(meta["avatar"])
+                            if meta.get("verified"):
+                                self.account_verified = True
+                    if (
+                        not launch_if_needed
+                        or not self.config.browser_enabled
+                        or self.is_shutting_down
+                        or self.captcha_tripped
+                        or not (self._has_persisted_profile() or cached_logged_in)
+                    ):
+                        self.is_logged_in = bool(
+                            cached_logged_in
+                            and not self.is_shutting_down
+                            and not self.captcha_tripped
+                        )
+                        return self.is_logged_in
+                    try:
+                        await self._ensure_context_locked()
+                    except Exception as exc:
+                        logger.debug("Cold-start login session check could not launch browser: %s", exc)
+                        self.is_logged_in = cached_logged_in
+                        return self.is_logged_in
+                    logged_in = await self._check_login_cookies_locked()
+                    if not logged_in:
+                        self._schedule_idle_close()
+                    return logged_in
+                return await self._check_login_cookies_locked()
+            finally:
+                self._lock_holder = prev_holder
 
     async def _page_has_captcha(self, page: Any) -> str | None:
         cur_url = str(getattr(page, "url", "") or "").lower()
@@ -1957,6 +2355,7 @@ class SharedBrowserManager:
         return None
 
     async def _read_self_user_info(self, page: Any) -> tuple[str, str]:
+        self._last_page_profile_status_code = None
         try:
             info = await page.evaluate(
                 """() => {
@@ -1987,7 +2386,63 @@ class SharedBrowserManager:
                     self.self_nickname = nick
                 if avatar:
                     self.self_avatar = avatar
-                return self.self_uid, self.self_nickname
+                if uid or nick:
+                    self.account_verified = True
+                    return self.self_uid, self.self_nickname
+        except Exception:
+            pass
+
+        # Same-origin in-page fetch fallback when userInfoStore has not hydrated yet
+        try:
+            fetched = await page.evaluate(
+                """async () => {
+                    try {
+                        const r = await fetch(
+                            '/aweme/v1/web/user/profile/self/?device_platform=webapp&aid=6383&channel=channel_pc_web',
+                            { credentials: 'include' }
+                        );
+                        if (!r || !r.ok) return { status_code: -1, uid: '', nickname: '', avatar: '' };
+                        const j = await r.json();
+                        const sc = typeof j.status_code === 'number' ? j.status_code : -1;
+                        const u = (j && (j.user || j.user_profile || (j.data && j.data.user))) || {};
+                        let avatar = '';
+                        if (u.avatar_thumb && Array.isArray(u.avatar_thumb.url_list) && u.avatar_thumb.url_list[0]) {
+                            avatar = String(u.avatar_thumb.url_list[0]);
+                        } else if (u.avatarThumb && Array.isArray(u.avatarThumb.urlList) && u.avatarThumb.urlList[0]) {
+                            avatar = String(u.avatarThumb.urlList[0]);
+                        } else if (typeof u.avatar_url === 'string') {
+                            avatar = u.avatar_url;
+                        }
+                        return {
+                            status_code: sc,
+                            status_msg: String(j.status_msg || ''),
+                            uid: String(u.uid || u.user_id || u.id || ''),
+                            nickname: String(u.nickname || u.nick_name || ''),
+                            avatar: avatar,
+                        };
+                    } catch (_e) {
+                        return { status_code: -1, uid: '', nickname: '', avatar: '' };
+                    }
+                }"""
+            )
+            if isinstance(fetched, Mapping):
+                raw_sc = fetched.get("status_code")
+                if raw_sc is not None and not isinstance(raw_sc, bool):
+                    try:
+                        self._last_page_profile_status_code = int(raw_sc)
+                    except (TypeError, ValueError):
+                        self._last_page_profile_status_code = None
+                uid = str(fetched.get("uid") or "").strip()
+                nick = str(fetched.get("nickname") or "").strip()
+                avatar = str(fetched.get("avatar") or "").strip()
+                if uid:
+                    self.self_uid = uid
+                if nick:
+                    self.self_nickname = nick
+                if avatar:
+                    self.self_avatar = avatar
+                if uid or nick:
+                    self.account_verified = True
         except Exception:
             pass
         return self.self_uid, self.self_nickname
@@ -2002,6 +2457,8 @@ class SharedBrowserManager:
         if await self._check_login_cookies_locked():
             page = await self._ensure_chat_page_locked(ensure_url=True)
             uid, nick = await self._read_self_user_info(page)
+            if uid or nick:
+                await self._check_login_cookies_locked()
             self._dm_pinned = True
             return None, DmLoginResult(
                 ok=True,
@@ -2162,7 +2619,7 @@ class SharedBrowserManager:
 
                 locator_fn = getattr(page, "locator", None)
                 if callable(locator_fn):
-                    for sel in QR_CONTAINER_SELECTORS:
+                    for sel in _STRICT_QR_IMAGE_SELECTORS:
                         try:
                             loc = locator_fn(sel)
                             if await loc.count() <= 0:
@@ -2193,6 +2650,8 @@ class SharedBrowserManager:
                         except Exception:
                             continue
                 if png_bytes:
+                    if qr_resp_tasks and not captured_qr_url:
+                        await _drain_qr_resp_tasks(0.6)
                     break
 
                 elapsed = time.monotonic() - start_mono
@@ -2234,7 +2693,7 @@ class SharedBrowserManager:
                 await asyncio.sleep(max(0.02, float(self._qr_poll_interval_s)))
 
             if qr_resp_tasks and (not png_bytes or not captured_qr_url):
-                await _drain_qr_resp_tasks(0.35)
+                await _drain_qr_resp_tasks(0.6)
             if not png_bytes and captured_qr_png is not None and len(captured_qr_png) > 500:
                 png_bytes = captured_qr_png
                 if out_png_path is not None:
@@ -2246,6 +2705,29 @@ class SharedBrowserManager:
                     png_bytes = synth_png
                     if out_png_path is not None:
                         out_png_path.write_bytes(png_bytes)
+
+            if not png_bytes:
+                locator_fn = getattr(page, "locator", None)
+                if callable(locator_fn):
+                    for sel in _BROAD_QR_CONTAINER_SELECTORS:
+                        try:
+                            loc = locator_fn(sel)
+                            if await loc.count() <= 0:
+                                continue
+                            target = loc.first if hasattr(loc, "first") else loc
+                            is_vis = getattr(target, "is_visible", None)
+                            if callable(is_vis) and not await is_vis():
+                                continue
+                            shot = await _safe_screenshot(
+                                target,
+                                out_png_path=out_png_path,
+                                timeout_ms=8_000,
+                            )
+                            if shot:
+                                png_bytes = shot
+                                break
+                        except Exception:
+                            continue
 
             if not png_bytes:
                 try:
@@ -2305,76 +2787,92 @@ class SharedBrowserManager:
                     task.cancel()
             qr_resp_tasks.clear()
 
-    async def capture_login_qr_bytes(self) -> tuple[bytes | None, DmLoginResult]:
-        """Capture Douyin login QR as in-memory PNG bytes for WebUI base64 rendering."""
+    async def _run_qr_capture_serialized(
+        self,
+        *,
+        out_png_path: Path | None,
+    ) -> tuple[bytes | None, DmLoginResult]:
+        await self.cancel_active_qr_capture(wait_s=2.5)
         try:
             await asyncio.wait_for(
                 self.lock.acquire(), timeout=float(self._qr_lock_timeout_s)
             )
         except asyncio.TimeoutError as exc:
-            raise BrowserUnavailableError("内置浏览器当前正忙，请等待几秒后重试") from exc
+            holder = self._lock_holder
+            suffix = f"（当前操作：{holder}）" if holder else ""
+            raise BrowserUnavailableError(
+                f"内置浏览器当前正忙{suffix}，请等待几秒后重试"
+            ) from exc
+        current = asyncio.current_task()
+        prev_holder = self._lock_holder
+        self._lock_holder = "qr_capture"
+        self._active_qr_task = current
         try:
             self._cancel_idle_timer()
-            return await self._capture_qr_core_locked(out_png_path=None)
+            return await self._capture_qr_core_locked(out_png_path=out_png_path)
         finally:
+            if self._active_qr_task is current:
+                self._active_qr_task = None
+            self._lock_holder = prev_holder
             self.lock.release()
+
+    async def capture_login_qr_bytes(self) -> tuple[bytes | None, DmLoginResult]:
+        """Capture Douyin login QR as in-memory PNG bytes for WebUI base64 rendering."""
+        return await self._run_qr_capture_serialized(out_png_path=None)
 
     async def capture_login_qr(self, out_png_path: str | Path) -> DmLoginResult:
         """Capture Douyin login QR screenshot to `out_png_path`."""
         target_png = Path(out_png_path)
         target_png.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            await asyncio.wait_for(
-                self.lock.acquire(), timeout=float(self._qr_lock_timeout_s)
-            )
-        except asyncio.TimeoutError as exc:
-            raise BrowserUnavailableError("内置浏览器当前正忙，请等待几秒后重试") from exc
-        try:
-            self._cancel_idle_timer()
-            _bytes, res = await self._capture_qr_core_locked(out_png_path=target_png)
-            return res
-        finally:
-            self.lock.release()
+        _bytes, res = await self._run_qr_capture_serialized(out_png_path=target_png)
+        return res
 
     async def poll_login_once(self) -> DmLoginResult:
         """Single non-blocking login poll step (ideal for WebUI `GET auth/douyin/qr/poll`)."""
         async with self.lock:
-            if self._context is None:
-                return DmLoginResult(ok=False, platform="douyin", reason="browser_closed")
-            if self._login_page is not None:
-                captcha_hit = await self._page_has_captcha(self._login_page)
-                if captcha_hit:
-                    self.mark_captcha(captcha_hit)
-                    raise CaptchaError(captcha_hit)
-
-            if await self._check_login_cookies_locked():
+            prev_holder = self._lock_holder
+            self._lock_holder = "qr_poll"
+            try:
+                if self._context is None:
+                    return DmLoginResult(ok=False, platform="douyin", reason="browser_closed")
                 if self._login_page is not None:
-                    try:
-                        btn = self._login_page.locator(TRUST_LOGIN_CANCEL_SEL)
-                        if await btn.count() > 0:
-                            first = btn.first if hasattr(btn, "first") else btn
-                            await first.click(timeout=3000)
-                    except Exception:
-                        pass
-                    try:
-                        await self._login_page.close()
-                    except Exception:
-                        pass
-                    self._login_page = None
+                    captcha_hit = await self._page_has_captcha(self._login_page)
+                    if captcha_hit:
+                        self.mark_captcha(captcha_hit)
+                        raise CaptchaError(captcha_hit)
 
-                chat_page = await self._ensure_chat_page_locked(ensure_url=True)
-                uid, nick = await self._read_self_user_info(chat_page)
-                self.clear_captcha()
-                self._dm_pinned = True
-                return DmLoginResult(
-                    ok=True,
-                    platform="douyin",
-                    self_uid=uid,
-                    self_nickname=nick,
-                    avatar=self.self_avatar,
-                    reason="logged_in",
-                )
-            return DmLoginResult(ok=False, platform="douyin", reason="waiting")
+                if await self._check_login_cookies_locked():
+                    if self._login_page is not None:
+                        try:
+                            btn = self._login_page.locator(TRUST_LOGIN_CANCEL_SEL)
+                            if await btn.count() > 0:
+                                first = btn.first if hasattr(btn, "first") else btn
+                                await first.click(timeout=3000)
+                        except Exception:
+                            pass
+                        try:
+                            await self._login_page.close()
+                        except Exception:
+                            pass
+                        self._login_page = None
+
+                    chat_page = await self._ensure_chat_page_locked(ensure_url=True)
+                    uid, nick = await self._read_self_user_info(chat_page)
+                    if uid or nick:
+                        await self._check_login_cookies_locked()
+                    self.clear_captcha()
+                    self._dm_pinned = True
+                    return DmLoginResult(
+                        ok=True,
+                        platform="douyin",
+                        self_uid=uid,
+                        self_nickname=nick,
+                        avatar=self.self_avatar,
+                        reason="logged_in",
+                    )
+                return DmLoginResult(ok=False, platform="douyin", reason="waiting")
+            finally:
+                self._lock_holder = prev_holder
 
     async def wait_for_login_session(
         self,
@@ -2415,9 +2913,67 @@ class SharedBrowserManager:
                 reason="missing_non_empty_sessionid_cookie",
             )
 
-        async with self.lock:
+        start_epoch = self._logout_epoch
+        await self.cancel_active_qr_capture(wait_s=2.5)
+
+        probe = await self._probe_douyin_account_http(cookies)
+        probe_state = str(probe.get("state") or "unverified")
+        if probe_state == "invalid":
+            return DmLoginResult(
+                ok=False,
+                platform="douyin",
+                reason="cookie_expired_or_invalid",
+            )
+
+        http_verified = probe_state == "verified"
+        http_uid = str(probe.get("uid") or "").strip()
+        http_nick = str(probe.get("nickname") or "").strip()
+        http_avatar = str(probe.get("avatar") or "").strip()
+        account_meta = {
+            "uid": http_uid,
+            "nickname": http_nick,
+            "avatar": http_avatar,
+            "verified": http_verified,
+            "verified_at": round(time.time(), 3) if http_verified else 0.0,
+        }
+
+        try:
+            await asyncio.wait_for(self.lock.acquire(), timeout=12.0)
+        except asyncio.TimeoutError:
+            if self._logout_epoch != start_epoch:
+                return DmLoginResult(
+                    ok=False, platform="douyin", reason="logout_interrupted"
+                )
+            self._save_cookie_cache(cookies, account=account_meta)
+            self.is_logged_in = True
+            self.self_uid = http_uid
+            self.self_nickname = http_nick
+            self.self_avatar = http_avatar
+            self.account_verified = http_verified
+            self.clear_captcha()
+            return DmLoginResult(
+                ok=True,
+                platform="douyin",
+                self_uid=self.self_uid,
+                self_nickname=self.self_nickname,
+                avatar=self.self_avatar,
+                reason="cookies_cached_browser_unavailable",
+            )
+
+        prev_holder = self._lock_holder
+        self._lock_holder = "import_cookies"
+        try:
+            if self._logout_epoch != start_epoch:
+                return DmLoginResult(
+                    ok=False, platform="douyin", reason="logout_interrupted"
+                )
             self._cancel_idle_timer()
-            self._save_cookie_cache(cookies)
+            self._pending_cookie_wipe = False
+            self.self_uid = http_uid
+            self.self_nickname = http_nick
+            self.self_avatar = http_avatar
+            self.account_verified = http_verified
+            self._save_cookie_cache(cookies, account=account_meta)
             try:
                 ctx = await self._ensure_context_locked()
             except BrowserUnavailableError as exc:
@@ -2430,8 +2986,12 @@ class SharedBrowserManager:
                 return DmLoginResult(
                     ok=True,
                     platform="douyin",
+                    self_uid=self.self_uid,
+                    self_nickname=self.self_nickname,
+                    avatar=self.self_avatar,
                     reason="cookies_cached_browser_unavailable",
                 )
+
             await ctx.add_cookies(cookies)
             if not await self._check_login_cookies_locked():
                 return DmLoginResult(
@@ -2439,35 +2999,117 @@ class SharedBrowserManager:
                     platform="douyin",
                     reason="missing_non_empty_sessionid_cookie",
                 )
-            chat_page = await self._ensure_chat_page_locked(ensure_url=True)
-            uid, nick = await self._read_self_user_info(chat_page)
+
+            page_reported_invalid = False
+            try:
+                chat_page = await asyncio.wait_for(
+                    self._ensure_chat_page_locked(ensure_url=True), timeout=12.0
+                )
+                poll_deadline = time.monotonic() + max(0.0, float(self._import_hydrate_wait_s))
+                while True:
+                    uid, nick = await self._read_self_user_info(chat_page)
+                    if uid or nick:
+                        break
+                    if self._last_page_profile_status_code == 8 and not http_verified:
+                        page_reported_invalid = True
+                        break
+                    if time.monotonic() >= poll_deadline:
+                        break
+                    await asyncio.sleep(0.25)
+            except Exception as exc:
+                logger.debug("Douyin post-import chat hydration skipped: %s", exc)
+
+            if page_reported_invalid:
+                self._dm_pinned = False
+                self.is_logged_in = False
+                self.self_uid = ""
+                self.self_nickname = ""
+                self.self_avatar = ""
+                self.account_verified = False
+                self._clear_cookie_cache()
+                clear_fn = getattr(ctx, "clear_cookies", None)
+                if callable(clear_fn):
+                    try:
+                        await asyncio.wait_for(clear_fn(), timeout=3.0)
+                    except Exception:
+                        pass
+                return DmLoginResult(
+                    ok=False,
+                    platform="douyin",
+                    reason="cookie_expired_or_invalid",
+                )
+
+            if self.self_uid or self.self_nickname:
+                self.account_verified = True
+            updated_meta = {
+                "uid": self.self_uid,
+                "nickname": self.self_nickname,
+                "avatar": self.self_avatar,
+                "verified": bool(self.account_verified),
+                "verified_at": round(time.time(), 3) if self.account_verified else 0.0,
+            }
+            self._save_cookie_cache(cookies, account=updated_meta)
             self.clear_captcha()
             self._dm_pinned = True
             return DmLoginResult(
                 ok=True,
                 platform="douyin",
-                self_uid=uid,
-                self_nickname=nick,
+                self_uid=self.self_uid,
+                self_nickname=self.self_nickname,
                 avatar=self.self_avatar,
                 reason="cookies_imported",
             )
+        finally:
+            self._lock_holder = prev_holder
+            self.lock.release()
 
     async def logout(self) -> None:
-        """Clear Douyin cookies cleanly & reset login state without crashing running context."""
-        async with self.lock:
+        """Clear Douyin cookies cleanly & reset login state without ever deadlocking."""
+        # Immediate optimistic state reset + cache wipe + cancel active QR task
+        self._dm_pinned = False
+        self.is_logged_in = False
+        self.self_uid = ""
+        self.self_nickname = ""
+        self.self_avatar = ""
+        self.account_verified = False
+        self._logout_epoch += 1
+        self._clear_cookie_cache()
+        await self.cancel_active_qr_capture(wait_s=2.5)
+
+        try:
+            await asyncio.wait_for(
+                self.lock.acquire(), timeout=max(0.02, float(self._logout_lock_timeout_s))
+            )
+        except asyncio.TimeoutError:
+            logger.warning(
+                "Douyin logout timed out waiting for browser lock (holder=%s); "
+                "deferring cookie wipe via _pending_cookie_wipe=True.",
+                self._lock_holder or "unknown",
+            )
+            self._pending_cookie_wipe = True
+            self._clear_cookie_cache()
+            return
+
+        prev_holder = self._lock_holder
+        self._lock_holder = "logout"
+        try:
             self._dm_pinned = False
             self.is_logged_in = False
             self.self_uid = ""
             self.self_nickname = ""
             self.self_avatar = ""
+            self.account_verified = False
+            self._pending_cookie_wipe = False
             self._clear_cookie_cache()
             if self._context is not None:
                 clear_fn = getattr(self._context, "clear_cookies", None)
                 if callable(clear_fn):
                     try:
-                        await clear_fn()
+                        await asyncio.wait_for(clear_fn(), timeout=3.0)
                     except Exception as exc:
                         logger.debug("clear_cookies error during Douyin logout: %s", exc)
+            else:
+                self._wipe_persisted_profile_cookies()
             if self._login_page is not None:
                 try:
                     await self._login_page.close()
@@ -2480,7 +3122,11 @@ class SharedBrowserManager:
                 except Exception:
                     pass
                 self._chat_page = None
+            self._clear_cookie_cache()
             self._schedule_idle_close()
+        finally:
+            self._lock_holder = prev_holder
+            self.lock.release()
 
     async def recycle(self) -> None:
         async with self.lock:
@@ -2548,6 +3194,8 @@ class SharedBrowserManager:
             "chat_tab_open": self._chat_page is not None,
             "dm_pinned": self._dm_pinned,
             "is_logged_in": self.is_logged_in,
+            "account_verified": bool(self.account_verified),
+            "lock_holder": self._lock_holder,
             "self_uid": self.self_uid,
             "self_nickname": self.self_nickname,
             "self_avatar": self.self_avatar,

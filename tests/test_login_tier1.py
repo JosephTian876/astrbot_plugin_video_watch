@@ -410,12 +410,14 @@ async def test_web_api_tier1_bili_cookie_qr_links_and_push_qq(tmp_path: Path) ->
         assert r_bad_imp["status"] == "error"
         assert r_bad_imp["data"]["code"] == "invalid_or_expired"
 
-        # 9. Douyin cookie import accepts BOTH cookie_str and offline cache reason cleanly
+        # 9. Douyin cookie import accepts BOTH cookie_str and offline cache reason cleanly (honest empty nickname)
         req_holder["req"] = _FakeReq(username="admin", body={"cookie_str": "Cookie: sessionid=OFFLINE_DY"})
         r_dy_off = await api.api_douyin_cookie()
         assert r_dy_off["status"] == "ok"
         assert r_dy_off["data"]["ok"] is True
         assert r_dy_off["data"]["cached_offline"] is True
+        assert r_dy_off["data"]["account"]["nickname"] == ""
+        assert r_dy_off["data"]["account"]["verified"] is False
         assert "OFFLINE_DY" not in json.dumps(r_dy_off, ensure_ascii=False)
     finally:
         await store.close()
