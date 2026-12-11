@@ -57,6 +57,7 @@ BILI_HOT_SEARCH_WBI_URL = "https://api.bilibili.com/x/web-interface/wbi/search/s
 BILI_HOT_SEARCH_FALLBACK_URL = "https://s.search.bilibili.com/main/hotword"
 BILI_OPUS_DYNAMIC_URL = "https://api.bilibili.com/x/polymer/web-dynamic/v1/detail"
 BILI_OPUS_DETAIL_URL = "https://api.bilibili.com/x/polymer/web-dynamic/v1/opus/detail"
+BILI_DYNAMIC_FEED_ALL_URL = "https://api.bilibili.com/x/polymer/web-dynamic/v1/feed/all"
 BILI_HOME_RCMD_WBI_URL = "https://api.bilibili.com/x/web-interface/wbi/index/top/feed/rcmd"
 BILI_HISTORY_CURSOR_URL = "https://api.bilibili.com/x/web-interface/history/cursor"
 BILI_SPACE_ARC_SEARCH_WBI_URL = "https://api.bilibili.com/x/space/wbi/arc/search"
@@ -216,9 +217,33 @@ def resolve_zone_ids(zone_names: Sequence[str]) -> list[tuple[int, str]]:
     return resolved
 
 
+def _parse_bili_stat_text(value: Any) -> int:
+    """Parse Bilibili formatted stat counts like `'1.2万'`, `'3.4亿'`, or `'532'` into ints."""
+    if value is None or isinstance(value, bool):
+        return 0
+    if isinstance(value, (int, float)):
+        return max(0, int(value))
+    text = str(value).strip()
+    if not text or text == "--":
+        return 0
+    mult = 1.0
+    if text.endswith("万"):
+        mult = 10_000.0
+        text = text[:-1].strip()
+    elif text.endswith("亿"):
+        mult = 100_000_000.0
+        text = text[:-1].strip()
+    try:
+        return max(0, int(round(float(text) * mult)))
+    except ValueError:
+        return 0
+
+
 def classify_endpoint_group(url: str) -> str:
     """Map a Bilibili URL to its isolated EndpointRiskGate group name."""
     low = (url or "").lower()
+    if "/web-dynamic/v1/feed/all" in low:
+        return "following"
     if "/top/feed/rcmd" in low:
         return "rcmd"
     if "/search/" in low or "hotword" in low:
@@ -2179,6 +2204,106 @@ class BilibiliHttpClient:
 
         ranked = sorted(counts.keys(), key=lambda m: (-counts[m], first_idx[m]))
         return [(m, names[m]) for m in ranked[:cap]]
+
+    async def fetch_following_videos(
+        self,
+        *,
+        max_age_days: int = 7,
+        limit: int = 20,
+        now_ts: float | None = None,
+    ) -> list[BrowseCandidate]:
+        """Fetch recent videos from the logged-in Bilibili account's following dynamic feed."""
+        if not self.auth.is_logged_in():
+            return []
+        cap = max(1, min(50, int(limit)))
+        payload = await self._api_get(
+            BILI_DYNAMIC_FEED_ALL_URL,
+            params={"type": "video"},
+            signed=False,
+            include_auth=True,
+            risk_group="following",
+            referer="https://t.bilibili.com/",
+        )
+        if int(payload.get("code", -1)) != 0:
+            return []
+
+        data = payload.get("data") if isinstance(payload.get("data"), Mapping) else {}
+        raw_items = data.get("items") or ()
+        cutoff = 0.0
+        if max_age_days > 0:
+            now = float(now_ts) if now_ts is not None else time.time()
+            cutoff = now - float(max_age_days) * 86_400.0
+
+        candidates: list[BrowseCandidate] = []
+        seen_bvids: set[str] = set()
+        for item in raw_items:
+            if not isinstance(item, Mapping):
+                continue
+            if str(item.get("type") or "").strip() != "DYNAMIC_TYPE_AV":
+                continue
+            modules = item.get("modules")
+            if not isinstance(modules, Mapping):
+                continue
+            mod_author = (
+                modules.get("module_author")
+                if isinstance(modules.get("module_author"), Mapping)
+                else {}
+            )
+            mod_dyn = (
+                modules.get("module_dynamic")
+                if isinstance(modules.get("module_dynamic"), Mapping)
+                else {}
+            )
+            major = (
+                mod_dyn.get("major")
+                if isinstance(mod_dyn.get("major"), Mapping)
+                else {}
+            )
+            archive = major.get("archive")
+            if not isinstance(archive, Mapping):
+                continue
+
+            bvid = str(archive.get("bvid") or "").strip()
+            if not is_valid_bvid(bvid) or bvid in seen_bvids:
+                continue
+
+            pub_ts = _safe_int(mod_author.get("pub_ts"))
+            if cutoff > 0.0 and pub_ts > 0 and pub_ts < cutoff:
+                continue
+
+            seen_bvids.add(bvid)
+            title = str(archive.get("title") or "").strip()
+            desc = str(archive.get("desc") or title).strip()
+            duration_s = _parse_duration_str_to_s(archive.get("duration_text"))
+            author_id = str(mod_author.get("mid") or "").strip()
+            author_name = str(mod_author.get("name") or "").strip()
+            cover_url = normalize_bili_url(str(archive.get("cover") or ""))
+            share_url = f"https://www.bilibili.com/video/{bvid}"
+            raw_stat = archive.get("stat") if isinstance(archive.get("stat"), Mapping) else {}
+            stats = VideoStats(
+                play_count=_parse_bili_stat_text(raw_stat.get("play")),
+                danmaku_count=_parse_bili_stat_text(raw_stat.get("danmaku")),
+            )
+            candidates.append(
+                BrowseCandidate(
+                    platform="bilibili",
+                    media_id=bvid,
+                    media_type="video",
+                    title=title,
+                    desc=desc,
+                    author_name=author_name,
+                    duration_s=duration_s,
+                    cover_url=cover_url,
+                    share_url=share_url,
+                    stats=stats,
+                    source_channel="following",
+                    media=None,
+                    up_mid=author_id,
+                )
+            )
+            if len(candidates) >= cap:
+                break
+        return candidates
 
     async def fetch_up_recent_videos(
         self,

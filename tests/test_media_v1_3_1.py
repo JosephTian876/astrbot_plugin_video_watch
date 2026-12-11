@@ -1140,3 +1140,147 @@ class TestUnlimitedCapsAndPostPrFixes:
         assert ("video_bytes", -1) in seen_calls
         assert ("engine_video_ok", True) in seen_calls
 
+
+# ==============================================================================
+# 5. Issue #14: VideoDigest.stt_status round-trip & Tier 3 keyframes_stt tracking
+# ==============================================================================
+
+
+class TestVideoDigestSttStatusIssue14:
+    def test_video_digest_stt_status_roundtrip_and_prompt_block(self) -> None:
+        base = VideoDigest(platform="bilibili", media_id="BV1bb411c890", summary="测试摘要")
+        assert base.stt_status == ""
+        assert base.to_dict()["stt_status"] == ""
+
+        invalid = VideoDigest(
+            platform="bilibili",
+            media_id="BV1bb411c890",
+            summary="测试摘要",
+            stt_status="bogus_val",
+        )
+        assert invalid.stt_status == ""
+
+        for st in ("success", "empty", "skipped"):
+            d = VideoDigest(
+                platform="bilibili",
+                media_id="BV1bb411c891",
+                summary="测试摘要",
+                audio_status="inaudible",
+                stt_status=st,
+                mode_used="keyframes_stt" if st == "success" else "keyframes_only",
+            )
+            restored = VideoDigest.from_json(d.to_json())
+            assert restored.stt_status == st
+            block = restored.to_prompt_block()
+            if st == "success":
+                assert "STT" in block and "已通过语音转写" in block
+            elif st == "empty":
+                assert "未识别到口播" in block
+            else:
+                assert "未能听到音频内容" in block
+
+    def test_tier3_keyframes_populates_stt_status_success_empty_and_skipped(
+        self, tmp_path: Path
+    ) -> None:
+        from video_watch.media.understand import ANALYSIS_DEPTH_PRESETS
+
+        frame_path = tmp_path / "f1.jpg"
+        frame_path.write_bytes(b"\xff\xd8\xff\xe0" + b"0" * 64 + b"\xff\xd9")
+        audio_path = tmp_path / "a1.mp3"
+        audio_path.write_bytes(b"ID3" + b"\x00" * 64)
+        preset = ANALYSIS_DEPTH_PRESETS["standard"]
+
+        class _FakeVlmProv:
+            def meta(self) -> Any:
+                return SimpleNamespace(
+                    id="vlm_main", type="openai_chat_completion", model="gpt-4o-mini"
+                )
+
+        class _FakeSttProv:
+            def __init__(self, reply: str) -> None:
+                self._reply = reply
+
+            async def get_text(self, _path: str) -> str:
+                return self._reply
+
+        class _FakeCtx:
+            def __init__(self, stt_prov: Any | None) -> None:
+                self._stt = stt_prov
+
+            def get_all_providers(self) -> list[Any]:
+                return [_FakeVlmProv()]
+
+            def get_using_stt_provider(self) -> Any | None:
+                return self._stt
+
+            async def llm_generate(self, **_kw: Any) -> Any:
+                return SimpleNamespace(
+                    completion_text=json.dumps(
+                        {
+                            "summary": "画面展示厨房炒菜过程，主讲人讲解火候控制。",
+                            "visual_highlights": ["[帧1] 大火热锅下菜"],
+                            "spoken_points": ["油温六成热下锅"],
+                            "audio_status": "inaudible",
+                        },
+                        ensure_ascii=False,
+                    )
+                )
+
+        media_no_subs = _make_media(11, media_type="video", tname="美食")
+        media_no_subs.subtitles = []
+
+        # 1. STT succeeds -> mode_used='keyframes_stt', stt_status='success'
+        eng_ok = VideoUnderstandingEngine(
+            _FakeCtx(_FakeSttProv("大家好今天教大家油温六成热下锅炒菜的技巧")),
+            WatchConfig(provider_id="vlm_main", use_stt_fallback=True),
+        )
+        d_ok = asyncio.run(
+            eng_ok._try_tier3_keyframes_only(
+                media_no_subs,
+                frame_strs=[str(frame_path)],
+                audio_path=audio_path,
+                preset=preset,
+                max_output_tokens=2048,
+            )
+        )
+        assert d_ok is not None
+        assert d_ok.mode_used == "keyframes_stt"
+        assert d_ok.stt_status == "success"
+        assert d_ok.audio_status == "inaudible"
+
+        # 2. STT configured & ran but returned empty -> stt_status='empty'
+        eng_empty = VideoUnderstandingEngine(
+            _FakeCtx(_FakeSttProv("")),
+            WatchConfig(provider_id="vlm_main", use_stt_fallback=True),
+        )
+        d_empty = asyncio.run(
+            eng_empty._try_tier3_keyframes_only(
+                media_no_subs,
+                frame_strs=[str(frame_path)],
+                audio_path=audio_path,
+                preset=preset,
+                max_output_tokens=2048,
+            )
+        )
+        assert d_empty is not None
+        assert d_empty.mode_used == "keyframes_only"
+        assert d_empty.stt_status == "empty"
+
+        # 3. STT disabled / skipped via substantial subtitles -> stt_status='skipped'
+        eng_disabled = VideoUnderstandingEngine(
+            _FakeCtx(_FakeSttProv("should not run")),
+            WatchConfig(provider_id="vlm_main", use_stt_fallback=False),
+        )
+        d_skip = asyncio.run(
+            eng_disabled._try_tier3_keyframes_only(
+                media_no_subs,
+                frame_strs=[str(frame_path)],
+                audio_path=audio_path,
+                preset=preset,
+                max_output_tokens=2048,
+            )
+        )
+        assert d_skip is not None
+        assert d_skip.mode_used == "keyframes_only"
+        assert d_skip.stt_status == "skipped"
+

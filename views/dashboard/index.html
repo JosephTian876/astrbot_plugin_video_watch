@@ -2713,6 +2713,16 @@
                   </span>
                   <span class="switch"><input type="checkbox" data-cfg="proactive.enable_frequent_up_follow"><span class="switch-track"><span class="switch-thumb"></span></span></span>
                 </label>
+                <label class="toggle-row">
+                  <span class="toggle-copy">
+                    <strong>仅刷 B 站关注列表（following）</strong>
+                    <small>
+                      <span class="hint-line hint-on"><em>打开后：</em>只从已登录 B 站账号的关注动态里挑视频，自动关闭推荐流、热门榜与跨圈探索</span>
+                      <span class="hint-line hint-off"><em>关闭后：</em>按常规来源混合发现（推荐流、分区、热门榜与常看 UP 主）</span>
+                    </small>
+                  </span>
+                  <span class="switch"><input type="checkbox" data-cfg="proactive.bili_following_only"><span class="switch-track"><span class="switch-thumb"></span></span></span>
+                </label>
               </div>
 
               <div class="field">
@@ -2803,11 +2813,56 @@
               </div>
             </article>
 
-            <!-- 02. B 站防风控与自动暂避规则 -->
+            <!-- 02. B 站评论区 @ 互动按需联网搜索 -->
             <article class="card settings-section">
               <div class="panel-heading">
                 <div class="section-title-wrap">
                   <span class="section-index">02</span>
+                  <div>
+                    <h3>B 站评论区 @ 互动按需联网搜索</h3>
+                    <p class="panel-sub">回复热梗、时事或专业名词提问前可按需轻量联网核实，超时或达上限自动跳过不影响回复</p>
+                  </div>
+                </div>
+              </div>
+
+              <div class="settings-grid">
+                <label class="toggle-row">
+                  <span class="toggle-copy">
+                    <strong>评论区回复前按需联网搜索</strong>
+                    <small>
+                      <span class="hint-line hint-on"><em>打开后：</em>遇到新梗、热点事件或专业术语提问时，回复前先轻量联网查资料（防提示词注入）</span>
+                      <span class="hint-line hint-off"><em>关闭后：</em>仅结合视频内容、陪伴记忆与模型自身知识回复（默认，更快更省）</span>
+                    </small>
+                  </span>
+                  <span class="switch"><input type="checkbox" data-cfg="comment_interact.web_search_enabled"><span class="switch-track"><span class="switch-thumb"></span></span></span>
+                </label>
+              </div>
+
+              <div class="grid-2 settings-fields-row">
+                <label class="field">
+                  <span class="field-label">每日联网搜索次数上限</span>
+                  <div class="input-unit-wrap">
+                    <input type="number" class="input" min="-1" max="200" data-cfg="comment_interact.web_search_daily_limit" data-type="int">
+                    <span class="input-unit">次</span>
+                  </div>
+                  <small class="field-hint">默认 10 次/日；填 -1 代表无上限，0 = 关闭。</small>
+                </label>
+                <label class="field">
+                  <span class="field-label">单次联网搜索超时</span>
+                  <div class="input-unit-wrap">
+                    <input type="number" class="input" min="3" max="25" data-cfg="comment_interact.web_search_timeout_s" data-type="int">
+                    <span class="input-unit">秒</span>
+                  </div>
+                  <small class="field-hint">默认 8 秒，超时自动跳过不影响回复。</small>
+                </label>
+              </div>
+            </article>
+
+            <!-- 03. B 站防风控与自动暂避规则 -->
+            <article class="card settings-section">
+              <div class="panel-heading">
+                <div class="section-title-wrap">
+                  <span class="section-index">03</span>
                   <div>
                     <h3>B 站独立防风控与低分创作者暂避机制</h3>
                     <p class="panel-sub">B 站通道的内置保护规则说明</p>

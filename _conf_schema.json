@@ -328,7 +328,7 @@
       },
       "browse_sources": {
         "description": "候选发现来源",
-        "hint": "支持 rcmd（B站首页推荐）、frequent_up（常看UP近期更新）、zones（B站中文分区）、popular（B站热门榜）、hot_search（热榜）、feed（抖音推荐流）、interest_search（按兴趣词搜索）。",
+        "hint": "支持 following（B站已登录账号的关注动态）、rcmd（B站首页推荐）、frequent_up（常看UP近期更新）、zones（B站中文分区）、popular（B站热门榜）、hot_search（热榜）、feed（抖音推荐流）、interest_search（按兴趣词搜索）。",
         "type": "list",
         "items": {
           "type": "string"
@@ -359,6 +359,12 @@
         "hint": "已登录 B 站小号时，从近期观看历史发现常看 UP 主并拉取其近 3 天更新的新视频（独立空间风控分组保护）。",
         "type": "bool",
         "default": true
+      },
+      "bili_following_only": {
+        "description": "仅刷 B 站关注列表（following）",
+        "hint": "开启后 B 站自主刷片仅从已登录账号的关注动态挑选视频，自动跳过首页推荐流（rcmd）、热门榜（popular）、分区（zones）、热搜与跨圈探索（explore_rate）。",
+        "type": "bool",
+        "default": false
       },
       "explore_rate": {
         "description": "跨圈探索比例（0.0~1.0）",
@@ -931,6 +937,24 @@
         "hint": "开启后将互动经历按限额静默写回 private_companion 记忆（失败自动跳过，不影响回复）。",
         "type": "bool",
         "default": true
+      },
+      "web_search_enabled": {
+        "description": "回复前按需联网搜索（可选）",
+        "hint": "默认关闭。开启后遇到新梗、热点事件或专业术语提问时，回复前先轻量联网查资料并隔离外部内容防注入；日常闲聊不触发搜索。",
+        "type": "bool",
+        "default": false
+      },
+      "web_search_daily_limit": {
+        "description": "每日评论联网搜索次数上限",
+        "hint": "每天最多触发联网搜索的次数，设为 0 表示关闭，设为 -1 表示无上限。",
+        "type": "int",
+        "default": 10
+      },
+      "web_search_timeout_s": {
+        "description": "单次评论联网搜索超时（秒）",
+        "hint": "单次联网搜索最长等待秒数（3~25 秒，超时自动跳过不影响正常回复）。",
+        "type": "int",
+        "default": 8
       }
     }
   },

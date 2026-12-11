@@ -1253,8 +1253,8 @@ def test_v1_3_3_settings_6_scoped_pages_compact_picker_and_non_streaming_contrac
     all_dups = {k: c for k, c in Counter(all_keys).items() if c > 1}
     assert dups == {}, f"Duplicate data-cfg inside #settings-form: {dups}"
     assert all_dups == {}, f"Duplicate data-cfg across index.html: {all_dups}"
-    assert len(form_keys) == 107
-    assert len(all_keys) == 108
+    assert len(form_keys) == 111
+    assert len(all_keys) == 112
 
     # 2b. Verify ALL 9 model controls live in dedicated `models` sub-page, and other sub-pages stay clean
     m_models = re.search(r'<div id="settings-page-models"[\s\S]*?(?=<div id="settings-page-general-basic")', form_html)
@@ -1374,6 +1374,10 @@ def test_v1_3_3_settings_6_scoped_pages_compact_picker_and_non_streaming_contrac
         'id="btn-qr-push-qq"',
         'id="qr-import-file"',
         'id="qr-bili-refresh-input"',
+        'data-cfg="proactive.bili_following_only"',
+        'data-cfg="comment_interact.web_search_enabled"',
+        'data-cfg="comment_interact.web_search_daily_limit"',
+        'data-cfg="comment_interact.web_search_timeout_s"',
         '<option value="auto">自动检测（Edge → Chrome → 内置 Chromium）</option>',
         'class="input-unit"',
         'class="hint-line hint-on"',
@@ -1410,6 +1414,9 @@ def test_v1_3_3_settings_6_scoped_pages_compact_picker_and_non_streaming_contrac
         'mode: "link"',
         '"auth/bilibili/cookie"',
         '"auth/qr/push-qq"',
+        "resolveAudioStatusBadge",
+        "未直听音频 · STT 已转写",
+        "未听到音频 · STT 无口播",
     ):
         assert js_tok in js, f"Missing JS helper: {js_tok}"
 
@@ -1426,6 +1433,7 @@ def test_v1_3_3_settings_6_scoped_pages_compact_picker_and_non_streaming_contrac
         "extract.max_video_bytes_mb",
         "extract.max_duration_s",
         "browser.max_runs_before_recycle",
+        "comment_interact.web_search_daily_limit",
     )
     for cap_key in unlimited_cfg_keys:
         assert re.search(

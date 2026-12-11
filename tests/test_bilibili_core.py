@@ -673,3 +673,148 @@ async def test_bili_dm_client_friends_poll_send_image_card_and_errors(tmp_path: 
             self_mid=10001,
         )
         assert img_msg is not None and img_msg.image_urls == ["https://i0.hdslb.com/bfs/dm.jpg"]
+
+
+@pytest.mark.asyncio
+async def test_bilibili_fetch_following_videos_parsing_age_filter_and_logged_out_skip(
+    tmp_path: Path,
+) -> None:
+    calls: list[dict[str, Any]] = []
+    fixed_now = 1_750_000_000
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        calls.append(
+            {
+                "url": url,
+                "cookie": request.headers.get("cookie", ""),
+                "referer": request.headers.get("referer", ""),
+            }
+        )
+        if "/x/polymer/web-dynamic/v1/feed/all" in url:
+            assert "type=video" in url
+            return httpx.Response(
+                200,
+                json={
+                    "code": 0,
+                    "data": {
+                        "items": [
+                            {
+                                "type": "DYNAMIC_TYPE_DRAW",
+                                "modules": {
+                                    "module_author": {"mid": 9001, "name": "画师A", "pub_ts": fixed_now - 300},
+                                    "module_dynamic": {"major": {"draw": {}}},
+                                },
+                            },
+                            {
+                                "type": "DYNAMIC_TYPE_AV",
+                                "modules": {
+                                    "module_author": {"mid": 50001, "name": "科技阿杰", "pub_ts": fixed_now - 3600},
+                                    "module_dynamic": {
+                                        "major": {
+                                            "archive": {
+                                                "bvid": "BV1xx411c7mD",
+                                                "title": "开源显卡实测",
+                                                "desc": "实测帧率与功耗对比",
+                                                "duration_text": "12:34",
+                                                "cover": "//i0.hdslb.com/bfs/cover1.jpg",
+                                                "stat": {"play": "1.2万", "danmaku": "420"},
+                                            }
+                                        }
+                                    },
+                                },
+                            },
+                            {
+                                "type": "DYNAMIC_TYPE_AV",
+                                "modules": {
+                                    "module_author": {"mid": 50002, "name": "长片实验室", "pub_ts": fixed_now - 86_400 * 2},
+                                    "module_dynamic": {
+                                        "major": {
+                                            "archive": {
+                                                "bvid": "BV1ab411c7mE",
+                                                "title": "一小时完整纪录片",
+                                                "desc": "",
+                                                "duration_text": "1:02:05",
+                                                "cover": "https://i0.hdslb.com/bfs/cover2.jpg",
+                                                "stat": {"play": "8500", "danmaku": "120"},
+                                            }
+                                        }
+                                    },
+                                },
+                            },
+                            {
+                                "type": "DYNAMIC_TYPE_AV",
+                                "modules": {
+                                    "module_author": {"mid": 50003, "name": "太久前的UP", "pub_ts": fixed_now - 86_400 * 10},
+                                    "module_dynamic": {
+                                        "major": {
+                                            "archive": {
+                                                "bvid": "BV1cd411c7mF",
+                                                "title": "十天前的旧视频应过滤",
+                                                "desc": "old",
+                                                "duration_text": "03:00",
+                                            }
+                                        }
+                                    },
+                                },
+                            },
+                            {
+                                "type": "DYNAMIC_TYPE_AV",
+                                "modules": {
+                                    "module_author": {"mid": 50004, "name": "新视频3", "pub_ts": fixed_now - 600},
+                                    "module_dynamic": {
+                                        "major": {
+                                            "archive": {
+                                                "bvid": "BV1ef411c7mG",
+                                                "title": "超出 limit 截断",
+                                                "desc": "third",
+                                                "duration_text": "04:10",
+                                            }
+                                        }
+                                    },
+                                },
+                            },
+                        ]
+                    },
+                },
+            )
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        # 1. Logged-out auth MUST return [] without making any HTTP request
+        auth_out = BilibiliAuthManager(tmp_path / "out", http_client=client)
+        bili_out = BilibiliHttpClient(auth_out, WatchConfig(), http_client=client)
+        assert await bili_out.fetch_following_videos(max_age_days=7, limit=10, now_ts=fixed_now) == []
+        assert len(calls) == 0
+
+        # 2. Logged-in auth fetches following feed, parses MM:SS & H:MM:SS, filters age > 7d, enforces limit & media=None
+        auth_in = BilibiliAuthManager(tmp_path / "in", http_client=client)
+        auth_in._sessdata = "mock_sess_follow"
+        auth_in._bili_jct = "mock_csrf_follow"
+        auth_in._mid = 10001
+        auth_in.buvid3 = "B3"
+        auth_in.buvid4 = "B4"
+        auth_in.buvid_fetched_at = 9_999_999_999.0
+
+        bili_in = BilibiliHttpClient(auth_in, WatchConfig(), http_client=client)
+        cands = await bili_in.fetch_following_videos(max_age_days=7, limit=2, now_ts=fixed_now)
+        assert len(calls) == 1
+        assert "SESSDATA=mock_sess_follow" in calls[0]["cookie"]
+        assert calls[0]["referer"] == "https://t.bilibili.com/"
+        assert len(cands) == 2
+
+        assert cands[0].platform == "bilibili"
+        assert cands[0].media_id == "BV1xx411c7mD"
+        assert cands[0].source_channel == "following"
+        assert cands[0].media is None
+        assert cands[0].up_mid == "50001"
+        assert cands[0].author_name == "科技阿杰"
+        assert cands[0].duration_s == pytest.approx(12 * 60 + 34)
+        assert cands[0].stats.play_count == 12_000
+        assert cands[0].stats.danmaku_count == 420
+
+        assert cands[1].media_id == "BV1ab411c7mE"
+        assert cands[1].source_channel == "following"
+        assert cands[1].media is None
+        assert cands[1].duration_s == pytest.approx(3600 + 120 + 5)
+        assert cands[1].up_mid == "50002"

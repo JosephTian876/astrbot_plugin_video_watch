@@ -270,6 +270,7 @@ def _load_schema_defaults() -> tuple[
 _CONFIG_NUMERIC_BOUNDS: dict[tuple[str, str], tuple[int | float | None, int | float | None]] = {
     ("extract", "max_ffmpeg_concurrency"): (1, 8),
     ("understanding", "long_video_threshold_s"): (30, 3600),
+    ("comment_interact", "web_search_timeout_s"): (3, 25),
     ("memory", "digest_refresh_ttl_hours"): (1, 8760),
     ("memory", "refresh_candidate_min_age_days"): (0, 3650),
     ("memory", "topic_digest_every_n"): (1, 500),
@@ -295,6 +296,7 @@ _UNLIMITED_CAP_KEYS: dict[tuple[str, str], tuple[int, int | None]] = {
     ("proactive", "qq_video_max_duration_s"): (15, None),
     ("extract", "max_note_images"): (1, None),
     ("comment_interact", "max_item_age_hours"): (1, 168),
+    ("comment_interact", "web_search_daily_limit"): (0, None),
     ("browser", "max_runs_before_recycle"): (1, None),
 }
 
@@ -3864,6 +3866,30 @@ class VideoWatchWebAPI:
             if is_unlimited_cap(daily_reply_limit)
             else max(0, daily_reply_limit - today_replies_eff)
         )
+
+        web_search_enabled = bool(
+            ci_status.get("web_search_enabled", ci_cfg.get("web_search_enabled", False))
+        )
+        web_search_daily_limit = _safe_int(
+            ci_status.get("web_search_daily_limit", ci_cfg.get("web_search_daily_limit", 10)),
+            10,
+            lo=-1,
+        )
+        web_search_used_today = _safe_int(ci_status.get("web_search_used_today", 0), 0, lo=0)
+        if store is not None and callable(getattr(store, "get_ui_pref", None)):
+            try:
+                day_str = datetime.now(timezone.utc).astimezone().strftime("%Y-%m-%d")
+                raw_ws = await store.get_ui_pref(f"comment_web_search:{day_str}", "0")
+                web_search_used_today = max(
+                    web_search_used_today,
+                    _safe_int(raw_ws, 0, lo=0),
+                )
+            except Exception:
+                pass
+        ci_status["web_search_enabled"] = web_search_enabled
+        ci_status["web_search_used_today"] = web_search_used_today
+        ci_status["web_search_daily_limit"] = web_search_daily_limit
+
         return _ok(
             {
                 "status": ci_status,
@@ -3871,6 +3897,9 @@ class VideoWatchWebAPI:
                 "today_replies": today_replies_eff,
                 "daily_reply_limit": daily_reply_limit,
                 "reply_quota_remaining": reply_quota_remaining,
+                "web_search_enabled": web_search_enabled,
+                "web_search_used_today": web_search_used_today,
+                "web_search_daily_limit": web_search_daily_limit,
                 "bindings": bindings,
                 "companion_targets": companion_targets,
                 "resolved_default_provider": resolved_default_provider,

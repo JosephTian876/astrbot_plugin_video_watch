@@ -1922,7 +1922,52 @@ class VideoWatchPlugin(Star):
                 f"5. 抖音共享浏览器：[{'PASS' if br_health.ok else 'WARN'}] {br_detail} ({br_health.latency_ms:.0f}ms)"
             )
 
-        # 6. private_companion Bridge
+        # 6. Douyin login session verification (Issue #16: never false-PASS when Douyin configured & logged out)
+        dy_dm_cfg = (
+            self.config.get("douyin_dm")
+            if isinstance(self.config.get("douyin_dm"), Mapping)
+            else {}
+        )
+        dy_watched_convs = [
+            str(x).strip()
+            for x in (dy_dm_cfg.get("watched_conversations") or ())
+            if str(x).strip()
+        ]
+        dy_platforms = [
+            str(p).strip().lower()
+            for p in (getattr(self.proactive_config, "browse_platforms", ()) or ())
+        ]
+        douyin_login_required = (
+            str(getattr(self.proactive_config, "douyin_share_mode", "off") or "off").strip().lower() != "off"
+            or bool(dy_watched_convs)
+            or ("douyin" in dy_platforms)
+        )
+        has_persisted_douyin_cache = False
+        if self.shared_browser is not None:
+            cache_path_fn = getattr(self.shared_browser, "_cookie_cache_path", None)
+            if callable(cache_path_fn):
+                try:
+                    has_persisted_douyin_cache = bool(cache_path_fn().is_file())
+                except Exception:
+                    has_persisted_douyin_cache = False
+        dy_logged_in = bool(getattr(self.shared_browser, "is_logged_in", False))
+        if not douyin_login_required and not has_persisted_douyin_cache:
+            dy_login_ok = True
+            dy_login_mark = "SKIP"
+            dy_login_detail = "未启用抖音私信/刷片，跳过登录要求"
+        elif dy_logged_in:
+            dy_login_ok = True
+            dy_login_mark = "PASS"
+            dy_nick = str(getattr(self.shared_browser, "self_nickname", "") or "已登录抖音账号")
+            dy_login_detail = f"已登录（{dy_nick}）"
+        else:
+            dy_login_ok = False
+            dy_login_mark = "FAIL"
+            dy_login_detail = "抖音登录态未生效或已失效，请重新扫码/复制链接或导入凭证"
+        checks.append({"name": "抖音登录态", "ok": dy_login_ok, "detail": dy_login_detail, "latency_ms": 0.0})
+        lines.append(f"6. 抖音登录态：[{dy_login_mark}] {dy_login_detail}")
+
+        # 7. private_companion Bridge
         bstat = self.bridge.status()
         if bstat["path_1a_available"]:
             c_ok = True
@@ -1944,16 +1989,16 @@ class VideoWatchPlugin(Star):
             c_mark = "INFO"
             c_desc = "未检测到 private_companion（被动看片、私信适配器与指令完全可用）"
         checks.append({"name": "陪伴插件联动", "ok": c_ok, "detail": c_desc, "latency_ms": 0.0})
-        lines.append(f"6. 陪伴插件联动：[{c_mark}] {c_desc}")
+        lines.append(f"7. 陪伴插件联动：[{c_mark}] {c_desc}")
 
-        # 7. SQLite persistence
+        # 8. SQLite persistence
         usage = await self.store.get_daily_usage()
         db_detail = (
             f"今日观看={usage['watches']} / 分享={usage['shares']} / "
             f"估算tokens={usage['tokens_est']} | 活跃熔断={len(open_circuits)}"
         )
         checks.append({"name": "SQLite 持久化", "ok": True, "detail": db_detail, "latency_ms": 0.0})
-        lines.append(f"7. SQLite 持久化：[PASS] {db_detail}")
+        lines.append(f"8. SQLite 持久化：[PASS] {db_detail}")
 
         return {"summary_text": "\n".join(lines), "checks": checks}
 

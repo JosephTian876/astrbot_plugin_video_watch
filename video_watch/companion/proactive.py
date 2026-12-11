@@ -203,6 +203,7 @@ class ProactiveConfig:
     bili_zone_names: list[str] = field(default_factory=list)
     enable_bili_rcmd: bool = True
     enable_frequent_up_follow: bool = True
+    bili_following_only: bool = False
     explore_rate: float = 0.2
     share_min_score: float = 7.0
     max_bili_gets_per_run: int = 12
@@ -379,6 +380,7 @@ class ProactiveConfig:
             bili_zone_names=_sl(pro, "bili_zone_names", []),
             enable_bili_rcmd=_b(pro, "enable_bili_rcmd", True),
             enable_frequent_up_follow=_b(pro, "enable_frequent_up_follow", True),
+            bili_following_only=_b(pro, "bili_following_only", False),
             explore_rate=explore_rate,
             share_min_score=share_min_score,
             max_bili_gets_per_run=parse_cap_int(pro.get("max_bili_gets_per_run"), 12, min_positive=1),
@@ -2825,32 +2827,47 @@ class ProactiveBrowseOrchestrator:
             candidates.extend(await _search_keyword_ordered(kw, limit))
             return candidates, hot_topics, notes
 
-        sources = list(self.proactive_config.browse_sources)
+        sources = [
+            str(s or "").strip().lower()
+            for s in (self.proactive_config.browse_sources or ())
+            if str(s or "").strip()
+        ]
         bili = self.bili_http_client
+        strict_following_mode = self._is_strict_bili_following_mode()
 
         # Build available primary Bilibili source buckets (rotated across rounds!)
         # Search is trimmed BEFORE rcmd/watchlist when bili_budget is tight.
         primary_bili_pool: list[tuple[str, float]] = []
         if want_bi and bili is not None:
-            if (
-                (self.proactive_config.enable_bili_rcmd or "rcmd" in sources)
-                and callable(getattr(bili, "fetch_home_rcmd", None))
-            ):
-                primary_bili_pool.append(("rcmd", 1.4))
-            if (
-                (self.proactive_config.enable_frequent_up_follow or "frequent_up" in sources)
-                and callable(getattr(bili, "fetch_watch_history_authors", None))
-                and callable(getattr(bili, "fetch_up_recent_videos", None))
-            ):
-                primary_bili_pool.append(("frequent_up", 1.0))
-            if (
-                (self.proactive_config.bili_zone_names or "zones" in sources)
-                and self.proactive_config.bili_zone_names
-                and callable(getattr(bili, "fetch_region_videos", None))
-            ):
-                primary_bili_pool.append(("zones", 1.0))
-            if "popular" in sources:
-                primary_bili_pool.append(("popular", 1.0))
+            if strict_following_mode:
+                if callable(getattr(bili, "fetch_following_videos", None)):
+                    primary_bili_pool.append(("following", 1.5))
+                else:
+                    notes.append("当前 B 站客户端未启用关注动态接口，跳过非关注来源")
+            else:
+                if "following" in sources and callable(
+                    getattr(bili, "fetch_following_videos", None)
+                ):
+                    primary_bili_pool.append(("following", 1.3))
+                if (
+                    (self.proactive_config.enable_bili_rcmd or "rcmd" in sources)
+                    and callable(getattr(bili, "fetch_home_rcmd", None))
+                ):
+                    primary_bili_pool.append(("rcmd", 1.4))
+                if (
+                    (self.proactive_config.enable_frequent_up_follow or "frequent_up" in sources)
+                    and callable(getattr(bili, "fetch_watch_history_authors", None))
+                    and callable(getattr(bili, "fetch_up_recent_videos", None))
+                ):
+                    primary_bili_pool.append(("frequent_up", 1.0))
+                if (
+                    (self.proactive_config.bili_zone_names or "zones" in sources)
+                    and self.proactive_config.bili_zone_names
+                    and callable(getattr(bili, "fetch_region_videos", None))
+                ):
+                    primary_bili_pool.append(("zones", 1.0))
+                if "popular" in sources:
+                    primary_bili_pool.append(("popular", 1.0))
 
         ordered_bili_sources = self._order_sources_with_rotation(primary_bili_pool)
 
@@ -2862,7 +2879,21 @@ class ProactiveBrowseOrchestrator:
         for src_name in ordered_bili_sources:
             if not want_bi or bili is None:
                 break
-            if src_name == "rcmd":
+            if src_name == "following":
+                if not _consume_bili_budget(1):
+                    continue
+                try:
+                    used_sources.add("following")
+                    follow_items = await bili.fetch_following_videos(
+                        max_age_days=7,
+                        limit=20,
+                    )
+                    candidates.extend(follow_items or ())
+                except RateLimitError as exc:
+                    notes.append(f"B站关注动态风控冷却（{exc}）")
+                except Exception as exc:
+                    notes.append(f"B站关注动态拉取失败：{exc}")
+            elif src_name == "rcmd":
                 if not _consume_bili_budget(1):
                     continue
                 try:
@@ -2963,7 +2994,11 @@ class ProactiveBrowseOrchestrator:
         cleaned_moods = [str(k).strip() for k in (mood_keywords or ()) if str(k).strip()][:2]
         for mk in cleaned_moods:
             used_sources.add("mood_search")
-            candidates.extend(await _search_keyword_ordered(mk, max(2, limit // 2)))
+            if strict_following_mode:
+                if can_browser:
+                    candidates.extend(await _safe_douyin_search(mk, max(2, limit // 2)))
+            else:
+                candidates.extend(await _search_keyword_ordered(mk, max(2, limit // 2)))
 
         if "hot_search" in sources:
             if want_dy:
@@ -2972,7 +3007,7 @@ class ProactiveBrowseOrchestrator:
                     hot_topics.extend(await self.http_transport.fetch_hot_search(limit=10))
                 except Exception as exc:
                     notes.append(f"抖音热榜拉取失败：{exc}")
-            if want_bi and bili is not None and _consume_bili_budget(1):
+            if not strict_following_mode and want_bi and bili is not None and _consume_bili_budget(1):
                 try:
                     used_sources.add("hot_search")
                     hot_topics.extend(await bili.fetch_hot_search(limit=10))
@@ -2985,8 +3020,12 @@ class ProactiveBrowseOrchestrator:
             ]
             self._interest_cursor += 1
             used_sources.add("interest_search")
-            candidates.extend(await _search_keyword_ordered(kw, limit))
-        elif not candidates and hot_topics:
+            if strict_following_mode:
+                if can_browser:
+                    candidates.extend(await _safe_douyin_search(kw, limit))
+            else:
+                candidates.extend(await _search_keyword_ordered(kw, limit))
+        elif not candidates and hot_topics and not strict_following_mode:
             top_word = hot_topics[0].word
             if top_word:
                 used_sources.add("hot_fallback_search")
@@ -3564,6 +3603,26 @@ class ProactiveBrowseOrchestrator:
                 or (getattr(cand, "up_mid", "") if cand is not None else "")
             )
 
+    def _is_strict_bili_following_mode(self) -> bool:
+        """Return True when Bilibili discovery must stay strictly inside the following list."""
+        if bool(self.proactive_config.bili_following_only):
+            return True
+        bili_source_tokens = {
+            "following",
+            "rcmd",
+            "frequent_up",
+            "zones",
+            "popular",
+            "hot_search",
+            "interest_search",
+        }
+        selected = {
+            str(s or "").strip().lower()
+            for s in (self.proactive_config.browse_sources or ())
+            if str(s or "").strip().lower() in bili_source_tokens
+        }
+        return selected == {"following"} and not bool(self.proactive_config.enable_bili_rcmd)
+
     def _apply_exploration_roll(
         self,
         triaged: list[tuple[float, str, BrowseCandidate]],
@@ -3573,6 +3632,8 @@ class ProactiveBrowseOrchestrator:
         notes: list[str],
     ) -> list[tuple[float, str, BrowseCandidate]]:
         """20% exploration roll: promote a quality candidate from an unfamiliar zone/UP."""
+        if self._is_strict_bili_following_mode():
+            return triaged
         rate = max(0.0, min(1.0, float(self.proactive_config.explore_rate)))
         if rate <= 0.0 or len(triaged) < 2:
             return triaged
@@ -4683,6 +4744,7 @@ class ProactiveBrowseOrchestrator:
             "bili_zone_names": list(self.proactive_config.bili_zone_names),
             "enable_bili_rcmd": self.proactive_config.enable_bili_rcmd,
             "enable_frequent_up_follow": self.proactive_config.enable_frequent_up_follow,
+            "bili_following_only": self.proactive_config.bili_following_only,
             "explore_rate": self.proactive_config.explore_rate,
             "share_min_score": self.proactive_config.share_min_score,
             "max_bili_gets_per_run": self.proactive_config.max_bili_gets_per_run,

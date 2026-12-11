@@ -1134,3 +1134,93 @@ def test_douyin_parse_cookies_universal_netscape_and_curl() -> None:
     cmd_map = {c["name"]: c["value"] for c in parse_cookies(curl_cmd)}
     assert cmd_map["sessionid"] == "cmd_sess_9"
     assert cmd_map["odin_tt"] == "cmd_odin"
+
+
+@pytest.mark.asyncio
+async def test_douyin_qr_login_and_teardown_persist_cookie_cache_and_health_check_refreshes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    profile_dir = tmp_path / "plugin_data" / "browser_profile"
+    cache_path = profile_dir.parent / "douyin_cookies.json"
+    cfg = WatchConfig(
+        browser_user_data_dir=str(profile_dir),
+        browser_enabled=True,
+        browser_headless=True,
+    )
+
+    # 1. QR login via poll_login_once MUST automatically persist douyin_cookies.json
+    mgr = SharedBrowserManager(cfg)
+    live_ctx = _FakeContext(cookies=[])
+    mgr._context = live_ctx  # type: ignore[assignment]
+
+    _png, cap_res = await mgr.capture_login_qr_bytes()
+    assert cap_res.ok and cap_res.reason == "qr_captured"
+    assert not cache_path.exists()
+
+    live_ctx._cookies.append({"name": "sessionid", "value": "qr_scanned_sess_777"})
+    poll_res = await mgr.poll_login_once()
+    assert poll_res.ok and poll_res.reason == "logged_in"
+    assert cache_path.is_file()
+    saved_after_qr = json.loads(cache_path.read_text(encoding="utf-8"))
+    assert any(
+        c.get("name") == "sessionid" and c.get("value") == "qr_scanned_sess_777"
+        for c in saved_after_qr.get("cookies", [])
+    )
+
+    # 2. If cache file was missing before close()/_teardown_locked(), teardown MUST flush live cookies!
+    cache_path.unlink()
+    assert not cache_path.exists()
+    await mgr.close()
+    assert cache_path.is_file()
+    saved_after_close = json.loads(cache_path.read_text(encoding="utf-8"))
+    assert any(
+        c.get("name") == "sessionid" and c.get("value") == "qr_scanned_sess_777"
+        for c in saved_after_close.get("cookies", [])
+    )
+
+    # 3. Cold restart: brand-new manager recovers is_logged_in=True AND health_check refreshes it live
+    monkeypatch.setattr(
+        "video_watch.providers.douyin.shared_browser.detect_browser_executables",
+        lambda *_a, **_kw: [],
+    )
+    restart_ctx = _FakeContext(cookies=[])
+
+    async def _launch_restart(**_kwargs: Any) -> Any:
+        return restart_ctx
+
+    mgr_restarted = SharedBrowserManager(
+        cfg, playwright_factory=_make_fake_playwright_factory(_launch_restart)
+    )
+    assert mgr_restarted.is_logged_in is False
+    assert await mgr_restarted.check_login_session(launch_if_needed=False) is True
+
+    # Reset in-memory flag to prove health_check actively refreshes live login status via _check_login_cookies_locked
+    mgr_restarted.is_logged_in = False
+    health_ok = await mgr_restarted.health_check()
+    assert health_ok.ok is True
+    assert mgr_restarted.is_logged_in is True
+    assert health_ok.details["logged_in"] is True
+    assert health_ok.details["is_logged_in"] is True
+    assert "logged_in=True" in health_ok.message
+
+    # 4. Logout followed by close() MUST NOT resurrect douyin_cookies.json
+    await mgr_restarted.logout()
+    assert not cache_path.exists()
+    await mgr_restarted.close()
+    assert not cache_path.exists()
+
+    # 5. Logged-out health_check keeps ok=True for browser engine while reporting logged_in=False
+    logged_out_ctx = _FakeContext(cookies=[])
+
+    async def _launch_logged_out(**_kwargs: Any) -> Any:
+        return logged_out_ctx
+
+    mgr_out = SharedBrowserManager(
+        cfg, playwright_factory=_make_fake_playwright_factory(_launch_logged_out)
+    )
+    health_out = await mgr_out.health_check()
+    assert health_out.ok is True
+    assert mgr_out.is_logged_in is False
+    assert health_out.details["logged_in"] is False
+    assert "logged_in=False" in health_out.message
+    await mgr_out.close()

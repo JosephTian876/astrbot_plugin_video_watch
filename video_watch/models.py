@@ -25,6 +25,9 @@ VALID_ANALYSIS_DEPTHS: frozenset[str] = frozenset(("lean", "standard", "deep"))
 VALID_AUDIO_STATUSES: frozenset[str] = frozenset(
     ("", "speech", "music_only", "silent", "inaudible")
 )
+VALID_STT_STATUSES: frozenset[str] = frozenset(
+    ("", "success", "empty", "skipped")
+)
 VALID_WATCHLIST_STATES: frozenset[str] = frozenset(
     ("pending", "done", "skipped", "expired")
 )
@@ -500,6 +503,7 @@ class VideoDigest:
     created_at: float = field(default_factory=time.time)
     timeline: tuple[dict[str, Any], ...] = ()
     audio_status: str = ""
+    stt_status: str = ""
     impression: str = ""
     self_score: float | None = None
     tname: str = ""
@@ -520,6 +524,7 @@ class VideoDigest:
         elif not isinstance(self.timeline, tuple):
             self.timeline = ()
         self.audio_status = _safe_audio_status(self.audio_status)
+        self.stt_status = _safe_stt_status(self.stt_status)
         if self.self_score is not None:
             self.self_score = _safe_optional_score(self.self_score)
         self.taste_reason = _safe_taste_reason(self.taste_reason)
@@ -575,6 +580,7 @@ class VideoDigest:
             created_at=_safe_float(data.get("created_at"), default=time.time()),
             timeline=_safe_timeline(data.get("timeline")),
             audio_status=_safe_audio_status(data.get("audio_status")),
+            stt_status=_safe_stt_status(data.get("stt_status")),
             impression=str(data.get("impression", "")),
             self_score=_safe_optional_score(data.get("self_score")),
             tname=str(data.get("tname", "")),
@@ -636,7 +642,12 @@ class VideoDigest:
             for item in self.spoken_points[:6]:
                 lines.append(f"- {item}")
         if self.audio_status == "inaudible":
-            lines.append("声音情况：本次未能听到音频内容。")
+            if self.stt_status == "success" or self.mode_used == "keyframes_stt":
+                lines.append("声音情况：未直听原声，已通过语音转写（STT）获取口播文本。")
+            elif self.stt_status == "empty":
+                lines.append("声音情况：未能听到音频内容，且语音转写（STT）未识别到口播。")
+            else:
+                lines.append("声音情况：本次未能听到音频内容。")
         elif self.audio_status == "silent":
             lines.append("声音情况：无声画面。")
         elif self.audio_status == "music_only":
@@ -1831,6 +1842,11 @@ def _parse_list_or_csv(value: Any) -> list[str]:
 def _safe_audio_status(value: Any) -> str:
     cleaned = str(value or "").strip().lower()
     return cleaned if cleaned in VALID_AUDIO_STATUSES else ""
+
+
+def _safe_stt_status(value: Any) -> str:
+    cleaned = str(value or "").strip().lower()
+    return cleaned if cleaned in VALID_STT_STATUSES else ""
 
 
 def _safe_optional_score(value: Any) -> float | None:

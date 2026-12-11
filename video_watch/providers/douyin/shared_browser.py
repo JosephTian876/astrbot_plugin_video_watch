@@ -1651,11 +1651,22 @@ class SharedBrowserManager:
 
     async def _teardown_locked(self) -> None:
         self._cancel_idle_timer()
+        ctx = self._context
+        if ctx is not None and self.is_logged_in:
+            try:
+                cookies_fn = getattr(ctx, "cookies", None)
+                if callable(cookies_fn):
+                    cookies = await asyncio.wait_for(
+                        cookies_fn(DOUYIN_HOME_URL), timeout=3.0
+                    )
+                    if _has_valid_sessionid(cookies) and isinstance(cookies, list):
+                        self._save_cookie_cache(cookies)
+            except Exception as exc:
+                logger.debug("Pre-teardown Douyin cookie cache flush skipped: %s", exc)
         login_page = self._login_page
         self._login_page = None
         chat_page = self._chat_page
         self._chat_page = None
-        ctx = self._context
         self._context = None
         pw_mgr = self._pw_manager
         self._pw_manager = None
@@ -1892,6 +1903,8 @@ class SharedBrowserManager:
             cookies = []
         logged_in = _has_valid_sessionid(cookies)
         self.is_logged_in = logged_in
+        if logged_in and isinstance(cookies, list) and cookies:
+            self._save_cookie_cache(cookies)
         return logged_in
 
     async def check_login_session(self, *, launch_if_needed: bool = False) -> bool:
@@ -2492,6 +2505,7 @@ class SharedBrowserManager:
         try:
             async with self.temp_tab() as page:
                 await page.goto("about:blank", timeout=5000)
+                await self._check_login_cookies_locked()
             latency_ms = (time.perf_counter() - started) * 1000.0
             active_ch = self.active_browser_channel or self.config.browser_channel
             eff_hl = (
@@ -2499,6 +2513,8 @@ class SharedBrowserManager:
                 if self._effective_headless is not None
                 else self.config.browser_headless
             )
+            details = self.status_snapshot()
+            details["logged_in"] = bool(self.is_logged_in)
             return HealthStatus(
                 ok=True,
                 component="shared_browser",
@@ -2507,7 +2523,7 @@ class SharedBrowserManager:
                     f"headless={eff_hl}, logged_in={self.is_logged_in})"
                 ),
                 latency_ms=round(latency_ms, 1),
-                details=self.status_snapshot(),
+                details=details,
             )
         except Exception as exc:
             latency_ms = (time.perf_counter() - started) * 1000.0

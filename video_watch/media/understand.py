@@ -2486,6 +2486,8 @@ class VideoUnderstandingEngine:
                 )
 
             if rescued_fallback is not None:
+                if not rescued_fallback.stt_status:
+                    rescued_fallback.stt_status = "empty"
                 return await self._maybe_refine_taste(
                     rescued_fallback,
                     persona_taste_profile=persona_taste_profile,
@@ -2994,12 +2996,14 @@ class VideoUnderstandingEngine:
             _subtitle_body_char_count(effective_subs) >= _SUBTITLE_SKIP_STT_MIN_CHARS
         )
         transcript = ""
+        stt_status = "skipped"
         if has_substantial_subs:
             logger.debug(
                 "Skipping STT for %s because valid subtitles already contain >= %d chars.",
                 media.media_key,
                 _SUBTITLE_SKIP_STT_MIN_CHARS,
             )
+            stt_status = "skipped"
         else:
             raw_transcript = await self._try_stt_transcribe(
                 audio_path,
@@ -3026,6 +3030,17 @@ class VideoUnderstandingEngine:
                 transcript = stt_ad.text.strip()
             else:
                 transcript = raw_transcript
+            if transcript:
+                stt_status = "success"
+            else:
+                has_stt_input = audio_path is not None or (
+                    duration_s > 180.0
+                    and video_path is not None
+                    and Path(video_path).is_file()
+                    and workdir is not None
+                )
+                stt_prov = await self._resolve_stt_provider() if has_stt_input else None
+                stt_status = "empty" if stt_prov is not None else "skipped"
 
         if require_stt and not transcript:
             logger.debug(
@@ -3068,7 +3083,7 @@ class VideoUnderstandingEngine:
                 logger.info("Tier 3 (%s) refused/blind on %s (%s)", mode_used, pid, refusal)
                 continue
 
-            return parse_digest_response(
+            digest = parse_digest_response(
                 text,
                 media,
                 mode_used=mode_used,
@@ -3077,4 +3092,6 @@ class VideoUnderstandingEngine:
                 provider_id=pid,
                 tokens_est=tokens,
             )
+            digest.stt_status = stt_status
+            return digest
         return None

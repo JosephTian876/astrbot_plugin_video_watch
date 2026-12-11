@@ -227,13 +227,32 @@
     return "智能理解";
   }
 
-  function labelAudioStatus(status) {
-    const raw = String(status || "").toLowerCase();
-    if (raw === "speech") return "含清晰口播";
-    if (raw === "music_only") return "纯配乐无口播";
-    if (raw === "silent") return "无声画面";
-    if (raw === "inaudible") return "未听到音频";
-    return "";
+  function resolveAudioStatusBadge(data) {
+    const raw = String(data?.audio_status || "").toLowerCase();
+    const mode = String(data?.mode_used || "").toLowerCase();
+    const stt = String(data?.stt_status || "").toLowerCase();
+    if (raw === "speech") return { text: "含清晰口播", cls: "mini-badge" };
+    if (raw === "music_only") return { text: "纯配乐无口播", cls: "mini-badge" };
+    if (raw === "silent") return { text: "无声画面", cls: "mini-badge" };
+    if (raw === "inaudible") {
+      if (mode === "keyframes_stt" || stt === "success") {
+        return { text: "未直听音频 · STT 已转写", cls: "status-pill pill-info" };
+      }
+      if (stt === "empty") {
+        return { text: "未听到音频 · STT 无口播", cls: "mini-badge" };
+      }
+      return { text: "未听到音频", cls: "mini-badge" };
+    }
+    return null;
+  }
+
+  function labelAudioStatus(status, modeUsed = "", sttStatus = "") {
+    const badge = resolveAudioStatusBadge({
+      audio_status: status,
+      mode_used: modeUsed,
+      stt_status: sttStatus,
+    });
+    return badge ? badge.text : "";
   }
 
   function labelWatchlistState(st) {
@@ -506,6 +525,7 @@
         watchlist_soft_demote_expired: false,
         pick_provider_id: "",
         share_copy_provider_id: "",
+        bili_following_only: false,
       },
       role_gate: {
         gate_mode: "auto",
@@ -576,6 +596,9 @@
         min_reply_interval_s: 45,
         watch_video_before_reply: true,
         record_to_companion: true,
+        web_search_enabled: false,
+        web_search_daily_limit: 10,
+        web_search_timeout_s: 8,
       },
     };
 
@@ -5337,7 +5360,7 @@
     const digestVer = Number(data.digest_version || 1);
     const hasScore = data.self_score !== null && data.self_score !== undefined && Number.isFinite(Number(data.self_score));
     const scoreNum = hasScore ? Number(data.self_score) : 0;
-    const audioLabel = labelAudioStatus(data.audio_status);
+    const audioBadge = resolveAudioStatusBadge(data);
     const tname = String(data.tname || "").trim();
     const isPureAd = Boolean(data.is_pure_ad);
 
@@ -5352,7 +5375,7 @@
               ${renderPersonaAffinityBadge(data.persona_affinity)}
               ${hasScore ? `<span class="score-pill ${scoreClass(scoreNum)}">自评 ${scoreNum.toFixed(1)} / 10</span>` : ""}
               ${digestVer > 1 ? `<span class="version-badge">v${digestVer}</span>` : ""}
-              ${audioLabel ? `<span class="mini-badge">${escapeHtml(audioLabel)}</span>` : ""}
+              ${audioBadge ? `<span class="${audioBadge.cls}">${escapeHtml(audioBadge.text)}</span>` : ""}
               ${isPureAd ? `<span class="status-pill pill-warning">疑似纯推广/广告</span>` : ""}
             </div>
             <h4 class="result-title">${escapeHtml(data.title || "已解析的视频作品")}</h4>
