@@ -183,6 +183,7 @@ class ProactiveConfig:
     jitter_minutes: int = 25
     browse_platforms: list[str] = field(default_factory=lambda: ["douyin", "bilibili"])
     browse_sources: list[str] = field(default_factory=lambda: ["hot_search", "feed", "popular"])
+    require_douyin_login_for_auto_browse: bool = True
     interests: list[str] = field(default_factory=list)
     max_candidates_per_run: int = 5
     daily_share_limit: int = 5
@@ -378,6 +379,9 @@ class ProactiveConfig:
             jitter_minutes=_i(pro, "jitter_minutes", 25, lo=0),
             browse_platforms=platforms,
             browse_sources=sources,
+            require_douyin_login_for_auto_browse=_b(
+                pro, "require_douyin_login_for_auto_browse", True
+            ),
             interests=_sl(pro, "interests", []),
             max_candidates_per_run=parse_cap_int(pro.get("max_candidates_per_run"), 5, min_positive=1),
             daily_share_limit=parse_cap_int(pro.get("daily_share_limit"), 5, min_positive=0),
@@ -1260,7 +1264,11 @@ class ProactiveBrowseOrchestrator:
                 if self._stop_event.is_set():
                     break
                 try:
-                    result = await self.run_once(respect_min_gap=True, bypass_role_gate=False)
+                    result = await self.run_once(
+                        respect_min_gap=True,
+                        bypass_role_gate=False,
+                        is_background=True,
+                    )
                     logger.info(
                         "Scheduled video browse finished: status=%s discovered=%d triaged=%d watched=%d shared=%d next_recheck=%sm",
                         result.status,
@@ -3080,6 +3088,33 @@ class ProactiveBrowseOrchestrator:
             pool = [item for item in pool if item[0] != chosen]
         return ordered
 
+    async def _has_douyin_browser_login(self) -> bool:
+        """Check Douyin login session without launching a browser; fail-open for custom test doubles."""
+        bt = self.browser_transport
+        if bt is not None:
+            has_fn = getattr(bt, "has_login_session", None)
+            if callable(has_fn):
+                try:
+                    res = has_fn()
+                    return bool(await res if inspect.isawaitable(res) else res)
+                except Exception as exc:
+                    logger.debug("Douyin login session probe failed: %s", exc)
+                    return False
+        sb = getattr(bt, "_shared_browser", None) if bt is not None else None
+        if sb is None and self.dm_client is not None:
+            sb = getattr(self.dm_client, "shared_browser", None)
+        if sb is not None:
+            check_fn = getattr(sb, "check_login_session", None)
+            if callable(check_fn):
+                try:
+                    res = check_fn(launch_if_needed=False)
+                    return bool(await res if inspect.isawaitable(res) else res)
+                except Exception as exc:
+                    logger.debug("SharedBrowserManager login session probe failed: %s", exc)
+                    return False
+            return bool(getattr(sb, "is_logged_in", False))
+        return True
+
     async def _discover_candidates(
         self,
         *,
@@ -3087,6 +3122,7 @@ class ProactiveBrowseOrchestrator:
         limit: int,
         mood_keywords: list[str] | None = None,
         platform_preference: str = "any",
+        is_background: bool = False,
     ) -> tuple[list[BrowseCandidate], list[HotTopic], list[str]]:
         candidates: list[BrowseCandidate] = []
         hot_topics: list[HotTopic] = []
@@ -3111,6 +3147,17 @@ class ProactiveBrowseOrchestrator:
             and self.watch_config.browser_enabled
             and not browser_blocked
         )
+        if (
+            can_browser
+            and is_background
+            and self.proactive_config.require_douyin_login_for_auto_browse
+            and not await self._has_douyin_browser_login()
+        ):
+            can_browser = False
+            logger.info(
+                "后台自主刷片跳过抖音浏览器采集：当前尚未登录抖音账号（B 站刷片及手动指令不受影响；登录抖音或在配置中关闭 require_douyin_login_for_auto_browse 后启用）。"
+            )
+            notes.append("未登录抖音账号，后台自主刷片已跳过抖音浏览器采集")
 
         if int(limit) < 0:
             limit = 50
@@ -4145,6 +4192,7 @@ class ProactiveBrowseOrchestrator:
         notes: list[str],
         is_expiring_nudge: bool = False,
         persona_taste_profile: str = "",
+        is_background: bool = False,
     ) -> BrowseRunResult | None:
         """Watch and optionally share the highest-priority pending user-recommended WatchlistItem."""
         target = str(getattr(wl_item, "target_ref", "") or "").strip()
@@ -4180,6 +4228,7 @@ class ProactiveBrowseOrchestrator:
                         if is_unlimited_cap(self.proactive_config.max_candidates_per_run)
                         else max(3, self.proactive_config.max_candidates_per_run)
                     ),
+                    is_background=is_background,
                 )
                 notes.extend(search_notes)
                 for cand in found_cands:
@@ -4369,6 +4418,7 @@ class ProactiveBrowseOrchestrator:
         respect_min_gap: bool = False,
         channel_override: ChannelOverride = "all",
         bypass_role_gate: bool = False,
+        is_background: bool = False,
     ) -> BrowseRunResult:
         """Execute a Role-Gate -> Watchlist-first -> multi-source discovery -> triage -> watch -> share cycle."""
         eff_dry_run = self.proactive_config.dry_run if dry_run is None else bool(dry_run)
@@ -4495,6 +4545,7 @@ class ProactiveBrowseOrchestrator:
                         notes=notes,
                         is_expiring_nudge=int(getattr(wl_item, "id", 0) or 0) in nudged_ids,
                         persona_taste_profile=persona_taste_profile,
+                        is_background=is_background,
                     )
                     if wl_result is not None:
                         return wl_result
@@ -4524,6 +4575,7 @@ class ProactiveBrowseOrchestrator:
                 ),
                 mood_keywords=mood_keywords,
                 platform_preference=platform_pref,
+                is_background=is_background,
             )
             notes.extend(disc_notes)
 
@@ -5279,6 +5331,7 @@ class ProactiveBrowseOrchestrator:
             "next_browse_at": self._next_browse_at,
             "browse_platforms": list(self.proactive_config.browse_platforms),
             "browse_sources": list(self.proactive_config.browse_sources),
+            "require_douyin_login_for_auto_browse": self.proactive_config.require_douyin_login_for_auto_browse,
             "bili_zone_names": list(self.proactive_config.bili_zone_names),
             "enable_bili_rcmd": self.proactive_config.enable_bili_rcmd,
             "enable_frequent_up_follow": self.proactive_config.enable_frequent_up_follow,

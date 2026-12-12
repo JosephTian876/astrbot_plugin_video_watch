@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import time
 from collections.abc import Callable, Mapping
 from pathlib import Path
@@ -37,6 +38,8 @@ from astrbot.api import logger
 from .shared_browser import (
     DEFAULT_BROWSER_ARGS,
     _import_patchright_async as _shared_import_patchright_async,
+    _set_browser_window_state,
+    _should_launch_minimized,
     launch_persistent_browser_context,
 )
 
@@ -354,6 +357,7 @@ class BrowserXhrTransport:
 
         factory = self._playwright_factory or _import_patchright_async()
         profile_dir = self._resolve_user_data_dir()
+        want_bg = bool(self.config.browser_background_window)
         pw_mgr = factory()
         try:
             pw = await pw_mgr.__aenter__()
@@ -366,6 +370,7 @@ class BrowserXhrTransport:
                 viewport={"width": 1280, "height": 800},
                 base_args=[*DEFAULT_BROWSER_ARGS, *proxy_args],
                 proxy=proxy_cfg,
+                start_minimized=want_bg,
             )
         except Exception as exc:
             try:
@@ -385,9 +390,22 @@ class BrowserXhrTransport:
         self._context = ctx
         self.active_browser_channel = active_channel
         self._effective_headless = effective_headless
+        if _should_launch_minimized(effective_headless=effective_headless, background=want_bg):
+            await _set_browser_window_state(ctx, None, "minimized")
         self._run_count = 0
         self._closed = False
         return ctx
+
+    async def has_login_session(self) -> bool:
+        """Check whether Douyin has a valid login session without launching a browser."""
+        sb = self._shared_browser
+        if sb is not None:
+            check_fn = getattr(sb, "check_login_session", None)
+            if callable(check_fn):
+                res = check_fn(launch_if_needed=False)
+                return bool(await res if inspect.isawaitable(res) else res)
+            return bool(getattr(sb, "is_logged_in", False))
+        return False
 
     async def close(self) -> None:
         self._closed = True
@@ -555,7 +573,19 @@ class BrowserXhrTransport:
             self._cancel_idle_timer()
             ctx = await self._ensure_context_locked()
             self._run_count += 1
+            pages_before_ids = {id(p) for p in (getattr(ctx, "pages", ()) or ())}
             page = await ctx.new_page()
+            eff_hl = (
+                self._effective_headless
+                if self._effective_headless is not None
+                else bool(self.config.browser_headless)
+            )
+            if _should_launch_minimized(
+                effective_headless=eff_hl,
+                background=bool(self.config.browser_background_window),
+            ):
+                await _set_browser_window_state(ctx, page, "minimized")
+            hit_captcha = False
             try:
                 return await self._capture_on_page(
                     page,
@@ -565,12 +595,25 @@ class BrowserXhrTransport:
                     stop_condition=stop_condition,
                     scroll_times=scroll_times,
                 )
+            except CaptchaError:
+                hit_captcha = True
+                raise
             finally:
                 try:
                     await page.close()
                 except Exception:
                     pass
-                self._schedule_idle_close()
+                for extra in list(getattr(ctx, "pages", ()) or ()):
+                    if extra is page or id(extra) in pages_before_ids:
+                        continue
+                    try:
+                        await extra.close()
+                    except Exception:
+                        pass
+                if hit_captcha:
+                    await self._teardown_locked()
+                else:
+                    self._schedule_idle_close()
 
     async def fetch_detail(
         self,

@@ -3232,6 +3232,26 @@
                   </span>
                   <span class="switch"><input type="checkbox" data-cfg="browser.headless"><span class="switch-track"><span class="switch-thumb"></span></span></span>
                 </label>
+                <label class="toggle-row">
+                  <span class="toggle-copy">
+                    <strong>非交互任务后台最小化运行</strong>
+                    <small>
+                      <span class="hint-line hint-on"><em>打开后：</em>Windows 带界面模式下自动最小化运行后台采集，不打断前台操作（扫码登录仍正常显示）</span>
+                      <span class="hint-line hint-off"><em>关闭后：</em>按常规窗口启动内置浏览器</span>
+                    </small>
+                  </span>
+                  <span class="switch"><input type="checkbox" data-cfg="browser.background_window"><span class="switch-track"><span class="switch-thumb"></span></span></span>
+                </label>
+                <label class="toggle-row">
+                  <span class="toggle-copy">
+                    <strong>后台自主刷抖音前要求已登录</strong>
+                    <small>
+                      <span class="hint-line hint-on"><em>打开后：</em>未登录抖音时，定时自主刷片自动跳过抖音浏览器采集（不影响 B 站与手动指令）</span>
+                      <span class="hint-line hint-off"><em>关闭后：</em>即使未登录也会尝试启动浏览器刷抖音（容易触发安全验证）</span>
+                    </small>
+                  </span>
+                  <span class="switch"><input type="checkbox" data-cfg="proactive.require_douyin_login_for_auto_browse"><span class="switch-track"><span class="switch-thumb"></span></span></span>
+                </label>
               </div>
 
               <div class="grid-4 settings-fields-row">

@@ -271,6 +271,12 @@
         "type": "bool",
         "default": false
       },
+      "background_window": {
+        "description": "非交互任务后台最小化运行",
+        "hint": "仅在未开启无头模式（headless=false）的 Windows 桌面环境生效：自主刷片与临时页面采集默认以最小化方式在后台运行，避免弹出空白窗口打断前台操作；手动扫码登录时仍保持正常窗口显示。",
+        "type": "bool",
+        "default": true
+      },
       "idle_close_seconds": {
         "description": "空闲自动关闭时间（秒）",
         "hint": "非抖音私信常驻模式下，浏览器闲置超过该秒数后自动关闭释放内存。",
@@ -325,6 +331,12 @@
           "douyin",
           "bilibili"
         ]
+      },
+      "require_douyin_login_for_auto_browse": {
+        "description": "后台自主刷抖音前要求已登录账号",
+        "hint": "默认开启：若尚未登录抖音账号，后台定时自主刷片将自动跳过抖音浏览器采集，避免未登录反复触发安全验证或弹起浏览器窗口；不影响 B 站刷片、手动指令与收到抖音链接时的按需观看。",
+        "type": "bool",
+        "default": true
       },
       "browse_sources": {
         "description": "候选发现来源",
