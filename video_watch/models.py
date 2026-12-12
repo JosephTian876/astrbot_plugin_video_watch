@@ -21,6 +21,8 @@ VALID_PLATFORMS: frozenset[str] = frozenset(("douyin", "bilibili"))
 VALID_VIDEO_STATES: frozenset[str] = frozenset(
     ("discovered", "watched", "shared", "skipped", "failed")
 )
+ThinkingMode = Literal["inherit", "low", "off"]
+VALID_THINKING_MODES: frozenset[str] = frozenset(("inherit", "low", "off"))
 VALID_ANALYSIS_DEPTHS: frozenset[str] = frozenset(("lean", "standard", "deep"))
 VALID_AUDIO_STATUSES: frozenset[str] = frozenset(
     ("", "speech", "music_only", "silent", "inaudible")
@@ -1037,6 +1039,7 @@ class WatchConfig:
     stt_provider_id: str = ""
     taste_provider_id: str = ""
     use_stt_fallback: bool = True
+    thinking_mode: ThinkingMode = "inherit"
     max_output_tokens: int = 4096
     llm_timeout_s: float = 60.0
     digest_cache_ttl_s: int = 86_400
@@ -1203,6 +1206,7 @@ class WatchConfig:
             ("stt_provider_id", "stt_provider_id"),
             ("taste_provider_id", "taste_provider_id"),
             ("use_stt_fallback", "use_stt_fallback"),
+            ("thinking_mode", "thinking_mode"),
             ("max_output_tokens", "max_output_tokens"),
             ("understanding_timeout_s", "llm_timeout_s"),
             ("enable_ad_filter", "enable_ad_filter"),
@@ -1336,6 +1340,11 @@ class WatchConfig:
         depth = str(cfg.get("analysis_depth", defaults.analysis_depth)).strip().lower()
         if depth not in VALID_ANALYSIS_DEPTHS:
             depth = defaults.analysis_depth
+        thinking_mode = str(
+            cfg.get("thinking_mode", defaults.thinking_mode) or defaults.thinking_mode
+        ).strip().lower()
+        if thinking_mode not in VALID_THINKING_MODES:
+            thinking_mode = defaults.thinking_mode
 
         fallbacks = _parse_list_or_csv(
             cfg.get("fallback_provider_ids", defaults.fallback_provider_ids)
@@ -1499,6 +1508,7 @@ class WatchConfig:
             use_stt_fallback=_safe_bool(
                 cfg.get("use_stt_fallback"), defaults.use_stt_fallback
             ),
+            thinking_mode=thinking_mode,  # type: ignore[arg-type]
             max_output_tokens=max(
                 2048,
                 _safe_int(cfg.get("max_output_tokens"), defaults.max_output_tokens),

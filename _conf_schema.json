@@ -210,9 +210,25 @@
         "type": "bool",
         "default": true
       },
+      "thinking_mode": {
+        "description": "多模态理解与喜好复评思考模式",
+        "hint": "控制看视频理解与二次喜好复评的思考深度。默认 inherit（完全沿用你在 AstrBot 模型提供商页面配置的思考开关与档位，不做隐式降级）；仅当需要主动压低延迟或成本时，再选择 low（低思考）或 off（关闭思考，不支持关闭的思考模型自动退回最低档）。",
+        "type": "string",
+        "options": [
+          "inherit",
+          "low",
+          "off"
+        ],
+        "labels": [
+          "沿用提供商设置（推荐）",
+          "低思考（降低延迟）",
+          "关闭思考（极速）"
+        ],
+        "default": "inherit"
+      },
       "max_output_tokens": {
         "description": "理解输出最大 Token 数",
-        "hint": "Gemini 思考模型建议不低于 2048（默认 4096），避免 thinking token 耗尽导致正文为空。",
+        "hint": "非思考模型默认使用 4096；当命中思考型模型且思考保持开启时，默认会自动沿用模型提供商自身的输出上限（未声明上限时保底 16384 且不低于思考预算 + 正文余量），也可手动调高该值（如 8192 / 16384）以显式覆盖。",
         "type": "int",
         "default": 4096
       },
