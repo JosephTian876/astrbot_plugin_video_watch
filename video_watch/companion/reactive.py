@@ -27,6 +27,7 @@ from ..media.embedding import (
     build_digest_embedding_text,
     embed_text_fail_open,
 )
+from ..provider_guard import host_chat_providers_ready
 from ..models import (
     VALID_ANALYSIS_DEPTHS,
     AnalysisDepth,
@@ -1083,7 +1084,7 @@ class VideoWatchService:
 
     def _active_chat_supports_images(self, event: Any) -> bool:
         ctx = self.context
-        if ctx is None:
+        if ctx is None or not host_chat_providers_ready(ctx):
             return True
         umo = getattr(event, "unified_msg_origin", None)
         getter = getattr(ctx, "get_using_provider", None)

@@ -27,6 +27,7 @@ from zoneinfo import ZoneInfo
 from astrbot.api import logger
 
 from ..models import UNLIMITED_CAP, is_unlimited_cap, parse_cap_int
+from ..provider_guard import host_chat_providers_ready_async
 from .role_gate import RoleContextSnapshot
 
 PRIVATE_COMPANION_STAR_NAME = "astrbot_plugin_private_companion"
@@ -1359,6 +1360,9 @@ class CompanionBridge:
         if ctx is None:
             return "", "unavailable"
 
+        if not await host_chat_providers_ready_async(ctx):
+            return "", "unavailable"
+
         cleaned_umo = str(umo or "").strip()
         get_current = getattr(ctx, "get_current_chat_provider_id", None)
         get_using_async = getattr(ctx, "get_using_provider_async", None)
@@ -2100,6 +2104,7 @@ class CompanionBridge:
                         target_ctx=target_ctx,
                         at=at,
                         fallback_role_instruction=role_instruction,
+                        digest_fn=v2_types.digest,
                     )
 
                 contact_kwargs: dict[str, Any] = {
@@ -2505,20 +2510,228 @@ class CompanionBridge:
         return ""
 
     @staticmethod
+    def _is_context_reset_error(exc: BaseException) -> bool:
+        """Return True when `schedule._origin()` failed due to `/reset` or window reset."""
+        tokens = (
+            "conversation_context_reset",
+            "window_reset",
+            "context_reset",
+            "precedes this window's reset",
+            "contact_input_unavailable",
+            "native_turn_input_unavailable",
+        )
+        code = str(getattr(exc, "code", "") or "").strip().lower()
+        msg = str(exc or "").strip().lower()
+        combined = f"{code} {msg}"
+        return any(tok in combined for tok in tokens)
+
+    @staticmethod
+    def _compute_companion_role_hash(
+        role_instruction: str,
+        *,
+        digest_fn: Any = None,
+    ) -> str:
+        """Compute `private_companion`-compatible `role_hash` (`digest(role_instruction)`)."""
+        if callable(digest_fn):
+            try:
+                hashed = digest_fn(role_instruction)
+                if isinstance(hashed, str) and hashed.strip():
+                    return hashed.strip()
+            except Exception:
+                pass
+        exec_models = sys.modules.get("companion_v2.execution.models")
+        mod_digest = getattr(exec_models, "digest", None) if exec_models is not None else None
+        if callable(mod_digest):
+            try:
+                hashed = mod_digest(role_instruction)
+                if isinstance(hashed, str) and hashed.strip():
+                    return hashed.strip()
+            except Exception:
+                pass
+        encoded = json.dumps(
+            role_instruction,
+            sort_keys=True,
+            ensure_ascii=True,
+            separators=(",", ":"),
+            allow_nan=False,
+        )
+        return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+    @classmethod
+    async def _resolve_bound_role_origin(
+        cls,
+        *,
+        schedule: Any,
+        target_ctx: Any,
+        at: Any,
+        fallback_role_instruction: str,
+        digest_fn: Any = None,
+        reason: str = "context_reset",
+    ) -> tuple[dict[str, Any] | None, str]:
+        """Fall back to a persona-anchored `bound_role` origin when no post-reset turn exists."""
+        # 1. Prefer an explicit schedule origin helper if exposed by private_companion
+        #    (e.g. `bound_role_origin(target_ctx, at, extension_id="video_watch")`).
+        for helper_name in ("bound_role_origin", "extension_origin"):
+            helper_fn = getattr(schedule, helper_name, None)
+            if not callable(helper_fn):
+                continue
+            try:
+                res = None
+                called = False
+                for call_args, call_kwargs in (
+                    ((target_ctx, at), {"extension_id": "video_watch"}),
+                    ((target_ctx, at), {}),
+                    ((target_ctx,), {}),
+                ):
+                    try:
+                        res = helper_fn(*call_args, **call_kwargs)
+                        called = True
+                        break
+                    except TypeError:
+                        continue
+                if not called:
+                    continue
+                if inspect.isawaitable(res):
+                    res = await res
+                origin_obj: Any = None
+                accepted_role: Any = None
+                if isinstance(res, (tuple, list)) and len(res) >= 2:
+                    origin_obj, second = res[0], res[1]
+                    if isinstance(second, str):
+                        accepted_role = second
+                    else:
+                        accepted_role = _extract_field(second, "role_instruction", "instruction")
+                elif isinstance(res, Mapping):
+                    origin_obj = res
+                    accepted_role = fallback_role_instruction
+                if isinstance(origin_obj, Mapping) and (
+                    origin_obj.get("bound_role") or origin_obj.get("batch_id")
+                ):
+                    if isinstance(accepted_role, str) and accepted_role.strip():
+                        if len(accepted_role) <= MAX_ROLE_INSTRUCTION_CHARS:
+                            logger.info(
+                                "Resolved private_companion %s fallback origin after %s.",
+                                helper_name,
+                                reason,
+                            )
+                            return dict(origin_obj), accepted_role
+                        logger.debug(
+                            "private_companion %s role_instruction (%d chars) exceeds %d; falling back.",
+                            helper_name,
+                            len(accepted_role),
+                            MAX_ROLE_INSTRUCTION_CHARS,
+                        )
+                        return None, fallback_role_instruction
+            except Exception as exc:
+                logger.debug(
+                    "private_companion schedule.%s() fallback failed: %s",
+                    helper_name,
+                    exc,
+                )
+
+        # 2. Fall back cleanly to `schedule.bound_role(target_ctx, at)` (returns `(instruction, guard)`).
+        bound_role_fn = getattr(schedule, "bound_role", None)
+        if not callable(bound_role_fn):
+            return None, fallback_role_instruction
+
+        ctx_key = str(getattr(target_ctx, "key", "") or "").strip()
+        if not ctx_key:
+            return None, fallback_role_instruction
+
+        try:
+            try:
+                bound_res = bound_role_fn(target_ctx, at)
+            except TypeError:
+                bound_res = bound_role_fn(target_ctx)
+            if inspect.isawaitable(bound_res):
+                bound_res = await bound_res
+
+            accepted_role = ""
+            if isinstance(bound_res, (tuple, list)) and len(bound_res) >= 1:
+                first = bound_res[0]
+                if isinstance(first, str):
+                    accepted_role = first
+                else:
+                    raw = _extract_field(first, "role_instruction", "instruction")
+                    accepted_role = raw if isinstance(raw, str) else ""
+            elif isinstance(bound_res, Mapping):
+                raw = _extract_field(bound_res, "role_instruction", "instruction")
+                accepted_role = raw if isinstance(raw, str) else ""
+            elif isinstance(bound_res, str):
+                accepted_role = bound_res
+
+            if not accepted_role or not accepted_role.strip():
+                return None, fallback_role_instruction
+            if len(accepted_role) > MAX_ROLE_INSTRUCTION_CHARS:
+                logger.debug(
+                    "Bound role_instruction (%d chars) exceeds %d; falling back to unanchored contact.",
+                    len(accepted_role),
+                    MAX_ROLE_INSTRUCTION_CHARS,
+                )
+                return None, fallback_role_instruction
+
+            role_hash = cls._compute_companion_role_hash(accepted_role, digest_fn=digest_fn)
+            origin_dict: dict[str, Any] = {
+                "bound_role": ctx_key,
+                "role_hash": role_hash,
+            }
+
+            # Verify compatibility with `schedule.validate_origin` if exposed so older builds that
+            # reject bare `bound_role` dicts without an event marker degrade cleanly instead of
+            # failing admission with `contact_role_event_invalid`.
+            validate_fn = getattr(schedule, "validate_origin", None)
+            if callable(validate_fn):
+                accepted_origin: dict[str, Any] | None = None
+                for candidate in (
+                    {**origin_dict, "external_extension_event": {"extension_id": "video_watch"}},
+                    origin_dict,
+                ):
+                    try:
+                        vres = validate_fn(target_ctx, candidate, at)
+                        if inspect.isawaitable(vres):
+                            await vres
+                        accepted_origin = candidate
+                        break
+                    except Exception:
+                        continue
+                if accepted_origin is None:
+                    logger.debug(
+                        "private_companion schedule.validate_origin rejected bound_role fallback; passing None."
+                    )
+                    return None, accepted_role
+                origin_dict = accepted_origin
+
+            logger.info(
+                "Resolved private_companion bound_role fallback origin after %s (target=%s).",
+                reason,
+                redact_identifier(ctx_key),
+            )
+            # Preserve exact unmodified string so digest(role_instruction) == origin["role_hash"].
+            return origin_dict, accepted_role
+        except Exception as exc:
+            logger.debug(
+                "Could not resolve private_companion bound_role fallback origin: %s",
+                exc,
+            )
+            return None, fallback_role_instruction
+
+    @classmethod
     async def _resolve_automatic_origin(
+        cls,
         *,
         application: Any,
         target_ctx: Any,
         at: Any,
         fallback_role_instruction: str,
+        digest_fn: Any = None,
     ) -> tuple[dict[str, Any] | None, str]:
         """Resolve conversation-anchored `automatic_origin` and exact accepted `role_instruction`.
 
-        Stock `private_companion v7.5.8+` requires an anchored `origin` with `batch_id` when
-        `enable_llm_proactive_persona_judge` is enabled, and verifies
-        `automatic_origin["role_hash"] == digest(role_instruction)`. Returns
-        `(None, fallback_role_instruction)` gracefully whenever schedule APIs are absent,
-        the conversation has 0 turns, or the accepted persona exceeds `MAX_ROLE_INSTRUCTION_CHARS`.
+        Stock `private_companion v7.5.8+` requires an anchored `origin` (`batch_id` or `bound_role`)
+        when `enable_llm_proactive_persona_judge` is enabled, and verifies
+        `automatic_origin["role_hash"] == digest(role_instruction)`. When no post-reset conversation
+        turn exists or `schedule._origin()` raises `conversation_context_reset` / window reset,
+        cleanly falls back to `schedule.bound_role()` so proactive shares keep working after `/reset`.
         """
         schedule = getattr(application, "contact_schedule", None) or getattr(
             getattr(application, "proactive", None), "schedule", None
@@ -2529,18 +2742,39 @@ class CompanionBridge:
         latest_fn = getattr(schedule, "latest_conversation", None)
         origin_fn = getattr(schedule, "_origin", None)
         if not callable(latest_fn) or not callable(origin_fn):
-            return None, fallback_role_instruction
+            return await cls._resolve_bound_role_origin(
+                schedule=schedule,
+                target_ctx=target_ctx,
+                at=at,
+                fallback_role_instruction=fallback_role_instruction,
+                digest_fn=digest_fn,
+                reason="schedule_origin_unavailable",
+            )
 
         try:
             latest = latest_fn(target_ctx)
             if inspect.isawaitable(latest):
                 latest = await latest
             if latest is None:
-                return None, fallback_role_instruction
+                return await cls._resolve_bound_role_origin(
+                    schedule=schedule,
+                    target_ctx=target_ctx,
+                    at=at,
+                    fallback_role_instruction=fallback_role_instruction,
+                    digest_fn=digest_fn,
+                    reason="no_conversation_turn",
+                )
 
             batch_id = _extract_field(latest, "batch_id", "turn_id")
             if batch_id is None or not str(batch_id).strip():
-                return None, fallback_role_instruction
+                return await cls._resolve_bound_role_origin(
+                    schedule=schedule,
+                    target_ctx=target_ctx,
+                    at=at,
+                    fallback_role_instruction=fallback_role_instruction,
+                    digest_fn=digest_fn,
+                    reason="missing_batch_id",
+                )
 
             origin_res = origin_fn(target_ctx, batch_id, at)
             if inspect.isawaitable(origin_res):
@@ -2569,6 +2803,15 @@ class CompanionBridge:
             # Preserve exact unmodified string so digest(role_instruction) == origin["role_hash"].
             return dict(origin_obj), accepted_role
         except Exception as exc:
+            if cls._is_context_reset_error(exc):
+                return await cls._resolve_bound_role_origin(
+                    schedule=schedule,
+                    target_ctx=target_ctx,
+                    at=at,
+                    fallback_role_instruction=fallback_role_instruction,
+                    digest_fn=digest_fn,
+                    reason="conversation_context_reset",
+                )
             logger.debug(
                 "Could not resolve private_companion automatic_origin (falling back to None): %s",
                 exc,
@@ -2967,14 +3210,15 @@ class CompanionBridge:
             return self.config.vision_provider_id
 
         ctx = self.context
-        get_current = getattr(ctx, "get_current_chat_provider_id", None) if ctx is not None else None
-        if callable(get_current):
-            try:
-                pid = await get_current(umo) if umo else await get_current("")
-                if pid:
-                    return str(pid)
-            except Exception:
-                pass
+        if ctx is not None and await host_chat_providers_ready_async(ctx):
+            get_current = getattr(ctx, "get_current_chat_provider_id", None)
+            if callable(get_current):
+                try:
+                    pid = await get_current(umo) if umo else await get_current("")
+                    if pid:
+                        return str(pid)
+                except Exception:
+                    pass
 
         return self.resolve_judge_provider_id(user_id=user_id, preferred_provider_id="")
 

@@ -30,6 +30,7 @@ from astrbot.api import logger
 
 from ..models import UNLIMITED_CAP, is_unlimited_cap
 from ..network import validate_proxy_url
+from ..provider_guard import host_chat_providers_ready, host_stt_providers_ready
 from .cover_helper import CoverBackfillManager, CoverProxyFetcher
 
 PLUGIN_NAME = "astrbot_plugin_video_watch"
@@ -1260,6 +1261,10 @@ class VideoWatchWebAPI:
 
     def _active_chat_provider_id(self, umo: str = "") -> str:
         ctx = getattr(self.plugin, "context", None)
+        if not host_chat_providers_ready(
+            ctx, astrbot_loaded=getattr(self.plugin, "_astrbot_loaded", None)
+        ):
+            return ""
         getter = getattr(ctx, "get_using_provider", None) if ctx is not None else None
         if callable(getter):
             prov = None
@@ -1296,7 +1301,14 @@ class VideoWatchWebAPI:
         active_stt_id = ""
         active_stt_model = ""
 
-        get_using_stt = getattr(ctx, "get_using_stt_provider", None) if ctx is not None else None
+        get_using_stt = (
+            getattr(ctx, "get_using_stt_provider", None)
+            if ctx is not None
+            and host_stt_providers_ready(
+                ctx, astrbot_loaded=getattr(self.plugin, "_astrbot_loaded", None)
+            )
+            else None
+        )
         if callable(get_using_stt):
             try:
                 using_prov = get_using_stt()
@@ -2018,6 +2030,10 @@ class VideoWatchWebAPI:
             if str(p.get("id") or "").strip() == pid:
                 return _format_provider_label(p.get("id") or pid, p.get("model") or "")
         ctx = getattr(self.plugin, "context", None)
+        if not host_chat_providers_ready(
+            ctx, astrbot_loaded=getattr(self.plugin, "_astrbot_loaded", None)
+        ):
+            return pid
         getter = getattr(ctx, "get_using_provider", None) if ctx is not None else None
         if callable(getter):
             try:

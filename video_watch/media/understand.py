@@ -36,6 +36,11 @@ from typing import Any
 from astrbot.api import logger
 
 from ..models import VALID_AUDIO_STATUSES, AnalysisDepth, VideoDigest, VideoMedia, WatchConfig
+from ..provider_guard import (
+    host_chat_providers_ready,
+    host_chat_providers_ready_async,
+    host_stt_providers_ready,
+)
 from .ad_filter import AdFilterResult, filter_sponsored_segments
 from .danmaku_filter import purify_danmaku
 from .extractor import (
@@ -1028,6 +1033,8 @@ async def _resolve_taste_refiner_provider(
         return pid_req, None
 
     # `__chat__`: resolve AstrBot's active conversation model (for umo or default)
+    if not await host_chat_providers_ready_async(context):
+        return "", None
     clean_umo = str(umo or "").strip()
     umo_candidates = [clean_umo, ""] if clean_umo else [""]
     for target_umo in umo_candidates:
@@ -1634,7 +1641,7 @@ class VideoUnderstandingEngine:
         return None
 
     def _active_chat_provider(self) -> Any | None:
-        if self.context is None:
+        if self.context is None or not host_chat_providers_ready(self.context):
             return None
         getter = getattr(self.context, "get_using_provider", None)
         if callable(getter):
@@ -2124,7 +2131,7 @@ class VideoUnderstandingEngine:
                     except Exception:
                         pass
 
-        if stt_prov is None:
+        if stt_prov is None and host_stt_providers_ready(self.context):
             async_getter = getattr(self.context, "get_using_stt_provider_async", None)
             if callable(async_getter):
                 try:
@@ -2136,7 +2143,7 @@ class VideoUnderstandingEngine:
                 except Exception:
                     stt_prov = None
 
-        if stt_prov is None:
+        if stt_prov is None and host_stt_providers_ready(self.context):
             getter = getattr(self.context, "get_using_stt_provider", None)
             if callable(getter):
                 try:

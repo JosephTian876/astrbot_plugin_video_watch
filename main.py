@@ -69,6 +69,7 @@ if __package__:
         make_media_key,
         parse_cap_int,
     )
+    from .video_watch.provider_guard import host_chat_providers_ready
     from .video_watch.providers.base import (
         BrowserUnavailableError,
         CaptchaError,
@@ -154,6 +155,7 @@ else:
         make_media_key,
         parse_cap_int,
     )
+    from video_watch.provider_guard import host_chat_providers_ready
     from video_watch.providers.base import (
         BrowserUnavailableError,
         CaptchaError,
@@ -232,6 +234,14 @@ async def _maybe_await(value: Any) -> Any:
     if inspect.isawaitable(value):
         return await value
     return value
+
+
+def _on_astrbot_loaded_hook() -> Any:
+    """Apply `@filter.on_astrbot_loaded()` when exposed by AstrBot, else no-op for older hosts/stubs."""
+    dec = getattr(filter, "on_astrbot_loaded", None)
+    if callable(dec):
+        return dec()
+    return lambda fn: fn
 
 PLUGIN_NAME = "astrbot_plugin_video_watch"
 LEGACY_PLUGIN_NAME = "astrbot_plugin_douyin_watch"
@@ -536,6 +546,7 @@ class VideoWatchPlugin(Star):
     ) -> None:
         super().__init__(context)
         self.config: Mapping[str, Any] = config if config is not None else {}
+        self._astrbot_loaded: bool = False
         self.data_dir: Path | None = None
         self.watch_config: WatchConfig | None = None
         self.reactive_config: ReactiveConfig = ReactiveConfig.from_plugin_config(self.config)
@@ -1170,7 +1181,14 @@ class VideoWatchPlugin(Star):
                 pass
         return text
 
+    @_on_astrbot_loaded_hook()
+    async def on_astrbot_loaded(self) -> None:
+        """Mark AstrBot core providers ready so lazy provider lookups can run without boot warnings."""
+        self._astrbot_loaded = True
+
     def _chat_supports_images(self, event: AstrMessageEvent) -> bool:
+        if not host_chat_providers_ready(self.context, astrbot_loaded=self._astrbot_loaded):
+            return True
         umo = getattr(event, "unified_msg_origin", None)
         getter = getattr(self.context, "get_using_provider", None)
         if callable(getter):
