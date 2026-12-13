@@ -624,6 +624,61 @@ def _extra_linux_launch_args(*, platform_name: str | None = None) -> list[str]:
     return []
 
 
+def _should_launch_minimized(
+    *,
+    effective_headless: bool,
+    background: bool,
+    platform_name: str | None = None,
+) -> bool:
+    """Return True when a non-headless desktop Windows browser should run minimized."""
+    if effective_headless or not background:
+        return False
+    plat = (platform_name if platform_name is not None else sys.platform).lower()
+    return plat.startswith("win")
+
+
+async def _set_browser_window_state(
+    ctx: Any,
+    page: Any | None,
+    window_state: str,
+) -> bool:
+    """Best-effort CDP Browser.setWindowBounds for non-headless Chromium windows."""
+    if ctx is None or window_state not in ("minimized", "normal"):
+        return False
+    new_cdp_fn = getattr(ctx, "new_cdp_session", None)
+    if not callable(new_cdp_fn):
+        return False
+    target_page = page
+    if target_page is None:
+        pages = list(getattr(ctx, "pages", ()) or ())
+        target_page = pages[0] if pages else None
+    if target_page is None:
+        return False
+    cdp: Any = None
+    try:
+        cdp = await new_cdp_fn(target_page)
+        win = await cdp.send("Browser.getWindowForTarget")
+        window_id = win.get("windowId") if isinstance(win, Mapping) else None
+        if not isinstance(window_id, int):
+            return False
+        await cdp.send(
+            "Browser.setWindowBounds",
+            {"windowId": window_id, "bounds": {"windowState": window_state}},
+        )
+        return True
+    except Exception as exc:
+        logger.debug("CDP Browser.setWindowBounds(%s) skipped: %s", window_state, exc)
+        return False
+    finally:
+        if cdp is not None:
+            detach_fn = getattr(cdp, "detach", None)
+            if callable(detach_fn):
+                try:
+                    await detach_fn()
+                except Exception:
+                    pass
+
+
 def _cleanup_stale_profile_locks(profile_dir: Path) -> list[str]:
     """Remove stale Chromium Singleton lock files ONLY inside our isolated profile_dir."""
     removed: list[str] = []
@@ -697,6 +752,7 @@ async def launch_persistent_browser_context(
     launch_timeout_ms: int = 12_000,
     total_timeout_s: float = 24.0,
     proxy: Mapping[str, Any] | None = None,
+    start_minimized: bool = False,
 ) -> tuple[Any, str, bool]:
     """Launch Chromium persistent context with multi-channel, OS exe, headless, lock & total-budget guards."""
     effective_headless = _should_force_headless(
@@ -750,12 +806,23 @@ async def launch_persistent_browser_context(
                 eff_timeout_ms = min(eff_timeout_ms, max(1_000, int(rem_s * 1000)))
                 wait_limit_s = max(0.2, rem_s)
 
+            launch_args = list(args)
+            if (
+                _should_launch_minimized(
+                    effective_headless=effective_headless,
+                    background=start_minimized,
+                    platform_name=platform_name,
+                )
+                and "--start-minimized" not in launch_args
+            ):
+                launch_args.append("--start-minimized")
+
             kwargs: dict[str, Any] = {
                 "user_data_dir": str(profile_dir),
                 "headless": effective_headless,
                 "locale": "zh-CN",
                 "viewport": dict(vp),
-                "args": list(args),
+                "args": launch_args,
             }
             if cand.executable_path:
                 kwargs["executable_path"] = cand.executable_path
@@ -1605,6 +1672,7 @@ class SharedBrowserManager:
         self._disconnect_cooldown_until: float = 0.0
         self.active_browser_channel: str = ""
         self._effective_headless: bool | None = None
+        self._window_minimized: bool = False
         self._qr_lock_timeout_s: float = 10.0
         self._qr_capture_budget_s: float = 18.0
         self._qr_poll_interval_s: float = 0.5
@@ -1629,9 +1697,67 @@ class SharedBrowserManager:
                     return True
         return False
 
+    def _is_login_active_locked(self) -> bool:
+        """Return True while an interactive QR login flow is active."""
+        if self._lock_holder in ("qr_capture", "qr_poll"):
+            return True
+        if self._active_qr_task is not None and not self._active_qr_task.done():
+            return True
+        if self._login_page is not None:
+            is_closed_fn = getattr(self._login_page, "is_closed", None)
+            try:
+                if not callable(is_closed_fn) or not bool(is_closed_fn()):
+                    return True
+            except Exception:
+                pass
+        return False
+
+    def _has_interactive_session_locked(self) -> bool:
+        """Return True when pinned by DM or an active interactive QR login."""
+        return bool(self._dm_pinned or self._is_login_active_locked())
+
+    def _schedule_immediate_captcha_teardown(self) -> None:
+        self._cancel_idle_timer()
+        if (
+            self._context is None
+            or self.is_shutting_down
+            or self._has_interactive_session_locked()
+        ):
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+
+        async def _teardown_on_captcha() -> None:
+            try:
+                async with self.lock:
+                    if (
+                        self.captcha_tripped
+                        and self._context is not None
+                        and not self._has_interactive_session_locked()
+                    ):
+                        logger.info(
+                            "抖音触发安全验证，非私信常驻会话立即关闭共享浏览器（%s）。",
+                            self.captcha_reason or "captcha",
+                        )
+                        await self._teardown_locked()
+            except asyncio.CancelledError:
+                return
+            except Exception as exc:
+                logger.debug("SharedBrowserManager captcha teardown error: %s", exc)
+
+        self._idle_task = loop.create_task(_teardown_on_captcha())
+
     def mark_captcha(self, reason: str) -> None:
         self.captcha_tripped = True
         self.captcha_reason = reason[:300]
+        if (
+            self._context is not None
+            and not self._has_interactive_session_locked()
+            and self._lock_holder != "temp_tab"
+        ):
+            self._schedule_immediate_captcha_teardown()
 
     def clear_captcha(self) -> None:
         self.captcha_tripped = False
@@ -2098,6 +2224,7 @@ class SharedBrowserManager:
         self.runs_since_start = 0
         self.active_browser_channel = ""
         self._effective_headless = None
+        self._window_minimized = False
 
         for page in (login_page, chat_page):
             if page is not None:
@@ -2253,7 +2380,12 @@ class SharedBrowserManager:
         )
         return reattached_ctx
 
-    async def _ensure_context_locked(self, *, bypass_disconnect_cooldown: bool = False) -> Any:
+    async def _ensure_context_locked(
+        self,
+        *,
+        bypass_disconnect_cooldown: bool = False,
+        interactive: bool = False,
+    ) -> Any:
         if self.is_shutting_down:
             raise BrowserUnavailableError("SharedBrowserManager is shutting down.")
         if not self.config.browser_enabled:
@@ -2318,6 +2450,9 @@ class SharedBrowserManager:
                 self._pending_cookie_wipe = False
                 self.is_logged_in = False
                 self.account_verified = False
+            if interactive and self._window_minimized and not self._effective_headless:
+                await _set_browser_window_state(self._context, None, "normal")
+                self._window_minimized = False
             return self._context
 
         if not allow_rebuild_now:
@@ -2334,6 +2469,7 @@ class SharedBrowserManager:
         factory = self._playwright_factory or _import_patchright_async()
         profile_dir = self._resolve_user_data_dir()
 
+        want_background = (not interactive) and bool(self.config.browser_background_window)
         pw_mgr = factory()
         try:
             pw = await pw_mgr.__aenter__()
@@ -2346,6 +2482,7 @@ class SharedBrowserManager:
                 viewport={"width": 1440, "height": 900},
                 base_args=[*DEFAULT_BROWSER_ARGS, *proxy_args],
                 proxy=proxy_cfg,
+                start_minimized=want_background,
             )
         except BrowserUnavailableError:
             try:
@@ -2371,6 +2508,14 @@ class SharedBrowserManager:
         self._cdp_endpoint = _read_loopback_cdp_endpoint(profile_dir)
         self.active_browser_channel = active_channel
         self._effective_headless = effective_headless
+        if _should_launch_minimized(
+            effective_headless=effective_headless,
+            background=want_background,
+        ):
+            await _set_browser_window_state(ctx, None, "minimized")
+            self._window_minimized = True
+        else:
+            self._window_minimized = False
         self.runs_since_start = 0
         self.last_recycle_at = self._clock()
         self._last_daily_recycle_date = self._now_dt_fn().strftime("%Y-%m-%d")
@@ -2415,6 +2560,54 @@ class SharedBrowserManager:
                 logger.debug("Failed to auto-inject cached Douyin cookies: %s", exc)
         return ctx
 
+    async def _close_stray_temp_pages_locked(
+        self,
+        ctx: Any,
+        pages_before_ids: set[int],
+        temp_page: Any,
+    ) -> None:
+        """Close extra popup/stray tabs created during temp_tab and cap idle non-user tabs."""
+        raw_pages = list(getattr(ctx, "pages", ()) or ())
+        if not raw_pages:
+            return
+
+        def _is_page_closed(p: Any) -> bool:
+            fn = getattr(p, "is_closed", None)
+            if callable(fn):
+                try:
+                    return bool(fn())
+                except Exception:
+                    return True
+            return False
+
+        protected_ids = {
+            id(p)
+            for p in (self._chat_page, self._login_page)
+            if p is not None and not _is_page_closed(p)
+        }
+
+        for p in raw_pages:
+            if p is temp_page or id(p) in protected_ids or id(p) in pages_before_ids:
+                continue
+            if _is_page_closed(p):
+                continue
+            try:
+                await p.close()
+            except Exception:
+                pass
+
+        if not protected_ids:
+            remaining = [
+                p
+                for p in (getattr(ctx, "pages", ()) or ())
+                if p is not temp_page and not _is_page_closed(p)
+            ]
+            for extra in remaining[1:]:
+                try:
+                    await extra.close()
+                except Exception:
+                    pass
+
     @asynccontextmanager
     async def temp_tab(
         self,
@@ -2426,19 +2619,45 @@ class SharedBrowserManager:
             self._lock_holder = "temp_tab"
             try:
                 self._cancel_idle_timer()
-                ctx = await self._ensure_context_locked()
+                ctx = await self._ensure_context_locked(interactive=False)
                 self.runs_since_start += 1
+                pages_before_ids = {id(p) for p in (getattr(ctx, "pages", ()) or ())}
                 page = await ctx.new_page()
+                eff_hl = (
+                    self._effective_headless
+                    if self._effective_headless is not None
+                    else bool(self.config.browser_headless)
+                )
+                if not self._is_login_active_locked() and _should_launch_minimized(
+                    effective_headless=eff_hl,
+                    background=bool(self.config.browser_background_window),
+                ):
+                    await _set_browser_window_state(ctx, page, "minimized")
+                    self._window_minimized = True
+                hit_captcha = False
                 try:
                     if viewport and hasattr(page, "set_viewport_size"):
                         await page.set_viewport_size(viewport)
                     yield page
+                except CaptchaError:
+                    hit_captcha = True
+                    raise
                 finally:
                     try:
                         await page.close()
                     except Exception:
                         pass
-                    self._schedule_idle_close()
+                    await self._close_stray_temp_pages_locked(ctx, pages_before_ids, page)
+                    if (
+                        self.captcha_tripped or hit_captcha
+                    ) and not self._has_interactive_session_locked():
+                        logger.info(
+                            "抖音触发安全验证，非私信常驻会话立即关闭共享浏览器（%s）。",
+                            self.captcha_reason or "captcha",
+                        )
+                        await self._teardown_locked()
+                    else:
+                        self._schedule_idle_close()
             finally:
                 self._lock_holder = prev_holder
 
@@ -2701,7 +2920,7 @@ class SharedBrowserManager:
     ) -> tuple[bytes | None, DmLoginResult]:
         # Manual interactive QR login should never be blocked by a historical disconnect backoff.
         self._disconnect_cooldown_until = 0.0
-        ctx = await self._ensure_context_locked(bypass_disconnect_cooldown=True)
+        ctx = await self._ensure_context_locked(bypass_disconnect_cooldown=True, interactive=True)
 
         if await self._check_login_cookies_locked():
             page = await self._ensure_chat_page_locked(ensure_url=True)
@@ -3435,6 +3654,8 @@ class SharedBrowserManager:
             "channel": self.config.browser_channel,
             "active_browser_channel": self.active_browser_channel,
             "headless": self.config.browser_headless,
+            "background_window": bool(self.config.browser_background_window),
+            "window_minimized": bool(self._window_minimized),
             "effective_headless": (
                 self._effective_headless
                 if self._effective_headless is not None

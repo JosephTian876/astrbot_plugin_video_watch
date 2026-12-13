@@ -330,6 +330,7 @@ def build_watch_config(
         "max_ffmpeg_concurrency": min(8, _int(ext, "max_ffmpeg_concurrency", 2, lo=1)),
         "browser_enabled": _bool(brw, "enable_browser_fallback", True),
         "browser_headless": _bool(brw, "headless", False),
+        "browser_background_window": _bool(brw, "background_window", True),
         "browser_channel": str(brw.get("channel") or "msedge").strip() or "msedge",
         "browser_user_data_dir": str(data_dir / "browser_profile"),
         "browser_idle_close_s": float(_int(brw, "idle_close_seconds", 180, lo=15)),

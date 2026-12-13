@@ -1023,6 +1023,7 @@ class WatchConfig:
     prefer_lowbr: bool = True
     browser_enabled: bool = True
     browser_headless: bool = False
+    browser_background_window: bool = True
     browser_channel: str = "msedge"
     browser_user_data_dir: str = ""
     browser_idle_close_s: float = 180.0
@@ -1218,6 +1219,7 @@ class WatchConfig:
             ("enable_browser_fallback", "browser_enabled"),
             ("channel", "browser_channel"),
             ("headless", "browser_headless"),
+            ("background_window", "browser_background_window"),
             ("idle_close_seconds", "browser_idle_close_s"),
             ("max_runs_before_recycle", "browser_max_runs_before_restart"),
             ("page_timeout_s", "browser_nav_timeout_s"),
@@ -1445,6 +1447,9 @@ class WatchConfig:
             ),
             browser_headless=_safe_bool(
                 cfg.get("browser_headless"), defaults.browser_headless
+            ),
+            browser_background_window=_safe_bool(
+                cfg.get("browser_background_window"), defaults.browser_background_window
             ),
             browser_channel=str(
                 cfg.get("browser_channel", defaults.browser_channel) or "msedge"
