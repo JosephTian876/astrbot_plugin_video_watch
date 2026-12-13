@@ -24,23 +24,29 @@ from __future__ import annotations
 import asyncio
 import base64
 import inspect
+import ipaddress
 import json
 import math
 import re
+import socket
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
+from urllib.parse import urljoin, urlsplit, urlunsplit
 
+import httpx
 from astrbot.api import logger
 
 from ..models import VALID_AUDIO_STATUSES, AnalysisDepth, VideoDigest, VideoMedia, WatchConfig
+from ..network import resolve_httpx_proxy_kwargs
 from ..provider_guard import (
     host_chat_providers_ready,
     host_chat_providers_ready_async,
     host_stt_providers_ready,
 )
+from ..web.cover_helper import _is_disallowed_ip, sniff_raster_image_mime
 from .ad_filter import AdFilterResult, filter_sponsored_segments
 from .danmaku_filter import purify_danmaku
 from .extractor import (
@@ -961,6 +967,19 @@ def _build_user_prompt(
             "请同时结合画面与听到的音频，在 visual_highlights 中以 [帧1]/[帧2] 标注画面细节，"
             "在 timeline 中结合帧时间与语音记录具体节点，并如实填写 audio_status（若听不到音频则必须填 \"inaudible\"）。"
         )
+    elif mode_hint in ("subtitles_danmaku_fallback", "cover_metadata_fallback"):
+        cover_clause = (
+            "同时附带了该作品的 1 张静态封面图，仅可基于封面可见画面补充视觉线索。"
+            if frame_count > 0
+            else "本次未附带视频帧或封面图。"
+        )
+        mode_rule = (
+            f"【降级解读模式】本次未能下载该{plat}视频本体，你**未看到视频动态画面，也未听到音频**"
+            f"（audio_status 必须填 \"inaudible\"）。{cover_clause}"
+            "请严格仅基于下方 [官方/AI字幕]、[精选弹幕]、热门评论、标题文案与可选封面图提炼内容摘要（summary）、"
+            "spoken_points 与 notable_comments；**严禁编造未亲眼见过的动态画面细节或伪造时间轴**"
+            "（无封面可见细节时 visual_highlights 留空，无明确字幕时间点时 timeline 留空）。"
+        )
     else:
         sheet_note = (
             "（拼图网格中每格已标明帧号与时间）" if is_contact_sheet else ""
@@ -1098,6 +1117,8 @@ def _parse_timeline(raw: Any) -> tuple[dict[str, Any], ...]:
 
 
 def _parse_audio_status(raw: Any, *, mode_used: str) -> str:
+    if mode_used in ("subtitles_danmaku_fallback", "cover_metadata_fallback"):
+        return "inaudible"
     val = str(raw or "").strip().lower()
     if val in VALID_AUDIO_STATUSES and val:
         return val
@@ -1654,7 +1675,12 @@ def parse_digest_response(
 
     # Defensive guard: if surrounding prose around JSON or raw text contains blind/refusal cues,
     # downgrade to non-cacheable metadata_only so title guesses never pollute cache.
-    expect_visual = mode_used not in ("metadata_only", "pure_ad_skipped")
+    expect_visual = mode_used not in (
+        "metadata_only",
+        "pure_ad_skipped",
+        "subtitles_danmaku_fallback",
+        "cover_metadata_fallback",
+    )
     if expect_visual and surrounding_prose:
         if detect_vision_refusal(cleaned, expect_visual=True) is not None:
             eff_confidence = "metadata_only"
@@ -1696,6 +1722,7 @@ def parse_digest_response(
         up_mid=media.author.uid,
         cacheable=cacheable,
         is_pure_ad=False,
+        cover_url=media.cover_url,
     )
 
 
@@ -1742,13 +1769,117 @@ def _build_pure_ad_digest(
     )
 
 
+_MAX_FALLBACK_COVER_BYTES = 2 * 1024 * 1024
+_FALLBACK_COVER_TIMEOUT_S = 8.0
+_FALLBACK_COVER_MAX_REDIRECTS = 2
+_FALLBACK_COVER_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/131.0.0.0 Safari/537.36"
+)
+_MIME_TO_EXT: dict[str, str] = {
+    "image/jpeg": ".jpg",
+    "image/png": ".png",
+    "image/webp": ".webp",
+    "image/gif": ".gif",
+    "image/avif": ".avif",
+}
+
+
+def _sample_subtitles_uniform(subtitles: Sequence[str], *, max_items: int = 10) -> list[str]:
+    """Uniformly sample up to `max_items` subtitle lines across the full video timeline."""
+    cleaned = [" ".join(str(s or "").split()).strip() for s in (subtitles or ())]
+    cleaned = [s for s in cleaned if s]
+    if not cleaned:
+        return []
+    limit = max(1, int(max_items))
+    if len(cleaned) <= limit:
+        return cleaned
+    if limit == 1:
+        return [cleaned[0]]
+    step = (len(cleaned) - 1) / float(limit - 1)
+    out: list[str] = []
+    seen_idx: set[int] = set()
+    for i in range(limit):
+        idx = int(round(i * step))
+        if idx not in seen_idx:
+            seen_idx.add(idx)
+            out.append(cleaned[idx])
+    return out
+
+
+def _extract_purified_danmaku_items(media: VideoMedia, *, max_items: int = 5) -> list[str]:
+    if not media.danmaku:
+        return []
+    purified = purify_danmaku(media.danmaku, max_chars=360)
+    raw_lines = [ln.strip() for ln in purified.splitlines() if ln.strip()][:max_items]
+    if not raw_lines:
+        raw_lines = [" ".join(str(d or "").split()).strip() for d in media.danmaku[:max_items]]
+        raw_lines = [ln for ln in raw_lines if ln]
+    out: list[str] = []
+    for ln in raw_lines[:max_items]:
+        stripped = ln.lstrip("-•* ").strip()
+        if not stripped:
+            continue
+        out.append(stripped if stripped.startswith("[弹幕]") else f"[弹幕] {stripped}")
+    return out
+
+
+async def _validate_public_cover_url(raw_url: str) -> str:
+    """Validate an http/https cover URL and verify every resolved IP is globally routable."""
+    cleaned = str(raw_url or "").strip()
+    if not cleaned:
+        raise ValueError("empty_cover_url")
+    if cleaned.startswith("//"):
+        cleaned = "https:" + cleaned
+    parsed = urlsplit(cleaned)
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("http", "https"):
+        raise ValueError(f"unsupported_cover_scheme:{scheme}")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("cover_url_credentials_disallowed")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError("invalid_cover_port") from exc
+    if port not in (None, 80, 443):
+        raise ValueError("non_standard_cover_port")
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host or host == "localhost" or host.endswith((".localhost", ".local", ".internal")):
+        raise ValueError("disallowed_cover_host")
+    stripped_ip = host.strip("[]")
+    try:
+        ipaddress.ip_address(stripped_ip)
+    except ValueError:
+        try:
+            infos = await asyncio.to_thread(
+                socket.getaddrinfo,
+                host,
+                port or (443 if scheme == "https" else 80),
+                0,
+                socket.SOCK_STREAM,
+            )
+        except OSError as exc:
+            raise ValueError(f"cover_dns_failed:{host}") from exc
+        if not infos:
+            raise ValueError(f"cover_dns_empty:{host}")
+        for info in infos:
+            sockaddr = info[4]
+            if sockaddr and _is_disallowed_ip(str(sockaddr[0])):
+                raise ValueError("cover_resolved_non_public_ip")
+    else:
+        if _is_disallowed_ip(stripped_ip):
+            raise ValueError("cover_literal_non_public_ip")
+    return urlunsplit((scheme, parsed.netloc, parsed.path, parsed.query, ""))[:600]
+
+
 def build_metadata_only_digest(
     media: VideoMedia,
     *,
     analysis_depth: AnalysisDepth = "standard",
     reason: str = "",
 ) -> VideoDigest:
-    """Build a strictly grounded, non-cacheable Track-4 metadata-only digest."""
+    """Build a strictly grounded, non-cacheable Track-4 metadata-only digest preserving comments, danmaku & subtitles."""
     plat = _platform_label(media)
     parts: list[str] = []
     if media.author.nickname:
@@ -1761,6 +1892,20 @@ def build_metadata_only_digest(
         parts.append(f"时长约 {media.duration_s:.1f} 秒")
     if not parts:
         parts.append(f"获取到{plat}作品 {media.media_id} 的基础元信息")
+
+    spoken_points = _sample_subtitles_uniform(media.subtitles, max_items=10) if media.subtitles else []
+    top_comments = [
+        f"{c.author_name}: {c.text}" if c.author_name else c.text
+        for c in media.comments[:4]
+    ]
+    dm_items = _extract_purified_danmaku_items(media, max_items=5)
+    notable_comments = [*top_comments, *dm_items]
+
+    if spoken_points:
+        parts.append("字幕要点：" + " / ".join(s[:60] for s in spoken_points[:3]))
+    if dm_items:
+        clean_dm_preview = [d.replace("[弹幕] ", "", 1)[:40] for d in dm_items[:2]]
+        parts.append("弹幕热议：" + " / ".join(clean_dm_preview))
     if reason:
         parts.append(f"（媒体理解降级：{reason}）")
 
@@ -1769,18 +1914,6 @@ def build_metadata_only_digest(
         mood_bgm = f"背景音乐：{media.music_title}"
         if media.music_author:
             mood_bgm += f" - {media.music_author}"
-
-    notable_comments = [
-        f"{c.author_name}: {c.text}" if c.author_name else c.text
-        for c in media.comments[:5]
-    ]
-    if not notable_comments and media.danmaku:
-        purified = purify_danmaku(media.danmaku, max_chars=300)
-        notable_comments = [ln for ln in purified.splitlines() if ln.strip()][:5] or list(
-            media.danmaku[:5]
-        )
-
-    spoken_points = list(media.subtitles[:6]) if media.subtitles else []
 
     return VideoDigest(
         platform=media.platform,
@@ -1810,6 +1943,7 @@ def build_metadata_only_digest(
         up_mid=media.author.uid,
         cacheable=False,
         is_pure_ad=False,
+        cover_url=media.cover_url,
     )
 
 
@@ -2623,6 +2757,186 @@ class VideoUnderstandingEngine:
             thinking_mode=self.config.thinking_mode,
         )
 
+    async def _download_cover_image_safe(
+        self,
+        cover_url: str,
+        *,
+        workdir: Path,
+        platform: str = "",
+    ) -> Path | None:
+        """Fail-open, SSRF-hardened, cookie-free cover download (<=2 MiB, 8s timeout)."""
+        raw = str(cover_url or "").strip()
+        if not raw:
+            return None
+        try:
+            current_url = await _validate_public_cover_url(raw)
+        except ValueError as exc:
+            logger.debug("Tier-3.5 cover URL rejected (%s)", exc)
+            return None
+
+        headers = {
+            "User-Agent": _FALLBACK_COVER_UA,
+            "Accept": "image/avif,image/webp,image/png,image/jpeg,image/gif,*/*;q=0.5",
+        }
+        if platform == "bilibili":
+            headers["Referer"] = "https://www.bilibili.com/"
+        elif platform == "douyin":
+            headers["Referer"] = "https://www.douyin.com/"
+
+        proxy_kwargs = resolve_httpx_proxy_kwargs(self.config)
+        try:
+            async with httpx.AsyncClient(
+                follow_redirects=False,
+                timeout=httpx.Timeout(_FALLBACK_COVER_TIMEOUT_S),
+                **proxy_kwargs,
+            ) as client:
+                for _hop in range(_FALLBACK_COVER_MAX_REDIRECTS + 1):
+                    async with client.stream("GET", current_url, headers=headers) as resp:
+                        if resp.status_code in (301, 302, 303, 307, 308):
+                            loc = str(resp.headers.get("location") or "").strip()
+                            if not loc:
+                                return None
+                            next_url = urljoin(current_url, loc)
+                            current_url = await _validate_public_cover_url(next_url)
+                            continue
+                        if resp.status_code != 200:
+                            return None
+                        cl = resp.headers.get("content-length")
+                        if cl and cl.isdigit() and int(cl) > _MAX_FALLBACK_COVER_BYTES:
+                            return None
+                        buf = bytearray()
+                        async for chunk in resp.aiter_bytes(65536):
+                            buf.extend(chunk)
+                            if len(buf) > _MAX_FALLBACK_COVER_BYTES:
+                                return None
+                        data = bytes(buf)
+                        mime = sniff_raster_image_mime(
+                            data, str(resp.headers.get("content-type") or "")
+                        )
+                        if not mime:
+                            return None
+                        ext = _MIME_TO_EXT.get(mime, ".jpg")
+                        out_path = workdir / f"tier35_cover{ext}"
+                        await asyncio.to_thread(out_path.write_bytes, data)
+                        return out_path
+        except Exception as exc:
+            logger.debug("Tier-3.5 cover download skipped (fail-open): %s", type(exc).__name__)
+        return None
+
+    async def _try_tier35_text_cover_fallback(
+        self,
+        media: VideoMedia,
+        *,
+        workdir: Path,
+        preset: AnalysisDepthPreset,
+        max_output_tokens: int,
+        persona_taste_profile: str = "",
+    ) -> VideoDigest | None:
+        """Tier-3.5: single non-streaming LLM fallback using subtitles/danmaku/comments + optional cover."""
+        has_any_signal = bool(
+            media.subtitles
+            or media.danmaku
+            or media.comments
+            or media.display_title
+            or media.desc
+            or media.cover_url
+        )
+        if not has_any_signal:
+            return None
+
+        providers = self.select_vision_providers(require_audio=False)
+        if not providers:
+            return None
+
+        cover_path = await self._download_cover_image_safe(
+            media.cover_url,
+            workdir=workdir,
+            platform=media.platform,
+        )
+        image_strs = [str(cover_path)] if cover_path is not None else []
+        has_substantive_text = bool(media.subtitles or media.danmaku)
+        mode_used = (
+            "subtitles_danmaku_fallback" if has_substantive_text else "cover_metadata_fallback"
+        )
+        confidence = "medium" if has_substantive_text else "low"
+
+        prompt = _build_user_prompt(
+            media,
+            mode_hint=mode_used,
+            max_comments=max(4, preset.max_comments),
+            frame_count=len(image_strs),
+            enable_ad_filter=self.config.enable_ad_filter,
+            persona_taste_profile=persona_taste_profile,
+        )
+        fallback_tokens = min(max_output_tokens, 2048)
+
+        for pid, prov in providers:
+            active_images = list(image_strs)
+            try:
+                text, tokens = await self._call_vlm_for_provider(
+                    pid,
+                    prov,
+                    prompt=prompt,
+                    image_urls=active_images,
+                    max_output_tokens=fallback_tokens,
+                )
+            except Exception as exc:
+                if is_model_not_found_error(exc):
+                    self._mark_provider_dead(pid)
+                if active_images and has_substantive_text:
+                    try:
+                        text_only_prompt = _build_user_prompt(
+                            media,
+                            mode_hint=mode_used,
+                            max_comments=max(4, preset.max_comments),
+                            frame_count=0,
+                            enable_ad_filter=self.config.enable_ad_filter,
+                            persona_taste_profile=persona_taste_profile,
+                        )
+                        text, tokens = await self._call_vlm_for_provider(
+                            pid,
+                            prov,
+                            prompt=text_only_prompt,
+                            image_urls=[],
+                            max_output_tokens=fallback_tokens,
+                        )
+                        active_images = []
+                    except Exception as exc2:
+                        logger.info("Tier-3.5 text-only retry failed on %s: %s", pid, exc2)
+                        continue
+                else:
+                    logger.info("Tier-3.5 fallback provider %s failed: %s", pid, exc)
+                    continue
+
+            if not (text or "").strip():
+                continue
+
+            digest = parse_digest_response(
+                text,
+                media,
+                mode_used=mode_used,
+                confidence=confidence,
+                analysis_depth=preset.name,
+                provider_id=pid,
+                tokens_est=tokens,
+            )
+            digest.audio_status = "inaudible"
+            digest.cover_url = media.cover_url
+            if has_substantive_text:
+                digest.confidence = "medium"
+                digest.cacheable = True
+            else:
+                digest.cacheable = bool(active_images)
+            if not digest.spoken_points and media.subtitles:
+                digest.spoken_points = _sample_subtitles_uniform(media.subtitles, max_items=10)
+            if media.danmaku:
+                dm_items = _extract_purified_danmaku_items(media, max_items=5)
+                if dm_items and not any("[弹幕]" in c for c in digest.notable_comments):
+                    digest.notable_comments = [*digest.notable_comments[:4], *dm_items]
+            return digest
+
+        return None
+
     async def understand(
         self,
         media: VideoMedia,
@@ -2634,6 +2948,7 @@ class VideoUnderstandingEngine:
         persona_taste_profile: str = "",
         taste_provider_id: str = "",
         umo: str = "",
+        fallback_reason: str = "",
     ) -> VideoDigest:
         """Analyze a Douyin or Bilibili video or photo-carousel note via the 4-tier cascade."""
         depth: AnalysisDepth = analysis_depth or self.config.analysis_depth
@@ -2682,6 +2997,7 @@ class VideoUnderstandingEngine:
 
         async with async_media_workdir(self.config.temp_dir or None) as workdir:
             video_path: Path | None = None
+            dl_fail_reason = str(fallback_reason or "").strip()
             safe_stem = re.sub(r"[^A-Za-z0-9_-]", "_", media.media_id or "video")
             if local_video_path is not None and Path(local_video_path).is_file():
                 video_path = Path(local_video_path)
@@ -2695,17 +3011,31 @@ class VideoUnderstandingEngine:
                     )
                 except Exception as exc:
                     logger.warning(
-                        "Video download failed for %s (%s); degrading to metadata_only.",
+                        "Video download failed for %s (%s); degrading to Tier-3.5 subtitles/danmaku/cover fallback.",
                         media.media_key,
                         exc,
                     )
-                    return build_metadata_only_digest(
-                        media, analysis_depth=depth, reason=f"视频下载失败: {exc}"
-                    )
+                    dl_fail_reason = f"视频下载失败: {exc}"
 
             if video_path is None:
+                tier35_digest = await self._try_tier35_text_cover_fallback(
+                    media,
+                    workdir=workdir,
+                    preset=preset,
+                    max_output_tokens=max_out_tokens,
+                    persona_taste_profile=persona_taste_profile,
+                )
+                if tier35_digest is not None:
+                    return await self._maybe_refine_taste(
+                        tier35_digest,
+                        persona_taste_profile=persona_taste_profile,
+                        taste_provider_id=taste_provider_id,
+                        umo=umo,
+                    )
                 return build_metadata_only_digest(
-                    media, analysis_depth=depth, reason="未提供可下载或本地视频文件"
+                    media,
+                    analysis_depth=depth,
+                    reason=dl_fail_reason or "未提供可下载或本地视频文件",
                 )
 
             duration_s = media.duration_s

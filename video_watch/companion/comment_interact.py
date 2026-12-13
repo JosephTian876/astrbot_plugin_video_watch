@@ -508,6 +508,7 @@ class CommentInteractConfig:
     min_reply_interval_s: int = 45
     max_item_age_hours: int = 24
     watch_video_before_reply: bool = True
+    watch_video_timeout_s: int = 60
     record_to_companion: bool = True
     max_reply_chars: int = 300
     daily_activity_cap: int = 2
@@ -603,6 +604,7 @@ class CommentInteractConfig:
             min_reply_interval_s=_as_int(ci.get("min_reply_interval_s"), 45, lo=10, hi=600),
             max_item_age_hours=parse_cap_int(ci.get("max_item_age_hours"), 24, min_positive=1, max_positive=168),
             watch_video_before_reply=_as_bool(ci.get("watch_video_before_reply"), True),
+            watch_video_timeout_s=_as_int(ci.get("watch_video_timeout_s"), 60, lo=15, hi=300),
             record_to_companion=_as_bool(ci.get("record_to_companion"), True),
             max_reply_chars=_as_int(ci.get("max_reply_chars"), 300, lo=50, hi=500),
             daily_activity_cap=parse_cap_int(
@@ -628,6 +630,15 @@ class CommentInteractConfig:
                 ci.get("douyin_min_reply_interval_s"), 180, lo=60, hi=1800
             ),
         )
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any] | None) -> CommentInteractConfig:
+        """Build from either a flat `comment_interact` dict or a full plugin config dict."""
+        if not isinstance(data, Mapping):
+            return cls()
+        if isinstance(data.get("comment_interact"), Mapping):
+            return cls.from_plugin_config(data)
+        return cls.from_plugin_config({"comment_interact": dict(data)})
 
 
 _WEB_SEARCH_TRIGGERS: tuple[str, ...] = (
@@ -955,6 +966,7 @@ class BilibiliCommentInteractor:
             "daily_reply_limit": self.config.daily_reply_limit,
             "min_reply_interval_s": self.config.min_reply_interval_s,
             "watch_video_before_reply": self.config.watch_video_before_reply,
+            "watch_video_timeout_s": self.config.watch_video_timeout_s,
             "record_to_companion": self.config.record_to_companion,
             "web_search_enabled": self.config.web_search_enabled,
             "web_search_used_today": ws_used,
@@ -1074,6 +1086,31 @@ class BilibiliCommentInteractor:
             base["user_label"] = resolved_label
         return base
 
+    def _compute_comment_watch_budgets(self) -> tuple[float, float]:
+        """Compute `(total_watch_timeout_s, download_timeout_override_s)` leaving room for Tier-3.5 fallback."""
+        total_s = float(
+            max(15, min(300, int(getattr(self.config, "watch_video_timeout_s", 60) or 60)))
+        )
+        dl_s = max(10.0, min(total_s * 0.6, total_s - 15.0))
+        return total_s, dl_s
+
+    async def _call_comment_watch_ref(self, watch_fn: Any, target: str) -> Any:
+        total_s, dl_s = self._compute_comment_watch_budgets()
+        kwargs: dict[str, Any] = {
+            "source_channel": "comment_context",
+            "collect_thumbs": False,
+        }
+        try:
+            sig = inspect.signature(watch_fn)
+            has_varkw = any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            )
+            if has_varkw or "download_timeout_override" in sig.parameters:
+                kwargs["download_timeout_override"] = dl_s
+        except (TypeError, ValueError):
+            pass
+        return await asyncio.wait_for(watch_fn(target, **kwargs), timeout=total_s)
+
     async def _resolve_video_grounding(self, item: CommentInboxItem) -> dict[str, Any]:
         """Ground reply in video content AND deterministic video ownership (`up_mid` vs `self_mid`)."""
         self_mid = normalize_bili_mid(
@@ -1126,10 +1163,7 @@ class BilibiliCommentInteractor:
             )
             if callable(watch_fn):
                 try:
-                    res = await asyncio.wait_for(
-                        watch_fn(target, source_channel="comment_context", collect_thumbs=False),
-                        timeout=35.0,
-                    )
+                    res = await self._call_comment_watch_ref(watch_fn, target)
                     digest = getattr(res, "digest", None)
                     media = getattr(res, "media", None)
                     if digest is not None:
@@ -2055,6 +2089,7 @@ class DouyinCommentInteractor(BilibiliCommentInteractor):
             "today_replies": self._today_replies,
             "last_reply_at": self._last_reply_at,
             "watch_video_before_reply": self.config.watch_video_before_reply,
+            "watch_video_timeout_s": self.config.watch_video_timeout_s,
             "record_to_companion": self.config.record_to_companion,
             "web_search_enabled": self.config.web_search_enabled,
             "web_search_used_today": ws_used,
@@ -2189,13 +2224,8 @@ class DouyinCommentInteractor(BilibiliCommentInteractor):
             )
             if callable(watch_fn):
                 try:
-                    res = await asyncio.wait_for(
-                        watch_fn(
-                            item.video_url or item.aweme_id,
-                            source_channel="comment_context",
-                            collect_thumbs=False,
-                        ),
-                        timeout=45.0,
+                    res = await self._call_comment_watch_ref(
+                        watch_fn, item.video_url or item.aweme_id
                     )
                     digest = getattr(res, "digest", None)
                     media = getattr(res, "media", None)

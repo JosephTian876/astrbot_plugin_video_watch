@@ -2145,6 +2145,7 @@ class ProactiveBrowseOrchestrator:
         # ------------------------------------------------------------------
         # Step 3: QQ Channel (Smart 3-Tier Bilibili Chain + Zero-Orphan Ordering)
         # ------------------------------------------------------------------
+        qq_out_reason = ""
         if want_qq:
             active_channels.append("qq")
             qq_out = await self._deliver_qq_share(
@@ -2156,6 +2157,7 @@ class ProactiveBrowseOrchestrator:
                 administrator_test=administrator_test,
                 extra_share_note=extra_share_note,
             )
+            qq_out_reason = str(qq_out.reason or "").strip()
             total_delivered += qq_out.delivered_count
             total_skipped += qq_out.skipped_count
             total_failed += qq_out.failed_count
@@ -2180,18 +2182,21 @@ class ProactiveBrowseOrchestrator:
         if total_delivered > 0:
             overall_reason = "ok"
         elif total_skipped > 0 and total_failed == 0:
-            skipped_reasons = list(
-                dict.fromkeys(o.reason for o in combined_outcomes if o.skipped and o.reason)
-            )
-            overall_reason = (
-                skipped_reasons[0]
-                if len(skipped_reasons) == 1
-                else (
-                    combined_outcomes[0].reason
-                    if len(combined_outcomes) == 1
-                    else "all_targets_skipped"
+            if qq_out_reason == "no_authorized_target" and active_channels == ["qq"]:
+                overall_reason = "no_authorized_target"
+            else:
+                skipped_reasons = list(
+                    dict.fromkeys(o.reason for o in combined_outcomes if o.skipped and o.reason)
                 )
-            )
+                overall_reason = (
+                    skipped_reasons[0]
+                    if len(skipped_reasons) == 1
+                    else (
+                        combined_outcomes[0].reason
+                        if len(combined_outcomes) == 1
+                        else "all_targets_skipped"
+                    )
+                )
         else:
             failed_reasons = list(
                 dict.fromkeys(

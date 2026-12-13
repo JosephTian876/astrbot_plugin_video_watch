@@ -348,7 +348,11 @@
     const hasPlatPrefix = /^(QQ|抖音|B站|哔哩哔哩)\s*[·•\-:：]/.test(name) || name.includes("QQ");
     const base = hasPlatPrefix ? name : `${name} · ${plat}私聊`;
     const role = String(target.role_name || "").trim();
-    return role ? `${base}（角色：${role}）` : base;
+    const tags = [];
+    if (target.is_core === true) tags.push("核心主人");
+    if (target.proactive_authorized === false) tags.push("未授权主动联系");
+    const tagSuffix = tags.length > 0 ? ` [${tags.join(" · ")}]` : "";
+    return (role ? `${base}（角色：${role}）` : base) + tagSuffix;
   }
 
   function formatTimestampMmSs(seconds) {
@@ -540,6 +544,10 @@
         fetch_bilibili_subtitles: true,
         fetch_bilibili_danmaku: true,
         max_ffmpeg_concurrency: 2,
+        download_timeout_s: 90,
+        http_timeout_s: 15,
+        download_concurrency: 4,
+        bilibili_preferred_qn: 32,
       },
       understanding: {
         vision_provider_id: "gemini-flash-vision",
@@ -684,6 +692,7 @@
         daily_reply_limit: 10,
         min_reply_interval_s: 45,
         watch_video_before_reply: true,
+        watch_video_timeout_s: 60,
         record_to_companion: true,
         web_search_enabled: false,
         web_search_daily_limit: 10,
@@ -940,6 +949,8 @@
         call_name: "小陈",
         role_name: "演示角色",
         platform: "aiocqhttp",
+        is_core: true,
+        proactive_authorized: true,
       },
       {
         id: "23000045",
@@ -949,6 +960,8 @@
         call_name: "阿明",
         role_name: "演示角色",
         platform: "aiocqhttp",
+        is_core: false,
+        proactive_authorized: true,
       },
     ];
 
@@ -5997,7 +6010,13 @@
           const rawLabel = String(t.label || t.id || "").trim();
           const hasPrefix = /^(QQ|抖音|B站|哔哩哔哩)\s*[·•\-:：]/.test(rawLabel);
           const chipText = hasPrefix ? rawLabel : `${labelPlatform(t.platform)} · ${rawLabel}`;
-          return `<span class="chip">${escapeHtml(chipText)}</span>`;
+          const coreBadge = t.is_core === true
+            ? ` <span class="mini-badge is-running">核心主人</span>`
+            : "";
+          const unauthBadge = t.proactive_authorized === false
+            ? ` <span class="mini-badge is-warn">未授权主动联系</span>`
+            : "";
+          return `<span class="chip">${escapeHtml(chipText)}${coreBadge}${unauthBadge}</span>`;
         })
         .join("");
     } else {

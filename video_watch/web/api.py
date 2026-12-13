@@ -271,8 +271,12 @@ def _load_schema_defaults() -> tuple[
 
 _CONFIG_NUMERIC_BOUNDS: dict[tuple[str, str], tuple[int | float | None, int | float | None]] = {
     ("extract", "max_ffmpeg_concurrency"): (1, 8),
+    ("extract", "download_timeout_s"): (15, 600),
+    ("extract", "http_timeout_s"): (5, 120),
+    ("extract", "download_concurrency"): (1, 12),
     ("understanding", "long_video_threshold_s"): (30, 3600),
     ("comment_interact", "web_search_timeout_s"): (3, 25),
+    ("comment_interact", "watch_video_timeout_s"): (15, 300),
     ("memory", "digest_refresh_ttl_hours"): (1, 8760),
     ("memory", "refresh_candidate_min_age_days"): (0, 3650),
     ("memory", "topic_digest_every_n"): (1, 500),
@@ -641,6 +645,8 @@ def _validate_config_value(
             raise ValueError(f"配置项 {full_key} 必须为整数")
         if isinstance(options, list) and options and num not in options:
             raise ValueError(f"配置项 {full_key} 仅支持以下取值：{options}")
+        if (sec_name, key) == ("extract", "bilibili_preferred_qn") and num not in (16, 32, 64, 80):
+            raise ValueError(f"配置项 {full_key} 仅支持以下取值：[16, 32, 64, 80]")
         if (sec_name, key) in _ZERO_UNLIMITED_NORMALIZE_KEYS and num == UNLIMITED_CAP:
             num = 0
         cap_bounds = _UNLIMITED_CAP_KEYS.get((sec_name, key))
@@ -2138,6 +2144,9 @@ class VideoWatchWebAPI:
             persona_id = str(item.get("persona_id") or "").strip()
             label = str(item.get("label") or call_name or display_name or tid or umo).strip()
             note = str(item.get("note") or "").strip()
+            raw_auth = item.get("proactive_authorized")
+            proactive_authorized = True if raw_auth is None else bool(raw_auth)
+            is_core = bool(item.get("is_core", False))
             out.append(
                 {
                     "id": tid or umo,
@@ -2150,6 +2159,8 @@ class VideoWatchWebAPI:
                     "persona_id": persona_id,
                     "label": label,
                     "note": note,
+                    "proactive_authorized": proactive_authorized,
+                    "is_core": is_core,
                 }
             )
         return out
@@ -2778,8 +2789,37 @@ class VideoWatchWebAPI:
         if bridge is not None:
             resolve_fn = getattr(bridge, "resolve_qq_target_umos", None)
             if callable(resolve_fn):
+                supports_auth_kw = False
                 try:
-                    umos = [str(u).strip() for u in (resolve_fn() or ()) if str(u).strip()]
+                    sig = inspect.signature(resolve_fn)
+                    supports_auth_kw = (
+                        "require_proactive_auth" in sig.parameters
+                        or any(
+                            p.kind is inspect.Parameter.VAR_KEYWORD
+                            for p in sig.parameters.values()
+                        )
+                    )
+                except (TypeError, ValueError):
+                    supports_auth_kw = False
+                try:
+                    if supports_auth_kw:
+                        umos = [
+                            str(u).strip()
+                            for u in (resolve_fn(require_proactive_auth=True) or ())
+                            if str(u).strip()
+                        ]
+                        if not umos:
+                            umos = [
+                                str(u).strip()
+                                for u in (resolve_fn(require_proactive_auth=False) or ())
+                                if str(u).strip()
+                            ]
+                    else:
+                        umos = [
+                            str(u).strip()
+                            for u in (resolve_fn() or ())
+                            if str(u).strip()
+                        ]
                     if umos:
                         return umos[0]
                 except Exception:

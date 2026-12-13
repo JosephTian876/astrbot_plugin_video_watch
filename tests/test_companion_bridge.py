@@ -499,8 +499,9 @@ async def test_bridge_respects_proactive_denied_and_stop_codes(
     )
     out = await bridge.submit_proactive_share(_sample_digest("douyin"))
     assert out.accepted is False
+    assert out.channel == "private_companion"
     assert out.skipped_count == 1
-    assert out.reason == "proactive_denied"
+    assert out.reason == "no_authorized_target"
 
     # 2. RunResult stop_code / contact-skipped counted as skipped, not delivered
     api_skip = FakeCompanionAPI(

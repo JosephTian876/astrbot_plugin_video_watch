@@ -338,6 +338,10 @@ def build_watch_config(
         "bili_include_subtitles": _bool(ext, "fetch_bilibili_subtitles", True),
         "bili_include_danmaku": _bool(ext, "fetch_bilibili_danmaku", True),
         "max_ffmpeg_concurrency": min(8, _int(ext, "max_ffmpeg_concurrency", 2, lo=1)),
+        "http_timeout_s": min(120.0, _float(ext, "http_timeout_s", 15.0, lo=5.0)),
+        "download_timeout_s": min(600.0, _float(ext, "download_timeout_s", 90.0, lo=15.0)),
+        "download_concurrency": min(12, _int(ext, "download_concurrency", 4, lo=1)),
+        "bilibili_preferred_qn": ext.get("bilibili_preferred_qn", 32),
         "browser_enabled": _bool(brw, "enable_browser_fallback", True),
         "browser_headless": _bool(brw, "headless", False),
         "browser_background_window": _bool(brw, "background_window", True),
@@ -919,10 +923,24 @@ class VideoWatchPlugin(Star):
             if self.watch_config is not None
             else None
         )
+        prev_bili_pool = (
+            (
+                self.watch_config.download_concurrency,
+                self.watch_config.http_timeout_s,
+                self.watch_config.download_timeout_s,
+            )
+            if self.watch_config is not None
+            else None
+        )
         self.watch_config = build_watch_config(self.config, data_dir=self.data_dir)
         proxy_changed = prev_proxy is not None and prev_proxy != (
             self.watch_config.proxy_url,
             self.watch_config.respect_env_proxy,
+        )
+        bili_pool_changed = prev_bili_pool is not None and prev_bili_pool != (
+            self.watch_config.download_concurrency,
+            self.watch_config.http_timeout_s,
+            self.watch_config.download_timeout_s,
         )
         self.reactive_config = ReactiveConfig.from_plugin_config(self.config)
         self.proactive_config = ProactiveConfig.from_plugin_config(self.config)
@@ -964,7 +982,7 @@ class VideoWatchPlugin(Star):
                 await self.bili_auth.close()
         if self.bili_http_client is not None:
             self.bili_http_client.config = self.watch_config
-            if proxy_changed:
+            if proxy_changed or bili_pool_changed:
                 await self.bili_http_client.close()
         if self.bili_comment_client is not None:
             self.bili_comment_client.config = self.watch_config

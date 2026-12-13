@@ -822,7 +822,119 @@ class CompanionBridge:
             return []
         if not raw:
             return []
-        return [str(uid).strip() for uid in raw if str(uid).strip()]
+        seen: set[str] = set()
+        out: list[str] = []
+        for uid in raw:
+            cleaned = str(uid).strip()
+            if cleaned and cleaned not in seen:
+                seen.add(cleaned)
+                out.append(cleaned)
+        return out
+
+    @staticmethod
+    def _discover_core_pairing_targets(api: Any) -> set[str]:
+        """Read-only lookup of `AuthorizationTier.CORE` pairing targets when exposed by PC."""
+        fn = getattr(api, "mobile_core_pairing_candidates", None)
+        if not callable(fn):
+            return set()
+        try:
+            raw = fn()
+        except Exception as exc:
+            logger.debug("mobile_core_pairing_candidates() raised: %s", exc)
+            return set()
+        if not raw:
+            return set()
+        return {str(uid).strip() for uid in raw if str(uid).strip()}
+
+    @classmethod
+    def _is_target_proactive_authorized(
+        cls,
+        application: Any,
+        target_ctx: Any,
+        at: datetime | None = None,
+    ) -> bool:
+        """Read-only check whether a companion target permits `proactive.contact`.
+
+        - Uses `application.proactive.proactive_denied` when available (`not denied`).
+        - Fail-open (`True`) for older `private_companion` versions or minimal mocks lacking it.
+        - On unexpected exception, returns `False` to skip that single target without affecting others.
+        """
+        proactive = getattr(application, "proactive", None) if application is not None else None
+        denied_fn = getattr(proactive, "proactive_denied", None) if proactive is not None else None
+        if not callable(denied_fn):
+            return True
+        eff_at = at if at is not None else cls._resolve_timestamp(application, None)
+        try:
+            return not cls._check_proactive_denied(application, target_ctx, eff_at)
+        except Exception as exc:
+            logger.debug("_is_target_proactive_authorized raised (skipping target): %s", exc)
+            return False
+
+    def _discover_authorized_pairing_targets(
+        self,
+        api: Any,
+        *,
+        prefer_platform: str | None = None,
+        now: datetime | None = None,
+    ) -> tuple[list[str], list[str]]:
+        """Partition discovered pairing targets into `(authorized_ids, denied_ids)`.
+
+        Ordering among authorized targets:
+        1. `AuthorizationTier.CORE` targets (`mobile_core_pairing_candidates`) first;
+        2. Targets matching `prefer_platform` (when supplied) next;
+        3. Deterministic original order.
+        Minimal stubs without `mobile_target_context` retain all candidates as authorized.
+        """
+        raw_candidates = self._discover_pairing_targets(api)
+        core_set = self._discover_core_pairing_targets(api)
+        all_candidates = list(raw_candidates)
+        seen = set(all_candidates)
+        for cuid in sorted(core_set):
+            if cuid not in seen:
+                seen.add(cuid)
+                all_candidates.append(cuid)
+        if not all_candidates:
+            return [], []
+
+        resolve_ctx = getattr(api, "mobile_target_context", None)
+        if not callable(resolve_ctx):
+            ordered = sorted(
+                enumerate(all_candidates),
+                key=lambda pair: (0 if pair[1] in core_set else 1, pair[0]),
+            )
+            return [uid for _idx, uid in ordered], []
+
+        auth_rows: list[tuple[int, int, int, str]] = []
+        denied_ids: list[str] = []
+        for idx, uid in enumerate(all_candidates):
+            try:
+                triple = resolve_ctx(uid)
+            except Exception as exc:
+                logger.debug(
+                    "mobile_target_context(%s) raised during auth discovery: %s",
+                    redact_identifier(uid),
+                    exc,
+                )
+                continue
+            if not (isinstance(triple, tuple) and len(triple) == 3):
+                continue
+            _session, application, target_ctx = triple
+            if application is None or target_ctx is None:
+                continue
+            at = self._resolve_timestamp(application, now)
+            if self._is_target_proactive_authorized(application, target_ctx, at):
+                core_rank = 0 if uid in core_set else 1
+                plat_rank = (
+                    0
+                    if (prefer_platform and self._matches_platform_filter(target_ctx, prefer_platform))
+                    else 1
+                )
+                auth_rows.append((core_rank, plat_rank, idx, uid))
+            else:
+                denied_ids.append(uid)
+
+        auth_rows.sort(key=lambda row: (row[0], row[1], row[2]))
+        return [row[3] for row in auth_rows], denied_ids
 
     @staticmethod
     def _has_proactive_contract(application: Any) -> bool:
@@ -1112,7 +1224,7 @@ class CompanionBridge:
             return {}, {}
 
     def resolve_primary_user_id(self, *, prefer_platform: str = "aiocqhttp") -> str:
-        """Return primary paired companion user_id (or '') strictly read-only."""
+        """Return primary paired companion user_id (preferring authorized CORE targets) strictly read-only."""
         api, _source, _version = self.discover_api()
         if api is None:
             return ""
@@ -1121,19 +1233,30 @@ class CompanionBridge:
             return str(resolved[0] or "").strip()
         if self.config.target_user_ids:
             return str(self.config.target_user_ids[0] or "").strip()
+        auth_ids, denied_ids = self._discover_authorized_pairing_targets(
+            api, prefer_platform=prefer_platform
+        )
+        if auth_ids:
+            return str(auth_ids[0] or "").strip()
+        if denied_ids:
+            return str(denied_ids[0] or "").strip()
         discovered = self._discover_pairing_targets(api)
         return str(discovered[0] or "").strip() if discovered else ""
 
-    def list_companion_targets_rich(self) -> list[dict[str, str]]:
-        """List paired private_companion targets with rich read-only identity metadata for Dashboard."""
+    def list_companion_targets_rich(self) -> list[dict[str, Any]]:
+        """List paired private_companion targets with rich read-only identity & authorization metadata."""
         api, _source, _version = self.discover_api()
         if api is None:
             return []
         resolve_ctx = getattr(api, "mobile_target_context", None)
+        core_set = self._discover_core_pairing_targets(api)
         discovered = self._discover_pairing_targets(api)
-        targets: list[dict[str, str]] = []
+        for cuid in sorted(core_set):
+            if cuid not in discovered:
+                discovered.append(cuid)
+        indexed_targets: list[tuple[int, int, int, dict[str, Any]]] = []
         seen: set[str] = set()
-        for uid in discovered:
+        for idx, uid in enumerate(discovered):
             if uid in seen:
                 continue
             seen.add(uid)
@@ -1144,6 +1267,8 @@ class CompanionBridge:
             role_name = ""
             role_relation = ""
             persona_id = ""
+            is_core = uid in core_set
+            proactive_authorized = True
             if callable(resolve_ctx):
                 try:
                     triple = resolve_ctx(uid)
@@ -1152,6 +1277,10 @@ class CompanionBridge:
                         pkind = self._resolve_target_platform_kind(target_ctx) or "unknown"
                         umo = self._build_target_umo(api, target_ctx, uid)
                         display_name = self._lookup_cached_display_name(api, target_ctx, uid)
+                        at = self._resolve_timestamp(application, None)
+                        proactive_authorized = self._is_target_proactive_authorized(
+                            application, target_ctx, at
+                        )
                         role_fields, rel_fields = self._read_profile_fields_sync(
                             api, application, target_ctx
                         )
@@ -1182,23 +1311,29 @@ class CompanionBridge:
                 label_bits.append(f"角色:{role_name}")
             label_bits.append(f"{platform_label} · {redacted}")
             note_bits = [b for b in (role_relation, display_name if display_name != call_name else "") if b]
-            targets.append(
-                {
-                    "id": uid,
-                    "umo": umo,
-                    "platform": pkind,
-                    "display_name": display_name,
-                    "call_name": call_name,
-                    "role_name": role_name,
-                    "role_relation": role_relation,
-                    "persona_id": persona_id,
-                    "label": " · ".join(label_bits),
-                    "note": " / ".join(note_bits)[:120],
-                }
+            if not proactive_authorized:
+                note_bits.append("未授权主动联系")
+            entry: dict[str, Any] = {
+                "id": uid,
+                "umo": umo,
+                "platform": pkind,
+                "display_name": display_name,
+                "call_name": call_name,
+                "role_name": role_name,
+                "role_relation": role_relation,
+                "persona_id": persona_id,
+                "proactive_authorized": proactive_authorized,
+                "is_core": is_core,
+                "label": " · ".join(label_bits),
+                "note": " / ".join(note_bits)[:120],
+            }
+            indexed_targets.append(
+                (0 if proactive_authorized else 1, 0 if is_core else 1, idx, entry)
             )
-        return targets
+        indexed_targets.sort(key=lambda row: (row[0], row[1], row[2]))
+        return [row[3] for row in indexed_targets]
 
-    def list_companion_targets(self) -> list[dict[str, str]]:
+    def list_companion_targets(self) -> list[dict[str, Any]]:
         """List discovered private_companion targets (rich superset of `{id, label, platform}`)."""
         return self.list_companion_targets_rich()
 
@@ -1861,7 +1996,88 @@ class CompanionBridge:
                         if str(uid).strip()
                     ]
                     if not resolved_targets:
-                        resolved_targets = self._discover_pairing_targets(api)
+                        auth_ids, denied_ids = self._discover_authorized_pairing_targets(
+                            api,
+                            prefer_platform=platform_filter,
+                            now=now,
+                        )
+                        if administrator_test:
+                            resolved_targets = auth_ids + denied_ids
+                        elif auth_ids:
+                            # When platform_filter is set, ensure we don't mask a platform-specific
+                            # all-denied case with an unrelated platform's authorized target.
+                            if platform_filter and callable(getattr(api, "mobile_target_context", None)):
+                                resolve_ctx_fn = api.mobile_target_context
+                                matched_auth: list[str] = []
+                                for uid in auth_ids:
+                                    try:
+                                        tr = resolve_ctx_fn(uid)
+                                        if (
+                                            isinstance(tr, tuple)
+                                            and len(tr) == 3
+                                            and self._matches_platform_filter(tr[2], platform_filter)
+                                        ):
+                                            matched_auth.append(uid)
+                                    except Exception:
+                                        continue
+                                if matched_auth:
+                                    resolved_targets = matched_auth
+                                else:
+                                    matched_denied: list[str] = []
+                                    for uid in denied_ids:
+                                        try:
+                                            tr = resolve_ctx_fn(uid)
+                                            if (
+                                                isinstance(tr, tuple)
+                                                and len(tr) == 3
+                                                and self._matches_platform_filter(tr[2], platform_filter)
+                                            ):
+                                                matched_denied.append(uid)
+                                        except Exception:
+                                            continue
+                                    if matched_denied:
+                                        denied_outcomes = [
+                                            ShareTargetOutcome(
+                                                target_redacted=redact_identifier(uid),
+                                                channel="private_companion",
+                                                accepted=False,
+                                                skipped=True,
+                                                reason="proactive_denied",
+                                                target_user_id=uid,
+                                            )
+                                            for uid in matched_denied
+                                        ]
+                                        return ShareOutcome(
+                                            accepted=False,
+                                            channel="private_companion",
+                                            reason="no_authorized_target",
+                                            skipped_count=len(denied_outcomes),
+                                            outcomes=denied_outcomes,
+                                        )
+                                    resolved_targets = auth_ids
+                            else:
+                                resolved_targets = auth_ids
+                        elif denied_ids:
+                            # Auto-discovery found only unauthorized targets: NEVER fall back to
+                            # standalone_fallback_umos (respect private_companion governance!).
+                            denied_outcomes = [
+                                ShareTargetOutcome(
+                                    target_redacted=redact_identifier(uid),
+                                    channel="private_companion",
+                                    accepted=False,
+                                    skipped=True,
+                                    reason="proactive_denied",
+                                    target_user_id=uid,
+                                )
+                                for uid in denied_ids
+                            ]
+                            return ShareOutcome(
+                                accepted=False,
+                                channel="private_companion",
+                                reason="no_authorized_target",
+                                skipped_count=len(denied_outcomes),
+                                outcomes=denied_outcomes,
+                            )
                     if resolved_targets:
                         return await self._submit_via_path_1a(
                             api=api,
@@ -2299,19 +2515,39 @@ class CompanionBridge:
     def resolve_qq_target_umos(
         self,
         explicit_umos: Sequence[str] | None = None,
+        *,
+        require_proactive_auth: bool = True,
     ) -> list[str]:
-        """Resolve paired QQ private UMO strings for direct media delivery."""
+        """Resolve paired QQ private UMO strings for direct media delivery.
+
+        When `require_proactive_auth=True` (default), filters out `proactive_denied` targets so
+        unpaired/revoked strangers never receive unsolicited QQ private messages (`result=16`).
+        """
         if explicit_umos:
             return [str(u).strip() for u in explicit_umos if str(u).strip()]
 
         resolved_umos: list[str] = []
         seen: set[str] = set()
+        pc_denied_all = False
 
         api, _src, _ver = self.discover_api()
         if api is not None:
             resolve_ctx = getattr(api, "mobile_target_context", None)
-            target_ids = list(self.config.target_user_ids) or self._discover_pairing_targets(api)
+            explicit_cfg_ids = [str(uid).strip() for uid in (self.config.target_user_ids or ()) if str(uid).strip()]
+            if explicit_cfg_ids:
+                target_ids = explicit_cfg_ids
+            else:
+                auth_ids, denied_ids = self._discover_authorized_pairing_targets(
+                    api, prefer_platform="aiocqhttp"
+                )
+                if require_proactive_auth:
+                    target_ids = auth_ids
+                    pc_denied_all = (not auth_ids) and bool(denied_ids)
+                else:
+                    target_ids = auth_ids + denied_ids
+
             if callable(resolve_ctx):
+                any_qq_checked = False
                 for uid in target_ids:
                     try:
                         triple = resolve_ctx(uid)
@@ -2319,8 +2555,13 @@ class CompanionBridge:
                         continue
                     if not (isinstance(triple, tuple) and len(triple) == 3):
                         continue
-                    target_ctx = triple[2]
+                    _session, application, target_ctx = triple
                     if not self._matches_platform_filter(target_ctx, "aiocqhttp"):
+                        continue
+                    any_qq_checked = True
+                    if require_proactive_auth and not self._is_target_proactive_authorized(
+                        application, target_ctx
+                    ):
                         continue
                     scope = getattr(target_ctx, "scope", None)
                     platform_id = str(getattr(scope, "platform", "") or "default").strip()
@@ -2330,8 +2571,10 @@ class CompanionBridge:
                         if umo not in seen:
                             seen.add(umo)
                             resolved_umos.append(umo)
+                if require_proactive_auth and explicit_cfg_ids and any_qq_checked and not resolved_umos:
+                    pc_denied_all = True
 
-        if not resolved_umos:
+        if not resolved_umos and not pc_denied_all:
             for umo in self.config.standalone_fallback_umos:
                 if umo not in seen and self._matches_umo_platform_filter(umo, "aiocqhttp"):
                     seen.add(umo)
@@ -3095,8 +3338,15 @@ class CompanionBridge:
         candidates: list[str] = []
         if user_id and str(user_id).strip():
             candidates = [str(user_id).strip()]
+        elif self.config.target_user_ids:
+            candidates = list(self.config.target_user_ids)
         else:
-            candidates = list(self.config.target_user_ids) or self._discover_pairing_targets(api)
+            auth_ids, denied_ids = self._discover_authorized_pairing_targets(
+                api, prefer_platform=prefer_platform
+            )
+            # Prefer proactive-authorized (CORE-first) targets so unauthorized strangers never hijack
+            # RoleBrowseGate; fall back to raw/denied candidates ONLY when zero authorized targets exist.
+            candidates = auth_ids if auth_ids else denied_ids
 
         fallback_match: tuple[str, Any, Any, Any] | None = None
         for uid in candidates:
@@ -3250,6 +3500,12 @@ class CompanionBridge:
             cleaned = str(cid or "").strip()
             if cleaned:
                 return cleaned, None
+
+        core_set = self._discover_core_pairing_targets(api)
+        if core_set:
+            for cid in sorted(core_set):
+                if cid:
+                    return cid, None
 
         candidates_fn = getattr(api, "mobile_pairing_candidates", None)
         if callable(candidates_fn):

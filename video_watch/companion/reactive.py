@@ -826,6 +826,7 @@ class VideoWatchService:
         persona_taste_profile: str = "",
         taste_provider_id: str = "",
         umo: str = "",
+        fallback_reason: str = "",
     ) -> VideoDigest:
         fn = self.understand_engine.understand
         kwargs: dict[str, Any] = {"analysis_depth": analysis_depth}
@@ -846,6 +847,8 @@ class VideoWatchService:
                 kwargs["taste_provider_id"] = taste_provider_id
             if umo and (has_varkw or "umo" in sig.parameters):
                 kwargs["umo"] = umo
+            if fallback_reason and (has_varkw or "fallback_reason" in sig.parameters):
+                kwargs["fallback_reason"] = fallback_reason
         except (TypeError, ValueError):
             pass
         return await fn(media, **kwargs)
@@ -1246,6 +1249,7 @@ class VideoWatchService:
         persona_taste_profile: str = "",
         taste_provider_id: str = "",
         umo: str = "",
+        download_timeout_override: float | None = None,
     ) -> tuple[VideoDigest, list[Path]]:
         """Download media/note assets into a temp workdir, run multimodal understanding, and cache thumbs."""
         mkey = media.media_key
@@ -1295,21 +1299,51 @@ class VideoWatchService:
                     if self.watch_config.max_download_bytes <= 0
                     else self.watch_config.max_download_bytes
                 )
+                dl_exc_note = ""
                 if (
                     media.preferred_download_urls(prefer_lowbr=self.watch_config.prefer_lowbr)
                     and provider is not None
                     and hasattr(provider, "download_video")
                 ):
+                    dl_fn = provider.download_video
+                    dl_kwargs: dict[str, Any] = {
+                        "max_bytes": eff_max_bytes,
+                        "prefer_lowbr": self.watch_config.prefer_lowbr,
+                    }
+                    if download_timeout_override is not None and download_timeout_override > 0:
+                        try:
+                            sig = inspect.signature(dl_fn)
+                            has_varkw = any(
+                                p.kind == inspect.Parameter.VAR_KEYWORD
+                                for p in sig.parameters.values()
+                            )
+                            if has_varkw or "timeout_s" in sig.parameters:
+                                dl_kwargs["timeout_s"] = float(download_timeout_override)
+                        except (TypeError, ValueError):
+                            pass
                     try:
-                        local_video_path = await provider.download_video(
+                        coro = dl_fn(
                             media,
                             workdir / f"{_safe_thumb_prefix(mkey)}.mp4",
-                            max_bytes=eff_max_bytes,
-                            prefer_lowbr=self.watch_config.prefer_lowbr,
+                            **dl_kwargs,
+                        )
+                        if download_timeout_override is not None and download_timeout_override > 0:
+                            local_video_path = await asyncio.wait_for(
+                                coro, timeout=float(download_timeout_override)
+                            )
+                        else:
+                            local_video_path = await coro
+                    except asyncio.TimeoutError:
+                        dl_exc_note = f"视频下载超时（>{float(download_timeout_override or 0):.0f}s）"
+                        logger.warning(
+                            "Video download timed out for %s (>%.1fs); falling back to Tier-3.5 subtitles/danmaku/cover.",
+                            mkey,
+                            float(download_timeout_override or 0),
                         )
                     except Exception as exc:
+                        dl_exc_note = str(exc) or type(exc).__name__
                         logger.warning(
-                            "Video download failed for %s (%s); falling back cleanly.",
+                            "Video download failed for %s (%s); falling back to Tier-3.5 subtitles/danmaku/cover.",
                             mkey,
                             exc,
                         )
@@ -1323,17 +1357,34 @@ class VideoWatchService:
                         umo=umo,
                     )
                 else:
-                    fallback_reason = (
+                    fallback_reason = dl_exc_note or (
                         "视频流不可用（已保留文案/字幕/弹幕/热评）"
                         if eff_max_bytes <= 0
                         else "视频流不可用或超出下载体积上限（已保留文案/字幕/弹幕/热评）"
                     )
-                    digest = build_metadata_only_digest(
-                        media,
-                        analysis_depth=eff_depth,
-                        reason=fallback_reason,
-                    )
-                    digest.cacheable = False
+                    try:
+                        digest = await self._call_understand_engine(
+                            media,
+                            transport=None,
+                            local_video_path=None,
+                            analysis_depth=eff_depth,
+                            persona_taste_profile=eff_profile,
+                            taste_provider_id=eff_taste_pid,
+                            umo=umo,
+                            fallback_reason=fallback_reason,
+                        )
+                    except Exception as exc:
+                        logger.debug(
+                            "Tier-3.5 fallback engine call failed for %s (%s); using metadata_only.",
+                            mkey,
+                            exc,
+                        )
+                        digest = build_metadata_only_digest(
+                            media,
+                            analysis_depth=eff_depth,
+                            reason=fallback_reason,
+                        )
+                        digest.cacheable = False
 
             if collect_thumbs and self.reactive_config.inject_keyframes_to_chat:
                 thumbs = await self._cache_media_thumbs(
@@ -1356,6 +1407,7 @@ class VideoWatchService:
         taste_provider_id: str = "",
         umo: str = "",
         bill_to_watch_limit: bool | None = None,
+        download_timeout_override: float | None = None,
     ) -> WatchResult:
         """Understand an already-fetched Douyin or Bilibili VideoMedia with SQLite caching.
 
@@ -1395,6 +1447,7 @@ class VideoWatchService:
             persona_taste_profile=persona_taste_profile,
             taste_provider_id=taste_provider_id,
             umo=umo,
+            download_timeout_override=download_timeout_override,
         )
 
         if not digest.tname and media.tname:
@@ -1742,6 +1795,7 @@ class VideoWatchService:
         taste_provider_id: str = "",
         umo: str = "",
         bill_to_watch_limit: bool | None = None,
+        download_timeout_override: float | None = None,
     ) -> WatchResult:
         """Resolve any Douyin or Bilibili URL / share text / BV / av / aweme_id and watch it."""
         resolved = await self._parse_and_resolve_ref(ref_or_text, source_channel=source_channel)
@@ -1794,6 +1848,7 @@ class VideoWatchService:
                 taste_provider_id=taste_provider_id,
                 umo=umo,
                 bill_to_watch_limit=bill_to_watch_limit,
+                download_timeout_override=download_timeout_override,
             )
             result.ref = resolved
             return result

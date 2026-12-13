@@ -1019,7 +1019,9 @@ class WatchConfig:
     max_note_images: int = 6
     comment_count: int = 8
     http_timeout_s: float = 15.0
-    download_timeout_s: float = 45.0
+    download_timeout_s: float = 90.0
+    download_concurrency: int = 4
+    bilibili_preferred_qn: int = 32
     proxy_url: str = ""
     respect_env_proxy: bool = False
     prefer_lowbr: bool = True
@@ -1173,6 +1175,10 @@ class WatchConfig:
             ("fetch_bilibili_danmaku", "bili_include_danmaku"),
             ("bili_include_danmaku", "bili_include_danmaku"),
             ("max_ffmpeg_concurrency", "max_ffmpeg_concurrency"),
+            ("http_timeout_s", "http_timeout_s"),
+            ("download_timeout_s", "download_timeout_s"),
+            ("download_concurrency", "download_concurrency"),
+            ("bilibili_preferred_qn", "bilibili_preferred_qn"),
         ):
             if src_k in extract and dst_k not in flat:
                 flat[dst_k] = extract[src_k]
@@ -1440,11 +1446,23 @@ class WatchConfig:
                 min_positive=1,
             ),
             comment_count=_safe_int(cfg.get("comment_count"), defaults.comment_count),
-            http_timeout_s=_safe_float(
-                cfg.get("http_timeout_s"), defaults.http_timeout_s
+            http_timeout_s=_clamp_float(
+                cfg.get("http_timeout_s"), defaults.http_timeout_s, 5.0, 120.0
             ),
-            download_timeout_s=_safe_float(
-                cfg.get("download_timeout_s"), defaults.download_timeout_s
+            download_timeout_s=_clamp_float(
+                cfg.get("download_timeout_s"), defaults.download_timeout_s, 15.0, 600.0
+            ),
+            download_concurrency=max(
+                1,
+                min(
+                    12,
+                    _safe_int(
+                        cfg.get("download_concurrency"), defaults.download_concurrency
+                    ),
+                ),
+            ),
+            bilibili_preferred_qn=_normalize_bilibili_preferred_qn(
+                cfg.get("bilibili_preferred_qn"), defaults.bilibili_preferred_qn
             ),
             proxy_url=str(cfg.get("proxy_url", defaults.proxy_url) or "").strip(),
             respect_env_proxy=_safe_bool(
@@ -1809,6 +1827,11 @@ class WatchConfig:
             ),
         )
 
+    @classmethod
+    def from_plugin_config(cls, cfg: Mapping[str, Any] | None) -> WatchConfig:
+        """Alias for `from_mapping` accepting nested plugin config dicts."""
+        return cls.from_mapping(cfg)
+
 
 # Backward-compatible aliases for Douyin modules/callers
 DouyinRef = MediaRef
@@ -1849,6 +1872,32 @@ def _safe_bool(value: Any, default: bool = False) -> bool:
     if text in ("0", "false", "no", "off"):
         return False
     return default
+
+
+VALID_BILIBILI_PREFERRED_QNS: tuple[int, ...] = (16, 32, 64, 80)
+
+
+def _clamp_float(value: Any, default: float, lo: float, hi: float) -> float:
+    val = _safe_float(value, default)
+    if val != val or math.isinf(val):
+        val = default
+    return max(lo, min(hi, val))
+
+
+def _normalize_bilibili_preferred_qn(value: Any, default: int = 32) -> int:
+    """Parse Bilibili preferred quality `qn` (accepts int or numeric str); invalid falls back to 32."""
+    if value is None or isinstance(value, bool):
+        return default if default in VALID_BILIBILI_PREFERRED_QNS else 32
+    try:
+        if isinstance(value, float):
+            if not math.isfinite(value) or not value.is_integer():
+                return default
+            qn = int(value)
+        else:
+            qn = int(str(value).strip(), 10)
+    except (TypeError, ValueError):
+        return default
+    return qn if qn in VALID_BILIBILI_PREFERRED_QNS else default
 
 
 def _clamp_owner_taste_bias_weight(value: Any, default: float = 0.8) -> float:

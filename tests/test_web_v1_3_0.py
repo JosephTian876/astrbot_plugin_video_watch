@@ -1253,8 +1253,8 @@ def test_v1_3_3_settings_6_scoped_pages_compact_picker_and_non_streaming_contrac
     all_dups = {k: c for k, c in Counter(all_keys).items() if c > 1}
     assert dups == {}, f"Duplicate data-cfg inside #settings-form: {dups}"
     assert all_dups == {}, f"Duplicate data-cfg across index.html: {all_dups}"
-    assert len(form_keys) == 131
-    assert len(all_keys) == 132
+    assert len(form_keys) == 136
+    assert len(all_keys) == 137
 
     # 2b. Verify ALL 9 model controls live in dedicated `models` sub-page, and other sub-pages stay clean
     m_models = re.search(r'<div id="settings-page-models"[\s\S]*?(?=<div id="settings-page-general-basic")', form_html)
@@ -1375,6 +1375,11 @@ def test_v1_3_3_settings_6_scoped_pages_compact_picker_and_non_streaming_contrac
         'id="qr-import-file"',
         'id="qr-bili-refresh-input"',
         'data-cfg="understanding.thinking_mode"',
+        'data-cfg="extract.download_timeout_s"',
+        'data-cfg="extract.http_timeout_s"',
+        'data-cfg="extract.download_concurrency"',
+        'data-cfg="extract.bilibili_preferred_qn" data-type="int"',
+        'data-cfg="comment_interact.watch_video_timeout_s"',
         'data-cfg="proactive.bili_following_only"',
         'data-cfg="proactive.exempt_social_watch_from_limit"',
         'data-cfg="proactive.owner_taste_bias_weight"',
@@ -1430,6 +1435,10 @@ def test_v1_3_3_settings_6_scoped_pages_compact_picker_and_non_streaming_contrac
         "resolveAudioStatusBadge",
         "renderCommentInteractDouyinStatus",
         "handleRunDouyinCommentInteract",
+        "proactive_authorized",
+        "is_core",
+        "核心主人",
+        "未授权主动联系",
         "未直听音频 · STT 已转写",
         "未听到音频 · STT 无口播",
     ):

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import html
+import math
 import re
 import time
 import urllib.parse
@@ -70,6 +71,45 @@ BILI_FAV_RESOURCE_LIST_URL = "https://api.bilibili.com/x/v3/fav/resource/list"
 
 _FAV_FID_URL_RE = re.compile(r"(?:[?&](?:fid|media_id)=|/medialist/detail/ml|/favlist\?[^#]*?fid=)(\d{4,20})", re.IGNORECASE)
 _FAV_ML_RE = re.compile(r"^(?:ml|fid|media_id)[:=]?\s*(\d{4,20})$", re.IGNORECASE)
+
+_RANGE_PROBE_CHUNK_BYTES = 2_097_152  # 2 MiB first Range probe (0 extra RTT)
+_RANGE_MIN_PART_BYTES = 1_572_864  # 1.5 MiB minimum remaining chunk per concurrent worker
+_CONTENT_RANGE_RE = re.compile(r"^bytes\s+(\d+)-(\d+)/(\d+)$", re.IGNORECASE)
+
+_QN_FALLBACK_ORDERS: dict[int, tuple[int, ...]] = {
+    16: (16, 32, 64),
+    32: (32, 16, 64),
+    64: (64, 32, 16),
+    80: (80, 64, 32, 16),
+}
+
+
+def get_bilibili_qn_order(preferred_qn: Any = 32) -> tuple[int, ...]:
+    """Return Bilibili playurl `qn` preference fallback order for the configured target quality."""
+    if preferred_qn is None or isinstance(preferred_qn, bool):
+        return _QN_FALLBACK_ORDERS[32]
+    try:
+        qn = int(str(preferred_qn).strip(), 10)
+    except (TypeError, ValueError):
+        return _QN_FALLBACK_ORDERS[32]
+    return _QN_FALLBACK_ORDERS.get(qn, _QN_FALLBACK_ORDERS[32])
+
+
+def _parse_content_range(header_val: str | None) -> tuple[int, int, int] | None:
+    """Parse `Content-Range: bytes <start>-<end>/<total>` safely (returns None if invalid)."""
+    if not header_val:
+        return None
+    m = _CONTENT_RANGE_RE.match(str(header_val).strip())
+    if not m:
+        return None
+    start, end, total = int(m.group(1)), int(m.group(2)), int(m.group(3))
+    if total <= 0 or start < 0 or end < start or end >= total:
+        return None
+    return start, end, total
+
+
+class _RangeFallbackSingleConnError(Exception):
+    """Internal signal that a CDN node rejected Range requests and should degrade to single-conn."""
 
 
 def parse_bili_fav_folder_id(raw: Any) -> str:
@@ -770,19 +810,28 @@ def _pick_compact_dash_tracks_with_meta(
     dash: Mapping[str, Any],
     *,
     duration_s: float = 0.0,
+    preferred_qn: int = 32,
 ) -> tuple[list[str], list[str], int, str]:
-    """Select smallest H.264/AVC (strictly preferred over HEVC/AV1 for QQ playback) DASH tracks."""
+    """Select compact H.264/AVC (strictly preferred over HEVC/AV1 for QQ playback) DASH tracks."""
     videos = [v for v in (dash.get("video") or []) if isinstance(v, Mapping)]
     audios = [a for a in (dash.get("audio") or []) if isinstance(a, Mapping)]
+    qn_order = get_bilibili_qn_order(preferred_qn)
+    target_qn = qn_order[0]
 
     def _vid_sort_key(v: Mapping[str, Any]) -> tuple[int, int, int]:
         qn = int(v.get("id") or 999)
         norm_codec = _normalize_dash_codec(v)
         is_avc = 0 if norm_codec == "avc" else 1
-        over_480 = 0 if qn <= 32 else 1
         bw = int(v.get("bandwidth") or 0)
         # Strictly prefer H.264/AVC so QQ never renders HEVC/AV1 black screens!
-        return (is_avc, over_480, bw)
+        if target_qn == 32:
+            over_480 = 0 if qn <= 32 else 1
+            return (is_avc, over_480, bw)
+        if qn in qn_order:
+            qn_rank = qn_order.index(qn)
+        else:
+            qn_rank = len(qn_order) + (0 if qn <= target_qn else 1)
+        return (is_avc, qn_rank, bw)
 
     videos.sort(key=_vid_sort_key)
     audios.sort(key=lambda a: int(a.get("bandwidth") or 0))
@@ -941,10 +990,17 @@ class BilibiliHttpClient:
                     if hdr.lower() == "cookie":
                         del request.headers[hdr]
 
+            concurrency = max(
+                1, min(12, int(getattr(self.config, "download_concurrency", 4) or 4))
+            )
             kwargs: dict[str, Any] = {
                 "headers": dict(_CDN_HEADERS),
                 "follow_redirects": True,
                 "timeout": self.config.download_timeout_s,
+                "limits": httpx.Limits(
+                    max_connections=max(20, concurrency * 2),
+                    max_keepalive_connections=max(10, concurrency),
+                ),
                 "event_hooks": {"request": [_strip_cdn_cookies]},
             }
             if shared_transport is not None:
@@ -1510,7 +1566,9 @@ class BilibiliHttpClient:
         if not bvid or cid <= 0:
             return lowbr_urls, video_urls, dash_audio_urls, estimated_bytes, video_codec
 
-        for qn in (32, 16, 64):
+        qn_order = get_bilibili_qn_order(getattr(self.config, "bilibili_preferred_qn", 32))
+        pref_qn = qn_order[0]
+        for qn in qn_order:
             try:
                 payload = await self._api_get(
                     BILI_PLAYURL_WBI_URL,
@@ -1550,7 +1608,7 @@ class BilibiliHttpClient:
                     params={
                         "bvid": bvid,
                         "cid": cid,
-                        "qn": 32,
+                        "qn": pref_qn,
                         "fnval": 16,
                     },
                     signed=True,
@@ -1560,7 +1618,7 @@ class BilibiliHttpClient:
                     dash = data.get("dash")
                     if isinstance(dash, Mapping):
                         v_urls, a_urls, dash_est, dash_codec = _pick_compact_dash_tracks_with_meta(
-                            dash, duration_s=duration_s
+                            dash, duration_s=duration_s, preferred_qn=pref_qn
                         )
                         lowbr_urls.extend(v_urls)
                         dash_audio_urls.extend(a_urls)
@@ -1755,73 +1813,364 @@ class BilibiliHttpClient:
     # Safe Media Downloads (ZERO SESSDATA sent to *.bilivideo.com CDN!)
     # ------------------------------------------------------------------
 
+    async def _write_stream_response_to_file(
+        self,
+        resp: httpx.Response,
+        target_path: Path,
+        *,
+        max_bytes: int,
+        expected_bytes: int | None = None,
+    ) -> int:
+        """Stream an open httpx response to *target_path* enforcing size caps."""
+        content_len = resp.headers.get("content-length")
+        if (
+            max_bytes > 0
+            and content_len
+            and content_len.isdigit()
+            and int(content_len) > max_bytes
+        ):
+            raise MediaTooLargeError(
+                f"Bilibili stream exceeds cap ({int(content_len)} > {max_bytes} bytes)"
+            )
+        total = 0
+        fh = await asyncio.to_thread(target_path.open, "wb")
+        buf = bytearray()
+        flush_threshold = 262_144
+        try:
+            async for chunk in resp.aiter_bytes(chunk_size=65_536):
+                if not chunk:
+                    continue
+                total += len(chunk)
+                if max_bytes > 0 and total > max_bytes:
+                    raise MediaTooLargeError(
+                        f"Bilibili stream exceeded max_bytes ({max_bytes})"
+                    )
+                if expected_bytes is not None and total > expected_bytes:
+                    raise MediaDownloadError(
+                        f"Bilibili CDN Range part overflow ({total} > {expected_bytes})"
+                    )
+                buf.extend(chunk)
+                if len(buf) >= flush_threshold:
+                    payload = bytes(buf)
+                    buf.clear()
+                    await asyncio.to_thread(fh.write, payload)
+            if buf:
+                payload = bytes(buf)
+                buf.clear()
+                await asyncio.to_thread(fh.write, payload)
+        finally:
+            await asyncio.to_thread(fh.close)
+        return total
+
+    async def _download_single_conn_url(
+        self,
+        cdn_client: httpx.AsyncClient,
+        url: str,
+        dest_path: Path,
+        *,
+        max_bytes: int,
+        timeout_s: float,
+    ) -> int:
+        cdn_req = self._build_cdn_request(url, timeout_s=timeout_s)
+        resp = await cdn_client.send(cdn_req, stream=True, follow_redirects=True)
+        try:
+            if resp.status_code != 200:
+                raise MediaDownloadError(
+                    f"Bilibili CDN HTTP {resp.status_code} for {url[:80]}"
+                )
+            total = await self._write_stream_response_to_file(
+                resp, dest_path, max_bytes=max_bytes
+            )
+        finally:
+            await resp.aclose()
+        if total < 512:
+            dest_path.unlink(missing_ok=True)
+            raise MediaDownloadError(f"Bilibili CDN returned tiny payload ({total}B)")
+        return total
+
+    async def _download_range_part(
+        self,
+        cdn_client: httpx.AsyncClient,
+        url: str,
+        start: int,
+        end: int,
+        total_size: int,
+        part_path: Path,
+        *,
+        deadline: float,
+        sem: asyncio.Semaphore,
+    ) -> int:
+        expected_len = end - start + 1
+        last_exc: Exception | None = None
+        async with sem:
+            for attempt in range(2):
+                rem = deadline - time.monotonic()
+                if rem <= 0.0:
+                    raise httpx.ReadTimeout("")
+                resp: httpx.Response | None = None
+                try:
+                    part_req = self._build_cdn_request(
+                        url,
+                        timeout_s=max(1.0, rem),
+                        extra_headers={"Range": f"bytes={start}-{end}"},
+                    )
+                    resp = await cdn_client.send(
+                        part_req, stream=True, follow_redirects=True
+                    )
+                    try:
+                        if resp.status_code in (200, 416):
+                            raise _RangeFallbackSingleConnError(
+                                f"Bilibili CDN rejected Range part (HTTP {resp.status_code})"
+                            )
+                        if resp.status_code != 206:
+                            raise MediaDownloadError(
+                                f"Bilibili CDN Range HTTP {resp.status_code} for {url[:80]}"
+                            )
+                        cr = _parse_content_range(resp.headers.get("content-range"))
+                        if cr is not None and (
+                            cr[0] != start or cr[1] != end or cr[2] != total_size
+                        ):
+                            raise MediaDownloadError(
+                                f"Bilibili CDN Range mismatch ({cr} != {start}-{end}/{total_size})"
+                            )
+                        written = await self._write_stream_response_to_file(
+                            resp,
+                            part_path,
+                            max_bytes=expected_len,
+                            expected_bytes=expected_len,
+                        )
+                    finally:
+                        await resp.aclose()
+                    if written != expected_len:
+                        raise MediaDownloadError(
+                            f"Bilibili CDN Range part truncated ({written} != {expected_len})"
+                        )
+                    return written
+                except (_RangeFallbackSingleConnError, MediaTooLargeError, asyncio.CancelledError):
+                    part_path.unlink(missing_ok=True)
+                    raise
+                except Exception as exc:
+                    part_path.unlink(missing_ok=True)
+                    last_exc = exc
+                    if attempt == 0:
+                        continue
+                    raise
+        raise last_exc or MediaDownloadError("Bilibili CDN Range part failed")
+
+    @staticmethod
+    def _assemble_range_parts_sync(part_paths: list[Path], dest_path: Path) -> int:
+        written = 0
+        with dest_path.open("wb") as out_fh:
+            for p in part_paths:
+                with p.open("rb") as in_fh:
+                    while True:
+                        buf = in_fh.read(65_536)
+                        if not buf:
+                            break
+                        out_fh.write(buf)
+                        written += len(buf)
+        return written
+
+    async def _stream_cdn_url_with_range(
+        self,
+        cdn_client: httpx.AsyncClient,
+        url: str,
+        dest_path: Path,
+        *,
+        max_bytes: int,
+        timeout_s: float,
+        concurrency: int,
+    ) -> int:
+        """Zero-extra-RTT Range concurrent download (falls back seamlessly on HTTP 200 or 416)."""
+        deadline = time.monotonic() + timeout_s
+        probe_end = _RANGE_PROBE_CHUNK_BYTES - 1
+        probe_req = self._build_cdn_request(
+            url,
+            timeout_s=timeout_s,
+            extra_headers={"Range": f"bytes=0-{probe_end}"},
+        )
+        resp = await cdn_client.send(probe_req, stream=True, follow_redirects=True)
+        part_paths: list[Path] = []
+        try:
+            if resp.status_code == 200:
+                # Server/MockTransport returned full body directly -> finish in 1 single request!
+                try:
+                    total = await self._write_stream_response_to_file(
+                        resp, dest_path, max_bytes=max_bytes
+                    )
+                finally:
+                    await resp.aclose()
+                if total < 512:
+                    dest_path.unlink(missing_ok=True)
+                    raise MediaDownloadError(
+                        f"Bilibili CDN returned tiny payload ({total}B)"
+                    )
+                return total
+
+            if resp.status_code == 416:
+                await resp.aclose()
+                rem_t = max(2.0, deadline - time.monotonic())
+                return await self._download_single_conn_url(
+                    cdn_client, url, dest_path, max_bytes=max_bytes, timeout_s=rem_t
+                )
+
+            if resp.status_code != 206:
+                status_code = resp.status_code
+                await resp.aclose()
+                raise MediaDownloadError(
+                    f"Bilibili CDN HTTP {status_code} for {url[:80]}"
+                )
+
+            cr = _parse_content_range(resp.headers.get("content-range"))
+            if cr is None or cr[0] != 0:
+                await resp.aclose()
+                rem_t = max(2.0, deadline - time.monotonic())
+                return await self._download_single_conn_url(
+                    cdn_client, url, dest_path, max_bytes=max_bytes, timeout_s=rem_t
+                )
+
+            start0, end0, total_size = cr
+            if max_bytes > 0 and total_size > max_bytes:
+                await resp.aclose()
+                raise MediaTooLargeError(
+                    f"Bilibili stream exceeds cap ({total_size} > {max_bytes} bytes)"
+                )
+            if total_size < 512:
+                await resp.aclose()
+                raise MediaDownloadError(
+                    f"Bilibili CDN returned tiny payload ({total_size}B)"
+                )
+
+            part0_expected = end0 - start0 + 1
+            part0_path = dest_path.parent / f".{dest_path.name}.p0"
+            part_paths.append(part0_path)
+            try:
+                part0_written = await self._write_stream_response_to_file(
+                    resp,
+                    part0_path,
+                    max_bytes=max_bytes if max_bytes > 0 else part0_expected,
+                    expected_bytes=part0_expected,
+                )
+            finally:
+                await resp.aclose()
+
+            if part0_written != part0_expected:
+                raise MediaDownloadError(
+                    f"Bilibili CDN initial Range part truncated ({part0_written} != {part0_expected})"
+                )
+
+            if end0 + 1 >= total_size:
+                if part0_written != total_size:
+                    raise MediaDownloadError(
+                        f"Bilibili CDN single Range size mismatch ({part0_written} != {total_size})"
+                    )
+                await asyncio.to_thread(part0_path.replace, dest_path)
+                return total_size
+
+            remaining = total_size - (end0 + 1)
+            num_parts = max(
+                1, min(concurrency, math.ceil(remaining / _RANGE_MIN_PART_BYTES))
+            )
+            step = math.ceil(remaining / num_parts)
+            ranges: list[tuple[int, int]] = []
+            cursor = end0 + 1
+            while cursor < total_size:
+                r_end = min(total_size - 1, cursor + step - 1)
+                ranges.append((cursor, r_end))
+                cursor = r_end + 1
+
+            sem = asyncio.Semaphore(concurrency)
+            tasks: list[asyncio.Task[int]] = []
+            for idx, (r_start, r_end) in enumerate(ranges, start=1):
+                p_path = dest_path.parent / f".{dest_path.name}.p{idx}"
+                part_paths.append(p_path)
+                tasks.append(
+                    asyncio.create_task(
+                        self._download_range_part(
+                            cdn_client,
+                            url,
+                            r_start,
+                            r_end,
+                            total_size,
+                            p_path,
+                            deadline=deadline,
+                            sem=sem,
+                        )
+                    )
+                )
+
+            try:
+                await asyncio.gather(*tasks)
+            except BaseException:
+                for t in tasks:
+                    if not t.done():
+                        t.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+                raise
+
+            assembled = await asyncio.to_thread(
+                self._assemble_range_parts_sync, part_paths, dest_path
+            )
+            if assembled != total_size:
+                dest_path.unlink(missing_ok=True)
+                raise MediaDownloadError(
+                    f"Bilibili CDN Range assembled size mismatch ({assembled} != {total_size})"
+                )
+            return assembled
+        except _RangeFallbackSingleConnError:
+            for p in part_paths:
+                p.unlink(missing_ok=True)
+            dest_path.unlink(missing_ok=True)
+            rem_t = max(2.0, deadline - time.monotonic())
+            return await self._download_single_conn_url(
+                cdn_client, url, dest_path, max_bytes=max_bytes, timeout_s=rem_t
+            )
+        finally:
+            for p in part_paths:
+                p.unlink(missing_ok=True)
+
     async def _stream_cdn_file(
         self,
         urls: list[str],
         dest_path: Path,
         *,
         max_bytes: int,
+        timeout_s: float | None = None,
     ) -> tuple[Path, int]:
         cdn_client = self._get_cdn_client()
         dest_path.parent.mkdir(parents=True, exist_ok=True)
+        eff_timeout = max(
+            1.0,
+            float(
+                self.config.download_timeout_s if timeout_s is None else timeout_s
+            ),
+        )
+        concurrency = max(
+            1, min(12, int(getattr(self.config, "download_concurrency", 4) or 4))
+        )
         last_error: Exception | None = None
 
         for url in urls:
-            total = 0
-            resp: httpx.Response | None = None
             try:
                 # Dedicated cookie-less CDN client prevents SESSDATA/bili_jct leaks even on 301/302 redirects.
-                cdn_req = self._build_cdn_request(
-                    url, timeout_s=self.config.download_timeout_s
-                )
-                resp = await cdn_client.send(
-                    cdn_req, stream=True, follow_redirects=True
-                )
-                try:
-                    if resp.status_code != 200:
-                        last_error = MediaDownloadError(
-                            f"Bilibili CDN HTTP {resp.status_code} for {url[:80]}"
-                        )
-                        continue
-                    content_len = resp.headers.get("content-length")
-                    if (
-                        max_bytes > 0
-                        and content_len
-                        and content_len.isdigit()
-                        and int(content_len) > max_bytes
-                    ):
-                        raise MediaTooLargeError(
-                            f"Bilibili stream exceeds cap ({int(content_len)} > {max_bytes} bytes)"
-                        )
-                    fh = await asyncio.to_thread(dest_path.open, "wb")
-                    buf = bytearray()
-                    flush_threshold = 262_144
-                    try:
-                        async for chunk in resp.aiter_bytes(chunk_size=65_536):
-                            if not chunk:
-                                continue
-                            total += len(chunk)
-                            if max_bytes > 0 and total > max_bytes:
-                                raise MediaTooLargeError(
-                                    f"Bilibili stream exceeded max_bytes ({max_bytes})"
-                                )
-                            buf.extend(chunk)
-                            if len(buf) >= flush_threshold:
-                                payload = bytes(buf)
-                                buf.clear()
-                                await asyncio.to_thread(fh.write, payload)
-                        if buf:
-                            payload = bytes(buf)
-                            buf.clear()
-                            await asyncio.to_thread(fh.write, payload)
-                    finally:
-                        await asyncio.to_thread(fh.close)
-                finally:
-                    await resp.aclose()
-                if total >= 512:
-                    return dest_path, total
-                dest_path.unlink(missing_ok=True)
-                last_error = MediaDownloadError(f"Bilibili CDN returned tiny payload ({total}B)")
+                if concurrency <= 1:
+                    total = await self._download_single_conn_url(
+                        cdn_client,
+                        url,
+                        dest_path,
+                        max_bytes=max_bytes,
+                        timeout_s=eff_timeout,
+                    )
+                else:
+                    total = await self._stream_cdn_url_with_range(
+                        cdn_client,
+                        url,
+                        dest_path,
+                        max_bytes=max_bytes,
+                        timeout_s=eff_timeout,
+                        concurrency=concurrency,
+                    )
+                return dest_path, total
             except MediaTooLargeError:
                 dest_path.unlink(missing_ok=True)
                 raise
@@ -1859,6 +2208,7 @@ class BilibiliHttpClient:
         prefer_lowbr: bool = True,
         require_h264: bool = False,
         existing_path: str | Path | None = None,
+        timeout_s: float | None = None,
     ) -> Path:
         """Download compact MP4 (or mux DASH tracks) without sending SESSDATA to CDN.
 
@@ -1891,7 +2241,9 @@ class BilibiliHttpClient:
             raise MediaDownloadError(f"No Bilibili play URLs available for {media.media_id}")
 
         if not media.dash_audio_urls:
-            saved_path, _ = await self._stream_cdn_file(urls, dst, max_bytes=cap)
+            saved_path, _ = await self._stream_cdn_file(
+                urls, dst, max_bytes=cap, timeout_s=timeout_s
+            )
             if require_h264:
                 try:
                     await self._verify_h264_if_probeable(saved_path)
@@ -1903,12 +2255,27 @@ class BilibiliHttpClient:
         # DASH fallback: download compact video + audio tracks separately and mux via FFmpeg.
         vid_tmp = dst.with_suffix(".dash_v.m4s")
         aud_tmp = dst.with_suffix(".dash_a.m4s")
+        dash_deadline = (
+            time.monotonic() + max(1.0, float(timeout_s))
+            if timeout_s is not None
+            else None
+        )
         try:
-            _, vid_bytes = await self._stream_cdn_file(urls, vid_tmp, max_bytes=cap)
+            _, vid_bytes = await self._stream_cdn_file(
+                urls, vid_tmp, max_bytes=cap, timeout_s=timeout_s
+            )
             remaining = -1 if cap <= 0 else max(512_000, cap - vid_bytes)
+            aud_timeout = (
+                max(2.0, dash_deadline - time.monotonic())
+                if dash_deadline is not None
+                else None
+            )
             try:
                 await self._stream_cdn_file(
-                    list(media.dash_audio_urls), aud_tmp, max_bytes=remaining
+                    list(media.dash_audio_urls),
+                    aud_tmp,
+                    max_bytes=remaining,
+                    timeout_s=aud_timeout,
                 )
             except Exception as exc:
                 logger.debug(
