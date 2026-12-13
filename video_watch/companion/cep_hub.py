@@ -1,0 +1,316 @@
+"""CEP v1 Mobile Hub adapter for astrbot_plugin_video_watch (local bridge).
+
+Registers video_watch's Bilibili (including b23.tv / bili2233.cn / av / BV) and Douyin
+resolvers with private_companion's CEP v1 ExtensionBus so Together Watch rooms and
+mobile clients reuse video_watch's parser, short-link expansion, and authenticated
+Bilibili WBI playurl stack without duplicating logic inside private_companion.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import re
+from collections.abc import Callable, Mapping
+from typing import Any
+
+from astrbot.api import logger
+
+from ..providers.bilibili.http_client import BILI_DEFAULT_HEADERS
+from ..providers.douyin.http_fast import MOBILE_SAFARI_UA
+from ..url_parser import parse_single_url
+
+_CEP_PROVIDER_ID = "video_watch.media"
+_CEP_NAMESPACE = "video_watch"
+
+# Bare domain links without http(s):// inside share text (e.g. "【标题】b23.tv/xxxx")
+_BARE_SHORT_LINK_RE = re.compile(
+    r"(?<![A-Za-z0-9:/._-])((?:(?:www\.|m\.)?bilibili\.com|b23\.tv|bili2233\.cn|(?:v\.|jx\.|www\.)?douyin\.com|iesdouyin\.com)/[^\s<>\"'`\\\u3000\u3002\uff0c\uff01\uff1f\uff1b\uff1a\u3010\u3011\uff08\uff09\u300a\u300b\u201c\u201d\u2018\u2019]+)",
+    re.IGNORECASE,
+)
+
+
+def _normalize_share_input(raw: str) -> str:
+    """Support full Bilibili/Douyin share copy, short links, and bare schemeless links."""
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    if parse_single_url(text) is not None:
+        return text
+    match = _BARE_SHORT_LINK_RE.search(text)
+    if match:
+        return "https://" + match.group(1)
+    return text
+
+
+class CepMobileHubAdapter:
+    """Optional CEP v1 bridge registering media_resolver & mobile_actions on private_companion."""
+
+    def __init__(
+        self,
+        bridge: Any,
+        *,
+        bili_http_client: Any,
+        http_transport: Any,
+        is_active: Callable[[], bool] | None = None,
+    ) -> None:
+        self._bridge = bridge
+        self._bili_http = bili_http_client
+        self._douyin_http = http_transport
+        self._is_active = is_active or (lambda: True)
+        self._media_token: str = ""
+        self._action_tokens: list[str] = []
+        self._api_ref: Any = None
+        self._retry_task: asyncio.Task[None] | None = None
+
+    @staticmethod
+    def can_handle_url(url: str) -> bool:
+        ref = parse_single_url(_normalize_share_input(url))
+        return ref is not None and ref.platform in {"bilibili", "douyin"}
+
+    def _is_bound_to_live_api(self, api: Any) -> bool:
+        if api is None or api is not self._api_ref:
+            return False
+        if not (self._media_token or self._action_tokens):
+            return False
+        list_media = getattr(api, "list_media_resolvers", None)
+        if self._media_token and callable(list_media):
+            try:
+                if _CEP_PROVIDER_ID not in (list_media() or []):
+                    return False
+            except Exception:
+                return False
+        list_actions = getattr(api, "list_mobile_actions", None)
+        if self._action_tokens and callable(list_actions):
+            try:
+                if not list_actions(_CEP_NAMESPACE):
+                    return False
+            except Exception:
+                return False
+        return True
+
+    def register(self) -> dict[str, bool]:
+        """Probe private_companion CEP v1 capabilities and register hooks idempotently (rebinds on host reload)."""
+        api, _via, _ver = self._bridge.discover_api()
+        if api is None:
+            self._media_token = ""
+            self._action_tokens.clear()
+            self._api_ref = None
+            return {"media_resolver": False, "mobile_actions": False}
+        if self._is_bound_to_live_api(api):
+            return {"media_resolver": bool(self._media_token), "mobile_actions": bool(self._action_tokens)}
+        # Host plugin was reloaded or bus was replaced — reset stale tokens before re-registering.
+        self._media_token = ""
+        self._action_tokens.clear()
+        caps = api.capabilities() if callable(getattr(api, "capabilities", None)) else {}
+        primitives = set(caps.get("cep_primitives") or []) if isinstance(caps, Mapping) else set()
+        self._api_ref = api
+        registered_media = False
+        registered_actions = False
+
+        if "media_resolvers" in primitives and callable(getattr(api, "register_media_resolver", None)):
+            try:
+                self._media_token = api.register_media_resolver(
+                    _CEP_PROVIDER_ID,
+                    namespace=_CEP_NAMESPACE,
+                    description="Bilibili (b23.tv/bili2233.cn/BV/av) & Douyin media resolver via video_watch",
+                    can_handle=self.can_handle_url,
+                    resolve=self.resolve_media_for_together,
+                    priority=80,
+                    is_active=self._is_active,
+                    timeout_seconds=25.0,
+                )
+                registered_media = bool(self._media_token)
+            except Exception as exc:
+                logger.debug("[video_watch] CEP register_media_resolver skipped: %s", exc)
+
+        if "mobile_actions" in primitives and callable(getattr(api, "register_mobile_action", None)):
+            try:
+                tok = api.register_mobile_action(
+                    _CEP_NAMESPACE,
+                    "resolve_preview",
+                    handler=self.action_resolve_preview,
+                    description="解析 B 站/抖音链接并获取视频摘要与播放元数据",
+                    timeout_seconds=20.0,
+                    is_active=self._is_active,
+                )
+                if tok:
+                    self._action_tokens.append(tok)
+                    registered_actions = True
+            except Exception as exc:
+                logger.debug("[video_watch] CEP register_mobile_action skipped: %s", exc)
+
+        if registered_media or registered_actions:
+            logger.info(
+                "[video_watch] Registered CEP v1 mobile hub hooks (media_resolver=%s, mobile_actions=%s)",
+                registered_media,
+                registered_actions,
+            )
+        return {"media_resolver": registered_media, "mobile_actions": registered_actions}
+
+    def schedule_retry_if_needed(self, *, delay_seconds: float = 4.0, sentinel_interval: float = 15.0) -> None:
+        """Keep CEP registration alive across private_companion startup ordering and hot-reloads."""
+        if self._retry_task is not None and not self._retry_task.done():
+            return
+
+        async def _sentinel() -> None:
+            initial_waits = (delay_seconds, delay_seconds * 2)
+            idx = 0
+            try:
+                while self._is_active():
+                    wait_s = initial_waits[idx] if idx < len(initial_waits) else sentinel_interval
+                    idx += 1
+                    await asyncio.sleep(wait_s)
+                    if not self._is_active():
+                        return
+                    try:
+                        self.register()
+                    except Exception as exc:
+                        logger.debug("[video_watch] CEP sentinel rebind check skipped: %s", exc)
+            except asyncio.CancelledError:
+                raise
+
+        try:
+            loop = asyncio.get_running_loop()
+            self._retry_task = loop.create_task(_sentinel())
+        except RuntimeError:
+            pass
+
+    def unregister(self) -> None:
+        if self._retry_task is not None and not self._retry_task.done():
+            self._retry_task.cancel()
+        self._retry_task = None
+        api = self._api_ref
+        if api is None:
+            api, _via, _ver = self._bridge.discover_api()
+        if api is not None:
+            if self._media_token and callable(getattr(api, "unregister_media_resolver", None)):
+                try:
+                    api.unregister_media_resolver(self._media_token)
+                except Exception:
+                    pass
+            if callable(getattr(api, "unregister_mobile_action", None)):
+                for tok in self._action_tokens:
+                    try:
+                        api.unregister_mobile_action(tok)
+                    except Exception:
+                        pass
+        self._media_token = ""
+        self._action_tokens.clear()
+        self._api_ref = None
+
+    async def resolve_media_for_together(
+        self,
+        url: str,
+        *,
+        context: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
+        """CEP v1 media_resolver callback returning a Together-compatible stream dictionary."""
+        del context
+        normalized = _normalize_share_input(url)
+        ref = parse_single_url(normalized)
+        if ref is None:
+            logger.info("[video_watch] CEP media_resolver skipped unrecognized input: %s", normalized[:120])
+            return None
+
+        logger.info(
+            "[video_watch] CEP media_resolver resolving platform=%s short=%s raw=%s",
+            ref.platform,
+            ref.is_short_link,
+            ref.raw_url[:120],
+        )
+        if ref.platform == "bilibili" and self._bili_http is not None:
+            media = await self._bili_http.fetch_media(
+                ref,
+                include_comments=False,
+                include_subtitles=False,
+                include_danmaku=False,
+            )
+            video_candidates = list(media.video_urls or [])
+            lowbr_candidates = list(media.lowbr_video_urls or [])
+            audio_candidates = list(media.dash_audio_urls or [])
+            # Prefer progressive MP4 when available; otherwise DASH video+audio dual track
+            if video_candidates and audio_candidates:
+                source_url = video_candidates[0]
+                audio_source_url = audio_candidates[0]
+                playback_mode = "dash"
+            elif video_candidates or lowbr_candidates:
+                source_url = (video_candidates or lowbr_candidates)[0]
+                audio_source_url = ""
+                playback_mode = "progressive"
+            else:
+                return None
+
+            # Strictly omit cookies for CDN proxy requests (mirrors video_watch CDN safety)
+            cdn_headers = {
+                "User-Agent": BILI_DEFAULT_HEADERS.get("User-Agent", "Mozilla/5.0"),
+                "Referer": "https://www.bilibili.com/",
+                "Origin": "https://www.bilibili.com",
+            }
+            return {
+                "source": "bilibili",
+                "source_url": source_url,
+                "audio_source_url": audio_source_url,
+                "playback_mode": playback_mode,
+                "content_type": "video/mp4",
+                "audio_content_type": "audio/mp4" if audio_source_url else "",
+                "title": str(media.title or ref.title_hint or url).strip()[:180],
+                "page_url": str(media.share_url or url).strip()[:2000],
+                "bvid": str(media.bvid or "").strip()[:32],
+                "uploader": str(getattr(media.author, "nickname", "") or "").strip()[:100],
+                "category": str(media.tname or "").strip()[:60],
+                "description": str(media.desc or "").strip()[:600],
+                "tags": list(media.tags or [])[:16],
+                "duration": round(max(0.0, float(media.duration_ms or 0) / 1000.0), 3),
+                "quality_label": str(media.video_codec or "").upper()[:20],
+                "request_headers": cdn_headers,
+            }
+
+        if ref.platform == "douyin" and self._douyin_http is not None:
+            media = await self._douyin_http.fetch_media(ref, include_comments=False)
+            candidates = list(media.video_urls or media.lowbr_video_urls or [])
+            if not candidates:
+                return None
+            return {
+                "source": "douyin",
+                "source_url": candidates[0],
+                "audio_source_url": "",
+                "playback_mode": "progressive",
+                "content_type": "video/mp4",
+                "title": str(media.title or media.desc or url).strip()[:180],
+                "page_url": str(media.share_url or url).strip()[:2000],
+                "uploader": str(getattr(media.author, "nickname", "") or "").strip()[:100],
+                "description": str(media.desc or "").strip()[:600],
+                "tags": list(media.tags or [])[:16],
+                "duration": round(max(0.0, float(media.duration_ms or 0) / 1000.0), 3),
+                "request_headers": {
+                    "User-Agent": MOBILE_SAFARI_UA,
+                    "Referer": "https://www.douyin.com/",
+                },
+            }
+
+        return None
+
+    async def action_resolve_preview(
+        self,
+        payload: Mapping[str, Any],
+        *,
+        auth_ctx: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """CEP v1 mobile_action: POST /ext/video_watch/resolve_preview."""
+        del auth_ctx
+        raw_url = str((payload or {}).get("url") or "").strip()
+        if not raw_url:
+            raise ValueError("missing url")
+        resolved = await self.resolve_media_for_together(raw_url)
+        if not resolved:
+            raise ValueError("unsupported or unresolvable video url")
+        return {
+            "source": resolved.get("source", ""),
+            "title": resolved.get("title", ""),
+            "page_url": resolved.get("page_url", ""),
+            "bvid": resolved.get("bvid", ""),
+            "uploader": resolved.get("uploader", ""),
+            "duration": resolved.get("duration", 0.0),
+            "playback_mode": resolved.get("playback_mode", "progressive"),
+            "stream_available": bool(resolved.get("source_url")),
+        }
