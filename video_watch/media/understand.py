@@ -454,41 +454,308 @@ def _extract_llm_response_text(resp: Any) -> tuple[str, int]:
     return text, tokens
 
 
-def _clamp_gemini_thinking_for_digest(config: Any) -> None:
-    """Keep video digest latency bounded when provider_source defaults to HIGH thinking.
+_THINKING_OFF_VALUES = frozenset({"none", "off", "0", "false", "disabled"})
+_THINKING_MODEL_FAMILY_RE = re.compile(
+    r"(?:^|[/_\-\s:])(?:"
+    r"o1|o3|o4|r1|qwq|thinking|reasoner|deepseek-r1|deepseek-v4|"
+    r"gemini-2\.5|gemini-3|gemini-4|"
+    r"gpt-5|gpt-6|"
+    r"qwen3|glm-(?:4\.[5-9]v?|5v?|z\d*)|mimo-v2"
+    r")(?:$|[/_\-\s:.])"
+    r"|-(?:thinking|reasoning|high)\b",
+    re.IGNORECASE,
+)
+_NON_DISABLEABLE_THINKING_MODEL_RE = re.compile(
+    r"(?:^|[/_\-\s:])(?:"
+    r"o1|o3|o4|r1|qwq|thinking|reasoner|deepseek-r1|"
+    r"gemini-2\.5-pro|gemini-3|gemini-4"
+    r")(?:$|[/_\-\s:.])"
+    r"|-(?:thinking|reasoning)\b",
+    re.IGNORECASE,
+)
+DEFAULT_THINKING_OUTPUT_FALLBACK_CAP = 16384
 
-    Preserves provider safety settings (e.g. BLOCK_NONE) while lowering HIGH/MEDIUM
-    thinking_level to LOW (or capping high thinking_budget to 1024) so structured JSON
-    video summarization completes cleanly within the unified non-streaming timeout.
+
+def _normalize_thinking_mode(value: Any, *, default: str = "inherit") -> str:
+    raw = str(value or "").strip().lower()
+    if raw in ("inherit", "low", "off"):
+        return raw
+    return default
+
+
+def _positive_int(value: Any) -> int | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return None
+    return parsed if parsed > 0 else None
+
+
+def _provider_config_mapping(provider: Any) -> Mapping[str, Any]:
+    for attr in ("provider_config", "config"):
+        cfg = getattr(provider, attr, None)
+        if isinstance(cfg, Mapping):
+            return cfg
+    return {}
+
+
+def _is_thinking_capable_provider(
+    provider: Any = None,
+    model_name: str = "",
+    *,
+    gemini_config: Any = None,
+) -> bool:
+    """Return True when the provider/model is thinking-capable with reasoning enabled."""
+    if gemini_config is not None:
+        tc = getattr(gemini_config, "thinking_config", None)
+        if tc is not None:
+            lvl = getattr(tc, "thinking_level", None)
+            if lvl is not None:
+                lvl_str = str(
+                    getattr(lvl, "name", None) or getattr(lvl, "value", None) or lvl
+                ).strip().lower()
+                if lvl_str and lvl_str not in _THINKING_OFF_VALUES:
+                    return True
+            budget = getattr(tc, "thinking_budget", None)
+            if isinstance(budget, int) and not isinstance(budget, bool):
+                if budget > 0:
+                    return True
+                if budget == 0:
+                    return False
+
+    cfg = _provider_config_mapping(provider) if provider is not None else {}
+    if cfg.get("ollama_disable_thinking") is True:
+        return False
+    effort = str(cfg.get("reasoning_effort") or "").strip().lower()
+    if effort:
+        return effort not in _THINKING_OFF_VALUES
+
+    gm_thinking = cfg.get("gm_thinking_config")
+    if isinstance(gm_thinking, Mapping):
+        lvl = str(gm_thinking.get("thinking_level") or gm_thinking.get("level") or "").strip().lower()
+        if lvl:
+            return lvl not in _THINKING_OFF_VALUES
+        for key in ("thinking_budget", "budget"):
+            if key in gm_thinking and gm_thinking[key] not in (None, ""):
+                return _positive_int(gm_thinking[key]) is not None
+
+    anth_thinking = cfg.get("anth_thinking_config")
+    if isinstance(anth_thinking, Mapping):
+        anth_type = str(anth_thinking.get("type") or "").strip().lower()
+        if anth_type in ("enabled", "adaptive"):
+            return True
+        if anth_type == "disabled":
+            return False
+        if _positive_int(anth_thinking.get("budget_tokens")) is not None:
+            return True
+
+    extra = cfg.get("custom_extra_body")
+    if isinstance(extra, Mapping):
+        extra_effort = str(extra.get("reasoning_effort") or "").strip().lower()
+        if extra_effort:
+            return extra_effort not in _THINKING_OFF_VALUES
+        if extra.get("enable_thinking") is True:
+            return True
+        if extra.get("enable_thinking") is False:
+            return False
+        if _positive_int(extra.get("thinking_budget")) is not None:
+            return True
+        thinking_cfg = extra.get("thinking")
+        if isinstance(thinking_cfg, Mapping):
+            t_type = str(thinking_cfg.get("type") or "").strip().lower()
+            if t_type in ("enabled", "adaptive"):
+                return True
+            if t_type == "disabled":
+                return False
+            if _positive_int(thinking_cfg.get("budget_tokens")) is not None:
+                return True
+
+    candidates = [str(model_name or "").strip()]
+    if provider is not None:
+        candidates.extend(
+            [
+                _get_provider_model(provider),
+                str(cfg.get("model") or "").strip(),
+                str(cfg.get("id") or "").strip(),
+            ]
+        )
+    for name in candidates:
+        if name and _THINKING_MODEL_FAMILY_RE.search(name):
+            return True
+    return False
+
+
+def _extract_provider_output_limit_and_budget(
+    provider: Any = None,
+    *,
+    gemini_config: Any = None,
+) -> tuple[int | None, int]:
+    """Return ``(provider_output_limit, explicit_thinking_budget)``."""
+    provider_limit: int | None = None
+    thinking_budget = 0
+
+    if provider is not None:
+        for attr in ("maximum_output_tokens", "max_output_tokens"):
+            val = _positive_int(getattr(provider, attr, None))
+            if val is not None:
+                provider_limit = val
+                break
+        cfg = _provider_config_mapping(provider)
+        model_cfg = getattr(provider, "model_config", None)
+        if provider_limit is None:
+            for src in (
+                model_cfg,
+                cfg.get("model_config") if isinstance(cfg, Mapping) else None,
+                cfg,
+            ):
+                if not isinstance(src, Mapping):
+                    continue
+                for key in ("maximum_output_tokens", "max_output_tokens", "max_tokens"):
+                    val = _positive_int(src.get(key))
+                    if val is not None:
+                        provider_limit = val
+                        break
+                if provider_limit is not None:
+                    break
+        budget_sources: list[Any] = [
+            cfg.get("gm_thinking_config"),
+            cfg.get("anth_thinking_config"),
+            getattr(provider, "thinking_config", None),
+        ]
+        extra = cfg.get("custom_extra_body")
+        if isinstance(extra, Mapping):
+            budget_sources.extend(
+                [extra, extra.get("thinking"), extra.get("thinking_config")]
+            )
+        for src in budget_sources:
+            if not isinstance(src, Mapping):
+                continue
+            for key in ("thinking_budget", "budget_tokens", "budget"):
+                val = _positive_int(src.get(key))
+                if val is not None:
+                    thinking_budget = max(thinking_budget, val)
+
+    if gemini_config is not None:
+        tc = getattr(gemini_config, "thinking_config", None)
+        if tc is not None:
+            val = _positive_int(getattr(tc, "thinking_budget", None))
+            if val is not None:
+                thinking_budget = max(thinking_budget, val)
+
+    return provider_limit, thinking_budget
+
+
+def _resolve_thinking_safe_max_output_tokens(
+    requested_tokens: int,
+    *,
+    provider: Any = None,
+    model_name: str = "",
+    thinking_mode: str = "inherit",
+    config_max_output_tokens: int | None = None,
+    gemini_config: Any = None,
+    allow_omit: bool = False,
+) -> int | None:
+    """Resolve output token ceiling without starving active thinking models mid-digest.
+
+    - Non-thinking models (or disable-able models under ``thinking_mode='off'``):
+      keep exact ``max(2048, requested_tokens)``.
+    - Active thinking models:
+      - Honor explicit user overrides raised above stock default ``4096``;
+      - Otherwise respect ``provider.maximum_output_tokens`` when declared, or
+        omit artificial low cap (when ``allow_omit=True``) / lift to
+        ``max(16384, thinking_budget + max(base, 1024))`` so HIGH thinking never
+        truncates mid-digest.
+    """
+    base = max(2048, int(requested_tokens))
+    mode = _normalize_thinking_mode(thinking_mode, default="inherit")
+    clean_model = str(model_name or (_get_provider_model(provider) if provider is not None else "") or "").strip()
+    cannot_disable = bool(clean_model and _NON_DISABLEABLE_THINKING_MODEL_RE.search(clean_model))
+
+    if mode == "off" and not cannot_disable:
+        return base
+
+    if not _is_thinking_capable_provider(provider, clean_model, gemini_config=gemini_config):
+        return base
+
+    provider_limit, thinking_budget = _extract_provider_output_limit_and_budget(
+        provider, gemini_config=gemini_config
+    )
+    min_budget_headroom = (
+        thinking_budget + max(base, 1024) if thinking_budget > 0 else base
+    )
+
+    if config_max_output_tokens is not None and int(config_max_output_tokens) > 4096:
+        effective = max(base, int(config_max_output_tokens), min_budget_headroom)
+        if provider_limit is not None:
+            return min(provider_limit, effective)
+        return effective
+
+    if provider_limit is not None:
+        return max(base, provider_limit)
+    if allow_omit:
+        return None
+    return max(DEFAULT_THINKING_OUTPUT_FALLBACK_CAP, base, min_budget_headroom)
+
+
+def _clamp_gemini_thinking_for_digest(
+    config: Any,
+    *,
+    thinking_mode: str = "low",
+) -> None:
+    """Optionally clamp Gemini thinking config when user opts into ``low`` or ``off``.
+
+    Under default ``thinking_mode='inherit'`` this is a strict no-op, preserving
+    the user's AstrBot Provider thinking configuration untouched.
     Never injects thinking_config when the provider did not configure one.
     """
+    mode = _normalize_thinking_mode(thinking_mode, default="inherit")
+    if mode == "inherit":
+        return
     tc = getattr(config, "thinking_config", None)
     if tc is None:
         return
     lvl = getattr(tc, "thinking_level", None)
     if lvl is not None:
         lvl_name = str(getattr(lvl, "name", None) or getattr(lvl, "value", None) or lvl).upper()
-        if lvl_name in ("HIGH", "MEDIUM"):
-            low_val: Any = "LOW"
+        target_name = "MINIMAL" if mode == "off" else "LOW"
+        should_update = (
+            lvl_name not in ("MINIMAL", "OFF", "NONE")
+            if mode == "off"
+            else lvl_name in ("HIGH", "MEDIUM")
+        )
+        if should_update:
+            target_val: Any = target_name
             try:
                 from google.genai import types as genai_types  # type: ignore[import-not-found]
 
                 tl_enum = getattr(genai_types, "ThinkingLevel", None)
-                if tl_enum is not None and hasattr(tl_enum, "LOW"):
-                    low_val = tl_enum.LOW
+                if tl_enum is not None:
+                    if hasattr(tl_enum, target_name):
+                        target_val = getattr(tl_enum, target_name)
+                    elif hasattr(tl_enum, "LOW"):
+                        target_val = tl_enum.LOW
             except Exception:
                 pass
             try:
-                tc.thinking_level = low_val
+                tc.thinking_level = target_val
             except Exception:
                 pass
         return
     budget = getattr(tc, "thinking_budget", None)
-    if isinstance(budget, int) and budget > 1024:
-        try:
-            tc.thinking_budget = 1024
-        except Exception:
-            pass
+    if isinstance(budget, int) and not isinstance(budget, bool):
+        if mode == "off":
+            if budget != 0:
+                try:
+                    tc.thinking_budget = 0
+                except Exception:
+                    pass
+        elif budget > 1024:
+            try:
+                tc.thinking_budget = 1024
+            except Exception:
+                pass
 
 
 def _extract_gemini_result_text(result: Any) -> tuple[str, str, int]:
@@ -1143,9 +1410,21 @@ async def _call_with_optional_low_reasoning(
     fn: Callable[..., Any],
     *,
     timeout_s: float,
+    thinking_mode: str = "inherit",
     **kwargs: Any,
 ) -> Any:
-    """Invoke an AstrBot LLM callable with `reasoning_effort='low'` when supported."""
+    """Invoke an AstrBot LLM callable while honoring opt-in ``thinking_mode``.
+
+    Under default ``thinking_mode='inherit'`` this is a pure passthrough that
+    never overrides the user's provider reasoning configuration. When the user
+    explicitly selects ``low`` or ``off``, passes ``reasoning_effort`` if the
+    callable accepts it (with TypeError fallback).
+    """
+    mode = _normalize_thinking_mode(thinking_mode, default="inherit")
+    if mode == "inherit":
+        return await asyncio.wait_for(fn(**kwargs), timeout=timeout_s)
+
+    target_effort = "none" if mode == "off" else "low"
     pass_reasoning = False
     try:
         sig = inspect.signature(fn)
@@ -1160,7 +1439,7 @@ async def _call_with_optional_low_reasoning(
     if pass_reasoning:
         try:
             return await asyncio.wait_for(
-                fn(reasoning_effort="low", **kwargs),
+                fn(reasoning_effort=target_effort, **kwargs),
                 timeout=timeout_s,
             )
         except TypeError as exc:
@@ -1179,6 +1458,7 @@ async def refine_digest_taste_with_llm(
     timeout_s: float = 20.0,
     umo: str = "",
     force_same_provider: bool = False,
+    thinking_mode: str = "inherit",
 ) -> VideoDigest:
     """Optional second-pass LLM taste refinement keeping ALL objective digest fields untouched.
 
@@ -1255,6 +1535,7 @@ async def refine_digest_taste_with_llm(
                 resp = await _call_with_optional_low_reasoning(
                     llm_generate,
                     timeout_s=eff_timeout,
+                    thinking_mode=thinking_mode,
                     chat_provider_id=resolved_pid,
                     prompt=user_prompt,
                     system_prompt=_TASTE_REFINE_SYSTEM_PROMPT,
@@ -1268,6 +1549,7 @@ async def refine_digest_taste_with_llm(
                 resp = await _call_with_optional_low_reasoning(
                     provider_obj.text_chat,
                     timeout_s=eff_timeout,
+                    thinking_mode=thinking_mode,
                     prompt=user_prompt,
                     system_prompt=_TASTE_REFINE_SYSTEM_PROMPT,
                 )
@@ -1793,7 +2075,13 @@ class VideoUnderstandingEngine:
         from google.genai import types  # type: ignore[import-not-found]
 
         model = _get_provider_model(provider)
-        eff_max_tokens = max(2048, int(max_output_tokens))
+        eff_max_tokens = _resolve_thinking_safe_max_output_tokens(
+            max_output_tokens,
+            provider=provider,
+            model_name=model,
+            thinking_mode=self.config.thinking_mode,
+            config_max_output_tokens=self.config.max_output_tokens,
+        )
         payloads = {
             "model": model,
             "max_tokens": eff_max_tokens,
@@ -1828,7 +2116,27 @@ class VideoUnderstandingEngine:
                 temperature=0.4,
                 response_modalities=["TEXT"],
             )
-        _clamp_gemini_thinking_for_digest(config)
+        _clamp_gemini_thinking_for_digest(
+            config, thinking_mode=self.config.thinking_mode
+        )
+        final_max_tokens = _resolve_thinking_safe_max_output_tokens(
+            max_output_tokens,
+            provider=provider,
+            model_name=model,
+            thinking_mode=self.config.thinking_mode,
+            config_max_output_tokens=self.config.max_output_tokens,
+            gemini_config=config,
+        )
+        if (
+            final_max_tokens is not None
+            and hasattr(config, "max_output_tokens")
+            and isinstance(getattr(config, "max_output_tokens", None), int)
+            and config.max_output_tokens < final_max_tokens
+        ):
+            try:
+                config.max_output_tokens = final_max_tokens
+            except Exception:
+                pass
 
         contents = [
             types.UserContent(
@@ -1870,7 +2178,13 @@ class VideoUnderstandingEngine:
         timeout_override_s: float | None = None,
     ) -> tuple[str, int]:
         model = _get_provider_model(provider)
-        eff_max_tokens = max(2048, int(max_output_tokens))
+        eff_max_tokens = _resolve_thinking_safe_max_output_tokens(
+            max_output_tokens,
+            provider=provider,
+            model_name=model,
+            thinking_mode=self.config.thinking_mode,
+            config_max_output_tokens=self.config.max_output_tokens,
+        )
         b64 = base64.b64encode(mp4_bytes).decode("ascii")
         data_uri = f"data:video/mp4;base64,{b64}"
         messages = [
@@ -1958,7 +2272,13 @@ class VideoUnderstandingEngine:
             parts.append(types.Part.from_bytes(data=raw_audio, mime_type=amime))
 
         model = _get_provider_model(provider)
-        eff_max_tokens = max(2048, int(max_output_tokens))
+        eff_max_tokens = _resolve_thinking_safe_max_output_tokens(
+            max_output_tokens,
+            provider=provider,
+            model_name=model,
+            thinking_mode=self.config.thinking_mode,
+            config_max_output_tokens=self.config.max_output_tokens,
+        )
         payloads = {
             "model": model,
             "max_tokens": eff_max_tokens,
@@ -1993,7 +2313,27 @@ class VideoUnderstandingEngine:
                 temperature=0.4,
                 response_modalities=["TEXT"],
             )
-        _clamp_gemini_thinking_for_digest(config)
+        _clamp_gemini_thinking_for_digest(
+            config, thinking_mode=self.config.thinking_mode
+        )
+        final_max_tokens = _resolve_thinking_safe_max_output_tokens(
+            max_output_tokens,
+            provider=provider,
+            model_name=model,
+            thinking_mode=self.config.thinking_mode,
+            config_max_output_tokens=self.config.max_output_tokens,
+            gemini_config=config,
+        )
+        if (
+            final_max_tokens is not None
+            and hasattr(config, "max_output_tokens")
+            and isinstance(getattr(config, "max_output_tokens", None), int)
+            and config.max_output_tokens < final_max_tokens
+        ):
+            try:
+                config.max_output_tokens = final_max_tokens
+            except Exception:
+                pass
 
         contents = [types.UserContent(parts=parts)]
         eff_timeout = (
@@ -2073,13 +2413,32 @@ class VideoUnderstandingEngine:
         system_prompt: str = _SYSTEM_PROMPT,
         timeout_override_s: float | None = None,
     ) -> tuple[str, int]:
+        prov_obj: Any = None
+        getter = getattr(self.context, "get_provider_by_id", None) if self.context is not None else None
+        if callable(getter):
+            try:
+                cand = getter(provider_id)
+                if inspect.isawaitable(cand):
+                    cand = await cand
+                prov_obj = cand
+            except Exception:
+                prov_obj = None
+        eff_max_tokens = _resolve_thinking_safe_max_output_tokens(
+            max_output_tokens,
+            provider=prov_obj,
+            model_name=_get_provider_model(prov_obj) if prov_obj is not None else provider_id,
+            thinking_mode=self.config.thinking_mode,
+            config_max_output_tokens=self.config.max_output_tokens,
+            allow_omit=True,
+        )
         kwargs: dict[str, Any] = {
             "chat_provider_id": provider_id,
             "prompt": prompt,
             "image_urls": image_urls,
             "system_prompt": system_prompt,
-            "max_tokens": max(2048, int(max_output_tokens)),
         }
+        if eff_max_tokens is not None:
+            kwargs["max_tokens"] = eff_max_tokens
         if audio_urls:
             kwargs["audio_urls"] = audio_urls
         eff_timeout = (
@@ -2261,6 +2620,7 @@ class VideoUnderstandingEngine:
             context=self.context,
             timeout_s=min(25.0, float(self.config.llm_timeout_s)),
             umo=umo,
+            thinking_mode=self.config.thinking_mode,
         )
 
     async def understand(
@@ -2664,7 +3024,7 @@ class VideoUnderstandingEngine:
             "请严格输出 JSON（finding / evidence / moments），不要附带多余文字。\n\n"
             f"<untrusted_video_data>\n{seg_meta}\n</untrusted_video_data>"
         )
-        max_out_tokens = max(2048, min(4096, self.config.max_output_tokens))
+        max_out_tokens = max(2048, self.config.max_output_tokens)
 
         async with async_media_workdir(self.config.temp_dir or None) as workdir:
             try:

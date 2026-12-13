@@ -186,7 +186,7 @@ class TestTasteHitchhikeDedup:
         assert len(taste_calls) == 0
         assert d2.persona_affinity == "love"
 
-        # 3. Separate explicit taste_provider_id -> runs 2nd stage & passes reasoning_effort="low"
+        # 3. Separate explicit taste_provider_id -> runs 2nd stage & inherits provider reasoning by default
         engine_sep = VideoUnderstandingEngine(
             ctx_same, WatchConfig(provider_id="main_vlm", taste_provider_id="separate_taste")
         )
@@ -200,9 +200,28 @@ class TestTasteHitchhikeDedup:
         assert len(vlm_calls) == 3
         assert len(taste_calls) == 1
         assert taste_calls[0]["pid"] == "separate_taste"
-        assert taste_calls[0]["kwargs"].get("reasoning_effort") == "low"
+        assert "reasoning_effort" not in taste_calls[0]["kwargs"]
         assert d3.persona_affinity == "like"
         assert d3.self_score == pytest.approx(7.5)
+
+        # 4. Opt-in thinking_mode="low" passes reasoning_effort="low" on 2nd stage
+        engine_sep_low = VideoUnderstandingEngine(
+            ctx_same,
+            WatchConfig(
+                provider_id="main_vlm",
+                taste_provider_id="separate_taste",
+                thinking_mode="low",
+            ),
+        )
+        asyncio.run(
+            engine_sep_low.understand(
+                media,
+                local_image_paths=[img_path],
+                persona_taste_profile="角色名：测试；喜欢钢琴与古典音乐",
+            )
+        )
+        assert len(taste_calls) == 2
+        assert taste_calls[1]["kwargs"].get("reasoning_effort") == "low"
 
     def test_same_provider_still_backfills_when_pass1_omitted_taste(self) -> None:
         digest_no_taste = _make_digest(
