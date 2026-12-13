@@ -27,6 +27,7 @@ from typing import Any
 from astrbot.api import logger
 
 from ..models import VideoDigest
+from ..provider_guard import host_chat_providers_ready_async
 
 DEFAULT_TOPIC_DIGEST_EVERY_N = 20
 DEFAULT_MIN_VIDEOS_PER_TOPIC = 2
@@ -751,30 +752,31 @@ class TopicDigestSynthesizer:
                 wanted_id,
             )
 
-        get_cur = getattr(ctx, "get_current_chat_provider_id", None)
-        if callable(get_cur):
-            try:
-                cur_pid = await _maybe_await(get_cur(""), timeout_s=5.0)
-            except TypeError:
+        if await host_chat_providers_ready_async(ctx):
+            get_cur = getattr(ctx, "get_current_chat_provider_id", None)
+            if callable(get_cur):
                 try:
-                    cur_pid = await _maybe_await(get_cur(), timeout_s=5.0)
+                    cur_pid = await _maybe_await(get_cur(""), timeout_s=5.0)
+                except TypeError:
+                    try:
+                        cur_pid = await _maybe_await(get_cur(), timeout_s=5.0)
+                    except Exception:
+                        cur_pid = ""
                 except Exception:
                     cur_pid = ""
-            except Exception:
-                cur_pid = ""
-            if isinstance(cur_pid, str) and cur_pid.strip():
-                return cur_pid.strip(), None
+                if isinstance(cur_pid, str) and cur_pid.strip():
+                    return cur_pid.strip(), None
 
-        for attr in ("get_using_provider_async", "get_using_provider"):
-            fn = getattr(ctx, attr, None)
-            if callable(fn):
-                try:
-                    prov = await _maybe_await(fn(), timeout_s=5.0)
-                    pid = _extract_provider_id(prov)
-                    if pid or prov is not None:
-                        return pid, prov
-                except Exception:
-                    pass
+            for attr in ("get_using_provider_async", "get_using_provider"):
+                fn = getattr(ctx, attr, None)
+                if callable(fn):
+                    try:
+                        prov = await _maybe_await(fn(), timeout_s=5.0)
+                        pid = _extract_provider_id(prov)
+                        if pid or prov is not None:
+                            return pid, prov
+                    except Exception:
+                        pass
 
         for prov in await _get_all_provs():
             pid = _extract_provider_id(prov)

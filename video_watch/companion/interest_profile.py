@@ -27,6 +27,8 @@ from typing import Any, Literal
 
 from astrbot.api import logger
 
+from ..provider_guard import host_chat_providers_ready_async
+
 EntrySource = Literal["manual", "persona_draft"]
 
 MAX_ENTRIES_PER_BUCKET = 30
@@ -338,7 +340,7 @@ async def draft_interest_profile_from_persona(
             raw_text = str(res or "").strip()
         elif context is not None:
             pid = str(provider_id or "").strip()
-            if not pid:
+            if not pid and await host_chat_providers_ready_async(context):
                 get_cur = getattr(context, "get_current_chat_provider_id", None)
                 if callable(get_cur):
                     try:
@@ -348,7 +350,7 @@ async def draft_interest_profile_from_persona(
                         pid = str(maybe or "").strip()
                     except Exception:
                         pid = ""
-            if not pid:
+            if not pid and await host_chat_providers_ready_async(context):
                 get_using = getattr(context, "get_using_provider", None)
                 if callable(get_using):
                     try:
