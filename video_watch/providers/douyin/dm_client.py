@@ -234,6 +234,8 @@ class DouyinDmClient:
         self._peer_nick_cache: dict[str, str] = {}
         self._last_bubble_sent_at: float = 0.0
         self._conv_list_wait_s: float = 5.0
+        self._chat_pane_wait_s: float = 4.0
+        self._last_conv_item_sel: str = ""
         self._seen_context_generation: int = -1
         self._post_rebuild_ready_wait_s: float = 5.0
 
@@ -261,6 +263,7 @@ class DouyinDmClient:
         self.self_avatar = ""
         self.conv_cache.clear()
         self._peer_nick_cache.clear()
+        self._last_conv_item_sel = ""
         self._seen_context_generation = -1
 
     @property
@@ -535,9 +538,10 @@ class DouyinDmClient:
                 const itemSels = args.itemSels;
                 const titleSels = args.titleSels;
                 let items = [];
+                let matchedSel = '';
                 for (const sel of itemSels) {
                     const found = Array.from(document.querySelectorAll(sel));
-                    if (found.length > 0) { items = found; break; }
+                    if (found.length > 0) { items = found; matchedSel = sel; break; }
                 }
                 return items.map((el, idx) => {
                     let titleText = '';
@@ -546,7 +550,7 @@ class DouyinDmClient:
                         if (tn && tn.innerText) { titleText = tn.innerText; break; }
                     }
                     if (!titleText) titleText = el.innerText || '';
-                    return {idx, title: titleText};
+                    return {idx, title: titleText, sel: matchedSel};
                 });
             }""",
             {"itemSels": list(SEL_CONV_ITEMS), "titleSels": list(SEL_CONV_TITLES)},
@@ -578,7 +582,179 @@ class DouyinDmClient:
                 return entries
         return entries
 
-    async def _click_conversation_index_locked(self, page: Any, idx: int) -> bool:
+    async def _click_conversation_index_locked(
+        self, page: Any, idx: int, *, matched_sel: str = ""
+    ) -> bool:
+        """Click `/chat` conversation row `idx` using real Playwright mouse events first.
+
+        Tier 1: `page.locator(sel).nth(idx)` -> `scroll_into_view_if_needed()` -> `click(timeout=5000)`
+        Tier 2: real coordinate click via `bounding_box()` / DOM `getBoundingClientRect()` + `page.mouse.click`
+        Tier 3: JS `el.click()` fallback (minimal test stubs or last-resort degraded click).
+        """
+        target_idx = int(idx)
+        if target_idx < 0:
+            return False
+        clean_sel = str(matched_sel or "").strip()
+        sels = [clean_sel] if clean_sel else list(SEL_CONV_ITEMS)
+
+        had_real_click_api = False
+        first_item_loc: Any = None
+        sel_out_of_range_on_locked_sel = False
+
+        # Tier 1: Playwright real locator.nth(idx).click()
+        locator_fn = getattr(page, "locator", None)
+        if callable(locator_fn):
+            for sel in sels:
+                try:
+                    loc = locator_fn(sel)
+                except Exception:
+                    continue
+                nth_fn = getattr(loc, "nth", None)
+                if not callable(nth_fn):
+                    # Minimal test stub (e.g. _FakeLocator without .nth) -> skip Tier 1 cleanly
+                    continue
+
+                count_fn = getattr(loc, "count", None)
+                if callable(count_fn):
+                    try:
+                        cnt = int(await count_fn())
+                    except (CaptchaError, LoginWallError, asyncio.CancelledError):
+                        raise
+                    except Exception as exc:
+                        logger.debug(
+                            "Douyin /chat locator.count(%r) failed: %s", sel, exc
+                        )
+                        continue
+                    if cnt <= target_idx:
+                        if clean_sel:
+                            sel_out_of_range_on_locked_sel = True
+                            break
+                        continue
+
+                item_loc = nth_fn(target_idx)
+                click_fn = getattr(item_loc, "click", None)
+                if not callable(click_fn):
+                    continue
+
+                had_real_click_api = True
+                if first_item_loc is None:
+                    first_item_loc = item_loc
+
+                try:
+                    scroll_fn = getattr(item_loc, "scroll_into_view_if_needed", None)
+                    if callable(scroll_fn):
+                        try:
+                            await scroll_fn(timeout=2000)
+                        except (CaptchaError, LoginWallError, asyncio.CancelledError):
+                            raise
+                        except Exception as exc:
+                            logger.debug(
+                                "Douyin /chat scroll_into_view_if_needed skipped: %s", exc
+                            )
+                    await click_fn(timeout=5000)
+                    return True
+                except (CaptchaError, LoginWallError, asyncio.CancelledError):
+                    raise
+                except Exception as exc:
+                    logger.debug(
+                        "Douyin /chat locator click failed for sel=%r idx=%d: %s",
+                        sel,
+                        target_idx,
+                        exc,
+                    )
+                    if clean_sel:
+                        break
+
+        # Never cross-hit another selector or click a wrong peer when locked matched_sel has count <= idx
+        if sel_out_of_range_on_locked_sel:
+            return False
+
+        # Tier 2: Playwright real mouse coordinate click (bounding_box -> DOM getBoundingClientRect)
+        mouse = getattr(page, "mouse", None)
+        mouse_click = getattr(mouse, "click", None) if mouse is not None else None
+        if callable(mouse_click):
+            had_real_click_api = True
+            box: dict[str, Any] | None = None
+            if first_item_loc is not None:
+                bbox_fn = getattr(first_item_loc, "bounding_box", None)
+                if callable(bbox_fn):
+                    try:
+                        raw_box = await bbox_fn()
+                        if (
+                            isinstance(raw_box, Mapping)
+                            and float(raw_box.get("width", 0) or 0) > 0
+                            and float(raw_box.get("height", 0) or 0) > 0
+                        ):
+                            box = dict(raw_box)
+                    except (CaptchaError, LoginWallError, asyncio.CancelledError):
+                        raise
+                    except Exception as exc:
+                        logger.debug(
+                            "Douyin /chat locator bounding_box failed for idx=%d: %s",
+                            target_idx,
+                            exc,
+                        )
+
+            if box is None:
+                try:
+                    raw_rect = await page.evaluate(
+                        """(args) => {
+                            for (const sel of args.itemSels) {
+                                const found = Array.from(document.querySelectorAll(sel));
+                                if (found.length > args.index) {
+                                    const el = found[args.index];
+                                    if (el && typeof el.scrollIntoView === 'function') {
+                                        el.scrollIntoView({block: 'center', inline: 'nearest'});
+                                    }
+                                    const r = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+                                    if (r && r.width > 0 && r.height > 0) {
+                                        return {x: r.x, y: r.y, width: r.width, height: r.height};
+                                    }
+                                    return null;
+                                }
+                            }
+                            return null;
+                        }""",
+                        {"itemSels": sels, "index": target_idx},
+                    )
+                    if (
+                        isinstance(raw_rect, Mapping)
+                        and float(raw_rect.get("width", 0) or 0) > 0
+                        and float(raw_rect.get("height", 0) or 0) > 0
+                    ):
+                        box = dict(raw_rect)
+                except (CaptchaError, LoginWallError, asyncio.CancelledError):
+                    raise
+                except Exception as exc:
+                    logger.debug(
+                        "Douyin /chat getBoundingClientRect fallback failed for idx=%d: %s",
+                        target_idx,
+                        exc,
+                    )
+
+            if box is not None:
+                cx = float(box["x"]) + float(box["width"]) / 2.0
+                cy = float(box["y"]) + float(box["height"]) / 2.0
+                try:
+                    await mouse_click(cx, cy)
+                    return True
+                except (CaptchaError, LoginWallError, asyncio.CancelledError):
+                    raise
+                except Exception as exc:
+                    logger.debug(
+                        "Douyin /chat page.mouse.click(%.1f, %.1f) failed: %s",
+                        cx,
+                        cy,
+                        exc,
+                    )
+
+        # Tier 3: JS el.click() fallback (minimal test stubs or last-resort degraded click)
+        if had_real_click_api:
+            logger.warning(
+                "Douyin /chat real mouse click failed for idx=%d (sel=%r); falling back to JS el.click()",
+                target_idx,
+                clean_sel or "auto",
+            )
         clicked = await page.evaluate(
             """(args) => {
                 for (const sel of args.itemSels) {
@@ -590,7 +766,7 @@ class DouyinDmClient:
                 }
                 return false;
             }""",
-            {"itemSels": list(SEL_CONV_ITEMS), "index": int(idx)},
+            {"itemSels": sels, "index": target_idx},
         )
         return bool(clicked)
 
@@ -776,7 +952,20 @@ class DouyinDmClient:
                 f"Conversation {friend_name!r} not found in visible /chat list "
                 f"(candidates={len(candidates)})"
             )
-        if not await self._click_conversation_index_locked(page, matched_idx):
+        matched_sel = ""
+        if 0 <= matched_idx < len(entries) and isinstance(entries[matched_idx], Mapping):
+            matched_sel = str(entries[matched_idx].get("sel") or "").strip()
+        if not matched_sel:
+            for e in entries:
+                if isinstance(e, Mapping):
+                    cand_sel = str(e.get("sel") or "").strip()
+                    if cand_sel:
+                        matched_sel = cand_sel
+                        break
+        self._last_conv_item_sel = matched_sel
+        if not await self._click_conversation_index_locked(
+            page, matched_idx, matched_sel=matched_sel
+        ):
             raise DouyinNotFoundError(
                 f"Failed to click matched conversation index {matched_idx} for {friend_name!r}"
             )
@@ -1265,7 +1454,7 @@ class DouyinDmClient:
                         try:
                             await asyncio.wait_for(
                                 got_event.wait(),
-                                timeout=min(float(capture_timeout_s), 3.0),
+                                timeout=min(float(capture_timeout_s), 4.5),
                             )
                         except asyncio.TimeoutError:
                             pass
@@ -1286,8 +1475,10 @@ class DouyinDmClient:
                         (i for i in range(len(candidates)) if i != matched_idx), None
                     )
                     if other_idx is not None:
-                        await self._click_conversation_index_locked(page, other_idx)
-                        await asyncio.sleep(0.35)
+                        await self._click_conversation_index_locked(
+                            page, other_idx, matched_sel=self._last_conv_item_sel
+                        )
+                        await asyncio.sleep(0.5)
 
                     captured.clear()
                     got_event.clear()
@@ -1295,7 +1486,9 @@ class DouyinDmClient:
                         on_fn("request", _on_request)
                         listener_active = True
 
-                    await self._click_conversation_index_locked(page, matched_idx)
+                    await self._click_conversation_index_locked(
+                        page, matched_idx, matched_sel=self._last_conv_item_sel
+                    )
                     if other_idx is None:
                         try:
                             await page.evaluate(
@@ -1337,6 +1530,7 @@ class DouyinDmClient:
                             pass
 
                 if attempt == 0:
+                    await self._check_page_captcha_locked(page)
                     await page.goto(
                         DOUYIN_CHAT_URL,
                         wait_until="domcontentloaded",
@@ -1507,7 +1701,7 @@ class DouyinDmClient:
     # Outbound /chat Text & Image Send
     # ------------------------------------------------------------------
 
-    async def _find_editor_selector_locked(self, page: Any) -> str:
+    async def _query_editor_selector_once_locked(self, page: Any) -> str:
         found = await page.evaluate(
             """(sels) => {
                 for (const sel of sels) {
@@ -1518,9 +1712,32 @@ class DouyinDmClient:
             }""",
             list(SEL_MSG_INPUTS),
         )
-        if not found:
-            raise DouyinTransportError("Douyin /chat message input editor not found")
-        return str(found)
+        return str(found or "")
+
+    async def _find_editor_selector_locked(
+        self,
+        page: Any,
+        *,
+        timeout_s: float | None = None,
+        poll_interval_s: float = 0.25,
+    ) -> str:
+        found = await self._query_editor_selector_once_locked(page)
+        if found:
+            return found
+        eff_timeout = (
+            float(self._chat_pane_wait_s)
+            if timeout_s is None
+            else max(0.0, float(timeout_s))
+        )
+        if eff_timeout > 0.0:
+            deadline = time.monotonic() + eff_timeout
+            interval = max(0.02, float(poll_interval_s))
+            while time.monotonic() < deadline:
+                await asyncio.sleep(min(interval, max(0.01, deadline - time.monotonic())))
+                found = await self._query_editor_selector_once_locked(page)
+                if found:
+                    return found
+        raise DouyinTransportError("Douyin /chat message input editor not found")
 
     async def _paste_text_into_editor_locked(
         self, page: Any, editor_sel: str, text: str

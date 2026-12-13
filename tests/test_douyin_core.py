@@ -2493,3 +2493,418 @@ async def test_shared_browser_disconnect_backoff_storm_warning_normal_recycle_an
     assert qr_res.ok is True
     assert mgr.disconnect_cooldown_remaining_s() == 0.0
     await mgr.close()
+
+
+# ---------------------------------------------------------------------------
+# Issue #26: Real Playwright mouse click for Douyin /chat conversations
+# ---------------------------------------------------------------------------
+
+
+class _FakePlaywrightMouse:
+    def __init__(self, on_click: Any = None) -> None:
+        self.clicks: list[tuple[float, float]] = []
+        self._on_click = on_click
+
+    async def click(self, x: float, y: float) -> None:
+        self.clicks.append((float(x), float(y)))
+        if callable(self._on_click):
+            self._on_click(float(x), float(y))
+
+
+class _FakePlaywrightItemLocator:
+    def __init__(
+        self,
+        sel: str,
+        idx: int,
+        *,
+        on_click: Any = None,
+        click_exc: Exception | None = None,
+        bbox: dict[str, float] | None = None,
+        log: list[tuple[str, str, int, Any]] | None = None,
+    ) -> None:
+        self._sel = sel
+        self._idx = idx
+        self._on_click = on_click
+        self._click_exc = click_exc
+        self._bbox = bbox
+        self._log = log if log is not None else []
+
+    async def scroll_into_view_if_needed(self, *, timeout: int = 2000) -> None:
+        self._log.append(("scroll", self._sel, self._idx, timeout))
+
+    async def click(self, *, timeout: int = 5000) -> None:
+        self._log.append(("click", self._sel, self._idx, timeout))
+        if self._click_exc is not None:
+            raise self._click_exc
+        if callable(self._on_click):
+            self._on_click(self._sel, self._idx)
+
+    async def bounding_box(self) -> dict[str, float] | None:
+        self._log.append(("bbox", self._sel, self._idx, None))
+        return dict(self._bbox) if self._bbox is not None else None
+
+
+class _FakePlaywrightCollectionLocator:
+    def __init__(
+        self,
+        sel: str,
+        count_val: int,
+        *,
+        on_click: Any = None,
+        click_exc: Exception | None = None,
+        bbox: dict[str, float] | None = None,
+        log: list[tuple[str, str, int, Any]] | None = None,
+    ) -> None:
+        self._sel = sel
+        self._count = count_val
+        self._on_click = on_click
+        self._click_exc = click_exc
+        self._bbox = bbox
+        self._log = log if log is not None else []
+
+    async def count(self) -> int:
+        return self._count
+
+    def nth(self, idx: int) -> _FakePlaywrightItemLocator:
+        return _FakePlaywrightItemLocator(
+            self._sel,
+            int(idx),
+            on_click=self._on_click,
+            click_exc=self._click_exc,
+            bbox=self._bbox,
+            log=self._log,
+        )
+
+
+def _make_dm_mgr_with_page(page: Any, tmp_path: Path) -> tuple[SharedBrowserManager, WatchConfig]:
+    cfg = WatchConfig(browser_user_data_dir=str(tmp_path / "profile"), browser_enabled=True)
+    ctx = _FakeContext(
+        cookies=[{"name": "sessionid", "value": "sess_issue26", "domain": ".douyin.com"}]
+    )
+    ctx.pages.append(page)
+    mgr = SharedBrowserManager(cfg, playwright_factory=_make_fake_playwright_factory(lambda **_kw: ctx))
+    mgr._context = ctx  # type: ignore[assignment]
+    mgr._chat_page = page  # type: ignore[assignment]
+    mgr._is_logged_in = True
+    return mgr, cfg
+
+
+@pytest.mark.asyncio
+async def test_douyin_dm_real_locator_click_primary_and_zero_js_click(tmp_path: Path) -> None:
+    alt_sel = '[class*="conversationItem"]'
+    target_short_id = 7582910482910482920
+    target_body = build_get_by_conversation_request("0:1:100:202", target_short_id)
+
+    class _FakeReq:
+        method = "POST"
+        url = "https://imapi.snssdk.com/v1/message/get_by_conversation"
+
+        def __init__(self, body: bytes) -> None:
+            self.post_data_buffer = body
+
+    class _RealClickPage(_FakePage):
+        def __init__(self) -> None:
+            super().__init__(url="https://www.douyin.com/chat")
+            self._handlers: dict[str, list[Any]] = {}
+            self.locator_sels: list[str] = []
+            self.locator_log: list[tuple[str, str, int, Any]] = []
+            self.js_click_calls = 0
+            self.mouse = _FakePlaywrightMouse()
+
+        def on(self, event: str, handler: Any) -> None:
+            self._handlers.setdefault(event, []).append(handler)
+
+        def remove_listener(self, event: str, handler: Any) -> None:
+            if event in self._handlers and handler in self._handlers[event]:
+                self._handlers[event].remove(handler)
+
+        def _fire_click(self, _sel: str, idx: int) -> None:
+            if idx == 1:
+                req = _FakeReq(target_body)
+                for cb in list(self._handlers.get("request", ())):
+                    cb(req)
+
+        def locator(self, selector: str) -> Any:
+            self.locator_sels.append(selector)
+            cnt = 2 if selector == alt_sel else 0
+            return _FakePlaywrightCollectionLocator(
+                selector,
+                cnt,
+                on_click=self._fire_click,
+                log=self.locator_log,
+            )
+
+        async def evaluate(self, script: str, *args: Any) -> Any:
+            arg = args[0] if args else {}
+            if isinstance(arg, dict) and "titleSels" in arg:
+                return [
+                    {"idx": 0, "title": "测试好友A", "sel": alt_sel},
+                    {"idx": 1, "title": "测试好友B", "sel": alt_sel},
+                ]
+            if isinstance(arg, dict) and "index" in arg:
+                self.js_click_calls += 1
+                return True
+            return None
+
+    page = _RealClickPage()
+    mgr, cfg = _make_dm_mgr_with_page(page, tmp_path)
+    dm = DouyinDmClient(mgr, cfg)
+    conv_id, short_id = await dm.resolve_conversation("测试好友B", capture_timeout_s=0.2)
+
+    assert (conv_id, short_id) == ("0:1:100:202", target_short_id)
+    conv_sels_queried = [s for s in page.locator_sels if "conversation" in s.lower()]
+    assert conv_sels_queried == [alt_sel]
+    assert page.locator_log == [
+        ("scroll", alt_sel, 1, 2000),
+        ("click", alt_sel, 1, 5000),
+    ]
+    assert page.mouse.clicks == []
+    assert page.js_click_calls == 0
+
+
+@pytest.mark.asyncio
+async def test_douyin_dm_locator_click_failure_falls_back_to_mouse_click_without_js(
+    tmp_path: Path,
+) -> None:
+    sel = '[data-e2e="conversation-item"]'
+    target_short_id = 7582910482910482921
+    target_body = build_get_by_conversation_request("0:1:100:203", target_short_id)
+
+    class _FakeReq:
+        method = "POST"
+        url = "https://imapi.snssdk.com/v1/message/get_by_conversation"
+
+        def __init__(self, body: bytes) -> None:
+            self.post_data_buffer = body
+
+    class _OverlayFallbackPage(_FakePage):
+        def __init__(self) -> None:
+            super().__init__(url="https://www.douyin.com/chat")
+            self._handlers: dict[str, list[Any]] = {}
+            self.locator_log: list[tuple[str, str, int, Any]] = []
+            self.js_click_calls = 0
+            self.mouse = _FakePlaywrightMouse(on_click=self._on_mouse_click)
+
+        def on(self, event: str, handler: Any) -> None:
+            self._handlers.setdefault(event, []).append(handler)
+
+        def remove_listener(self, event: str, handler: Any) -> None:
+            if event in self._handlers and handler in self._handlers[event]:
+                self._handlers[event].remove(handler)
+
+        def _on_mouse_click(self, _x: float, _y: float) -> None:
+            req = _FakeReq(target_body)
+            for cb in list(self._handlers.get("request", ())):
+                cb(req)
+
+        def locator(self, selector: str) -> Any:
+            return _FakePlaywrightCollectionLocator(
+                selector,
+                1 if selector == sel else 0,
+                click_exc=RuntimeError("element intercepted by floating tooltip"),
+                bbox={"x": 40.0, "y": 120.0, "width": 200.0, "height": 60.0},
+                log=self.locator_log,
+            )
+
+        async def evaluate(self, script: str, *args: Any) -> Any:
+            arg = args[0] if args else {}
+            if isinstance(arg, dict) and "titleSels" in arg:
+                return [{"idx": 0, "title": "遮挡测试好友", "sel": sel}]
+            if isinstance(arg, dict) and "index" in arg:
+                self.js_click_calls += 1
+                return True
+            return None
+
+    page = _OverlayFallbackPage()
+    mgr, cfg = _make_dm_mgr_with_page(page, tmp_path)
+    dm = DouyinDmClient(mgr, cfg)
+    conv_id, short_id = await dm.resolve_conversation("遮挡测试好友", capture_timeout_s=0.2)
+
+    assert (conv_id, short_id) == ("0:1:100:203", target_short_id)
+    assert page.mouse.clicks == [(140.0, 150.0)]
+    assert page.js_click_calls == 0
+
+
+@pytest.mark.asyncio
+async def test_douyin_dm_locked_matched_sel_out_of_range_never_crosses_selectors(
+    tmp_path: Path,
+) -> None:
+    locked_sel = '[class*="conversationItem"]'
+
+    class _CrossGuardPage(_FakePage):
+        def __init__(self) -> None:
+            super().__init__(url="https://www.douyin.com/chat")
+            self.queried_sels: list[str] = []
+            self.js_calls = 0
+            self.mouse = _FakePlaywrightMouse()
+
+        def locator(self, selector: str) -> Any:
+            self.queried_sels.append(selector)
+            # Locked selector shrank to 1 row, while another selector has 5 rows
+            cnt = 1 if selector == locked_sel else 5
+            return _FakePlaywrightCollectionLocator(selector, cnt)
+
+        async def evaluate(self, script: str, *args: Any) -> Any:
+            self.js_calls += 1
+            return True
+
+    page = _CrossGuardPage()
+    mgr, cfg = _make_dm_mgr_with_page(page, tmp_path)
+    dm = DouyinDmClient(mgr, cfg)
+    ok = await dm._click_conversation_index_locked(page, 2, matched_sel=locked_sel)
+
+    assert ok is False
+    assert page.queried_sels == [locked_sel]
+    assert page.mouse.clicks == []
+    assert page.js_calls == 0
+
+
+@pytest.mark.asyncio
+async def test_douyin_dm_real_click_switch_back_and_single_conversation_scenarios(
+    tmp_path: Path,
+) -> None:
+    sel = 'div[class*="conversationConversationItemwrapper"]'
+    other_body = build_get_by_conversation_request("0:1:100:999", 999999999999999991)
+    target_short_id = 7582910482910482925
+    target_body = build_get_by_conversation_request("0:1:100:205", target_short_id)
+
+    class _FakeReq:
+        method = "POST"
+        url = "https://imapi.snssdk.com/v1/message/get_by_conversation"
+
+        def __init__(self, body: bytes) -> None:
+            self.post_data_buffer = body
+
+    # Subtest A: already-selected conversation -> switch away + switch back using real locator click with same matched_sel
+    class _RealSwitchBackPage(_FakePage):
+        def __init__(self) -> None:
+            super().__init__(url="https://www.douyin.com/chat")
+            self._handlers: dict[str, list[Any]] = {}
+            self.selected_idx = 0
+            self.clicked_pairs: list[tuple[str, int]] = []
+            self.js_click_calls = 0
+
+        def on(self, event: str, handler: Any) -> None:
+            self._handlers.setdefault(event, []).append(handler)
+
+        def remove_listener(self, event: str, handler: Any) -> None:
+            if event in self._handlers and handler in self._handlers[event]:
+                self._handlers[event].remove(handler)
+
+        def _on_click(self, used_sel: str, idx: int) -> None:
+            self.clicked_pairs.append((used_sel, idx))
+            if idx != self.selected_idx:
+                self.selected_idx = idx
+                req = _FakeReq(other_body if idx == 1 else target_body)
+                for cb in list(self._handlers.get("request", ())):
+                    cb(req)
+
+        def locator(self, selector: str) -> Any:
+            return _FakePlaywrightCollectionLocator(
+                selector, 2 if selector == sel else 0, on_click=self._on_click
+            )
+
+        async def evaluate(self, script: str, *args: Any) -> Any:
+            arg = args[0] if args else {}
+            if isinstance(arg, dict) and "titleSels" in arg:
+                return [
+                    {"idx": 0, "title": "已选好友", "sel": sel},
+                    {"idx": 1, "title": "旁边好友", "sel": sel},
+                ]
+            if isinstance(arg, dict) and "index" in arg:
+                self.js_click_calls += 1
+                return True
+            return None
+
+    sw_page = _RealSwitchBackPage()
+    mgr, cfg = _make_dm_mgr_with_page(sw_page, tmp_path)
+    dm = DouyinDmClient(mgr, cfg)
+    c1, s1 = await dm.resolve_conversation("已选好友", capture_timeout_s=0.15)
+    assert (c1, s1) == ("0:1:100:205", target_short_id)
+    assert sw_page.clicked_pairs == [(sel, 0), (sel, 1), (sel, 0)]
+    assert sw_page.js_click_calls == 0
+
+    # Subtest B: single conversation (candidates=1, other_idx=None) -> reload /chat on attempt 0 -> real click fires XHR
+    class _SingleConvPage(_FakePage):
+        def __init__(self) -> None:
+            super().__init__(url="https://www.douyin.com/chat")
+            self._handlers: dict[str, list[Any]] = {}
+            self.reloaded = False
+            self.clicked_pairs: list[tuple[str, int]] = []
+            self.js_click_calls = 0
+
+        def on(self, event: str, handler: Any) -> None:
+            self._handlers.setdefault(event, []).append(handler)
+
+        def remove_listener(self, event: str, handler: Any) -> None:
+            if event in self._handlers and handler in self._handlers[event]:
+                self._handlers[event].remove(handler)
+
+        async def goto(self, url: str, **_kw: Any) -> None:
+            self.url = url
+            self.reloaded = True
+
+        def _on_click(self, used_sel: str, idx: int) -> None:
+            self.clicked_pairs.append((used_sel, idx))
+            if self.reloaded:
+                req = _FakeReq(target_body)
+                for cb in list(self._handlers.get("request", ())):
+                    cb(req)
+
+        def locator(self, selector: str) -> Any:
+            return _FakePlaywrightCollectionLocator(
+                selector, 1 if selector == sel else 0, on_click=self._on_click
+            )
+
+        async def evaluate(self, script: str, *args: Any) -> Any:
+            arg = args[0] if args else {}
+            if isinstance(arg, dict) and "titleSels" in arg:
+                return [{"idx": 0, "title": "唯一好友", "sel": sel}]
+            if isinstance(arg, dict) and "index" in arg:
+                self.js_click_calls += 1
+                return True
+            return None
+
+    single_page = _SingleConvPage()
+    mgr._chat_page = single_page  # type: ignore[assignment]
+    dm2 = DouyinDmClient(mgr, cfg)
+    c2, s2 = await dm2.resolve_conversation("唯一好友", capture_timeout_s=0.1)
+    assert single_page.reloaded is True
+    assert (c2, s2) == ("0:1:100:205", target_short_id)
+    assert single_page.clicked_pairs == [(sel, 0), (sel, 0), (sel, 0)]
+    assert single_page.js_click_calls == 0
+
+
+@pytest.mark.asyncio
+async def test_douyin_dm_find_editor_selector_waits_for_delayed_chat_pane_mount(
+    tmp_path: Path,
+) -> None:
+    expected_sel = '[data-e2e="msg-input"] [contenteditable="true"]'
+
+    class _DelayedEditorPage(_FakePage):
+        def __init__(self, responses: list[str]) -> None:
+            super().__init__(url="https://www.douyin.com/chat")
+            self.responses = list(responses)
+            self.polls = 0
+
+        async def evaluate(self, script: str, *args: Any) -> Any:
+            self.polls += 1
+            if self.responses:
+                return self.responses.pop(0)
+            return ""
+
+    page = _DelayedEditorPage(["", "", expected_sel])
+    mgr, cfg = _make_dm_mgr_with_page(page, tmp_path)
+    dm = DouyinDmClient(mgr, cfg)
+    dm._chat_pane_wait_s = 1.0
+
+    found = await dm._find_editor_selector_locked(page, poll_interval_s=0.02)
+    assert found == expected_sel
+    assert page.polls == 3
+
+    # Timeout raises DouyinTransportError cleanly when editor never mounts
+    from video_watch.providers.base import DouyinTransportError
+
+    empty_page = _DelayedEditorPage(["", ""])
+    with pytest.raises(DouyinTransportError, match="editor not found"):
+        await dm._find_editor_selector_locked(empty_page, timeout_s=0.05, poll_interval_s=0.02)

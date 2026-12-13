@@ -551,6 +551,7 @@
         use_stt_fallback: true,
         try_native_video: true,
         try_native_audio: true,
+        thinking_mode: "inherit",
         max_output_tokens: 4096,
         understanding_timeout_s: 60,
         enable_ad_filter: true,
