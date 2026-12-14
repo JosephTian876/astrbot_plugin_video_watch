@@ -46,6 +46,7 @@ if __package__:
         WatchResult,
     )
     from .video_watch.companion.role_gate import RoleBrowseGate, RoleGateConfig
+    from .video_watch.companion.cep_hub import CepMobileHubAdapter
     from .video_watch.companion.topic_digest import (
         TopicDigestConfig,
         TopicDigestSynthesizer,
@@ -132,6 +133,7 @@ else:
         WatchResult,
     )
     from video_watch.companion.role_gate import RoleBrowseGate, RoleGateConfig
+    from video_watch.companion.cep_hub import CepMobileHubAdapter
     from video_watch.companion.topic_digest import (
         TopicDigestConfig,
         TopicDigestSynthesizer,
@@ -596,6 +598,7 @@ class VideoWatchPlugin(Star):
         self.web_api: VideoWatchWebAPI | None = None
 
         self.extension_api: VideoExtensionAPI = VideoExtensionAPI(PLUGIN_VERSION, self.bridge)
+        self.cep_hub: CepMobileHubAdapter | None = None
 
     def _resolve_data_dir(self) -> Path:
         try:
@@ -891,6 +894,14 @@ class VideoWatchPlugin(Star):
         # 4. Mount built-in AstrBot Dashboard Web API
         self.web_api = VideoWatchWebAPI(self)
         mounted_routes = self.web_api.register()
+        self.cep_hub = CepMobileHubAdapter(
+            self.bridge,
+            bili_http_client=self.bili_http_client,
+            http_transport=self.http_transport,
+            is_active=lambda: self.store is not None,
+        )
+        self.cep_hub.register()
+        self.cep_hub.schedule_retry_if_needed()
 
         if self.proactive_config.auto_browse_enabled:
             self.proactive.start()
@@ -1042,6 +1053,13 @@ class VideoWatchPlugin(Star):
 
     async def terminate(self) -> None:
         """Unregister Web API routes, stop proactive & comment loops, and close all transports & SQLite cleanly."""
+        if self.cep_hub is not None:
+            try:
+                self.cep_hub.unregister()
+            except Exception as exc:
+                logger.warning("[%s] Error unregistering CEP hub hooks: %s", PLUGIN_NAME, exc)
+            self.cep_hub = None
+
         if self.web_api is not None:
             try:
                 self.web_api.unregister()
