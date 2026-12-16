@@ -39,6 +39,21 @@ API_PREFIX = f"/{PLUGIN_NAME}"
 QR_SESSION_TTL_S = 180.0
 MAX_QR_SESSIONS = 16
 DOUYIN_QR_START_TIMEOUT_S = 45.0
+_COMPANION_TARGET_IDS_MAX = 64
+_COMPANION_TARGET_CTRL_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+
+def redact_identifier(raw: str | None) -> str:
+    """Mask sensitive user IDs or session tails (avoids circular top-level companion import)."""
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    if ":" in text:
+        prefix, tail = text.rsplit(":", 1)
+        return f"{prefix}:{redact_identifier(tail)}"
+    if len(text) <= 4:
+        return "***"
+    return f"{text[:2]}***{text[-2:]}"
 
 _SCHEMA_PATH = Path(__file__).resolve().parent.parent.parent / "_conf_schema.json"
 
@@ -541,6 +556,28 @@ def _validate_config_value(
     full_key = f"{sec_name}.{key}"
     vtype = str(meta.get("type") or "").strip().lower()
     options = meta.get("options")
+
+    if (sec_name, key) == ("companion", "target_user_ids"):
+        if not isinstance(value, (list, tuple)):
+            raise ValueError(f"配置项 {full_key} 必须为列表")
+        out_tids: list[str] = []
+        seen_tids: set[str] = set()
+        for item in value:
+            if item is None:
+                continue
+            if not isinstance(item, str):
+                raise ValueError(f"配置项 {full_key} 列表项必须为文本字符串")
+            cleaned_tid = _COMPANION_TARGET_CTRL_RE.sub("", item).strip()
+            if not cleaned_tid:
+                continue
+            if len(cleaned_tid) > 160:
+                raise ValueError(f"配置项 {full_key} 单项长度过长")
+            if cleaned_tid not in seen_tids:
+                seen_tids.add(cleaned_tid)
+                out_tids.append(cleaned_tid)
+        if len(out_tids) > _COMPANION_TARGET_IDS_MAX:
+            raise ValueError(f"配置项 {full_key} 最多支持 {_COMPANION_TARGET_IDS_MAX} 个分享对象")
+        return out_tids
 
     if (sec_name, key) == ("comment_interact", "whitelist_bindings"):
         parsed_bindings = _parse_whitelist_bindings_list(value, strict=True)
@@ -1162,6 +1199,30 @@ class VideoWatchWebAPI:
                     from ..companion.proactive import ProactiveConfig
 
                     pro_obj.proactive_config = ProactiveConfig.from_plugin_config(merged_after)
+                except Exception:
+                    pass
+        if "companion" in validated:
+            bridge_obj = getattr(self.plugin, "bridge", None)
+            if bridge_obj is not None:
+                try:
+                    from ..companion.bridge import CompanionBridgeConfig
+
+                    cur_bcfg = getattr(bridge_obj, "config", None)
+                    if cur_bcfg is None or isinstance(cur_bcfg, CompanionBridgeConfig):
+                        bridge_obj.config = CompanionBridgeConfig.from_plugin_config(merged_after)
+                    elif isinstance(cur_bcfg, dict):
+                        comp_after = merged_after.get("companion", {})
+                        if isinstance(comp_after, Mapping):
+                            cur_bcfg.update(comp_after)
+                    else:
+                        new_bcfg = CompanionBridgeConfig.from_plugin_config(merged_after)
+                        for attr in (
+                            "prefer_private_companion",
+                            "source_owner",
+                            "contact_purpose",
+                            "target_user_ids",
+                        ):
+                            setattr(cur_bcfg, attr, getattr(new_bcfg, attr))
                 except Exception:
                     pass
 
@@ -2147,10 +2208,23 @@ class VideoWatchWebAPI:
             raw_auth = item.get("proactive_authorized")
             proactive_authorized = True if raw_auth is None else bool(raw_auth)
             is_core = bool(item.get("is_core", False))
+            eff_id = tid or umo
+            raw_id_masked = str(item.get("id_masked") or "").strip()
+            id_masked = raw_id_masked or (redact_identifier(eff_id) if eff_id else "")
+            raw_umo_masked = str(item.get("umo_masked") or "").strip()
+            umo_masked = raw_umo_masked or (redact_identifier(umo) if umo else "")
+            raw_auth_status = str(item.get("auth_status") or "").strip().lower()
+            auth_status = (
+                raw_auth_status
+                if raw_auth_status in ("authorized", "proactive_denied")
+                else ("authorized" if proactive_authorized else "proactive_denied")
+            )
             out.append(
                 {
-                    "id": tid or umo,
+                    "id": eff_id,
+                    "id_masked": id_masked,
                     "umo": umo,
+                    "umo_masked": umo_masked,
                     "platform": platform,
                     "display_name": display_name,
                     "call_name": call_name,
@@ -2160,10 +2234,199 @@ class VideoWatchWebAPI:
                     "label": label,
                     "note": note,
                     "proactive_authorized": proactive_authorized,
+                    "auth_status": auth_status,
                     "is_core": is_core,
                 }
             )
         return out
+
+    def _is_companion_connected(self, companion_targets: list[dict[str, Any]]) -> bool:
+        """Detect whether private_companion is actively loaded across real bridge & lightweight stubs."""
+        bridge = getattr(self.plugin, "bridge", None)
+        if bridge is None:
+            return False
+        status_fn = getattr(bridge, "status", None)
+        if callable(status_fn):
+            try:
+                bstat = status_fn()
+                if isinstance(bstat, Mapping) and "private_companion_loaded" in bstat:
+                    return bool(bstat.get("private_companion_loaded", False))
+            except Exception:
+                pass
+        disc_fn = getattr(bridge, "discover_api", None)
+        if callable(disc_fn):
+            try:
+                triple = disc_fn()
+                if isinstance(triple, tuple) and len(triple) >= 1:
+                    return triple[0] is not None
+            except Exception:
+                pass
+        det_fn = getattr(bridge, "detect", None)
+        if callable(det_fn):
+            try:
+                return bool(det_fn())
+            except Exception:
+                pass
+        return bool(companion_targets)
+
+    def _build_companion_share_summary(
+        self,
+        *,
+        cfg: Mapping[str, Any],
+        companion_targets: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        """Build read-only summary of effective proactive video share targets (Issue #34)."""
+        raw_plugin_cfg = getattr(self.plugin, "config", None)
+        raw_comp = (
+            raw_plugin_cfg.get("companion")
+            if isinstance(raw_plugin_cfg, Mapping) and isinstance(raw_plugin_cfg.get("companion"), Mapping)
+            else {}
+        )
+        comp_view = cfg.get("companion") if isinstance(cfg.get("companion"), Mapping) else {}
+        bridge_cfg = getattr(getattr(self.plugin, "bridge", None), "config", None)
+
+        if "prefer_private_companion" in raw_comp:
+            prefer_pc = bool(comp_view.get("prefer_private_companion", True))
+        elif bridge_cfg is not None:
+            raw_pref = (
+                bridge_cfg.get("prefer_private_companion", True)
+                if isinstance(bridge_cfg, Mapping)
+                else getattr(bridge_cfg, "prefer_private_companion", True)
+            )
+            prefer_pc = (
+                raw_pref
+                if isinstance(raw_pref, bool)
+                else str(raw_pref).strip().lower() in ("1", "true", "yes", "on")
+            )
+        else:
+            prefer_pc = bool(comp_view.get("prefer_private_companion", True))
+
+        if "target_user_ids" in raw_comp:
+            raw_target_ids = comp_view.get("target_user_ids") or []
+        elif bridge_cfg is not None:
+            b_ids = (
+                bridge_cfg.get("target_user_ids")
+                if isinstance(bridge_cfg, Mapping)
+                else getattr(bridge_cfg, "target_user_ids", None)
+            )
+            raw_target_ids = b_ids if b_ids is not None else (comp_view.get("target_user_ids") or [])
+        else:
+            raw_target_ids = comp_view.get("target_user_ids") or []
+
+        configured_ids: list[str] = []
+        seen_cfg: set[str] = set()
+        if isinstance(raw_target_ids, (list, tuple)):
+            for item in raw_target_ids:
+                if not isinstance(item, str):
+                    continue
+                cid = _COMPANION_TARGET_CTRL_RE.sub("", item).strip()
+                if cid and cid not in seen_cfg:
+                    seen_cfg.add(cid)
+                    configured_ids.append(cid)
+                    if len(configured_ids) >= _COMPANION_TARGET_IDS_MAX:
+                        break
+
+        companion_connected = self._is_companion_connected(companion_targets)
+
+        by_id: dict[str, dict[str, Any]] = {}
+        by_umo: dict[str, dict[str, Any]] = {}
+        for t in companion_targets:
+            tid = str(t.get("id") or "").strip()
+            tumo = str(t.get("umo") or "").strip()
+            if tid and tid not in by_id:
+                by_id[tid] = t
+            if tumo and tumo not in by_umo:
+                by_umo[tumo] = t
+
+        def _to_effective_item(t: Mapping[str, Any]) -> dict[str, Any]:
+            tid = str(t.get("id") or "").strip()
+            auth = bool(t.get("proactive_authorized", True))
+            return {
+                "id": tid,
+                "id_masked": str(t.get("id_masked") or redact_identifier(tid)),
+                "label": str(t.get("label") or "").strip(),
+                "display_name": str(t.get("display_name") or "").strip(),
+                "call_name": str(t.get("call_name") or "").strip(),
+                "role_name": str(t.get("role_name") or "").strip(),
+                "platform": str(t.get("platform") or "").strip(),
+                "is_core": bool(t.get("is_core", False)),
+                "proactive_authorized": auth,
+                "auth_status": str(
+                    t.get("auth_status") or ("authorized" if auth else "proactive_denied")
+                ),
+            }
+
+        invalid_configured_targets: list[dict[str, Any]] = []
+        if companion_connected and configured_ids:
+            for cid in configured_ids:
+                cand = by_id.get(cid) or by_umo.get(cid)
+                if cand is None:
+                    mid = redact_identifier(cid)
+                    invalid_configured_targets.append(
+                        {
+                            "id": cid,
+                            "id_masked": mid,
+                            "label": mid,
+                            "reason": "not_in_candidates",
+                        }
+                    )
+                elif not bool(cand.get("proactive_authorized", True)):
+                    mid = str(cand.get("id_masked") or redact_identifier(cid))
+                    lbl = str(cand.get("label") or mid).strip() or mid
+                    invalid_configured_targets.append(
+                        {
+                            "id": cid,
+                            "id_masked": mid,
+                            "label": lbl,
+                            "reason": "proactive_denied",
+                        }
+                    )
+
+        effective_targets: list[dict[str, Any]] = []
+        if not prefer_pc or not companion_connected:
+            mode = "standalone_only"
+            status_reason = "standalone_only"
+        elif configured_ids:
+            mode = "explicit"
+            seen_eff: set[str] = set()
+            for cid in configured_ids:
+                cand = by_id.get(cid) or by_umo.get(cid)
+                if cand is not None and bool(cand.get("proactive_authorized", True)):
+                    eff_key = str(cand.get("id") or cid)
+                    if eff_key not in seen_eff:
+                        seen_eff.add(eff_key)
+                        effective_targets.append(_to_effective_item(cand))
+            if effective_targets:
+                status_reason = "ok"
+            elif not companion_targets:
+                status_reason = "no_candidates"
+            else:
+                status_reason = "no_authorized_target"
+        else:
+            mode = "auto_authorized"
+            auth_cands = [
+                (idx, t)
+                for idx, t in enumerate(companion_targets)
+                if bool(t.get("proactive_authorized", True))
+            ]
+            auth_cands.sort(key=lambda pair: (0 if bool(pair[1].get("is_core", False)) else 1, pair[0]))
+            effective_targets = [_to_effective_item(t) for _idx, t in auth_cands]
+            if effective_targets:
+                status_reason = "ok"
+            elif companion_targets:
+                status_reason = "no_authorized_target"
+            else:
+                status_reason = "no_candidates"
+
+        return {
+            "prefer_private_companion": prefer_pc,
+            "companion_connected": companion_connected,
+            "mode": mode,
+            "status_reason": status_reason,
+            "configured_ids": configured_ids,
+            "effective_targets": effective_targets,
+            "invalid_configured_targets": invalid_configured_targets,
+        }
 
     # ------------------------------------------------------------------
     # 2. GET /providers
@@ -3052,11 +3315,16 @@ class VideoWatchWebAPI:
         # Bilibili DM adapter has been retired (all Bilibili sharing happens in QQ);
         # return an empty `bilibili` list for response-shape compatibility.
         companion_targets = self._list_companion_targets_rich()
+        companion_share_summary = self._build_companion_share_summary(
+            cfg=cfg,
+            companion_targets=companion_targets,
+        )
         return _ok(
             {
                 "douyin": douyin_list,
                 "bilibili": bili_list,
                 "companion_targets": companion_targets,
+                "companion_share_summary": companion_share_summary,
             }
         )
 

@@ -1313,9 +1313,13 @@ class CompanionBridge:
             note_bits = [b for b in (role_relation, display_name if display_name != call_name else "") if b]
             if not proactive_authorized:
                 note_bits.append("未授权主动联系")
+            umo_masked = redact_identifier(umo) if umo else ""
+            auth_status = "authorized" if proactive_authorized else "proactive_denied"
             entry: dict[str, Any] = {
                 "id": uid,
+                "id_masked": redacted,
                 "umo": umo,
+                "umo_masked": umo_masked,
                 "platform": pkind,
                 "display_name": display_name,
                 "call_name": call_name,
@@ -1323,6 +1327,7 @@ class CompanionBridge:
                 "role_relation": role_relation,
                 "persona_id": persona_id,
                 "proactive_authorized": proactive_authorized,
+                "auth_status": auth_status,
                 "is_core": is_core,
                 "label": " · ".join(label_bits),
                 "note": " / ".join(note_bits)[:120],

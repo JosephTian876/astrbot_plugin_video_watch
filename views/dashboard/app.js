@@ -341,16 +341,55 @@
     return "";
   }
 
+  function maskIdentifierClient(raw) {
+    const s = String(raw ?? "").trim();
+    if (!s) return "";
+    if (s.includes("***")) return s;
+    const parts = s.includes(":") ? s.split(":").filter(Boolean) : [s];
+    const tail = String(parts[parts.length - 1] || s).trim();
+    if (!tail) return "***";
+    if (tail.length <= 2) return "***";
+    if (tail.length <= 4) return `${tail.slice(0, 1)}***${tail.slice(-1)}`;
+    return `${tail.slice(0, 2)}***${tail.slice(-2)}`;
+  }
+
+  function sanitizeReadableTargetName(target) {
+    if (!target || typeof target !== "object") return "陪伴私聊对象";
+    const raw = String(target.call_name || target.display_name || target.label || "").trim();
+    const scrubbed = raw.replace(/\d{5,}/g, (m) => maskIdentifierClient(m)).trim();
+    const withoutPureMask = scrubbed.replace(/^[\d*·•\-\s:：]+$/, "").trim();
+    if (!withoutPureMask) {
+      return target.is_core === true ? "核心主人" : "私聊对象";
+    }
+    return scrubbed;
+  }
+
+  function normalizeCompanionTargetIdList(raw) {
+    const arr = Array.isArray(raw) ? raw : [];
+    const out = [];
+    const seen = new Set();
+    for (const item of arr) {
+      if (typeof item === "boolean" || (item && typeof item === "object")) continue;
+      const clean = String(item ?? "").replace(/[\u0000-\u001f\u007f]/g, "").trim();
+      if (!clean || seen.has(clean)) continue;
+      seen.add(clean);
+      out.push(clean);
+    }
+    return out;
+  }
+
   function formatCompanionTargetOptionLabel(target) {
     if (!target || typeof target !== "object") return "陪伴私聊对象";
-    const name = String(target.call_name || target.display_name || target.label || target.id || "").trim() || "陪伴好友";
+    const name = sanitizeReadableTargetName(target);
     const plat = labelPlatform(target.platform);
     const hasPlatPrefix = /^(QQ|抖音|B站|哔哩哔哩)\s*[·•\-:：]/.test(name) || name.includes("QQ");
-    const base = hasPlatPrefix ? name : `${name} · ${plat}私聊`;
+    const masked = String(target.id_masked || "").trim() || maskIdentifierClient(target.id || target.umo);
+    const baseCore = hasPlatPrefix ? name : `${name} · ${plat}私聊`;
+    const base = masked && !baseCore.includes(masked) ? `${baseCore} (${masked})` : baseCore;
     const role = String(target.role_name || "").trim();
     const tags = [];
-    if (target.is_core === true) tags.push("核心主人");
-    if (target.proactive_authorized === false) tags.push("未授权主动联系");
+    if (target.is_core === true) tags.push("CORE · 核心主人");
+    if (target.proactive_authorized === false || target.auth_status === "proactive_denied") tags.push("未授权主动联系");
     const tagSuffix = tags.length > 0 ? ` [${tags.join(" · ")}]` : "";
     return (role ? `${base}（角色：${role}）` : base) + tagSuffix;
   }
@@ -658,6 +697,7 @@
       companion: {
         prefer_private_companion: true,
         contact_purpose: "chat",
+        target_user_ids: [],
       },
       douyin_dm: {
         watched_conversations: [],
@@ -943,7 +983,9 @@
     const mockCompanionTargets = [
       {
         id: "12000089",
+        id_masked: "12***89",
         umo: "aiocqhttp:FriendMessage:12000089",
+        umo_masked: "ai***89",
         label: "小陈 · QQ私聊",
         display_name: "小陈",
         call_name: "小陈",
@@ -951,10 +993,13 @@
         platform: "aiocqhttp",
         is_core: true,
         proactive_authorized: true,
+        auth_status: "authorized",
       },
       {
         id: "23000045",
+        id_masked: "23***45",
         umo: "aiocqhttp:FriendMessage:23000045",
+        umo_masked: "ai***45",
         label: "阿明 · QQ私聊",
         display_name: "阿明",
         call_name: "阿明",
@@ -962,8 +1007,76 @@
         platform: "aiocqhttp",
         is_core: false,
         proactive_authorized: true,
+        auth_status: "authorized",
+      },
+      {
+        id: "27000022",
+        id_masked: "27***22",
+        umo: "aiocqhttp:FriendMessage:27000022",
+        umo_masked: "ai***22",
+        label: "访客小号 · QQ私聊",
+        display_name: "访客小号",
+        call_name: "访客小号",
+        role_name: "演示角色",
+        platform: "aiocqhttp",
+        is_core: false,
+        proactive_authorized: false,
+        auth_status: "proactive_denied",
+        note: "未授权主动联系",
       },
     ];
+
+    function buildMockCompanionShareSummary() {
+      const preferPc = mockConfig.companion.prefer_private_companion !== false;
+      const configured = normalizeCompanionTargetIdList(mockConfig.companion.target_user_ids);
+      if (!preferPc) {
+        return {
+          prefer_private_companion: false,
+          companion_connected: true,
+          mode: "standalone_only",
+          status_reason: "standalone_only",
+          configured_ids: configured,
+          effective_targets: [],
+          invalid_configured_targets: [],
+        };
+      }
+      const mode = configured.length === 0 ? "auto_authorized" : "explicit";
+      const invalid = [];
+      let effective = [];
+      if (mode === "auto_authorized") {
+        effective = mockCompanionTargets.filter((t) => t.proactive_authorized !== false);
+      } else {
+        for (const cid of configured) {
+          const hit = mockCompanionTargets.find((t) => t.id === cid || t.umo === cid);
+          if (!hit) {
+            invalid.push({
+              id: cid,
+              id_masked: maskIdentifierClient(cid),
+              label: maskIdentifierClient(cid),
+              reason: "not_in_candidates",
+            });
+          } else if (hit.proactive_authorized === false) {
+            invalid.push({
+              id: cid,
+              id_masked: hit.id_masked || maskIdentifierClient(cid),
+              label: hit.display_name || hit.label || hit.id_masked,
+              reason: "proactive_denied",
+            });
+          } else {
+            effective.push(hit);
+          }
+        }
+      }
+      return {
+        prefer_private_companion: true,
+        companion_connected: true,
+        mode,
+        status_reason: effective.length > 0 ? "ok" : "no_authorized_target",
+        configured_ids: configured,
+        effective_targets: deepClone(effective),
+        invalid_configured_targets: invalid,
+      };
+    }
 
     function parseMockBindingEntry(raw) {
       if (raw && typeof raw === "object" && !Array.isArray(raw)) {
@@ -1271,13 +1384,17 @@
         }
         if (clean === "config") return deepClone(mockConfig);
         if (clean === "friends") {
+          const platReq = String(params?.platform || "all").toLowerCase();
           return {
-            douyin: [
-              { id: "dy_f1", nickname: "晚风不睡觉", avatar: "", subtitle: "最近一起聊过视频" },
-              { id: "dy_f2", nickname: "阿喵的日常", avatar: "", subtitle: "互关好友" },
-            ],
+            douyin: platReq === "companion"
+              ? []
+              : [
+                  { id: "dy_f1", nickname: "晚风不睡觉", avatar: "", subtitle: "最近一起聊过视频" },
+                  { id: "dy_f2", nickname: "阿喵的日常", avatar: "", subtitle: "互关好友" },
+                ],
             bilibili: [],
             companion_targets: deepClone(mockCompanionTargets),
+            companion_share_summary: buildMockCompanionShareSummary(),
           };
         }
         if (clean === "history") {
@@ -1788,6 +1905,10 @@
     settingsDirty: false,
     settingsFallbackProviders: [],
     fallbackHydrated: false,
+    settingsCompanionTargets: [],
+    companionTargetsLoaded: false,
+    companionTargetsLoading: false,
+    companionShareSummary: null,
     friends: { douyin: [], bilibili: [], companion_targets: [] },
     friendsLoaded: false,
     history: [],
@@ -2212,8 +2333,15 @@
       }
       renderMemorySummary();
       loadActiveMemoryTab(true);
-    } else if (tabName === "settings" && state.config && !state.settingsDirty) {
-      populateSettingsForm(state.config);
+    } else if (tabName === "settings") {
+      if (!state.companionTargetsLoaded && !state.companionTargetsLoading) {
+        loadCompanionTargets(false);
+      }
+      if (state.config && !state.settingsDirty) {
+        populateSettingsForm(state.config);
+      } else {
+        renderCompanionTargetsPicker();
+      }
     }
   }
 
@@ -2338,6 +2466,9 @@
       renderOverview();
       renderWizard();
       renderMemorySummary();
+      if (!state.companionTargetsLoaded && !state.companionTargetsLoading) {
+        loadCompanionTargets(false);
+      }
       if (state.activeTab === "taste") {
         loadWatchlist(true);
         loadTaste(true);
@@ -4136,12 +4267,52 @@
         bilibili: [],
         companion_targets: Array.isArray(data?.companion_targets) ? data.companion_targets : [],
       };
+      if (data?.companion_share_summary && typeof data.companion_share_summary === "object") {
+        state.companionShareSummary = data.companion_share_summary;
+      }
       state.friendsLoaded = true;
+      state.companionTargetsLoaded = true;
       renderFriendPanels();
+      renderCompanionTargetsPicker();
+      renderCommentInteractBindings();
       if (showFeedback) showToast("好友列表已更新", "success", 2000);
     } catch (err) {
       renderFriendPanels();
+      renderCompanionTargetsPicker();
       if (showFeedback) showToast(err.message || "暂时无法读取好友列表，可直接手动输入", "warning");
+    }
+  }
+
+  async function loadCompanionTargets(showFeedback = false) {
+    if (state.companionTargetsLoading) return;
+    state.companionTargetsLoading = true;
+    const refreshBtn = $("btn-refresh-companion-targets");
+    if (refreshBtn) {
+      refreshBtn.disabled = true;
+      refreshBtn.textContent = "刷新中…";
+    }
+    try {
+      const data = await apiGet("friends", { platform: "companion" }, 15000);
+      if (Array.isArray(data?.companion_targets)) {
+        state.friends.companion_targets = data.companion_targets;
+      }
+      if (data?.companion_share_summary && typeof data.companion_share_summary === "object") {
+        state.companionShareSummary = data.companion_share_summary;
+      }
+      state.companionTargetsLoaded = true;
+      renderCompanionTargetsPicker();
+      renderFriendPanels();
+      renderCommentInteractBindings();
+      if (showFeedback) showToast("陪伴私聊对象列表已刷新", "success", 1800);
+    } catch (err) {
+      renderCompanionTargetsPicker();
+      if (showFeedback) showToast(err.message || "暂时无法刷新陪伴私聊对象", "warning");
+    } finally {
+      state.companionTargetsLoading = false;
+      if (refreshBtn) {
+        refreshBtn.disabled = false;
+        refreshBtn.textContent = "刷新对象";
+      }
     }
   }
 
@@ -5999,26 +6170,269 @@
     }
   }
 
+  function getCompanionCandidatePool() {
+    if (Array.isArray(state.friends.companion_targets) && state.friends.companion_targets.length > 0) {
+      return state.friends.companion_targets;
+    }
+    if (Array.isArray(state.commentInteract.companion_targets) && state.commentInteract.companion_targets.length > 0) {
+      return state.commentInteract.companion_targets;
+    }
+    return [];
+  }
+
+  function isCompanionTargetAuthorized(target) {
+    if (!target || typeof target !== "object") return false;
+    return target.proactive_authorized !== false && target.auth_status !== "proactive_denied";
+  }
+
+  function matchCompanionCandidate(candidates, configuredId) {
+    const cid = String(configuredId || "").trim();
+    if (!cid) return null;
+    return candidates.find((c) => String(c.id || "").trim() === cid || String(c.umo || "").trim() === cid) || null;
+  }
+
+  function renderCompanionTargetsPicker() {
+    const box = $("cfg-companion-targets-box");
+    if (!box) return;
+    const modePill = $("cfg-companion-targets-mode-pill");
+    const autoRow = $("cfg-companion-auto-row");
+    const autoCb = $("cfg-companion-targets-auto");
+    const invalidEl = $("cfg-companion-invalid-alert");
+    const listEl = $("cfg-companion-targets-list");
+    const effBox = $("cfg-companion-effective-box");
+    const effText = $("cfg-companion-effective-summary");
+
+    const candidates = getCompanionCandidatePool();
+    const selectedIds = normalizeCompanionTargetIdList(state.settingsCompanionTargets);
+    const isAutoMode = selectedIds.length === 0;
+
+    const preferInput = document.querySelector('#settings-form [data-cfg="companion.prefer_private_companion"]');
+    const preferCompanion = preferInput
+      ? Boolean(preferInput.checked)
+      : Boolean(getNested(state.config, "companion.prefer_private_companion", true));
+    const companionConnected = Boolean(
+      state.status?.companion?.detected
+      ?? state.companionShareSummary?.companion_connected
+      ?? (candidates.length > 0)
+    );
+
+    if (autoCb) autoCb.checked = isAutoMode;
+    if (autoRow) autoRow.classList.toggle("is-active", isAutoMode);
+    if (modePill) {
+      if (!preferCompanion) {
+        modePill.textContent = "独立兜底模式";
+        modePill.className = "status-pill pill-neutral";
+      } else if (isAutoMode) {
+        modePill.textContent = "自动发现（仅已授权）";
+        modePill.className = "status-pill pill-success";
+      } else {
+        modePill.textContent = `已手动指定 ${selectedIds.length} 位`;
+        modePill.className = "status-pill pill-info";
+      }
+    }
+
+    // 1. Invalid / unauthorized configured targets warning banner
+    const invalidItems = [];
+    if (!isAutoMode) {
+      if (state.companionTargetsLoaded || candidates.length > 0) {
+        for (const cid of selectedIds) {
+          const hit = matchCompanionCandidate(candidates, cid);
+          if (!hit) {
+            invalidItems.push({
+              id: cid,
+              id_masked: maskIdentifierClient(cid),
+              label: "未知会话",
+              reason: "not_in_candidates",
+            });
+          } else if (!isCompanionTargetAuthorized(hit)) {
+            invalidItems.push({
+              id: cid,
+              id_masked: String(hit.id_masked || "").trim() || maskIdentifierClient(hit.id || cid),
+              label: sanitizeReadableTargetName(hit),
+              reason: "proactive_denied",
+            });
+          }
+        }
+      } else if (Array.isArray(state.companionShareSummary?.invalid_configured_targets)) {
+        for (const inv of state.companionShareSummary.invalid_configured_targets) {
+          const cid = String(inv.id || "").trim();
+          if (!cid || !selectedIds.includes(cid)) continue;
+          invalidItems.push({
+            id: cid,
+            id_masked: String(inv.id_masked || "").trim() || maskIdentifierClient(cid),
+            label: sanitizeReadableTargetName(inv),
+            reason: String(inv.reason || "not_in_candidates"),
+          });
+        }
+      }
+    }
+
+    if (invalidEl) {
+      if (invalidItems.length === 0) {
+        invalidEl.hidden = true;
+        invalidEl.innerHTML = "";
+      } else {
+        invalidEl.hidden = false;
+        const chipsHtml = invalidItems.map((inv) => {
+          const reasonLabel = inv.reason === "proactive_denied" ? "已撤销主动联系授权" : "已不在当前私聊候选";
+          const disp = inv.label && inv.label !== "未知会话"
+            ? `${inv.label}（${inv.id_masked} · ${reasonLabel}）`
+            : `${inv.id_masked}（${reasonLabel}）`;
+          return `<span class="companion-invalid-chip"><span>${escapeHtml(disp)}</span><button type="button" class="companion-invalid-rm" data-remove-companion-target="${escapeHtml(inv.id)}" title="移除此异常目标" aria-label="移除此异常目标">×</button></span>`;
+        }).join("");
+        invalidEl.innerHTML = `
+          <div class="companion-invalid-head">
+            <strong>检测到 ${invalidItems.length} 个已勾选目标当前无法接收主动分享（投递时会被安全跳过）</strong>
+            <button type="button" class="btn btn-secondary btn-xs" data-remove-all-invalid-companion="1">一键移除异常目标</button>
+          </div>
+          <div class="companion-invalid-chips">${chipsHtml}</div>
+        `;
+      }
+    }
+
+    // 2. Candidate cards grid
+    if (listEl) {
+      if (candidates.length === 0) {
+        const msg = state.companionTargetsLoading
+          ? "正在读取已配对的陪伴私聊对象…"
+          : (state.companionTargetsLoaded
+            ? "暂未从陪伴插件发现可用的私聊会话（请确认陪伴插件已启用并完成好友私聊配对，再点右上角「刷新对象」）。"
+            : "正在准备读取已配对的陪伴私聊对象…");
+        listEl.innerHTML = `<div class="muted-text text-xs">${escapeHtml(msg)}</div>`;
+      } else {
+        const sortedCandidates = [...candidates].sort((a, b) => {
+          const authDiff = Number(isCompanionTargetAuthorized(b)) - Number(isCompanionTargetAuthorized(a));
+          if (authDiff !== 0) return authDiff;
+          return Number(b.is_core === true) - Number(a.is_core === true);
+        });
+        listEl.innerHTML = sortedCandidates.map((t) => {
+          const tid = String(t.id || t.umo || "").trim();
+          const maskedId = String(t.id_masked || "").trim() || maskIdentifierClient(t.id || t.umo);
+          const name = sanitizeReadableTargetName(t);
+          const plat = labelPlatform(t.platform);
+          const role = String(t.role_name || "").trim();
+          const isAuth = isCompanionTargetAuthorized(t);
+          const isCore = t.is_core === true;
+          const isSelected = selectedIds.some((cid) => cid === tid || (t.umo && cid === String(t.umo).trim()));
+          const disableCheck = !isAuth && !isSelected;
+
+          const subText = !isAuth
+            ? "陪伴插件未授权主动联系，主动分享会自动安全跳过"
+            : (role ? `陪伴角色：${role}` : `${plat}私聊会话`);
+          const authBadge = isAuth
+            ? `<span class="mini-badge is-running">已授权</span>`
+            : `<span class="mini-badge is-warn">未授权主动联系</span>`;
+          const tierBadge = isCore
+            ? `<span class="mini-badge is-core">CORE · 核心主人</span>`
+            : `<span class="mini-badge">普通</span>`;
+
+          return `
+            <label class="companion-target-card ${isSelected ? "is-selected" : ""} ${!isAuth ? "is-denied" : ""} ${disableCheck ? "is-disabled" : ""}">
+              <span class="companion-target-main">
+                <input type="checkbox" data-companion-target-cb="${escapeHtml(tid)}" ${isSelected ? "checked" : ""} ${disableCheck ? "disabled" : ""}>
+                <span class="companion-target-info">
+                  <span class="companion-target-name-row">
+                    <span class="companion-target-name">${escapeHtml(name)}</span>
+                    <span class="companion-id-mask">${escapeHtml(plat)} · ${escapeHtml(maskedId || "***")}</span>
+                  </span>
+                  <span class="companion-target-sub ${!isAuth ? "is-warn-note" : ""}">${escapeHtml(subText)}</span>
+                </span>
+              </span>
+              <span class="companion-target-badges">${tierBadge}${authBadge}</span>
+            </label>
+          `;
+        }).join("");
+      }
+    }
+
+    // 3. Read-only live effective share targets summary
+    if (effBox && effText) {
+      if (!preferCompanion) {
+        effBox.classList.add("is-warn");
+        effText.innerHTML = `<span>已关闭「优先配合陪伴插件发送」——主动分享将绕过陪伴插件，改走本插件独立兜底配置。</span>`;
+      } else if (!companionConnected && candidates.length === 0) {
+        effBox.classList.remove("is-warn");
+        effText.innerHTML = `<span class="muted-text">暂未检测到陪伴插件活跃候选，连接陪伴插件后将自动展示实际生效对象。</span>`;
+      } else {
+        let effectiveList = [];
+        if (isAutoMode) {
+          effectiveList = candidates.filter((t) => isCompanionTargetAuthorized(t));
+        } else {
+          for (const cid of selectedIds) {
+            const hit = matchCompanionCandidate(candidates, cid);
+            if (hit && isCompanionTargetAuthorized(hit)) {
+              effectiveList.push(hit);
+            }
+          }
+        }
+        effectiveList.sort((a, b) => Number(b.is_core === true) - Number(a.is_core === true));
+
+        if (effectiveList.length === 0) {
+          effBox.classList.add("is-warn");
+          const zeroMsg = !state.companionTargetsLoaded && !isAutoMode
+            ? "正在核对已勾选对象的授权状态…"
+            : (isAutoMode
+              ? "当前无已授权主动联系的私聊对象——不会向任何人主动发送视频分享（请在陪伴插件中为主人开启主动联系授权）。"
+              : "已勾选的对象均未授权或不在当前候选中——当前不会向任何人主动发送视频分享！");
+          effText.innerHTML = `<span>${escapeHtml(zeroMsg)}</span>`;
+        } else {
+          effBox.classList.remove("is-warn");
+          const modeLabel = isAutoMode
+            ? `自动发现 · 实际发送给 ${effectiveList.length} 位已授权对象：`
+            : `手动指定 · 实际发送给 ${effectiveList.length} 位已授权对象：`;
+          const chips = effectiveList.map((t) => {
+            const nm = sanitizeReadableTargetName(t);
+            const mk = String(t.id_masked || "").trim() || maskIdentifierClient(t.id || t.umo);
+            const coreMark = t.is_core === true ? " · CORE" : "";
+            return `<span class="chip">${escapeHtml(nm)}（${escapeHtml(mk || "***")}${escapeHtml(coreMark)}）</span>`;
+          }).join("");
+          const skipTail = !isAutoMode && invalidItems.length > 0
+            ? `<span class="muted-text text-xs">（另有 ${invalidItems.length} 位未授权/不在候选已自动跳过）</span>`
+            : "";
+          effText.innerHTML = `<span>${escapeHtml(modeLabel)}</span>${chips}${skipTail}`;
+        }
+      }
+    }
+  }
+
   function renderFriendPanels() {
-    // Companion targets strip
+    // Companion targets strip (Wizard Step 3)
     const targetsBar = $("companion-targets-bar");
     const targets = state.friends.companion_targets || [];
     if (targets.length > 0) {
       targetsBar.hidden = false;
-      targetsBar.innerHTML = `<strong>已配对的陪伴对象：</strong>` + targets
+      const configuredIds = normalizeCompanionTargetIdList(
+        state.settingsDirty
+          ? state.settingsCompanionTargets
+          : getNested(state.config, "companion.target_user_ids", [])
+      );
+      const modeText = configuredIds.length === 0
+        ? "自动发现（仅已授权）"
+        : `已手动指定 ${configuredIds.length} 位`;
+      const chipsHtml = targets
         .map((t) => {
-          const rawLabel = String(t.label || t.id || "").trim();
-          const hasPrefix = /^(QQ|抖音|B站|哔哩哔哩)\s*[·•\-:：]/.test(rawLabel);
-          const chipText = hasPrefix ? rawLabel : `${labelPlatform(t.platform)} · ${rawLabel}`;
+          const cleanName = sanitizeReadableTargetName(t);
+          const hasPrefix = /^(QQ|抖音|B站|哔哩哔哩)\s*[·•\-:：]/.test(cleanName);
+          const masked = String(t.id_masked || "").trim() || maskIdentifierClient(t.id || t.umo);
+          const chipLabel = hasPrefix ? cleanName : `${labelPlatform(t.platform)} · ${cleanName}`;
+          const isAuth = isCompanionTargetAuthorized(t);
           const coreBadge = t.is_core === true
-            ? ` <span class="mini-badge is-running">核心主人</span>`
+            ? ` <span class="mini-badge is-core">CORE · 核心主人</span>`
             : "";
-          const unauthBadge = t.proactive_authorized === false
-            ? ` <span class="mini-badge is-warn">未授权主动联系</span>`
-            : "";
-          return `<span class="chip">${escapeHtml(chipText)}${coreBadge}${unauthBadge}</span>`;
+          const authBadge = isAuth
+            ? ` <span class="mini-badge is-running">已授权</span>`
+            : ` <span class="mini-badge is-warn">未授权主动联系</span>`;
+          return `<span class="chip">${escapeHtml(chipLabel)} <span class="muted-text text-xs">(${escapeHtml(masked || "***")})</span>${coreBadge}${authBadge}</span>`;
         })
         .join("");
+      targetsBar.innerHTML = `
+        <div class="companion-targets-bar-main">
+          <strong>陪伴私聊候选（${escapeHtml(modeText)}）：</strong>${chipsHtml}
+        </div>
+        <div class="companion-targets-bar-actions">
+          <button type="button" class="btn btn-secondary btn-xs" data-goto-companion-targets="1">去勾选分享对象 →</button>
+        </div>
+      `;
     } else {
       targetsBar.hidden = true;
     }
@@ -6721,6 +7135,13 @@
       if (curReply !== snapReply) mark("models");
     }
 
+    // 5. companion.target_user_ids (general-basic)
+    const curCompanionIds = normalizeCompanionTargetIdList(state.settingsCompanionTargets);
+    const snapCompanionIds = normalizeCompanionTargetIdList(getNested(snap, "companion.target_user_ids", []));
+    if (curCompanionIds.join("\n") !== snapCompanionIds.join("\n")) {
+      mark("general-basic");
+    }
+
     return { total, perPage };
   }
 
@@ -6917,6 +7338,11 @@
       customZonesInput.value = extraZones.join(", ");
     }
 
+    state.settingsCompanionTargets = normalizeCompanionTargetIdList(
+      getNested(cfg, "companion.target_user_ids", [])
+    );
+    renderCompanionTargetsPicker();
+
     syncSettingsToggleRows();
     setSettingsDirty(false);
   }
@@ -6981,6 +7407,11 @@
     if (biliReplySel) {
       setNested(payload, "comment_interact.reply_provider_id", String(biliReplySel.value || "").trim());
     }
+    setNested(
+      payload,
+      "companion.target_user_ids",
+      normalizeCompanionTargetIdList(state.settingsCompanionTargets)
+    );
 
     return payload;
   }
@@ -8098,6 +8529,7 @@
       renderProviderCards();
       syncSelectedFriendsFromConfig();
       await refreshAll(true);
+      loadCompanionTargets(false);
       showToast("设置已保存并立即生效", "success");
     } catch (err) {
       showToast(err.message || "保存设置失败，请重试", "error");
@@ -8910,6 +9342,87 @@
       });
     }
 
+    // Issue #34: Companion share targets picker, auto-mode switch, refresh & invalid cleanup
+    const refreshCompanionTargetsBtn = $("btn-refresh-companion-targets");
+    if (refreshCompanionTargetsBtn) {
+      refreshCompanionTargetsBtn.addEventListener("click", () => {
+        loadCompanionTargets(true);
+      });
+    }
+    const autoCompanionCb = $("cfg-companion-targets-auto");
+    if (autoCompanionCb) {
+      autoCompanionCb.addEventListener("change", () => {
+        if (autoCompanionCb.checked) {
+          state.settingsCompanionTargets = [];
+          renderCompanionTargetsPicker();
+          recomputeSettingsDirty();
+        } else if (normalizeCompanionTargetIdList(state.settingsCompanionTargets).length === 0) {
+          autoCompanionCb.checked = true;
+          showToast("直接勾选下方具体私聊对象即可切换为指定模式", "info", 2200);
+        }
+      });
+    }
+    const companionTargetsListEl = $("cfg-companion-targets-list");
+    if (companionTargetsListEl) {
+      companionTargetsListEl.addEventListener("change", (ev) => {
+        const cb = ev.target.closest("[data-companion-target-cb]");
+        if (!cb) return;
+        const tid = String(cb.dataset.companionTargetCb || "").trim();
+        if (!tid) return;
+        const candidates = getCompanionCandidatePool();
+        const hit = matchCompanionCandidate(candidates, tid);
+        const cur = normalizeCompanionTargetIdList(state.settingsCompanionTargets);
+        let next;
+        if (cb.checked) {
+          next = cur.includes(tid) ? cur : [...cur, tid];
+        } else {
+          next = cur.filter((id) => id !== tid && !(hit && hit.umo && id === String(hit.umo).trim()));
+        }
+        state.settingsCompanionTargets = next;
+        renderCompanionTargetsPicker();
+        recomputeSettingsDirty();
+      });
+    }
+    const companionInvalidAlertEl = $("cfg-companion-invalid-alert");
+    if (companionInvalidAlertEl) {
+      companionInvalidAlertEl.addEventListener("click", (ev) => {
+        const rmAllBtn = ev.target.closest("[data-remove-all-invalid-companion]");
+        if (rmAllBtn) {
+          const candidates = getCompanionCandidatePool();
+          state.settingsCompanionTargets = normalizeCompanionTargetIdList(state.settingsCompanionTargets)
+            .filter((cid) => {
+              const hit = matchCompanionCandidate(candidates, cid);
+              return Boolean(hit && isCompanionTargetAuthorized(hit));
+            });
+          renderCompanionTargetsPicker();
+          recomputeSettingsDirty();
+          showToast("已移除全部异常目标，点击底部「保存设置」后生效", "info", 2400);
+          return;
+        }
+        const rmOneBtn = ev.target.closest("[data-remove-companion-target]");
+        if (rmOneBtn) {
+          const targetId = String(rmOneBtn.dataset.removeCompanionTarget || "").trim();
+          if (!targetId) return;
+          state.settingsCompanionTargets = normalizeCompanionTargetIdList(state.settingsCompanionTargets)
+            .filter((cid) => cid !== targetId);
+          renderCompanionTargetsPicker();
+          recomputeSettingsDirty();
+          showToast("已移除该异常目标，点击底部「保存设置」后生效", "info", 2200);
+        }
+      });
+    }
+    const wizardTargetsBar = $("companion-targets-bar");
+    if (wizardTargetsBar) {
+      wizardTargetsBar.addEventListener("click", (ev) => {
+        const jumpBtn = ev.target.closest("[data-goto-companion-targets]");
+        if (!jumpBtn) return;
+        switchTab("settings");
+        switchSettingsPage("general-basic");
+        const box = $("cfg-companion-targets-box");
+        if (box) box.scrollIntoView({ behavior: "smooth", block: "center" });
+      });
+    }
+
     // Settings form
     const settingsForm = $("settings-form");
     settingsForm.addEventListener("input", (ev) => {
@@ -8920,6 +9433,9 @@
       if (ev.target && ev.target.id === "cfg-fallback-provider-select") return;
       if (ev.target && ev.target.type === "checkbox") {
         syncSettingsToggleRows();
+        if (ev.target.dataset && ev.target.dataset.cfg === "companion.prefer_private_companion") {
+          renderCompanionTargetsPicker();
+        }
       }
       recomputeSettingsDirty();
     });
