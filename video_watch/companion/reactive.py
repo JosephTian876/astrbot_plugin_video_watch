@@ -9,12 +9,14 @@ import json
 import os
 import re
 import time
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from PIL import Image, ImageOps
+
+from ..decision_client import BooleanQuestionSpec, ChoiceQuestionSpec
 
 from ..media import (
     VideoUnderstandingEngine,
@@ -628,6 +630,47 @@ def build_reactive_override_block(
     return "\n".join(sections).strip()
 
 
+_MEMORY_RECALL_TIMEOUT_S = 1.5
+_MEMORY_RECALL_SUPPRESS_THRESHOLD = 0.30
+_MEMORY_RECALL_MIN_MSG_CHARS = 4
+_MEMORY_RECALL_MAX_CANDIDATES = 5
+_DIGEST_REFRESH_DROP_THRESHOLD = 0.25
+_DIGEST_REFRESH_MAX_BATCH = 20
+_DIGEST_REFRESH_DECISION_TIMEOUT_S = 10.0
+
+
+def _row_is_worth_companion_memory(row: Mapping[str, Any]) -> bool:
+    """Return False ONLY when a stored video row was explicitly marked `worth_companion_memory=False`."""
+    if row.get("worth_companion_memory") is False:
+        return False
+    raw_digest = row.get("digest_json")
+    if raw_digest:
+        try:
+            d_obj = json.loads(str(raw_digest))
+            if isinstance(d_obj, Mapping) and d_obj.get("worth_companion_memory") is False:
+                return False
+        except (json.JSONDecodeError, TypeError, ValueError):
+            pass
+    return True
+
+
+def _extract_row_title_and_summary(row: Mapping[str, Any]) -> tuple[str, str]:
+    title = " ".join(str(row.get("title") or row.get("desc") or "").split())
+    summary = " ".join(str(row.get("summary") or "").split())
+    raw_digest = row.get("digest_json")
+    if raw_digest and (not summary or not title):
+        try:
+            d_obj = json.loads(str(raw_digest))
+            if isinstance(d_obj, Mapping):
+                if not summary:
+                    summary = " ".join(str(d_obj.get("summary") or "").split())
+                if not title:
+                    title = " ".join(str(d_obj.get("title_or_desc") or "").split())
+        except (json.JSONDecodeError, TypeError, ValueError):
+            pass
+    return title, summary
+
+
 def _format_relative_age(age_seconds: float) -> str:
     mins = max(1, int(round(max(0.0, age_seconds) / 60.0)))
     if mins < 60:
@@ -658,6 +701,8 @@ def build_recent_browse_hint(
     seen_keys: set[str] = set()
     for row in rows:
         if not isinstance(row, Mapping):
+            continue
+        if not _row_is_worth_companion_memory(row):
             continue
         state = str(row.get("state") or "watched").strip().lower()
         if state not in ("watched", "shared"):
@@ -759,6 +804,7 @@ class VideoWatchService:
         self.reactive_config = reactive_config
         self.topic_synthesizer = topic_synthesizer
         self.bridge = bridge
+        self.decision_client: Any | None = None
         self.thumb_cache = ThumbnailLruCache(thumb_cache_dir)
         self.debounce = UrlDebounceCache(ttl_seconds=watch_config.url_debounce_ttl_s)
         self._inflight: dict[str, asyncio.Task[WatchResult]] = {}
@@ -771,6 +817,199 @@ class VideoWatchService:
     def set_bridge(self, bridge: Any | None) -> None:
         """Attach or replace the optional CompanionBridge for persona taste & slot routing."""
         self.bridge = bridge
+
+    async def record_digest_to_companion(
+        self,
+        digest: Any,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        """Write a watched digest back to companion W2/W3 memory, respecting `worth_companion_memory`."""
+        if digest is None:
+            return {"ok": False, "skipped": True, "reason": "empty_digest"}
+        if getattr(digest, "worth_companion_memory", None) is False:
+            return {
+                "ok": False,
+                "skipped": True,
+                "reason": "decision_not_worth_companion_memory",
+            }
+        bridge = getattr(self, "bridge", None)
+        fn = getattr(bridge, "record_watch_to_companion", None) if bridge is not None else None
+        if not callable(fn):
+            return {"ok": False, "skipped": True, "reason": "companion_bridge_unavailable"}
+        res = fn(digest, **kwargs)
+        if inspect.isawaitable(res):
+            res = await res
+        return dict(res) if isinstance(res, Mapping) else {"ok": bool(res)}
+
+    async def select_refresh_candidates(
+        self,
+        *,
+        min_age_days: int = 7,
+        ttl_seconds: int | None = None,
+        platform: str | None = None,
+        limit: int = 10,
+        pool_limit: int = _DIGEST_REFRESH_MAX_BATCH,
+        candidates: Sequence[Mapping[str, Any]] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Select & prioritize aged low-quality digests for background refresh (`digest_refresh` scene).
+
+        When `self.decision_client` is available for `digest_refresh`, executes a single batched
+        `c{i}_worth_refresh` evaluation, drops outdated low-value fluff (`<= 0.25`), and ranks
+        remaining candidates by descending refresh value. Falls back cleanly to SQL order on
+        unavailability/timeout.
+        """
+        eff_limit = max(1, int(limit))
+        eff_pool = max(eff_limit, min(_DIGEST_REFRESH_MAX_BATCH, max(1, int(pool_limit))))
+
+        pool: list[dict[str, Any]] = []
+        if candidates is not None:
+            pool = [dict(c) for c in candidates if isinstance(c, Mapping)][:eff_pool]
+        else:
+            list_fn = getattr(self.store, "list_refresh_candidates", None)
+            if not callable(list_fn):
+                return []
+            eff_ttl = (
+                max(0, int(ttl_seconds))
+                if ttl_seconds is not None
+                else self._digest_refresh_ttl_seconds()
+            )
+            raw_cands = await list_fn(
+                min_age_days=min_age_days,
+                ttl_seconds=eff_ttl,
+                platform=platform,
+                limit=eff_pool,
+            )
+            pool = [dict(c) for c in (raw_cands or ()) if isinstance(c, Mapping)][:eff_pool]
+
+        if not pool:
+            return []
+
+        dc = getattr(self, "decision_client", None)
+        if dc is None or not callable(getattr(dc, "ask_batch", None)):
+            return pool[:eff_limit]
+        avail_fn = getattr(dc, "is_available_for", None)
+        if callable(avail_fn):
+            try:
+                if not avail_fn("digest_refresh"):
+                    return pool[:eff_limit]
+            except Exception:
+                return pool[:eff_limit]
+
+        now_ts = self._now_ts()
+        state_items: list[dict[str, Any]] = []
+        questions: dict[str, Any] = {}
+        for idx, row in enumerate(pool):
+            title = " ".join(str(row.get("title") or row.get("desc") or "").split())[:100]
+            author = " ".join(str(row.get("author_name") or "").split())[:40]
+            created_at = float(row.get("created_at") or 0.0)
+            age_days = round(max(0.0, (now_ts - created_at) / 86_400.0), 1) if created_at > 0 else 0.0
+            state_items.append(
+                {
+                    "idx": idx,
+                    "platform": str(row.get("platform") or "douyin"),
+                    "title": title,
+                    "author_name": author,
+                    "state": str(row.get("state") or "watched"),
+                    "mode_used": str(row.get("mode_used") or ""),
+                    "confidence": str(row.get("confidence") or ""),
+                    "age_days": age_days,
+                }
+            )
+            questions[f"c{idx}_worth_refresh"] = BooleanQuestionSpec(
+                instructions=(
+                    f"判断历史低质摘要候选 c{idx}（标题与作者见 candidates[{idx}]）是否具有长期记忆、"
+                    "知识、音乐、剧情或情感复看价值，值得消耗额度重新深度刷新摘要。"
+                    "真：有意思、值得记住、教程/科普/作品/情感内容；"
+                    "假：过时热点、一次性营销水视频、标题党或无实质信息的刷屏短片。"
+                )
+            )
+
+        batch = await dc.ask_batch(
+            scene="digest_refresh",
+            state={"candidates": state_items},
+            questions=questions,
+            timeout_s=_DIGEST_REFRESH_DECISION_TIMEOUT_S,
+        )
+        if batch is None:
+            return pool[:eff_limit]
+
+        scored: list[tuple[float, int, dict[str, Any]]] = []
+        for idx, row in enumerate(pool):
+            prob = batch.bool_prob(f"c{idx}_worth_refresh")
+            if prob is not None and prob <= _DIGEST_REFRESH_DROP_THRESHOLD:
+                continue
+            item_copy = dict(row)
+            eff_score = round(prob if prob is not None else 0.5, 4)
+            item_copy["refresh_worth_score"] = eff_score
+            scored.append((eff_score, idx, item_copy))
+
+        scored.sort(key=lambda tup: (-tup[0], tup[1]))
+        return [item for _score, _idx, item in scored[:eff_limit]]
+
+    async def refresh_low_quality_digests(
+        self,
+        *,
+        min_age_days: int = 7,
+        ttl_seconds: int | None = None,
+        platform: str | None = None,
+        max_refresh: int = 3,
+        pool_limit: int = _DIGEST_REFRESH_MAX_BATCH,
+        reason: str = "background_refresh",
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """Prioritize low-quality historical digests via `digest_refresh` and refresh top candidates."""
+        selected = await self.select_refresh_candidates(
+            min_age_days=min_age_days,
+            ttl_seconds=ttl_seconds,
+            platform=platform,
+            limit=max_refresh,
+            pool_limit=pool_limit,
+        )
+        summary: dict[str, Any] = {
+            "ok": True,
+            "dry_run": bool(dry_run),
+            "selected_count": len(selected),
+            "refreshed_count": 0,
+            "skipped_count": 0,
+            "failed_count": 0,
+            "items": [],
+        }
+        if dry_run:
+            summary["items"] = [
+                {
+                    "media_key": str(row.get("media_key") or ""),
+                    "title": str(row.get("title") or "")[:80],
+                    "refresh_worth_score": row.get("refresh_worth_score"),
+                    "decision": "dry_run_selected",
+                }
+                for row in selected
+            ]
+            return summary
+
+        for row in selected:
+            mkey = str(row.get("media_key") or "").strip()
+            if not mkey:
+                continue
+            res = await self.refresh_digest(
+                mkey,
+                reason=reason,
+                min_ttl_seconds=ttl_seconds,
+            )
+            res_entry = {
+                "media_key": mkey,
+                "ok": bool(res.get("ok")),
+                "skipped": bool(res.get("skipped")),
+                "reason": str(res.get("reason") or ""),
+                "refresh_worth_score": row.get("refresh_worth_score"),
+            }
+            summary["items"].append(res_entry)
+            if res.get("skipped"):
+                summary["skipped_count"] += 1
+            elif res.get("ok"):
+                summary["refreshed_count"] += 1
+            else:
+                summary["failed_count"] += 1
+        return summary
 
     async def _resolve_persona_taste_and_provider(
         self,
@@ -2025,9 +2264,98 @@ class VideoWatchService:
                 req,
                 event=event,
                 exclude_media_keys={r.digest.media_key for r in results},
+                has_video_links=bool(results or failures),
             )
 
         return results
+
+    async def _decide_recent_browse_memory(
+        self,
+        *,
+        user_msg: str,
+        candidate_pool: list[Mapping[str, Any]],
+        fresh_cutoff: float,
+        now_ts: float,
+    ) -> tuple[float | None, int | None] | None:
+        """Fast hot-path `memory_recall` micro-decision (strictly fast providers, 1.5s hard timeout)."""
+        dc = getattr(self, "decision_client", None)
+        if dc is None or not callable(getattr(dc, "ask_batch", None)):
+            return None
+        avail_fn = getattr(dc, "is_available_for", None)
+        if not callable(avail_fn):
+            return None
+        try:
+            if not avail_fn("memory_recall", require_fast=True):
+                return None
+        except TypeError:
+            return None
+        except Exception:
+            return None
+
+        cands = candidate_pool[:_MEMORY_RECALL_MAX_CANDIDATES]
+        if not cands:
+            return None
+
+        cand_state: list[dict[str, Any]] = []
+        idx_options: dict[str, str] = {
+            "none": "以上候选视频与用户当前消息均无明显语义关联，无需刻意选片",
+        }
+        for i, row in enumerate(cands):
+            title, summary = _extract_row_title_and_summary(row)
+            plat = "B站" if str(row.get("platform") or "").strip().lower() == "bilibili" else "抖音"
+            try:
+                updated_at = float(row.get("updated_at") or 0.0)
+            except (TypeError, ValueError):
+                updated_at = 0.0
+            age_label = _format_relative_age(now_ts - updated_at) if updated_at > 0 else "近期"
+            cand_state.append(
+                {
+                    "idx": str(i),
+                    "platform": plat,
+                    "age": age_label,
+                    "is_fresh_30m": bool(updated_at >= fresh_cutoff),
+                    "title": title[:80],
+                    "summary": summary[:140],
+                }
+            )
+            desc_piece = _clip_at_boundary(f"{title}：{summary}" if summary and summary != title else (title or summary or "视频"), 56)
+            idx_options[str(i)] = f"选中候选 {i}（{plat}/{age_label}）：{desc_piece}"
+
+        questions: dict[str, Any] = {
+            "should_inject_memory": BooleanQuestionSpec(
+                instructions=(
+                    "判断在用户当前这条私聊消息语境下，顺带保留角色最近刷到的视频记忆是否自然合适。"
+                    "真：轻松闲聊、日常分享、或与候选视频主题有自然关联；"
+                    "假：用户正在严肃倾诉烦恼/难过/求助、在忙正事或询问具体任务，生硬塞入无关看片记忆会显得突兀。"
+                )
+            ),
+            "best_video_idx": ChoiceQuestionSpec(
+                instructions="从候选视频中挑出与用户本轮消息语义最相关的一条（含同义词/话题关联），都不相关选 none。",
+                options=idx_options,
+            ),
+        }
+
+        batch = await dc.ask_batch(
+            scene="memory_recall",
+            state={
+                "user_message": user_msg[:400],
+                "candidates": cand_state,
+            },
+            questions=questions,
+            timeout_s=_MEMORY_RECALL_TIMEOUT_S,
+            require_fast=True,
+        )
+        if batch is None:
+            return None
+
+        inject_prob = batch.bool_prob("should_inject_memory")
+        picked_raw = str(batch.choice("best_video_idx", "none") or "none").strip()
+        picked_idx: int | None = None
+        if picked_raw.isdigit():
+            idx_val = int(picked_raw)
+            if 0 <= idx_val < len(cands):
+                picked_idx = idx_val
+        return inject_prob, picked_idx
 
     async def _inject_recent_browse_memory(
         self,
@@ -2035,6 +2363,7 @@ class VideoWatchService:
         *,
         event: Any | None = None,
         exclude_media_keys: set[str] | None = None,
+        has_video_links: bool = False,
     ) -> bool:
         """Surface fresh (<=30m) or relevance-matched older (30m..72h) self-browsed videos (<=300 chars)."""
         clock_fn = getattr(self.store, "_clock", None)
@@ -2042,12 +2371,14 @@ class VideoWatchService:
         excluded = set(exclude_media_keys or ())
         fresh_window_s = max(60.0, float(self.reactive_config.recent_browse_fresh_minutes) * 60.0)
         fresh_cutoff = now_ts - fresh_window_s
+        max_age_cutoff = now_ts - max(1, int(self.reactive_config.recent_browse_memory_hours)) * 3600.0
         max_items = max(1, int(self.reactive_config.recent_browse_memory_limit))
 
-        selected_rows: list[Mapping[str, Any]] = []
-        selected_keys: set[str] = set(excluded)
+        fresh_rows: list[Mapping[str, Any]] = []
+        fresh_keys: set[str] = set(excluded)
+        older_recent_rows: list[Mapping[str, Any]] = []
 
-        # 1. Fresh self-watches (<= 30m) surface directly — MUST order by recent so old pinned rows never shadow them!
+        # 1. Fresh self-watches (<= 30m) + bounded older self-watches (30m..72h) ordered by recency
         list_fn = getattr(self.store, "list_videos", None)
         if callable(list_fn):
             try:
@@ -2064,6 +2395,8 @@ class VideoWatchService:
             for row in rows:
                 if not isinstance(row, Mapping):
                     continue
+                if not _row_is_worth_companion_memory(row):
+                    continue
                 state = str(row.get("state") or "").strip().lower()
                 if state not in ("watched", "shared"):
                     continue
@@ -2071,31 +2404,36 @@ class VideoWatchService:
                 if not (src.startswith("proactive") or _is_self_browsed_source(src)):
                     continue
                 mkey = str(row.get("media_key") or "").strip()
-                if mkey and mkey in selected_keys:
+                if mkey and mkey in fresh_keys:
                     continue
                 try:
                     updated_at = float(row.get("updated_at") or 0.0)
                 except (TypeError, ValueError):
                     continue
+                if updated_at < max_age_cutoff:
+                    continue
                 if updated_at >= fresh_cutoff:
-                    selected_rows.append(row)
-                    if mkey:
-                        selected_keys.add(mkey)
-                    if len(selected_rows) >= max_items:
-                        break
+                    if len(fresh_rows) < max_items:
+                        fresh_rows.append(row)
+                        if mkey:
+                            fresh_keys.add(mkey)
+                else:
+                    if len(older_recent_rows) < _MEMORY_RECALL_MAX_CANDIDATES:
+                        older_recent_rows.append(row)
 
-        # 2. Older self-watches (30m..72h) only surface when relevant to the user's message
-        remaining_slots = max(0, max_items - len(selected_rows))
+        # 2. Older self-watches (30m..72h) matched by lexical/embedding relevance
         user_msg = _extract_event_text(event)
+        cleaned_msg = " ".join(str(user_msg or "").split()).strip()
+        lexical_relevant: list[Mapping[str, Any]] = []
         query_fn = getattr(self.store, "query_relevant_watches", None)
-        if remaining_slots > 0 and user_msg and callable(query_fn):
+        if user_msg and callable(query_fn):
             try:
                 relevant = await query_fn(
                     user_msg,
                     hours=self.reactive_config.recent_browse_memory_hours,
                     min_score=self.reactive_config.recent_browse_min_relevance,
-                    limit=min(2, remaining_slots),
-                    exclude_media_keys=selected_keys,
+                    limit=max(2, max_items),
+                    exclude_media_keys=fresh_keys,
                     self_browsed_only=True,
                     min_age_seconds=fresh_window_s,
                 )
@@ -2103,8 +2441,62 @@ class VideoWatchService:
                 logger.debug("W1 relevance watch lookup skipped: %s", exc)
                 relevant = []
             for item in relevant:
-                if isinstance(item, Mapping):
-                    selected_rows.append(item)
+                if isinstance(item, Mapping) and _row_is_worth_companion_memory(item):
+                    lexical_relevant.append(item)
+
+        remaining_slots = max(0, max_items - len(fresh_rows))
+        fallback_rows: list[Mapping[str, Any]] = list(fresh_rows) + list(
+            lexical_relevant[: min(2, remaining_slots)]
+        )
+
+        # 3. Optional fast hot-path `memory_recall` decision micro-gate (<=1.5s, fast providers only)
+        selected_rows: list[Mapping[str, Any]] = fallback_rows
+        if not has_video_links and len(cleaned_msg) >= _MEMORY_RECALL_MIN_MSG_CHARS:
+            candidate_pool: list[Mapping[str, Any]] = []
+            pool_seen: set[str] = set(excluded)
+            for src_list in (fresh_rows, lexical_relevant, older_recent_rows):
+                for item in src_list:
+                    mkey = str(item.get("media_key") or "").strip()
+                    if mkey and mkey in pool_seen:
+                        continue
+                    if mkey:
+                        pool_seen.add(mkey)
+                    candidate_pool.append(item)
+                    if len(candidate_pool) >= _MEMORY_RECALL_MAX_CANDIDATES:
+                        break
+                if len(candidate_pool) >= _MEMORY_RECALL_MAX_CANDIDATES:
+                    break
+
+            if candidate_pool:
+                verdict = await self._decide_recent_browse_memory(
+                    user_msg=cleaned_msg,
+                    candidate_pool=candidate_pool,
+                    fresh_cutoff=fresh_cutoff,
+                    now_ts=now_ts,
+                )
+                if verdict is not None:
+                    inject_prob, picked_idx = verdict
+                    if inject_prob is not None and inject_prob <= _MEMORY_RECALL_SUPPRESS_THRESHOLD:
+                        return False
+                    decision_selected: list[Mapping[str, Any]] = []
+                    chosen_keys: set[str] = set()
+                    if picked_idx is not None:
+                        picked_row = candidate_pool[picked_idx]
+                        decision_selected.append(picked_row)
+                        pk = str(picked_row.get("media_key") or "").strip()
+                        if pk:
+                            chosen_keys.add(pk)
+                    if inject_prob is None or inject_prob >= 0.50:
+                        for frow in fresh_rows:
+                            if len(decision_selected) >= max_items:
+                                break
+                            fk = str(frow.get("media_key") or "").strip()
+                            if fk and fk in chosen_keys:
+                                continue
+                            if fk:
+                                chosen_keys.add(fk)
+                            decision_selected.append(frow)
+                    selected_rows = decision_selected
 
         if not selected_rows:
             return False

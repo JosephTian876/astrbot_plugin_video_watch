@@ -38,6 +38,7 @@ except ImportError:  # pragma: no cover
 import httpx
 from astrbot.api import logger
 
+from ..decision_client import BooleanQuestionSpec, ChoiceQuestionSpec
 from ..models import UNLIMITED_CAP, is_unlimited_cap, parse_cap_int
 from ..network import resolve_httpx_proxy_kwargs
 from ..providers.base import (
@@ -67,6 +68,31 @@ DOUYIN_COMMENT_RISK_COOLDOWN_S = 7200
 _OWNER_TRUSTED_MATCH_KINDS: frozenset[str] = frozenset(
     {"bound", "owner_primary_fallback", "owner_unbound", "whitelist", "whitelist_unbound"}
 )
+_OWNER_ONLY_MATCH_KINDS: frozenset[str] = frozenset(
+    {"bound", "owner_primary_fallback", "owner_unbound"}
+)
+_COMMENT_INTENT_OPTIONS: dict[str, str] = {
+    "friendly_chat": "友好寒暄、日常闲聊、夸赞打招呼或正常情感互动",
+    "video_discussion": "围绕视频具体画面、剧情、观点或亮点展开讨论",
+    "factual_question": "询问客观事实、新闻时事、知识科普或特定网络梗含义",
+    "bait_or_troll": "阴阳怪气、挑衅引战、杠精抬杠或人身攻击",
+    "spam_or_ad": "广告引流、推广刷屏或无意义复制粘贴垃圾评论",
+}
+
+
+@dataclass(frozen=True, slots=True)
+class _CommentPreGateResult:
+    """Single-batch pre-watch / pre-compose triage verdict for a Bilibili or Douyin comment."""
+
+    should_reply: bool
+    skip_reason: str = ""
+    allow_video_watch: bool = True
+    web_search_override: bool | None = None
+    comment_intent: str = ""
+    provider_id: str = ""
+    should_reply_prob: float | None = None
+    needs_watch_prob: float | None = None
+    needs_web_prob: float | None = None
 
 _THINK_TAG_RE = re.compile(r"<think>.*?</think>", re.IGNORECASE | re.DOTALL)
 _CODE_FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE)
@@ -792,6 +818,7 @@ class BilibiliCommentInteractor:
         self._sleep = sleep_fn or asyncio.sleep
         self._web_search_fn = web_search_fn
         self._watch_config = watch_config
+        self.decision_client: Any | None = None
 
         self._task: asyncio.Task[None] | None = None
         self._running = False
@@ -1111,7 +1138,200 @@ class BilibiliCommentInteractor:
             pass
         return await asyncio.wait_for(watch_fn(target, **kwargs), timeout=total_s)
 
-    async def _resolve_video_grounding(self, item: CommentInboxItem) -> dict[str, Any]:
+    def _decision_client_ready_for_comment_gate(self) -> Any | None:
+        dc = getattr(self, "decision_client", None)
+        if dc is None or not callable(getattr(dc, "ask_batch", None)):
+            return None
+        avail_fn = getattr(dc, "is_available_for", None)
+        if callable(avail_fn):
+            try:
+                if not avail_fn("comment_gate"):
+                    return None
+            except Exception:
+                return None
+        return dc
+
+    async def _peek_cached_video_digest(self, media_key: str) -> tuple[bool, str]:
+        """Zero-network SQLite check to see whether a video digest is already cached."""
+        if not media_key:
+            return False, ""
+        get_cached = getattr(self.store, "get_cached_digest", None)
+        if not callable(get_cached):
+            return False, ""
+        try:
+            cached = await get_cached(media_key, ttl_seconds=7 * 86_400)
+            if cached is not None:
+                title = str(getattr(cached, "title_or_desc", "") or "").strip()
+                return True, title
+        except Exception:
+            pass
+        return False, ""
+
+    async def _evaluate_comment_pre_gate(
+        self,
+        *,
+        platform: str,
+        feed_kind: str,
+        content: str,
+        parent_content: str,
+        video_title: str,
+        media_key: str,
+        has_video_target: bool,
+        sender_info: Mapping[str, Any],
+        persona_prompt: str,
+    ) -> _CommentPreGateResult | None:
+        """Run 1-batch `comment_gate` decision BEFORE 60s video watching, web search, and compose LLM."""
+        dc = self._decision_client_ready_for_comment_gate()
+        if dc is None:
+            return None
+
+        has_cached, cached_title = await self._peek_cached_video_digest(media_key)
+        eff_title = str(video_title or cached_title or "").strip()[:160]
+        match_kind = str(sender_info.get("match_kind") or "").strip()
+        is_trusted = match_kind in _OWNER_TRUSTED_MATCH_KINDS
+        is_owner = match_kind in _OWNER_ONLY_MATCH_KINDS
+        sender_relation = (
+            "owner_or_bound"
+            if is_owner
+            else ("whitelist" if is_trusted else "stranger")
+        )
+
+        state: dict[str, Any] = {
+            "platform": platform,
+            "feed_kind": feed_kind,
+            "sender_relation": sender_relation,
+            "is_trusted_sender": is_trusted,
+            "video_title": eff_title,
+            "incoming_comment": str(content or "").strip()[:400],
+            "has_cached_video_summary": has_cached,
+        }
+        if parent_content:
+            state["parent_comment"] = str(parent_content).strip()[:240]
+        persona_brief = " ".join(str(persona_prompt or "").split()).strip()[:260]
+        if persona_brief:
+            state["persona_brief"] = persona_brief
+
+        questions: dict[str, Any] = {
+            "should_reply": BooleanQuestionSpec(
+                instructions=(
+                    "判断这条评论区 @ 或回复是否值得角色自然回应。"
+                    "真：友好互动、正常闲聊、讨论视频、真诚提问，或主人/白名单好友打招呼；"
+                    "假：广告引流、恶意引战抬杠、辱骂挑衅、或路人无意义刷屏水评。"
+                )
+            ),
+            "comment_intent": ChoiceQuestionSpec(
+                instructions="对这条评论的互动意图进行最准确分类。",
+                options=_COMMENT_INTENT_OPTIONS,
+            ),
+        }
+        if self.config.watch_video_before_reply and not has_cached and has_video_target:
+            questions["needs_full_video_watch"] = BooleanQuestionSpec(
+                instructions=(
+                    "判断是否必须完整观看这条视频的画面/口播细节才能自然回复这条评论。"
+                    "真：评论提到了视频具体画面、剧情细节、梗点或需要看完视频内容才能接话；"
+                    "假：纯寒暄打招呼、简单附和、或仅围绕上一条评论/标题即可自然回复，无需看整条视频。"
+                )
+            )
+        if self.config.web_search_enabled:
+            questions["needs_web_search"] = BooleanQuestionSpec(
+                instructions=(
+                    "判断回复这条评论是否真正需要联网搜索外部事实信息。"
+                    "真：明确询问客观事实、近期新闻事件、专业知识或生僻网络热梗出处；"
+                    "假：日常寒暄、情感反问（如“你也喜欢吗？”）、观点闲聊或仅需结合视频本身回应。"
+                )
+            )
+
+        batch = await dc.ask_batch(
+            scene="comment_gate",
+            state=state,
+            questions=questions,
+            timeout_s=5.0,
+        )
+        if batch is None:
+            return None
+
+        reply_prob = batch.bool_prob("should_reply")
+        watch_prob = batch.bool_prob("needs_full_video_watch")
+        web_prob = batch.bool_prob("needs_web_search")
+        intent = str(batch.choice("comment_intent") or "").strip()
+        intent_probs = batch.choice_probs("comment_intent")
+        intent_ans = batch.answers.get("comment_intent")
+        intent_conf = (
+            intent_probs[intent]
+            if intent in intent_probs
+            else (
+                float(intent_ans.probability)
+                if intent_ans is not None and intent_ans.probability is not None
+                else 0.0
+            )
+        )
+
+        # 1. High-confidence spam/ad skip (all senders)
+        if intent == "spam_or_ad" and intent_conf >= 0.70:
+            return _CommentPreGateResult(
+                should_reply=False,
+                skip_reason=f"decision_gate:spam_or_ad({intent_conf:.2f})",
+                allow_video_watch=False,
+                web_search_override=False,
+                comment_intent=intent,
+                provider_id=batch.provider_id,
+                should_reply_prob=reply_prob,
+                needs_watch_prob=watch_prob,
+                needs_web_prob=web_prob,
+            )
+
+        # 2. High-confidence bait/troll skip (never mis-block bound/owner playful banter)
+        if intent == "bait_or_troll" and not is_owner and intent_conf >= 0.75:
+            return _CommentPreGateResult(
+                should_reply=False,
+                skip_reason=f"decision_gate:bait_or_troll({intent_conf:.2f})",
+                allow_video_watch=False,
+                web_search_override=False,
+                comment_intent=intent,
+                provider_id=batch.provider_id,
+                should_reply_prob=reply_prob,
+                needs_watch_prob=watch_prob,
+                needs_web_prob=web_prob,
+            )
+
+        # 3. Asymmetric should_reply threshold (owner/whitelist low floor 0.25 vs stranger 0.58)
+        reply_threshold = 0.25 if is_trusted else 0.58
+        if reply_prob is not None and reply_prob < reply_threshold:
+            return _CommentPreGateResult(
+                should_reply=False,
+                skip_reason=f"decision_gate:low_reply_value({reply_prob:.2f}<{reply_threshold:.2f})",
+                allow_video_watch=False,
+                web_search_override=False,
+                comment_intent=intent,
+                provider_id=batch.provider_id,
+                should_reply_prob=reply_prob,
+                needs_watch_prob=watch_prob,
+                needs_web_prob=web_prob,
+            )
+
+        allow_watch = True
+        if watch_prob is not None and watch_prob <= 0.35:
+            allow_watch = False
+        web_override = (web_prob >= 0.55) if web_prob is not None else None
+
+        return _CommentPreGateResult(
+            should_reply=True,
+            skip_reason="",
+            allow_video_watch=allow_watch,
+            web_search_override=web_override,
+            comment_intent=intent,
+            provider_id=batch.provider_id,
+            should_reply_prob=reply_prob,
+            needs_watch_prob=watch_prob,
+            needs_web_prob=web_prob,
+        )
+
+    async def _resolve_video_grounding(
+        self,
+        item: CommentInboxItem,
+        *,
+        allow_watch: bool = True,
+    ) -> dict[str, Any]:
         """Ground reply in video content AND deterministic video ownership (`up_mid` vs `self_mid`)."""
         self_mid = normalize_bili_mid(
             getattr(getattr(self.comment_client, "auth", None), "self_mid", 0)
@@ -1155,7 +1375,7 @@ class BilibiliCommentInteractor:
                         pass
 
         # 2. If enabled and not cached, watch via watch_service
-        if digest is None and self.config.watch_video_before_reply and target:
+        if allow_watch and digest is None and self.config.watch_video_before_reply and target:
             watch_fn = (
                 getattr(self.watch_service, "watch_ref", None)
                 if self.watch_service is not None
@@ -1263,7 +1483,7 @@ class BilibiliCommentInteractor:
             except Exception as exc:
                 logger.debug("comment_context record_watch_taste skipped: %s", exc)
 
-        if self.config.record_to_companion:
+        if self.config.record_to_companion and getattr(digest, "worth_companion_memory", None) is not False:
             comp_fn = getattr(self.bridge, "record_watch_to_companion", None)
             if callable(comp_fn):
                 optional: dict[str, Any] = {
@@ -1374,6 +1594,7 @@ class BilibiliCommentInteractor:
         tone_hint: str,
         video_grounding: Mapping[str, Any],
         sender_info: Mapping[str, Any],
+        web_search_override: bool | None = None,
     ) -> tuple[str, str, str, str, str]:
         """Call AstrBot conversation LLM to decide `reply|skip` and compose an in-character reply.
 
@@ -1513,7 +1734,12 @@ class BilibiliCommentInteractor:
         else:
             user_parts.append("（未获取到该视频的详细画面内容，仅知标题与评论文本。）")
 
-        if self.config.web_search_enabled and _needs_web_search(item.content, video_title):
+        want_web_search = (
+            web_search_override
+            if web_search_override is not None
+            else _needs_web_search(item.content, video_title)
+        )
+        if self.config.web_search_enabled and want_web_search:
             search_query = _build_web_search_query(item.content, video_title)
             search_bullets = await self._run_comment_web_search(search_query)
             if search_bullets:
@@ -1813,7 +2039,51 @@ class BilibiliCommentInteractor:
                     )
                 persona_prompt, persona_name = persona_cache[p_key]
 
-                video_grounding = await self._resolve_video_grounding(item)
+                pre_gate = await self._evaluate_comment_pre_gate(
+                    platform="bilibili",
+                    feed_kind=item.feed_kind,
+                    content=item.content,
+                    parent_content=item.parent_content,
+                    video_title=item.title,
+                    media_key=f"bilibili:{item.bvid}" if item.bvid else "",
+                    has_video_target=bool(
+                        item.business_id == 1 and (item.bvid or item.oid > 0)
+                    ),
+                    sender_info=sender_info,
+                    persona_prompt=persona_prompt,
+                )
+                if pre_gate is not None and not pre_gate.should_reply:
+                    summary["skipped_count"] += 1
+                    summary["items"].append(
+                        {
+                            "rpid": item.rpid,
+                            "sender_name": item.sender_name,
+                            "decision": "skip",
+                            "reason": pre_gate.skip_reason or "decision_gate:skip",
+                            "matched_companion_user": bound_label,
+                            "provider_used": pre_gate.provider_id,
+                            "provider_source": "decision_gate",
+                            "persona_name": persona_name,
+                        }
+                    )
+                    if not dry_run:
+                        await self._safe_record_interaction(
+                            item,
+                            decision="skip",
+                            reason=pre_gate.skip_reason or "decision_gate:skip",
+                            created_at=float(self._clock()),
+                            companion_umo=bound_umo,
+                            bound_user_label=bound_label,
+                            provider_used=pre_gate.provider_id,
+                        )
+                    continue
+
+                allow_video_watch = pre_gate.allow_video_watch if pre_gate is not None else True
+                web_override = pre_gate.web_search_override if pre_gate is not None else None
+                video_grounding = await self._resolve_video_grounding(
+                    item,
+                    allow_watch=allow_video_watch,
+                )
                 await self._writeback_comment_context_watch(
                     video_grounding, sender_info, dry_run=dry_run
                 )
@@ -1827,6 +2097,7 @@ class BilibiliCommentInteractor:
                             tone_hint=tone_hint,
                             video_grounding=video_grounding,
                             sender_info=sender_info,
+                            web_search_override=web_override,
                         )
                     )
                 except Exception as exc:
@@ -2194,7 +2465,12 @@ class DouyinCommentInteractor(BilibiliCommentInteractor):
             )
         return base
 
-    async def _resolve_douyin_grounding(self, item: DouyinCommentInboxItem) -> dict[str, Any]:
+    async def _resolve_douyin_grounding(
+        self,
+        item: DouyinCommentInboxItem,
+        *,
+        allow_watch: bool = True,
+    ) -> dict[str, Any]:
         """Ground reply in the Douyin video content + deterministic ownership (`author uid` vs self)."""
         grounding: dict[str, Any] = {
             "prompt_block": "",
@@ -2216,7 +2492,7 @@ class DouyinCommentInteractor(BilibiliCommentInteractor):
             except Exception:
                 pass
 
-        if digest is None and self.config.watch_video_before_reply and item.aweme_id:
+        if allow_watch and digest is None and self.config.watch_video_before_reply and item.aweme_id:
             watch_fn = (
                 getattr(self.watch_service, "watch_ref", None)
                 if self.watch_service is not None
@@ -2382,6 +2658,7 @@ class DouyinCommentInteractor(BilibiliCommentInteractor):
         tone_hint: str,
         video_grounding: Mapping[str, Any],
         sender_info: Mapping[str, Any],
+        web_search_override: bool | None = None,
     ) -> tuple[str, str, str, str, str]:
         ctx = self.context
         llm_generate = getattr(ctx, "llm_generate", None) if ctx is not None else None
@@ -2484,7 +2761,12 @@ class DouyinCommentInteractor(BilibiliCommentInteractor):
         else:
             user_parts.append("（未获取到该视频的详细画面内容，仅知标题与评论文本。）")
 
-        if self.config.web_search_enabled and _needs_web_search(item.content, video_title):
+        want_web_search = (
+            web_search_override
+            if web_search_override is not None
+            else _needs_web_search(item.content, video_title)
+        )
+        if self.config.web_search_enabled and want_web_search:
             search_bullets = await self._run_comment_web_search(
                 _build_web_search_query(item.content, video_title)
             )
@@ -2690,8 +2972,53 @@ class DouyinCommentInteractor(BilibiliCommentInteractor):
             persona_prompt, persona_name = await self._resolve_persona_for_sender(
                 umo=bound_umo, user_id=bound_uid
             )
+            pre_gate = await self._evaluate_comment_pre_gate(
+                platform="douyin",
+                feed_kind=item.feed_kind,
+                content=item.content,
+                parent_content=item.parent_content,
+                video_title=item.aweme_title,
+                media_key=item.media_key,
+                has_video_target=bool(item.aweme_id),
+                sender_info=sender_info,
+                persona_prompt=persona_prompt,
+            )
+            if pre_gate is not None and not pre_gate.should_reply:
+                skip_reason = pre_gate.skip_reason or "decision_gate:skip"
+                summary["skipped_count"] += 1
+                summary["items"].append(
+                    {
+                        "cid": item.cid,
+                        "aweme_id": item.aweme_id,
+                        "sender_name": item.sender_name,
+                        "incoming_text": item.content[:120],
+                        "reply_text": "",
+                        "decision": "skip",
+                        "reason": skip_reason,
+                        "matched_companion_user": bound_label,
+                        "provider_used": pre_gate.provider_id,
+                        "provider_source": "decision_gate",
+                        "persona_name": persona_name,
+                    }
+                )
+                if not dry_run:
+                    await self._safe_record_douyin(
+                        item,
+                        decision="skip",
+                        reason=skip_reason,
+                        companion_umo=bound_umo,
+                        bound_user_label=bound_label,
+                        provider_used=pre_gate.provider_id,
+                    )
+                return _finish("ok")
+
+            allow_video_watch = pre_gate.allow_video_watch if pre_gate is not None else True
+            web_override = pre_gate.web_search_override if pre_gate is not None else None
             try:
-                video_grounding = await self._resolve_douyin_grounding(item)
+                video_grounding = await self._resolve_douyin_grounding(
+                    item,
+                    allow_watch=allow_video_watch,
+                )
             except CaptchaError as exc:
                 await self._open_risk_circuit(f"grounding:{exc}")
                 return _finish("captcha_circuit_open", error="verification_required")
@@ -2707,6 +3034,7 @@ class DouyinCommentInteractor(BilibiliCommentInteractor):
                         tone_hint=tone_hint,
                         video_grounding=video_grounding,
                         sender_info=sender_info,
+                        web_search_override=web_override,
                     )
                 )
             except Exception as exc:

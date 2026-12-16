@@ -1238,5 +1238,34 @@
         "default": false
       }
     }
+  },
+  "decision": {
+    "description": "智能决策加速模型（0 输出 Token · 可选）",
+    "hint": "直连 AstrBot 已配置的决策模型提供商，用 0 输出 Token 极速完成状态门禁、刷片初筛、喜好打分与评论前置分流；未配置或旧版 AstrBot 时自动无感回退原有模型与规则。",
+    "type": "object",
+    "items": {
+      "provider_id": {
+        "description": "决策模型提供商（留空自动跟随 AstrBot 默认）",
+        "hint": "推荐在本插件控制台「详细设置 → 模型配置」直接下拉点选；留空自动跟随 AstrBot 当前默认决策模型，填 __off__ 关闭并回退原有模型与规则。",
+        "type": "string",
+        "default": ""
+      },
+      "enabled_scenes": {
+        "description": "启用决策模型加速的场景列表",
+        "hint": "按需开启需要由决策模型加速的封闭判断场景（默认全开 6 项：作息与互动状态门禁、刷片候选批排与封面预审、看后喜好校准与广告/记忆门禁、评论 @ 前置分流与联网判断、私聊看片记忆按需召回、低质历史摘要刷新选优）。",
+        "type": "list",
+        "items": {
+          "type": "string"
+        },
+        "default": [
+          "role_gate",
+          "candidate_triage",
+          "taste_and_gate",
+          "comment_gate",
+          "memory_recall",
+          "digest_refresh"
+        ]
+      }
+    }
   }
 }

@@ -22,6 +22,8 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from astrbot.api import logger
 
+from ..decision_client import BooleanQuestionSpec, ChoiceQuestionSpec
+
 if TYPE_CHECKING:
     from .bridge import CompanionBridge
 
@@ -31,6 +33,7 @@ DecisionTier = Literal[
     "disabled",
     "standalone",
     "tier0",
+    "tier1_decision",
     "tier1_llm",
     "cache",
     "fallback_closed",
@@ -49,8 +52,83 @@ DEFAULT_MAX_SHARE_COUNT_HINT = 3
 DEFAULT_MIN_PROMOTE_SCORE = 6.5
 
 _BACKOFF_SCHEDULE_MINUTES: tuple[int, ...] = (15, 30, 60)
+_BROWSE_RECHECK_BUCKETS: tuple[int, ...] = (15, 30, 60, 90, 180, 360)
+_COMMENT_RECHECK_BUCKETS: tuple[int, ...] = (10, 20, 30, 60, 120, 240)
+_COMMENT_TONE_BUCKETS: dict[str, tuple[str, str]] = {
+    "relaxed": ("轻松随意：像刷手机顺手回消息一样自然松弛", "轻松随意，顺手自然回应"),
+    "warm": ("温柔亲近：心情温和友善，愿意多聊两句", "温柔亲近，心情不错"),
+    "brief_polite": ("简短礼貌：略有事但顺手礼貌回应一句", "简短礼貌，点到为止"),
+    "playful": ("俏皮吐槽：兴致不错，带点玩笑或轻松吐槽", "俏皮轻松，可以稍微玩梗"),
+    "calm_reserved": ("克制冷淡：精力偏低或偏静，话少克制", "克制简短，语气偏淡"),
+}
 _THINK_TAG_RE = re.compile(r"<think>.*?</think>", re.IGNORECASE | re.DOTALL)
 _CODE_FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE)
+
+
+def _build_recheck_bucket_options(
+    min_minutes: int,
+    max_minutes: int,
+    base_buckets: Sequence[int],
+) -> dict[str, str]:
+    """Build >=2 ordered recheck minute buckets within `[min_minutes, max_minutes]`."""
+    lo = max(5, int(min_minutes))
+    hi = max(lo + 5, int(max_minutes))
+    vals = sorted({b for b in base_buckets if lo <= b <= hi})
+    if len(vals) < 2:
+        mid = (lo + hi) // 2
+        vals = sorted({lo, mid, hi})
+    return {str(v): f"建议约 {v} 分钟后再复核状态" for v in vals}
+
+
+def _extract_short_topics(raw: Any) -> list[str]:
+    items: list[str] = []
+    if isinstance(raw, str):
+        for piece in re.split(r"[,，、;；/|]+", raw):
+            cleaned = " ".join(piece.split()).strip("# ")[:24]
+            if cleaned:
+                items.append(cleaned)
+    elif isinstance(raw, (list, tuple, set)):
+        for entry in raw:
+            cleaned = " ".join(str(entry or "").split()).strip("# ")[:24]
+            if cleaned:
+                items.append(cleaned)
+    return items
+
+
+def _collect_mood_topic_pool(
+    snapshot: RoleContextSnapshot,
+    config: RoleGateConfig,
+    *,
+    extra_topics: Sequence[str] = (),
+) -> dict[str, str]:
+    """Assemble a compact choice pool for optional `mood_topic_pick` (always starts with `auto_feed`)."""
+    options: dict[str, str] = {
+        "auto_feed": "随缘逛推荐流，不刻意指定特定主题",
+    }
+    seen_low: set[str] = {"auto_feed"}
+    sources: list[Any] = [
+        config.configured_interests,
+        list(extra_topics),
+    ]
+    if isinstance(snapshot.role_profile, Mapping):
+        for k in ("interests", "interest_topics", "owner_hints", "hot_topics"):
+            if snapshot.role_profile.get(k):
+                sources.append(snapshot.role_profile.get(k))
+    if isinstance(snapshot.chat_context, Mapping):
+        for k in ("owner_hints", "interest_topics", "hot_topics"):
+            if snapshot.chat_context.get(k):
+                sources.append(snapshot.chat_context.get(k))
+
+    for src in sources:
+        for topic in _extract_short_topics(src):
+            low = topic.casefold()
+            if low in seen_low:
+                continue
+            seen_low.add(low)
+            options[topic] = f"想看与「{topic}」相关的内容"
+            if len(options) >= 24:
+                return options
+    return options
 
 
 def _as_bool(value: Any, default: bool) -> bool:
@@ -924,6 +1002,7 @@ class RoleBrowseGate:
             else RoleGateConfig.from_plugin_config(config)
         )
         self._clock = clock or time.monotonic
+        self.decision_client: Any | None = None
 
         self._cached_decision: RoleBrowseDecision | None = None
         self._cache_expires_mono: float = 0.0
@@ -1001,6 +1080,320 @@ class RoleBrowseGate:
             raise ValueError("empty completion_text from judge provider")
         return text
 
+    def _decision_client_ready(self) -> Any | None:
+        """Return attached `AstrBotDecisionClient` when ready for `role_gate`, else `None`."""
+        dc = getattr(self, "decision_client", None)
+        if dc is None or not callable(getattr(dc, "ask_batch", None)):
+            return None
+        avail_fn = getattr(dc, "is_available_for", None)
+        if callable(avail_fn):
+            try:
+                if not avail_fn("role_gate"):
+                    return None
+            except Exception:
+                return None
+        return dc
+
+    async def _evaluate_browse_via_decision(
+        self,
+        *,
+        snapshot: RoleContextSnapshot,
+        share_ok: bool,
+        share_block_reason: str,
+        share_quota_remaining: int | None,
+        taste_summary: str,
+        wl_count: int,
+        extra_topics: Sequence[str],
+        fp: str,
+        pub_summary: dict[str, Any],
+        now_mono: float,
+    ) -> RoleBrowseDecision | None:
+        """Fast single-batch `ProviderType.DECISION` browse gate (returns `None` to fall back)."""
+        dc = self._decision_client_ready()
+        if dc is None:
+            return None
+
+        avail_platforms = [
+            p
+            for p in (self.config.available_platforms or ("douyin", "bilibili"))
+            if p in ("douyin", "bilibili")
+        ] or ["douyin", "bilibili"]
+
+        max_hint = max(0, min(3, int(self.config.max_share_count_hint)))
+        if share_quota_remaining is not None:
+            max_hint = min(max_hint, max(0, int(share_quota_remaining)))
+
+        payload = snapshot.to_prompt_dict(
+            stale_state_minutes=self.config.stale_state_minutes,
+            configured_interests=self.config.configured_interests,
+            available_platforms=avail_platforms,
+            share_channel_available=share_ok,
+            share_block_reason=share_block_reason,
+        )
+        cleaned_taste = " ".join(str(taste_summary or "").split()).strip()
+        if cleaned_taste:
+            payload["recent_watch_taste"] = cleaned_taste[:260]
+        if wl_count > 0:
+            payload["pending_watchlist_count"] = wl_count
+        payload["silent_browse_permitted"] = bool(self.config.silent_browse_permitted)
+        payload["worldview_device_gate"] = bool(self.config.worldview_device_gate)
+        payload["max_share_count_hint"] = max_hint
+
+        worldview_note = (
+            "若角色设定明确禁止使用短视频平台则偏否。"
+            if self.config.worldview_device_gate
+            else "世界观豁免：无论古代/奇幻/架空设定，只看作息、精力、日程与空闲程度，绝不因时代设定拒绝。"
+        )
+        stale_note = "若 role_state.stale=true 或状态为 unknown/disabled，不要把过期忙碌/困倦当此刻事实。"
+        silent_note = (
+            "角色空闲但对方忙/勿扰/不可分享时，仍可静默自刷（allow_browse=true, allow_share=false）。"
+            if self.config.silent_browse_permitted
+            else "未开启静默自刷，不可分享时不应刷视频。"
+        )
+        wl_note = "有 pending_watchlist_count>0 时，角色空闲可自然优先去补看。" if wl_count > 0 else ""
+
+        plat_options: dict[str, str] = {"any": "抖音或B站都可以，无明显倾向"}
+        if "bilibili" in avail_platforms:
+            plat_options["bilibili"] = "此刻更偏向去 B 站看中长视频、二次元、游戏或知识内容"
+        if "douyin" in avail_platforms:
+            plat_options["douyin"] = "此刻更偏向去抖音轻松刷短视频、日常搞笑或热梗"
+
+        recheck_options = _build_recheck_bucket_options(
+            self.config.min_recheck_minutes,
+            self.config.max_recheck_minutes,
+            _BROWSE_RECHECK_BUCKETS,
+        )
+        share_count_options = {
+            "0": "暂不分享或仅静默自刷",
+            "1": "普通随手分享 1 条最合胃口的视频",
+            "2": "清闲兴致高且对方聊天氛围轻松，可分享 2 条",
+            "3": "非常清闲且兴致极高，最多分享 3 条",
+        }
+
+        questions: dict[str, Any] = {
+            "allow_browse": BooleanQuestionSpec(
+                instructions=(
+                    "判断角色此刻是否适合打开视频平台放松刷一会儿。"
+                    "真：角色清醒空闲、休息摸鱼或适合放松；"
+                    "假：正在睡觉、上课开会考试专心忙碌、外出赶路聚会或精力极低明显不适。"
+                    f"{stale_note}{silent_note}{worldview_note}{wl_note}"
+                )
+            ),
+            "allow_share": BooleanQuestionSpec(
+                instructions=(
+                    "判断角色此刻刷到好视频后是否适合顺手分享给对方。"
+                    "真：允许刷片、share_channel_available=true 且对方当下不忙不打扰；"
+                    "假：不可刷片、处于勿扰/配额不足、或对方刚说自己在忙/休息不宜打扰。"
+                )
+            ),
+            "share_count_hint": ChoiceQuestionSpec(
+                instructions="选择本轮自然分享条数上限（0~3），allow_share=false 时选 0。",
+                options=share_count_options,
+            ),
+            "recheck_bucket": ChoiceQuestionSpec(
+                instructions="结合角色当前作息、日程与忙碌程度，选择下次复核状态的间隔分钟数。",
+                options=recheck_options,
+            ),
+            "platform_preference": ChoiceQuestionSpec(
+                instructions="结合角色人设、心情与空闲时段，选择此刻偏好的视频平台。",
+                options=plat_options,
+            ),
+        }
+
+        topic_pool = _collect_mood_topic_pool(snapshot, self.config, extra_topics=extra_topics)
+        if len(topic_pool) >= 2:
+            questions["mood_topic_pick"] = ChoiceQuestionSpec(
+                instructions="从已知兴趣与话题池中选 1 个此刻最想刷的方向，无明确偏好选 auto_feed。",
+                options=topic_pool,
+            )
+
+        batch = await dc.ask_batch(
+            scene="role_gate",
+            state=payload,
+            questions=questions,
+            timeout_s=min(float(self.config.judge_timeout_s), 12.0),
+        )
+        if batch is None:
+            return None
+
+        browse_prob = batch.bool_prob("allow_browse")
+        if browse_prob is None:
+            return None
+
+        allow_browse = browse_prob >= 0.50
+        share_prob = batch.bool_prob("allow_share")
+        allow_share = (share_prob >= 0.55) if share_prob is not None else False
+
+        if not allow_browse or not share_ok:
+            allow_share = False
+        if not allow_share and not self.config.silent_browse_permitted:
+            allow_browse = False
+
+        if not allow_share or max_hint <= 0:
+            allow_share = False
+            share_count_hint = 0
+            if not self.config.silent_browse_permitted:
+                allow_browse = False
+        else:
+            raw_hint = batch.choice("share_count_hint", "1")
+            share_count_hint = _as_int(raw_hint, 1, lo=1, hi=max_hint)
+
+        recheck_raw = batch.choice("recheck_bucket", "90")
+        recheck = _as_int(
+            recheck_raw,
+            90,
+            lo=self.config.min_recheck_minutes,
+            hi=self.config.max_recheck_minutes,
+        )
+
+        raw_pref = str(batch.choice("platform_preference", "any") or "any").strip().lower()
+        pref: PlatformPreference = (
+            raw_pref  # type: ignore[assignment]
+            if raw_pref in VALID_PLATFORM_PREFERENCES and (raw_pref == "any" or raw_pref in avail_platforms)
+            else "any"
+        )
+
+        mood_keywords: list[str] = []
+        picked_topic = str(batch.choice("mood_topic_pick", "auto_feed") or "auto_feed").strip()
+        if picked_topic and picked_topic != "auto_feed" and picked_topic in topic_pool:
+            mood_keywords = [picked_topic[:24]]
+
+        plat_cn = {"bilibili": "偏好B站", "douyin": "偏好抖音"}.get(pref, "")
+        share_p_str = f"{share_prob:.2f}" if share_prob is not None else "n/a"
+        if allow_browse and allow_share:
+            extras = [p for p in (plat_cn, f"想看{mood_keywords[0]}" if mood_keywords else "") if p]
+            extra_str = f"，{'/'.join(extras)}" if extras else ""
+            reason = (
+                f"决策放行（刷片 {browse_prob:.2f} / 分享 {share_p_str}，"
+                f"预计分享 {share_count_hint} 条{extra_str}）"
+            )
+        elif allow_browse:
+            block_note = f"（{share_block_reason}）" if (not share_ok and share_block_reason) else ""
+            extra_str = f"，{plat_cn}" if plat_cn else ""
+            reason = f"决策静默自刷（刷片 {browse_prob:.2f} / 暂不分享 {share_p_str}{block_note}{extra_str}）"
+        else:
+            reason = f"决策暂缓刷片（刷片意愿 {browse_prob:.2f}，建议 {recheck} 分钟后复核）"
+
+        return RoleBrowseDecision(
+            allow_browse=allow_browse,
+            allow_share=allow_share,
+            share_count_hint=share_count_hint,
+            reason=reason[:120],
+            suggested_recheck_minutes=recheck,
+            mood_keywords=mood_keywords,
+            platform_preference=pref,
+            tier="tier1_decision",
+            provider_used=batch.provider_id,
+            cached=False,
+            evaluated_at=now_mono,
+            snapshot_fingerprint=fp,
+            snapshot_summary=pub_summary,
+        )
+
+    async def _evaluate_comment_via_decision(
+        self,
+        *,
+        snapshot: RoleContextSnapshot,
+        pending_count: int,
+        pending_preview: str,
+        fp: str,
+        pub_summary: dict[str, Any],
+        now_mono: float,
+    ) -> RoleCommentDecision | None:
+        """Fast single-batch `ProviderType.DECISION` comment-inbox gate (returns `None` to fall back)."""
+        dc = self._decision_client_ready()
+        if dc is None:
+            return None
+
+        payload = snapshot.to_prompt_dict(
+            stale_state_minutes=self.config.stale_state_minutes,
+            configured_interests=self.config.configured_interests,
+            available_platforms=("bilibili", "douyin"),
+            share_channel_available=True,
+        )
+        payload["pending_comment_count"] = max(0, int(pending_count or 0))
+        preview = " ".join(str(pending_preview or "").split()).strip()
+        if preview:
+            payload["pending_comment_preview"] = preview[:240]
+        payload["worldview_device_gate"] = bool(self.config.worldview_device_gate)
+
+        worldview_note = (
+            "若角色设定明确禁止使用评论区互动则偏否。"
+            if self.config.worldview_device_gate
+            else "世界观豁免：无论古代/奇幻/架空设定，只看作息、日程、精力与空闲程度。"
+        )
+        stale_note = "若 role_state.stale=true 或状态为 unknown/disabled，不把过期忙碌/困倦当此刻事实。"
+
+        questions: dict[str, Any] = {
+            "allow_reply": BooleanQuestionSpec(
+                instructions=(
+                    "判断角色此刻是否适合打开视频平台消息通知、回复评论区的 @ 提及或评论回复。"
+                    "真：角色清醒且有空档、心情尚可；"
+                    "假：正在睡觉、上课开会考试专心忙碌、外出赶路聚会或精力极低心情差不想应付评论区。"
+                    f"{stale_note}{worldview_note}"
+                )
+            ),
+            "max_replies_this_round": ChoiceQuestionSpec(
+                instructions="选择本轮适合回复的评论条数上限（0~3），allow_reply=false 选 0。",
+                options={
+                    "0": "暂不回复评论区",
+                    "1": "小空档顺手回 1 条",
+                    "2": "较空闲回 1~2 条",
+                    "3": "很清闲兴致好最多回 3 条",
+                },
+            ),
+            "recheck_bucket": ChoiceQuestionSpec(
+                instructions="选择下次复核评论区通知的建议间隔分钟数（10~240）。",
+                options=_build_recheck_bucket_options(10, 240, _COMMENT_RECHECK_BUCKETS),
+            ),
+            "tone_bucket": ChoiceQuestionSpec(
+                instructions="结合角色此刻心情与精力，选择回复评论区的自然语气基调。",
+                options={k: desc for k, (desc, _hint) in _COMMENT_TONE_BUCKETS.items()},
+            ),
+        }
+
+        batch = await dc.ask_batch(
+            scene="role_gate",
+            state=payload,
+            questions=questions,
+            timeout_s=min(float(self.config.judge_timeout_s), 12.0),
+        )
+        if batch is None:
+            return None
+
+        reply_prob = batch.bool_prob("allow_reply")
+        if reply_prob is None:
+            return None
+
+        allow_reply = reply_prob >= 0.50
+        recheck = _as_int(batch.choice("recheck_bucket", "30"), 30, lo=10, hi=240)
+        if not allow_reply:
+            max_replies = 0
+        else:
+            max_replies = _as_int(batch.choice("max_replies_this_round", "1"), 1, lo=1, hi=3)
+
+        tone_key = str(batch.choice("tone_bucket", "relaxed") or "relaxed").strip()
+        tone_hint = _COMMENT_TONE_BUCKETS.get(tone_key, _COMMENT_TONE_BUCKETS["relaxed"])[1]
+        reason = (
+            f"决策放行评论互动（意愿 {reply_prob:.2f}，本轮最多 {max_replies} 条）"
+            if allow_reply
+            else f"决策暂缓评论互动（意愿 {reply_prob:.2f}，建议 {recheck} 分钟后复核）"
+        )
+
+        return RoleCommentDecision(
+            allow_reply=allow_reply,
+            reason=reason[:100],
+            suggested_recheck_minutes=recheck,
+            max_replies_this_round=max_replies,
+            tone_hint=tone_hint[:60],
+            tier="tier1_decision",
+            provider_used=batch.provider_id,
+            cached=False,
+            evaluated_at=now_mono,
+            snapshot_fingerprint=fp,
+            snapshot_summary=pub_summary,
+        )
+
     async def evaluate(
         self,
         *,
@@ -1010,6 +1403,7 @@ class RoleBrowseGate:
         now: datetime | None = None,
         taste_summary: str = "",
         pending_watchlist_count: int = 0,
+        extra_topics: Sequence[str] = (),
     ) -> RoleBrowseDecision:
         """Evaluate whether browsing and/or sharing is appropriate right now."""
         now_mono = self._clock()
@@ -1175,7 +1569,32 @@ class RoleBrowseGate:
             self._last_decision = cached
             return cached
 
-        # 5. Tier 1 — Lightweight generative LLM JSON Judge
+        # 5. Tier 1A — Fast AstrBot DecisionProvider (falls back seamlessly to Tier 1B LLM)
+        decision_verdict = await self._evaluate_browse_via_decision(
+            snapshot=snapshot,
+            share_ok=share_ok,
+            share_block_reason=share_block_reason,
+            share_quota_remaining=share_quota_remaining,
+            taste_summary=taste_summary,
+            wl_count=wl_count,
+            extra_topics=extra_topics,
+            fp=fp,
+            pub_summary=pub_summary,
+            now_mono=now_mono,
+        )
+        if decision_verdict is not None:
+            self._consecutive_errors = 0
+            self._last_decision = decision_verdict
+            if self.config.cache_ttl_minutes > 0:
+                ttl_m = min(
+                    int(self.config.cache_ttl_minutes),
+                    int(decision_verdict.suggested_recheck_minutes),
+                )
+                self._cached_decision = decision_verdict
+                self._cache_expires_mono = now_mono + max(60.0, float(ttl_m) * 60.0)
+            return decision_verdict
+
+        # 5B. Tier 1B — Lightweight generative LLM JSON Judge
         provider_id = ""
         try:
             resolve_async = getattr(self.bridge, "resolve_judge_provider_id_async", None)
@@ -1489,7 +1908,28 @@ class RoleBrowseGate:
             self._last_comment_decision = cached
             return cached
 
-        # 5. Tier 1 — Lightweight LLM Judge
+        # 5. Tier 1A — Fast AstrBot DecisionProvider (falls back seamlessly to Tier 1B LLM)
+        comment_decision_verdict = await self._evaluate_comment_via_decision(
+            snapshot=snapshot,
+            pending_count=pending_count,
+            pending_preview=pending_preview,
+            fp=fp,
+            pub_summary=pub_summary,
+            now_mono=now_mono,
+        )
+        if comment_decision_verdict is not None:
+            self._comment_consecutive_errors = 0
+            self._last_comment_decision = comment_decision_verdict
+            if self.config.cache_ttl_minutes > 0:
+                ttl_m = min(
+                    int(self.config.cache_ttl_minutes),
+                    int(comment_decision_verdict.suggested_recheck_minutes),
+                )
+                self._cached_comment_decision = comment_decision_verdict
+                self._comment_cache_expires_mono = now_mono + max(60.0, float(ttl_m) * 60.0)
+            return comment_decision_verdict
+
+        # 5B. Tier 1B — Lightweight LLM Judge
         provider_id = ""
         try:
             resolve_async = getattr(self.bridge, "resolve_judge_provider_id_async", None)

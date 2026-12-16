@@ -1845,6 +1845,7 @@
                     <span class="hint-line hint-role"><em>作用</em>刷视频或回评论前，判断她此刻是否正在睡觉、上课或忙碌</span>
                     <span class="hint-line hint-def"><em>默认</em>留空最省心，自动借用陪伴插件的轻量模型</span>
                   </small>
+                  <small id="rg-judge-decision-note" class="field-hint decision-override-note" hidden></small>
                 </label>
 
                 <label class="field llm-slot-card">
@@ -1862,6 +1863,33 @@
                   </select>
                   <small id="embedding-availability-hint" class="field-hint">正在检测 AstrBot 已配置的文本向量模型…</small>
                 </label>
+              </div>
+
+              <div class="field llm-slot-card decision-slot-card" id="decision-model-slot-card">
+                <div class="decision-slot-head">
+                  <label for="cfg-decision-provider" class="field-label">智能决策加速模型（0 输出 Token · 可选）</label>
+                  <span id="decision-provider-status-pill" class="mini-badge">检测中…</span>
+                </div>
+                <select id="cfg-decision-provider" class="select" data-cfg="decision.provider_id">
+                  <option value="">自动跟随 AstrBot 默认决策模型（推荐，未配置自动回退）</option>
+                  <option value="__off__">不启用决策模型（沿用原有模型与规则）</option>
+                </select>
+                <div class="decision-scenes-wrap" id="cfg-decision-scenes-wrap">
+                  <span class="decision-scenes-label">启用加速场景（勾选即生效；未勾选或决策模型不可用时自动回退原有模型与规则）：</span>
+                  <div class="check-group decision-scenes-group" id="cfg-decision-scenes">
+                    <label class="check-chip"><input type="checkbox" value="role_gate" data-decision-scene="role_gate" checked><span>作息与互动状态门禁</span></label>
+                    <label class="check-chip"><input type="checkbox" value="candidate_triage" data-decision-scene="candidate_triage" checked><span id="decision-scene-triage-label">刷片候选批排与封面预审</span></label>
+                    <label class="check-chip"><input type="checkbox" value="taste_and_gate" data-decision-scene="taste_and_gate" checked><span>看后喜好校准与广告/记忆门禁</span></label>
+                    <label class="check-chip"><input type="checkbox" value="comment_gate" data-decision-scene="comment_gate" checked><span>评论 @ 前置分流与联网判断</span></label>
+                    <label class="check-chip"><input type="checkbox" value="memory_recall" data-decision-scene="memory_recall" checked><span>私聊看片记忆按需召回</span></label>
+                    <label class="check-chip"><input type="checkbox" value="digest_refresh" data-decision-scene="digest_refresh" checked><span>低质历史摘要刷新选优</span></label>
+                  </div>
+                </div>
+                <small id="decision-availability-hint" class="field-hint">正在检测 AstrBot 已配置的决策模型提供商…</small>
+                <small class="field-hint">
+                  <span class="hint-line hint-role"><em>作用</em>用 0 输出 Token 极速完成门禁、挑片、打分与评论分流等封闭判断，降低延迟并消除格式错误</span>
+                  <span class="hint-line hint-def"><em>默认</em>自动跟随 AstrBot 默认决策模型；未配置或选择不启用时完全沿用原有对话/视觉模型与规则</span>
+                </small>
               </div>
             </article>
 
@@ -1888,6 +1916,7 @@
                     <span class="hint-line hint-role"><em>作用</em>结合角色人格判断「超爱 / 喜欢 / 一般 / 不感冒」与喜欢理由</span>
                     <span class="hint-line hint-def"><em>默认</em>随视频大脑一次完成（零额外调用）；想更贴合日常性格可选二次精评</span>
                   </small>
+                  <small id="taste-decision-note" class="field-hint decision-override-note" hidden></small>
                 </label>
 
                 <label class="field llm-slot-card">
@@ -1900,6 +1929,7 @@
                     <span class="hint-line hint-role"><em>作用</em>后台刷视频前从一批候选标题里挑出最合她胃口的那条</span>
                     <span class="hint-line hint-def"><em>默认</em>仅靠规则与分区初筛零开销；选一款轻量模型即可明显提升品味</span>
                   </small>
+                  <small id="pick-decision-note" class="field-hint decision-override-note" hidden></small>
                 </label>
 
                 <label class="field llm-slot-card">

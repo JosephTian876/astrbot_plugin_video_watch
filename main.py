@@ -51,6 +51,7 @@ if __package__:
         TopicDigestConfig,
         TopicDigestSynthesizer,
     )
+    from .video_watch.decision_client import AstrBotDecisionClient
     from .video_watch.media import (
         VideoUnderstandingEngine,
         async_media_workdir,
@@ -138,6 +139,7 @@ else:
         TopicDigestConfig,
         TopicDigestSynthesizer,
     )
+    from video_watch.decision_client import AstrBotDecisionClient
     from video_watch.media import (
         VideoUnderstandingEngine,
         async_media_workdir,
@@ -264,6 +266,7 @@ def build_watch_config(
     pro = cfg.get("proactive") if isinstance(cfg.get("proactive"), Mapping) else {}
     rg = cfg.get("role_gate") if isinstance(cfg.get("role_gate"), Mapping) else {}
     mem = cfg.get("memory") if isinstance(cfg.get("memory"), Mapping) else {}
+    dec = cfg.get("decision") if isinstance(cfg.get("decision"), Mapping) else {}
     dy_dm = (
         cfg.get("douyin_dm")
         if isinstance(cfg.get("douyin_dm"), Mapping)
@@ -427,7 +430,11 @@ def build_watch_config(
         # Domestic API proxy isolation
         "proxy_url": str(net.get("proxy_url") or "").strip(),
         "respect_env_proxy": _bool(net, "respect_env_proxy", False),
+        # Decision model (AstrBot ProviderType.DECISION)
+        "decision_provider_id": str(dec.get("provider_id") or "").strip(),
     }
+    if "enabled_scenes" in dec:
+        flat["decision_enabled_scenes"] = dec.get("enabled_scenes")
     return WatchConfig.from_mapping(flat)
 
 
@@ -587,6 +594,7 @@ class VideoWatchPlugin(Star):
         self._bili_cookie_check_interval_s: float = 21600.0
 
         self.understand_engine: VideoUnderstandingEngine | None = None
+        self.decision_client: AstrBotDecisionClient | None = None
         self.bridge: CompanionBridge = CompanionBridge(self.context, self.bridge_config)
         self.role_gate: RoleBrowseGate | None = None
         self.topic_synthesizer: TopicDigestSynthesizer | None = None
@@ -717,6 +725,9 @@ class VideoWatchPlugin(Star):
                 context=getattr(self, "context", None),
                 shared_browser=shared_browser,
             )
+            dc = getattr(self, "decision_client", None)
+            if dc is not None and self.douyin_comment_interactor is not None:
+                setattr(self.douyin_comment_interactor, "decision_client", dc)
         except Exception as exc:
             logger.warning(
                 "[%s] Douyin comment interactor init skipped: %s: %s",
@@ -828,9 +839,10 @@ class VideoWatchPlugin(Star):
         self.bili_dm_client = None
         self._reattach_live_platform_adapters()
 
-        # 3. Unified multimodal engine, companion bridge, role gate, topic synthesizer, reactive, proactive & comment interactor
+        # 3. Unified multimodal engine, decision client, companion bridge, role gate, topic synthesizer, reactive, proactive & comment interactor
         self.comment_interact_config = CommentInteractConfig.from_plugin_config(self.config)
         self.topic_digest_config = TopicDigestConfig.from_plugin_config(self.config)
+        self.decision_client = AstrBotDecisionClient(self.context, self.watch_config)
         self.understand_engine = VideoUnderstandingEngine(self.context, self.watch_config)
         self.bridge = CompanionBridge(self.context, self.bridge_config)
         self.role_gate = RoleBrowseGate(
@@ -890,6 +902,7 @@ class VideoWatchPlugin(Star):
             context=self.context,
         )
         self._build_douyin_comment_stack()
+        self._attach_decision_client()
 
         # 4. Mount built-in AstrBot Dashboard Web API
         self.web_api = VideoWatchWebAPI(self)
@@ -925,6 +938,23 @@ class VideoWatchPlugin(Star):
             self.proactive_config.bilibili_qq_share_mode,
             self.proactive_config.douyin_share_mode,
         )
+
+    def _attach_decision_client(self) -> None:
+        """Attach the shared AstrBotDecisionClient instance onto all Stage-2 consumer components."""
+        dc = getattr(self, "decision_client", None)
+        if dc is None:
+            return
+        for attr in (
+            "role_gate",
+            "proactive",
+            "reactive",
+            "understand_engine",
+            "comment_interactor",
+            "douyin_comment_interactor",
+        ):
+            comp = getattr(self, attr, None)
+            if comp is not None:
+                setattr(comp, "decision_client", dc)
 
     async def apply_config_update(self) -> None:
         """Hot-apply config edits saved via Dashboard Web API without restarting AstrBot."""
@@ -979,6 +1009,12 @@ class VideoWatchPlugin(Star):
             )
         if self.understand_engine is not None:
             self.understand_engine.config = self.watch_config
+        dc = getattr(self, "decision_client", None)
+        if dc is not None:
+            dc.update_config(self.watch_config)
+        else:
+            self.decision_client = AstrBotDecisionClient(self.context, self.watch_config)
+        self._attach_decision_client()
         configure_ffmpeg_concurrency(self.watch_config.max_ffmpeg_concurrency)
         if self.http_transport is not None:
             self.http_transport.config = self.watch_config
@@ -1167,6 +1203,49 @@ class VideoWatchPlugin(Star):
             "media_key": cleaned,
             "result": result,
         }
+
+    async def refresh_low_quality_digests(
+        self,
+        *,
+        min_age_days: int | None = None,
+        ttl_seconds: int | None = None,
+        platform: str | None = None,
+        max_refresh: int = 3,
+        reason: str = "background_refresh",
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """Prioritize and refresh aged low-quality digests via `reactive.refresh_low_quality_digests`."""
+        await self._ensure_initialized()
+        reactive_fn = getattr(self.reactive, "refresh_low_quality_digests", None)
+        if not callable(reactive_fn):
+            return {
+                "ok": False,
+                "dry_run": bool(dry_run),
+                "selected_count": 0,
+                "refreshed_count": 0,
+                "skipped_count": 0,
+                "failed_count": 0,
+                "items": [],
+                "reason": "refresh_unavailable",
+            }
+        eff_age = (
+            max(0, int(min_age_days))
+            if min_age_days is not None
+            else (
+                max(0, int(getattr(self.watch_config, "refresh_candidate_min_age_days", 7)))
+                if self.watch_config is not None
+                else 7
+            )
+        )
+        result = await reactive_fn(
+            min_age_days=eff_age,
+            ttl_seconds=ttl_seconds,
+            platform=platform,
+            max_refresh=max(1, int(max_refresh)),
+            reason=reason,
+            dry_run=bool(dry_run),
+        )
+        return dict(result) if isinstance(result, Mapping) else {"ok": bool(result), "items": []}
 
     # ------------------------------------------------------------------
     # Reactive LLM Request Hook (priority=100000: after private_companion 250000)

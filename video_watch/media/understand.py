@@ -47,6 +47,11 @@ from ..provider_guard import (
     host_stt_providers_ready,
 )
 from ..web.cover_helper import _is_disallowed_ip, sniff_raster_image_mime
+from ..decision_client import (
+    BooleanQuestionSpec,
+    ChoiceQuestionSpec,
+    ScoreQuestionSpec,
+)
 from .ad_filter import AdFilterResult, filter_sponsored_segments
 from .danmaku_filter import purify_danmaku
 from .extractor import (
@@ -1469,6 +1474,202 @@ async def _call_with_optional_low_reasoning(
     return await asyncio.wait_for(fn(**kwargs), timeout=timeout_s)
 
 
+_TASTE_DECISION_SCORE_CRITERIA: tuple[str, ...] = (
+    "1分：纯商业广告、营销引流或严重踩雷反感",
+    "2分：极度无聊、低质水内容或明显违背角色偏好",
+    "3分：标题党或内容空洞，基本不合胃口",
+    "4分：偏无感，略过不可惜",
+    "5分：平庸一般，缺乏记忆点与聊点",
+    "6分：还行，自己顺手看完可以但不够出彩",
+    "7分：挺不错，有亮点、合胃口，值得留心",
+    "8分：很喜欢，内容扎实有趣，愿意自然聊起",
+    "9分：非常合心意，看完很有共鸣或强烈想分享",
+    "10分：直击心头好，必分享且极具长期记忆价值",
+)
+_TASTE_DECISION_AD_THRESHOLD = 0.85
+_TASTE_DECISION_SHARE_THRESHOLD = 0.50
+_TASTE_DECISION_MEMORY_THRESHOLD = 0.45
+_AFFINITY_CN_LABELS: dict[str, str] = {
+    "love": "超爱",
+    "like": "喜欢",
+    "neutral": "一般",
+    "dislike": "不感冒",
+}
+
+
+async def _load_existing_frame_bytes(
+    paths: Sequence[str | Path] | None,
+    *,
+    max_frames: int = 2,
+    max_bytes_each: int = 2 * 1024 * 1024,
+) -> list[bytes]:
+    """Read up to `max_frames` already-extracted local frame files off-loop (zero extra ffmpeg)."""
+    if not paths:
+        return []
+    valid = [Path(p) for p in paths if p and Path(p).is_file()]
+    if not valid:
+        return []
+    chosen: list[Path]
+    if len(valid) <= max_frames:
+        chosen = valid
+    else:
+        chosen = [valid[0], valid[len(valid) // 2]][:max_frames]
+
+    def _read_sync() -> list[bytes]:
+        out: list[bytes] = []
+        for fp in chosen:
+            try:
+                sz = fp.stat().st_size
+                if 0 < sz <= max_bytes_each:
+                    out.append(fp.read_bytes())
+            except OSError:
+                continue
+        return out
+
+    return await asyncio.to_thread(_read_sync)
+
+
+async def calibrate_digest_with_decision_client(
+    digest: VideoDigest,
+    *,
+    decision_client: Any,
+    persona_taste_profile: str = "",
+    keyframe_paths: Sequence[str | Path] | None = None,
+    timeout_s: float = 12.0,
+) -> VideoDigest | None:
+    """Single batched `taste_and_gate` decision call calibrating score, affinity, soft-ad & memory gate.
+
+    Returns an updated `VideoDigest` when calibration succeeds, or `None` to fall back cleanly.
+    """
+    if decision_client is None or not callable(getattr(decision_client, "ask_batch", None)):
+        return None
+    if (
+        digest.is_pure_ad
+        or not digest.cacheable
+        or digest.confidence == "metadata_only"
+        or digest.mode_used == "pure_ad_skipped"
+    ):
+        return None
+    avail_fn = getattr(decision_client, "is_available_for", None)
+    if callable(avail_fn) and not avail_fn("taste_and_gate"):
+        return None
+
+    clean_persona = _sanitize_persona_taste_profile(persona_taste_profile)
+    state: dict[str, Any] = {
+        "platform": digest.platform,
+        "media_type": digest.media_type,
+        "title": str(digest.title_or_desc or "")[:200],
+        "author": str(digest.author_name or "")[:80],
+        "tname": str(digest.tname or "")[:40],
+        "duration_s": round(float(digest.duration_s or 0.0), 1),
+        "tags": [str(t).strip() for t in (digest.tags or ())[:8] if str(t).strip()],
+        "summary": str(digest.summary or "")[:450],
+        "impression": str(digest.impression or "")[:200],
+        "mood_and_bgm": str(digest.mood_and_bgm or "")[:140],
+        "visual_highlights": [str(v).strip()[:100] for v in (digest.visual_highlights or ())[:4] if str(v).strip()],
+        "spoken_points": [str(p).strip()[:100] for p in (digest.spoken_points or ())[:4] if str(p).strip()],
+        "notable_comments": [str(c).strip()[:100] for c in (digest.notable_comments or ())[:3] if str(c).strip()],
+    }
+    if clean_persona:
+        state["persona_taste_profile"] = clean_persona[:600]
+
+    frame_images: list[bytes] = []
+    if keyframe_paths:
+        inspect_fn = getattr(decision_client, "inspect_catalog", None)
+        supports_mm = False
+        if callable(inspect_fn):
+            try:
+                supports_mm = bool(inspect_fn().get("effective_decision_supports_multimodal", False))
+            except Exception:
+                supports_mm = False
+        if supports_mm:
+            frame_images = await _load_existing_frame_bytes(keyframe_paths, max_frames=2)
+
+    questions = {
+        "persona_affinity": ChoiceQuestionSpec(
+            "结合角色人设偏好与视频客观内容，判断角色对这条视频的真实喜好态度",
+            {
+                "love": "超爱、直击兴趣核心且非常合胃口",
+                "like": "喜欢、看得开心且契合日常品味",
+                "neutral": "一般、中规中矩可看可不看",
+                "dislike": "不感冒、无聊或与角色偏好相悖/踩雷",
+            },
+        ),
+        "calibrated_score": ScoreQuestionSpec(
+            "按 1~10 分严格校准该角色真实喜爱度与内容质量分（拉开区分度，避免扎堆 7~8 分）",
+            _TASTE_DECISION_SCORE_CRITERIA,
+        ),
+        "is_commercial_ad": BooleanQuestionSpec(
+            "判断这条视频本质上是否主要是商业恰饭广告、硬广/软广带货、引流推广或购物种草；"
+            "true=本质为商业推广广告或带货软广，false=正常非广告内容或客观测评科普"
+        ),
+        "should_share_qq": BooleanQuestionSpec(
+            "结合视频趣味性、话题性与角色品味，判断是否值得主动分享给亲近对象一起聊；"
+            "true=值得主动分享，false=自己静默看完即可不必专门发给对方"
+        ),
+        "worth_companion_memory": BooleanQuestionSpec(
+            "判断这条视频观看经历是否具有长期陪伴记忆价值（值得写入角色日常记忆）；"
+            "true=有特色或贴合兴趣值得记住，false=一次性消遣或低价值噪音无需写入长期记忆"
+        ),
+    }
+
+    batch_res = await decision_client.ask_batch(
+        scene="taste_and_gate",
+        state=state,
+        questions=questions,
+        images=frame_images or None,
+        timeout_s=max(2.0, float(timeout_s)),
+    )
+    if batch_res is None:
+        return None
+
+    ad_prob = batch_res.bool_prob("is_commercial_ad")
+    is_ad = bool(ad_prob is not None and ad_prob >= _TASTE_DECISION_AD_THRESHOLD)
+    new_affinity = _parse_persona_affinity(batch_res.choice("persona_affinity"))
+    new_score = batch_res.score_1_to_10("calibrated_score")
+    share_prob = batch_res.bool_prob("should_share_qq")
+    share_qq = (share_prob >= _TASTE_DECISION_SHARE_THRESHOLD) if share_prob is not None else None
+    mem_prob = batch_res.bool_prob("worth_companion_memory")
+    worth_mem = (mem_prob >= _TASTE_DECISION_MEMORY_THRESHOLD) if mem_prob is not None else None
+
+    if not new_affinity and new_score is None and not is_ad and share_qq is None and worth_mem is None:
+        return None
+
+    eff_affinity = new_affinity or digest.persona_affinity
+    eff_score = new_score if new_score is not None else digest.self_score
+    eff_reason = str(digest.taste_reason or "").strip()
+    if not eff_reason:
+        if is_ad:
+            eff_reason = f"决策复核判定为商业推广/软广内容（置信度 {ad_prob:.2f}）"
+        else:
+            aff_cn = _AFFINITY_CN_LABELS.get(eff_affinity, "已评估")
+            if eff_score is not None:
+                eff_reason = f"决策校准：{aff_cn}（{eff_score:.1f}/10）"
+            else:
+                eff_reason = f"决策校准：{aff_cn}"
+
+    if is_ad:
+        return replace(
+            digest,
+            is_pure_ad=True,
+            cacheable=False,
+            persona_affinity=eff_affinity,  # type: ignore[arg-type]
+            self_score=eff_score,
+            taste_reason=eff_reason[:120],
+            should_share_qq=False,
+            worth_companion_memory=False,
+        )
+
+    return replace(
+        digest,
+        persona_affinity=eff_affinity,  # type: ignore[arg-type]
+        self_score=eff_score,
+        taste_reason=eff_reason[:120],
+        should_share_qq=share_qq,
+        worth_companion_memory=worth_mem,
+    )
+
+
 async def refine_digest_taste_with_llm(
     digest: VideoDigest,
     *,
@@ -2005,12 +2206,14 @@ class VideoUnderstandingEngine:
         *,
         clock: Callable[[], float] | None = None,
         dead_provider_ttl_s: float = 600.0,
+        decision_client: Any = None,
     ) -> None:
         self.context = context
         self.config = config or WatchConfig()
         self._clock = clock or time.monotonic
         self._dead_provider_ttl_s = max(0.0, float(dead_provider_ttl_s))
         self._dead_providers: dict[str, float] = {}
+        self.decision_client: Any = decision_client
 
     def _is_provider_marked_dead(self, provider_id: str) -> bool:
         if not provider_id:
@@ -2730,7 +2933,20 @@ class VideoUnderstandingEngine:
         persona_taste_profile: str = "",
         taste_provider_id: str = "",
         umo: str = "",
+        keyframe_paths: Sequence[str | Path] | None = None,
     ) -> VideoDigest:
+        dc = getattr(self, "decision_client", None)
+        if dc is not None:
+            calibrated = await calibrate_digest_with_decision_client(
+                digest,
+                decision_client=dc,
+                persona_taste_profile=persona_taste_profile,
+                keyframe_paths=keyframe_paths,
+                timeout_s=min(12.0, float(self.config.llm_timeout_s)),
+            )
+            if calibrated is not None:
+                return calibrated
+
         eff_pid = str(
             taste_provider_id or getattr(self.config, "taste_provider_id", "") or ""
         ).strip()
@@ -2993,6 +3209,7 @@ class VideoUnderstandingEngine:
                 persona_taste_profile=persona_taste_profile,
                 taste_provider_id=taste_provider_id,
                 umo=umo,
+                keyframe_paths=local_image_paths,
             )
 
         async with async_media_workdir(self.config.temp_dir or None) as workdir:
@@ -3229,6 +3446,7 @@ class VideoUnderstandingEngine:
                             persona_taste_profile=persona_taste_profile,
                             taste_provider_id=taste_provider_id,
                             umo=umo,
+                            keyframe_paths=frame_paths,
                         )
 
             # Tier 3: Hybrid Keyframes (JPEG ONLY) + subtitles/danmaku + optional STT
@@ -3257,12 +3475,14 @@ class VideoUnderstandingEngine:
                         persona_taste_profile=persona_taste_profile,
                         taste_provider_id=taste_provider_id,
                         umo=umo,
+                        keyframe_paths=frame_paths,
                     )
                 return await self._maybe_refine_taste(
                     tier3_digest,
                     persona_taste_profile=persona_taste_profile,
                     taste_provider_id=taste_provider_id,
                     umo=umo,
+                    keyframe_paths=frame_paths,
                 )
 
             if rescued_fallback is not None:
@@ -3273,6 +3493,7 @@ class VideoUnderstandingEngine:
                     persona_taste_profile=persona_taste_profile,
                     taste_provider_id=taste_provider_id,
                     umo=umo,
+                    keyframe_paths=frame_paths,
                 )
 
             # Tier 4: Metadata-Only Grounded Fallback (non-cacheable)

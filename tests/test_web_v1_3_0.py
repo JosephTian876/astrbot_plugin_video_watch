@@ -1253,8 +1253,8 @@ def test_v1_3_3_settings_6_scoped_pages_compact_picker_and_non_streaming_contrac
     all_dups = {k: c for k, c in Counter(all_keys).items() if c > 1}
     assert dups == {}, f"Duplicate data-cfg inside #settings-form: {dups}"
     assert all_dups == {}, f"Duplicate data-cfg across index.html: {all_dups}"
-    assert len(form_keys) == 136
-    assert len(all_keys) == 137
+    assert len(form_keys) == 137
+    assert len(all_keys) == 138
 
     # 2b. Verify ALL 9 model controls live in dedicated `models` sub-page, and other sub-pages stay clean
     m_models = re.search(r'<div id="settings-page-models"[\s\S]*?(?=<div id="settings-page-general-basic")', form_html)
@@ -1279,6 +1279,11 @@ def test_v1_3_3_settings_6_scoped_pages_compact_picker_and_non_streaming_contrac
         "cfg-bili-reply-provider-hint",
         "cfg-embedding-provider",
         "embedding-availability-hint",
+        "decision-model-slot-card",
+        "decision-provider-status-pill",
+        "cfg-decision-provider",
+        "cfg-decision-scenes",
+        "decision-availability-hint",
         "settings-sec-llm-slots",
         "cfg-taste-provider",
         "cfg-pick-provider",
@@ -1292,6 +1297,16 @@ def test_v1_3_3_settings_6_scoped_pages_compact_picker_and_non_streaming_contrac
     assert 'data-cfg="comment_interact.reply_provider_id"' not in models_html
     assert 'data-cfg="understanding.long_video_provider_id"' in models_html
     assert 'data-cfg="understanding.long_video_threshold_s"' in models_html
+    assert 'data-cfg="decision.provider_id"' in models_html
+    for scene_id in (
+        "role_gate",
+        "candidate_triage",
+        "taste_and_gate",
+        "comment_gate",
+        "memory_recall",
+        "digest_refresh",
+    ):
+        assert f'data-decision-scene="{scene_id}"' in models_html, f"Missing decision scene chip: {scene_id}"
 
     assert 'id="cfg-vision-provider"' not in m_gen_basic.group(0)
     assert 'id="cfg-stt-provider"' not in m_gen_basic.group(0)
@@ -1412,6 +1427,9 @@ def test_v1_3_3_settings_6_scoped_pages_compact_picker_and_non_streaming_contrac
         "switchSettingsPage",
         "populateEmbeddingProviderSelect",
         "updateEmbeddingAvailabilityHint",
+        "populateDecisionProviderSelect",
+        "updateDecisionAvailabilityAndCrossSlotHints",
+        "decision_providers",
         "formatProviderLabel",
         "syncSettingsToggleRows",
         "computeSettingsDiff",

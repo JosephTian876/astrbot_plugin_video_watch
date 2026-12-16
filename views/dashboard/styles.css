@@ -5439,6 +5439,50 @@ button.kpi-card:hover {
   color: var(--warn-ink);
 }
 
+/* ==========================================================================
+   AstrBot Decision Provider Compact Slot Card (6-theme var(--...) aligned)
+   ========================================================================== */
+
+.decision-slot-card {
+  margin-top: 12px;
+}
+
+.decision-slot-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.decision-scenes-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 4px;
+  transition: opacity 0.16s var(--ease-out);
+}
+
+.decision-scenes-wrap.is-muted {
+  opacity: 0.56;
+}
+
+.decision-scenes-label {
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.decision-scenes-group {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+}
+
+.decision-override-note {
+  color: var(--info);
+  font-weight: 500;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; scroll-behavior: auto !important; }
 }

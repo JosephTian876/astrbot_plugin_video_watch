@@ -28,7 +28,8 @@ from uuid import uuid4
 
 from astrbot.api import logger
 
-from ..models import UNLIMITED_CAP, is_unlimited_cap
+from ..decision_client import inspect_decision_providers
+from ..models import ALL_DECISION_SCENES, UNLIMITED_CAP, VALID_DECISION_SCENES, is_unlimited_cap
 from ..network import validate_proxy_url
 from ..provider_guard import host_chat_providers_ready, host_stt_providers_ready
 from .cover_helper import CoverBackfillManager, CoverProxyFetcher
@@ -281,6 +282,21 @@ def _load_schema_defaults() -> tuple[
             defaults[s_str] = sec_defaults
             allowed[s_str] = sec_keys
             meta_map[s_str] = sec_meta
+    dec_defaults = defaults.setdefault("decision", {})
+    dec_allowed = allowed.setdefault("decision", set())
+    dec_meta = meta_map.setdefault("decision", {})
+    if "provider_id" not in dec_allowed:
+        dec_allowed.add("provider_id")
+        dec_defaults["provider_id"] = ""
+        dec_meta["provider_id"] = {"type": "string", "options": None, "default": ""}
+    if "enabled_scenes" not in dec_allowed:
+        dec_allowed.add("enabled_scenes")
+        dec_defaults["enabled_scenes"] = list(ALL_DECISION_SCENES)
+        dec_meta["enabled_scenes"] = {
+            "type": "list",
+            "options": None,
+            "default": list(ALL_DECISION_SCENES),
+        }
     return defaults, allowed, meta_map
 
 
@@ -556,6 +572,38 @@ def _validate_config_value(
     full_key = f"{sec_name}.{key}"
     vtype = str(meta.get("type") or "").strip().lower()
     options = meta.get("options")
+
+    if (sec_name, key) == ("decision", "provider_id"):
+        if value is None:
+            return ""
+        if not isinstance(value, str):
+            raise ValueError(f"配置项 {full_key} 必须为文本字符串")
+        cleaned_pid = _COMPANION_TARGET_CTRL_RE.sub("", value).strip()
+        if len(cleaned_pid) > 128:
+            raise ValueError(f"配置项 {full_key} 长度不能超过 128 字符")
+        return cleaned_pid
+
+    if (sec_name, key) == ("decision", "enabled_scenes"):
+        if not isinstance(value, (list, tuple)):
+            raise ValueError(f"配置项 {full_key} 必须为列表")
+        out_scenes: list[str] = []
+        seen_scenes: set[str] = set()
+        for item in value:
+            if item is None:
+                continue
+            if not isinstance(item, str):
+                raise ValueError(f"配置项 {full_key} 列表项必须为场景名称文本")
+            sc = _COMPANION_TARGET_CTRL_RE.sub("", item).strip().lower()
+            if not sc:
+                continue
+            if sc not in VALID_DECISION_SCENES:
+                raise ValueError(
+                    f"配置项 {full_key} 包含不支持的场景：{sc}（支持：{list(ALL_DECISION_SCENES)}）"
+                )
+            if sc not in seen_scenes:
+                seen_scenes.add(sc)
+                out_scenes.append(sc)
+        return out_scenes
 
     if (sec_name, key) == ("companion", "target_user_ids"):
         if not isinstance(value, (list, tuple)):
@@ -1201,6 +1249,14 @@ class VideoWatchWebAPI:
                     pro_obj.proactive_config = ProactiveConfig.from_plugin_config(merged_after)
                 except Exception:
                     pass
+        if "decision" in validated:
+            dc_obj = getattr(self.plugin, "decision_client", None)
+            upd_dc = getattr(dc_obj, "update_config", None) if dc_obj is not None else None
+            if callable(upd_dc):
+                try:
+                    upd_dc(merged_after)
+                except Exception:
+                    pass
         if "companion" in validated:
             bridge_obj = getattr(self.plugin, "bridge", None)
             if bridge_obj is not None:
@@ -1556,6 +1612,19 @@ class VideoWatchWebAPI:
             "effective_label": effective_label,
             "count": len(items) if items else (1 if active_id else 0),
         }
+
+    def _inspect_decision_status(self, configured_decision_id: str = "") -> dict[str, Any]:
+        """Probe AstrBot's configured `ProviderType.DECISION` providers silently (fail-open across 4.27-4.30)."""
+        ctx = getattr(self.plugin, "context", None)
+        dc = getattr(self.plugin, "decision_client", None)
+        rtypes = getattr(dc, "_injected_types", None) if dc is not None else None
+        extra_provs = getattr(dc, "_mock_providers", ()) if dc is not None else ()
+        return inspect_decision_providers(
+            ctx,
+            configured_provider_id=configured_decision_id,
+            runtime_types=rtypes,
+            extra_providers=extra_provs,
+        )
 
     def _captcha_cooldown_seconds(self) -> int:
         cfg = self._build_full_config_view()
@@ -1964,6 +2033,9 @@ class VideoWatchWebAPI:
 
         configured_emb_id = str(mem_cfg.get("embedding_provider_id") or "").strip()
         emb_info = await self._inspect_embedding_status(configured_embedding_id=configured_emb_id)
+        dec_cfg = cfg.get("decision", {}) if isinstance(cfg.get("decision"), Mapping) else {}
+        configured_decision_id = str(dec_cfg.get("provider_id") or "").strip()
+        dec_info = self._inspect_decision_status(configured_decision_id=configured_decision_id)
 
         memory_summary = {
             "fts5_enabled": bool(getattr(store, "_fts5_enabled", False)) if store is not None else False,
@@ -2053,6 +2125,11 @@ class VideoWatchWebAPI:
                     "use_stt_fallback": use_stt_fallback,
                     "enable_ad_filter": bool(und.get("enable_ad_filter", True)),
                     "enable_scene_keyframes": bool(und.get("enable_scene_keyframes", True)),
+                    "decision_supported": dec_info["decision_supported"],
+                    "decision_available": dec_info["available"],
+                    "decision_provider_id": dec_info["effective_decision_provider_id"],
+                    "decision_provider_label": dec_info["effective_decision_provider_label"],
+                    "decision_supports_multimodal": dec_info["effective_decision_supports_multimodal"],
                 },
                 "usage": {
                     "date": str(usage.get("date", "") or today_str),
@@ -2458,6 +2535,9 @@ class VideoWatchWebAPI:
         )
         configured_emb_id = str(cfg.get("memory", {}).get("embedding_provider_id") or "").strip()
         emb_info = await self._inspect_embedding_status(configured_embedding_id=configured_emb_id)
+        dec_cfg = cfg.get("decision", {}) if isinstance(cfg.get("decision"), Mapping) else {}
+        configured_decision_id = str(dec_cfg.get("provider_id") or "").strip()
+        dec_info = self._inspect_decision_status(configured_decision_id=configured_decision_id)
         return _ok(
             {
                 "chat_providers": chat_providers,
@@ -2471,6 +2551,12 @@ class VideoWatchWebAPI:
                 "embedding_providers": list(emb_info["items"]),
                 "active_embedding_provider_id": emb_info["active_id"],
                 "effective_embedding_provider_id": emb_info["effective_id"],
+                "decision_supported": dec_info["decision_supported"],
+                "decision_providers": list(dec_info["decision_providers"]),
+                "active_decision_provider_id": dec_info["active_decision_provider_id"],
+                "configured_decision_provider_id": dec_info["configured_decision_provider_id"],
+                "effective_decision_provider_id": dec_info["effective_decision_provider_id"],
+                "effective_decision_supports_multimodal": dec_info["effective_decision_supports_multimodal"],
             }
         )
 
@@ -3941,16 +4027,30 @@ class VideoWatchWebAPI:
         ttl_hours = _safe_int(mem_cfg.get("digest_refresh_ttl_hours", 168), 168, lo=0, hi=8760)
         ttl_seconds = (ttl_hours * 3600) if respect_ttl else 0
 
-        store = getattr(self.plugin, "store", None)
-        if store is None or not callable(getattr(store, "list_refresh_candidates", None)):
-            return _ok({"items": [], "count": 0, "min_age_days": min_age_days, "platform": platform})
-
-        items = await store.list_refresh_candidates(
-            min_age_days=min_age_days,
-            ttl_seconds=ttl_seconds,
-            platform=plat_filter,
-            limit=limit,
+        reactive = getattr(self.plugin, "reactive", None)
+        select_fn = (
+            getattr(reactive, "select_refresh_candidates", None)
+            if reactive is not None and callable(getattr(reactive, "select_refresh_candidates", None))
+            else None
         )
+        if callable(select_fn):
+            items = await select_fn(
+                min_age_days=min_age_days,
+                ttl_seconds=ttl_seconds,
+                platform=plat_filter,
+                limit=limit,
+            )
+        else:
+            store = getattr(self.plugin, "store", None)
+            if store is None or not callable(getattr(store, "list_refresh_candidates", None)):
+                return _ok({"items": [], "count": 0, "min_age_days": min_age_days, "platform": platform})
+
+            items = await store.list_refresh_candidates(
+                min_age_days=min_age_days,
+                ttl_seconds=ttl_seconds,
+                platform=plat_filter,
+                limit=limit,
+            )
         return _ok(
             {
                 "items": items,

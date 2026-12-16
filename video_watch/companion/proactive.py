@@ -5,6 +5,7 @@ smart QQ-first Bilibili 3-tier sharing (MP4 -> QQ Mini-App Ark -> Clean Link), a
 from __future__ import annotations
 
 import asyncio
+import base64
 from datetime import datetime, timezone
 import inspect
 import json
@@ -19,6 +20,11 @@ from typing import Any, Literal
 
 from astrbot.api import logger
 
+from ..decision_client import (
+    BooleanQuestionSpec,
+    ChoiceQuestionSpec,
+    ScoreQuestionSpec,
+)
 from ..media import async_media_workdir
 from ..media.embedding import (
     build_digest_embedding_text,
@@ -135,6 +141,25 @@ _AFFINITY_PROMPT_LABELS: dict[str, str] = {
     "like": "[喜欢]",
     "dislike": "[不感冒]",
 }
+_CANDIDATE_FIT_10_CRITERIA: tuple[str, ...] = (
+    "1分：纯商业广告、引流营销号或明显踩雷",
+    "2分：极度低质水内容或明显违背角色兴趣",
+    "3分：标题党或空洞搬运，基本不想点开",
+    "4分：兴趣偏弱，可忽略",
+    "5分：普通一般，缺乏吸引力",
+    "6分：尚可，闲着可以顺手看看",
+    "7分：比较合胃口，有看点",
+    "8分：很感兴趣，符合角色品味",
+    "9分：非常想点开看，契合近期喜好",
+    "10分：直击兴趣核心，优先必看",
+)
+_DECISION_TRIAGE_SPAM_DROP_THRESHOLD = 0.85
+_DECISION_COVER_AD_SKIP_THRESHOLD = 0.82
+_DECISION_COVER_WORTH_LOW_THRESHOLD = 0.25
+_DECISION_COVER_FIT_LOW_THRESHOLD = 4.0
+_DECISION_COVER_PRESCREEN_MAX = 3
+_DECISION_COVER_FETCH_TIMEOUT_S = 3.0
+_DECISION_COVER_MAX_BYTES = 2 * 1024 * 1024
 
 
 def choose_organic_session_share_count(
@@ -818,6 +843,8 @@ class ProactiveBrowseOrchestrator:
         comment_verifier: CommentVisibilityVerifier | None = None,
         role_gate: RoleBrowseGate | None = None,
         topic_synthesizer: Any | None = None,
+        decision_client: Any | None = None,
+        cover_proxy: Any | None = None,
         clock: Callable[[], float] | None = None,
         rng: random.Random | None = None,
     ) -> None:
@@ -835,6 +862,8 @@ class ProactiveBrowseOrchestrator:
         self.comment_verifier = comment_verifier
         self.role_gate = role_gate
         self.topic_synthesizer = topic_synthesizer
+        self.decision_client: Any = decision_client
+        self._cover_proxy: Any = cover_proxy
         self._clock = clock or time.monotonic
         self._rng = rng
 
@@ -982,6 +1011,294 @@ class ProactiveBrowseOrchestrator:
         except Exception as exc:
             logger.debug("Proactive persona taste profile lookup skipped: %s", exc)
         return ""
+
+    async def _decision_rerank_candidates(
+        self,
+        triaged: list[tuple[float, str, BrowseCandidate]],
+        *,
+        persona_taste_profile: str,
+        taste_summary: str,
+        notes: list[str],
+    ) -> tuple[list[tuple[float, str, BrowseCandidate]], bool]:
+        """Single-batch `candidate_triage` reranker & high-confidence clickbait/spam filter.
+
+        Returns `(reordered_triaged, used_decision)`. Strictly fail-open (never blocks manual/watchlist).
+        """
+        dc = getattr(self, "decision_client", None)
+        if not triaged or dc is None or not callable(getattr(dc, "ask_batch", None)):
+            return triaged, False
+        avail_fn = getattr(dc, "is_available_for", None)
+        if callable(avail_fn) and not avail_fn("candidate_triage"):
+            return triaged, False
+
+        pool_limit = min(12, len(triaged))
+        pool = triaged[:pool_limit]
+
+        cand_entries: list[dict[str, Any]] = []
+        questions: dict[str, Any] = {}
+        best_options: dict[str, str] = {}
+        for idx, (sc, _rsn, cand) in enumerate(pool):
+            title_brief = " ".join(str(cand.title or cand.desc or "").split())[:90]
+            author = " ".join(str(cand.author_name or "").split())[:40]
+            tname = str(getattr(cand, "tname", "") or "").strip()[:24]
+            tags = [str(t).strip() for t in (cand.tags or ())[:4] if str(t).strip()]
+            cand_entries.append(
+                {
+                    "idx": idx,
+                    "platform": cand.platform,
+                    "title": title_brief,
+                    "author": author,
+                    "tname": tname,
+                    "duration_s": round(float(cand.duration_s or 0.0), 1),
+                    "tags": tags,
+                    "rule_score": round(float(sc), 2),
+                    "source": str(cand.source_channel or ""),
+                }
+            )
+            label_brief = title_brief[:45] or cand.media_key
+            questions[f"c{idx}_fit"] = ScoreQuestionSpec(
+                f"评估候选[{idx}]《{label_brief}》与角色品味偏好的贴合度和想看程度（1~10分）",
+                _CANDIDATE_FIT_10_CRITERIA,
+            )
+            questions[f"c{idx}_spam"] = BooleanQuestionSpec(
+                f"判断候选[{idx}]《{label_brief}》是否为明显商业广告软广、虚假标题党或低质引流营销号；"
+                "true=明显广告/标题党/引流，false=正常值得考虑的视频"
+            )
+            best_options[str(idx)] = f"[{idx}] {label_brief}"
+
+        if pool_limit >= 2:
+            questions["best_idx"] = ChoiceQuestionSpec(
+                "综合角色人设偏好、近期口味与视频看点，选出最值得最先点开看的 1 条候选编号",
+                best_options,
+            )
+
+        state: dict[str, Any] = {"candidates": cand_entries}
+        if persona_taste_profile.strip():
+            state["persona_taste_profile"] = persona_taste_profile.strip()[:500]
+        if taste_summary.strip():
+            state["recent_taste_summary"] = taste_summary.strip()[:300]
+
+        batch_res = await dc.ask_batch(
+            scene="candidate_triage",
+            state=state,
+            questions=questions,
+            timeout_s=10.0,
+        )
+        if batch_res is None:
+            return triaged, False
+
+        best_choice = batch_res.choice("best_idx")
+        best_idx = int(best_choice) if (best_choice is not None and best_choice.isdigit()) else -1
+
+        scored_kept: list[tuple[float, int, tuple[float, str, BrowseCandidate]]] = []
+        dropped_spam = 0
+        max_rule = max((float(sc) for sc, _, _ in pool), default=1.0)
+        rule_norm_den = max(1.0, max_rule)
+
+        for idx, (sc, rsn, cand) in enumerate(pool):
+            spam_prob = batch_res.bool_prob(f"c{idx}_spam")
+            fit_score = batch_res.score_1_to_10(f"c{idx}_fit")
+            is_protected = str(cand.source_channel or "").strip().lower() in (
+                "watchlist",
+                "manual",
+                "bili_fav",
+            )
+            if (
+                not is_protected
+                and spam_prob is not None
+                and spam_prob >= _DECISION_TRIAGE_SPAM_DROP_THRESHOLD
+            ):
+                dropped_spam += 1
+                cand_author_id = self._resolve_author_id(cand=cand)
+                chash = make_content_hash(
+                    cand.author_name,
+                    cand.title or cand.desc,
+                    author_id=cand_author_id,
+                )
+                try:
+                    await self.store.mark_skipped(
+                        cand.media_key,
+                        platform=cand.platform,
+                        reason=f"decision_triage_spam({spam_prob:.2f})",
+                        media_type=cand.media_type,
+                        source_channel=cand.source_channel,
+                        content_hash=chash,
+                        desc=cand.title or cand.desc,
+                        cover_url=getattr(cand, "cover_url", ""),
+                    )
+                except TypeError:
+                    await self.store.mark_skipped(
+                        cand.media_key,
+                        platform=cand.platform,
+                        reason=f"decision_triage_spam({spam_prob:.2f})",
+                        media_type=cand.media_type,
+                        source_channel=cand.source_channel,
+                        content_hash=chash,
+                        desc=cand.title or cand.desc,
+                    )
+                continue
+
+            norm_rule = (float(sc) / rule_norm_den) * 4.0
+            fused = norm_rule + ((fit_score if fit_score is not None else 5.5) * 1.2)
+            if idx == best_idx:
+                fused += 1.5
+            if spam_prob is not None and spam_prob >= 0.55:
+                fused -= 2.5 * spam_prob
+
+            extra_bits: list[str] = []
+            if fit_score is not None:
+                extra_bits.append(f"dec_fit={fit_score:.1f}")
+            if idx == best_idx:
+                extra_bits.append("dec_top")
+            new_rsn = ",".join([rsn, *extra_bits]) if extra_bits else rsn
+            cand.triage_score = round(fused, 3)
+            scored_kept.append((fused, -idx, (round(fused, 3), new_rsn, cand)))
+
+        scored_kept.sort(key=lambda row: (row[0], row[1]), reverse=True)
+        reordered = [row[2] for row in scored_kept]
+        reordered.extend(triaged[pool_limit:])
+        notes.append(
+            f"决策候选批排已生效（评估 {pool_limit} 条，剔除高置信标题党/软广 {dropped_spam} 条"
+            + (f"，首选索引 [{best_idx}]" if best_idx >= 0 else "")
+            + "）"
+        )
+        return reordered, True
+
+    async def _fetch_cover_bytes_safe(self, cover_url: str) -> tuple[str, bytes] | None:
+        """Fail-open, SSRF-hardened, cookie-free cover thumbnail fetch (<=3s, <=2 MiB)."""
+        raw_url = str(cover_url or "").strip()
+        if not raw_url:
+            return None
+        fetcher = self._cover_proxy
+        if fetcher is None:
+            try:
+                from ..web.cover_helper import CoverProxyFetcher
+
+                fetcher = CoverProxyFetcher()
+                self._cover_proxy = fetcher
+            except Exception as exc:
+                logger.debug("CoverProxyFetcher unavailable (fail-open): %s", exc)
+                return None
+        try:
+            res = await asyncio.wait_for(
+                fetcher.fetch_data_uri(
+                    raw_url,
+                    config=self.watch_config,
+                    timeout_s=_DECISION_COVER_FETCH_TIMEOUT_S,
+                ),
+                timeout=_DECISION_COVER_FETCH_TIMEOUT_S + 0.5,
+            )
+            if not isinstance(res, Mapping):
+                return None
+            data_uri = str(res.get("data_uri") or "")
+            content_type = str(res.get("content_type") or "image/jpeg").strip().lower()
+            if "," not in data_uri:
+                return None
+            raw_bytes = base64.b64decode(data_uri.split(",", 1)[1])
+            if not raw_bytes or len(raw_bytes) > _DECISION_COVER_MAX_BYTES:
+                return None
+            return content_type, raw_bytes
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.debug("Pre-download cover fetch skipped (fail-open): %s", exc)
+            return None
+
+    async def _prescreen_candidate_cover_multimodal(
+        self,
+        cand: BrowseCandidate,
+        *,
+        persona_taste_profile: str,
+        notes: list[str],
+    ) -> tuple[bool, str]:
+        """Multimodal pre-download cover screening via `candidate_triage` (strictly fail-open).
+
+        Only runs when the effective decision provider supports multimodal images and candidate has
+        a cover URL; NEVER intercepts watchlist or manual candidates.
+        Returns `(allow_download, skip_reason)`.
+        """
+        src_low = str(cand.source_channel or "").strip().lower()
+        if src_low in ("watchlist", "manual"):
+            return True, ""
+        cover_url = str(getattr(cand, "cover_url", "") or "").strip()
+        if not cover_url:
+            return True, ""
+        dc = getattr(self, "decision_client", None)
+        if dc is None or not callable(getattr(dc, "ask_batch", None)):
+            return True, ""
+        avail_fn = getattr(dc, "is_available_for", None)
+        if callable(avail_fn) and not avail_fn("candidate_triage"):
+            return True, ""
+        inspect_fn = getattr(dc, "inspect_catalog", None)
+        if not callable(inspect_fn):
+            return True, ""
+        try:
+            if not bool(inspect_fn().get("effective_decision_supports_multimodal", False)):
+                return True, ""
+        except Exception:
+            return True, ""
+
+        fetched = await self._fetch_cover_bytes_safe(cover_url)
+        if fetched is None:
+            return True, ""
+
+        mime, raw_bytes = fetched
+        state: dict[str, Any] = {
+            "platform": cand.platform,
+            "title": " ".join(str(cand.title or cand.desc or "").split())[:120],
+            "author": " ".join(str(cand.author_name or "").split())[:50],
+            "tname": str(getattr(cand, "tname", "") or "").strip()[:32],
+            "duration_s": round(float(cand.duration_s or 0.0), 1),
+            "tags": [str(t).strip() for t in (cand.tags or ())[:6] if str(t).strip()],
+        }
+        if persona_taste_profile.strip():
+            state["persona_taste_profile"] = persona_taste_profile.strip()[:400]
+
+        questions = {
+            "is_ad_or_clickbait": BooleanQuestionSpec(
+                "结合封面画面与标题，判断这条视频是否明显是商业带货广告、低俗/虚假标题党、拼贴营销号或搬运引流；"
+                "true=明显广告或标题党，false=正常值得观看的视频"
+            ),
+            "visual_interest_fit": ScoreQuestionSpec(
+                "结合封面视觉风格、构图主题与角色偏好，评估角色看到这个封面后的真实点击兴趣（1~10分）",
+                _CANDIDATE_FIT_10_CRITERIA,
+            ),
+            "worth_download_watch": BooleanQuestionSpec(
+                "综合封面画质、标题可信度与角色口味，判断是否值得花流量下载并完整观看这条视频；"
+                "true=值得下载观看，false=明显不值得浪费流量观看"
+            ),
+        }
+
+        res = await dc.ask_batch(
+            scene="candidate_triage",
+            state=state,
+            questions=questions,
+            images=[(mime, raw_bytes)],
+            timeout_s=4.5,
+        )
+        if res is None:
+            return True, ""
+
+        ad_prob = res.bool_prob("is_ad_or_clickbait")
+        worth_prob = res.bool_prob("worth_download_watch")
+        vis_fit = res.score_1_to_10("visual_interest_fit")
+
+        if ad_prob is not None and ad_prob >= _DECISION_COVER_AD_SKIP_THRESHOLD:
+            reason = f"decision_cover_ad({ad_prob:.2f})"
+            notes.append(f"封面预审跳过 {cand.media_key}（高置信广告/标题党 {ad_prob:.2f}，省去下载与 VLM）")
+            return False, reason
+        if (
+            worth_prob is not None
+            and worth_prob <= _DECISION_COVER_WORTH_LOW_THRESHOLD
+            and vis_fit is not None
+            and vis_fit < _DECISION_COVER_FIT_LOW_THRESHOLD
+        ):
+            reason = f"decision_cover_low_fit(worth={worth_prob:.2f},fit={vis_fit:.1f})"
+            notes.append(
+                f"封面预审跳过 {cand.media_key}（封面兴趣低 {vis_fit:.1f}/10，省去下载与 VLM）"
+            )
+            return False, reason
+        return True, ""
 
     async def _llm_rerank_candidates(
         self,
@@ -3705,6 +4022,7 @@ class ProactiveBrowseOrchestrator:
     ) -> dict[str, Any] | None:
         if not self.proactive_config.record_watch_to_companion:
             return None
+        eff_shared = (not silent) if shared is None else bool(shared)
         if getattr(digest, "is_pure_ad", False):
             await self._safe_record_gate_audit(
                 digest.media_key or f"{digest.platform}:{digest.media_id}",
@@ -3713,7 +4031,24 @@ class ProactiveBrowseOrchestrator:
                 reason="pure_ad",
                 inputs={
                     "is_pure_ad": True,
-                    "shared": (not silent) if shared is None else bool(shared),
+                    "shared": eff_shared,
+                },
+            )
+            return None
+        if (
+            getattr(digest, "worth_companion_memory", None) is False
+            and not eff_shared
+            and not owner_recommended
+        ):
+            await self._safe_record_gate_audit(
+                digest.media_key or f"{digest.platform}:{digest.media_id}",
+                gate="companion_promote",
+                decision="rejected",
+                reason="decision_low_memory_value",
+                inputs={
+                    "worth_companion_memory": False,
+                    "shared": eff_shared,
+                    "self_score": getattr(digest, "self_score", None),
                 },
             )
             return None
@@ -4674,8 +5009,14 @@ class ProactiveBrowseOrchestrator:
                     recent_up_counts=recent_up_counts,
                     notes=notes,
                 )
-                # Optional opt-in LLM persona candidate rerank (0 extra calls when pick_provider_id == "")
-                if len(triaged) >= 2 and self._pick_provider_id():
+                # Prefer fast batched DecisionProvider `candidate_triage`; fall back to slow `pick_provider_id`
+                triaged, used_decision_triage = await self._decision_rerank_candidates(
+                    triaged,
+                    persona_taste_profile=persona_taste_profile,
+                    taste_summary=taste_summary_text,
+                    notes=notes,
+                )
+                if not used_decision_triage and len(triaged) >= 2 and self._pick_provider_id():
                     rerank_pick = (
                         min(len(triaged), 10)
                         if is_unlimited_cap(self.proactive_config.max_shares_per_session)
@@ -4704,7 +5045,62 @@ class ProactiveBrowseOrchestrator:
 
             # ---- Silent / Dry-run / Share-capped Path ----
             if eff_dry_run or silent_by_gate or share_capped:
-                best_score, _best_reason, best = triaged[0]
+                chosen_best: tuple[float, str, BrowseCandidate] | None = None
+                prescreened_silent = 0
+                for cand_score, cand_reason, cand_item in triaged:
+                    if not keyword.strip() and prescreened_silent < _DECISION_COVER_PRESCREEN_MAX:
+                        prescreened_silent += 1
+                        ok_cover, cover_skip_reason = await self._prescreen_candidate_cover_multimodal(
+                            cand_item,
+                            persona_taste_profile=persona_taste_profile,
+                            notes=notes,
+                        )
+                        if not ok_cover:
+                            cand_aid = self._resolve_author_id(cand=cand_item)
+                            cand_hash = make_content_hash(
+                                cand_item.author_name,
+                                cand_item.title or cand_item.desc,
+                                author_id=cand_aid,
+                            )
+                            try:
+                                await self.store.mark_skipped(
+                                    cand_item.media_key,
+                                    platform=cand_item.platform,
+                                    reason=cover_skip_reason,
+                                    media_type=cand_item.media_type,
+                                    source_channel=cand_item.source_channel,
+                                    content_hash=cand_hash,
+                                    desc=cand_item.title or cand_item.desc,
+                                    cover_url=getattr(cand_item, "cover_url", ""),
+                                )
+                            except TypeError:
+                                await self.store.mark_skipped(
+                                    cand_item.media_key,
+                                    platform=cand_item.platform,
+                                    reason=cover_skip_reason,
+                                    media_type=cand_item.media_type,
+                                    source_channel=cand_item.source_channel,
+                                    content_hash=cand_hash,
+                                    desc=cand_item.title or cand_item.desc,
+                                )
+                            continue
+                    chosen_best = (cand_score, cand_reason, cand_item)
+                    break
+
+                if chosen_best is None:
+                    self._last_status = "no_new_candidates"
+                    return BrowseRunResult(
+                        status="no_new_candidates",
+                        keyword=keyword,
+                        dry_run=eff_dry_run,
+                        hot_topics=hot_topics,
+                        candidates_discovered=len(raw_candidates),
+                        candidates_after_triage=0,
+                        role_decision=role_decision,
+                        notes=notes or ["候选均未通过封面预审"],
+                    )
+
+                best_score, _best_reason, best = chosen_best
                 watch_res = await self._watch_candidate(
                     best,
                     persona_taste_profile=persona_taste_profile,
@@ -4856,8 +5252,60 @@ class ProactiveBrowseOrchestrator:
             pure_ad_skipped = 0
             low_score_silent = 0
             session_items: list[dict[str, Any]] = []
+            attempted_watches = 0
+            prescreened_count = 0
 
-            for idx, (cand_score, cand_reason, cand) in enumerate(triaged[:session_target]):
+            for cand_score, cand_reason, cand in triaged:
+                if attempted_watches >= session_target:
+                    break
+
+                if not keyword.strip() and prescreened_count < _DECISION_COVER_PRESCREEN_MAX:
+                    prescreened_count += 1
+                    ok_cover, cover_skip_reason = await self._prescreen_candidate_cover_multimodal(
+                        cand,
+                        persona_taste_profile=persona_taste_profile,
+                        notes=notes,
+                    )
+                    if not ok_cover:
+                        cand_aid = self._resolve_author_id(cand=cand)
+                        cand_hash = make_content_hash(
+                            cand.author_name,
+                            cand.title or cand.desc,
+                            author_id=cand_aid,
+                        )
+                        try:
+                            await self.store.mark_skipped(
+                                cand.media_key,
+                                platform=cand.platform,
+                                reason=cover_skip_reason,
+                                media_type=cand.media_type,
+                                source_channel=cand.source_channel,
+                                content_hash=cand_hash,
+                                desc=cand.title or cand.desc,
+                                cover_url=getattr(cand, "cover_url", ""),
+                            )
+                        except TypeError:
+                            await self.store.mark_skipped(
+                                cand.media_key,
+                                platform=cand.platform,
+                                reason=cover_skip_reason,
+                                media_type=cand.media_type,
+                                source_channel=cand.source_channel,
+                                content_hash=cand_hash,
+                                desc=cand.title or cand.desc,
+                            )
+                        session_items.append(
+                            {
+                                "media_key": cand.media_key,
+                                "platform": cand.platform,
+                                "action": "skipped_cover_prescreen",
+                                "reason": cover_skip_reason,
+                            }
+                        )
+                        continue
+
+                idx = attempted_watches
+                attempted_watches += 1
                 if idx > 0 and shared_count > 0:
                     cur_usage = await self.store.get_daily_usage()
                     watch_hit = (
@@ -4990,6 +5438,11 @@ class ProactiveBrowseOrchestrator:
                             f"视频 {cand.media_key} 自评 {float(self_score):.1f} 低于分享门槛 "
                             f"{share_min:.1f}，转为静默观看"
                         )
+                    elif getattr(digest, "should_share_qq", None) is False:
+                        silent_action = "watched_silent_decision_gate"
+                        silent_note = (
+                            f"视频 {cand.media_key} 经决策门禁评估更适合静默观看（不主动打扰分享）"
+                        )
 
                 if silent_action:
                     low_score_silent += 1
@@ -5065,6 +5518,8 @@ class ProactiveBrowseOrchestrator:
                 self._last_status = "shared"
             elif watched_count == 0 and pure_ad_skipped > 0:
                 self._last_status = "skipped_pure_ad"
+            elif watched_count == 0 and attempted_watches == 0 and session_items:
+                self._last_status = "no_new_candidates"
             elif watched_count == 0:
                 self._last_status = "watch_failed"
             elif low_score_silent > 0 and first_share_out is None:

@@ -341,6 +341,48 @@
     return "";
   }
 
+  const ALL_DECISION_SCENES = [
+    "role_gate",
+    "candidate_triage",
+    "taste_and_gate",
+    "comment_gate",
+    "memory_recall",
+    "digest_refresh",
+  ];
+
+  function normalizeDecisionScenes(raw) {
+    if (raw === undefined || raw === null) return [...ALL_DECISION_SCENES];
+    const arr = Array.isArray(raw) ? raw : [];
+    const allowed = new Set(ALL_DECISION_SCENES);
+    const chosen = new Set();
+    for (const item of arr) {
+      const s = String(item || "").trim();
+      if (allowed.has(s)) chosen.add(s);
+    }
+    return ALL_DECISION_SCENES.filter((s) => chosen.has(s));
+  }
+
+  function isDecisionDisabledValue(raw) {
+    const clean = String(raw || "").trim().toLowerCase();
+    return clean === "__off__" || clean === "off" || clean === "disabled";
+  }
+
+  function formatDecisionProviderLabel(p) {
+    if (!p || typeof p !== "object") return "未命名决策模型";
+    const base = String(p.display_label || "").trim()
+      || (p.type && p.id && !String(p.id).includes("/") ? `${p.type}/${p.id}` : "")
+      || formatProviderLabel(p)
+      || "未命名决策模型";
+    const model = String(p.model || "").trim();
+    const withModel = model && !base.toLowerCase().includes(model.toLowerCase())
+      ? `${base} (${model})`
+      : base;
+    const tags = [];
+    if (p.is_active) tags.push("当前默认");
+    tags.push(p.supports_multimodal === true ? "支持看封面图" : "纯文本");
+    return `${withModel} · ${tags.join(" · ")}`;
+  }
+
   function maskIdentifierClient(raw) {
     const s = String(raw ?? "").trim();
     if (!s) return "";
@@ -716,6 +758,10 @@
       network: {
         proxy_url: "",
         respect_env_proxy: false,
+      },
+      decision: {
+        provider_id: "",
+        enabled_scenes: [...ALL_DECISION_SCENES],
       },
       comment_interact: {
         enabled: false,
@@ -1252,6 +1298,18 @@
           use_stt_fallback: mockConfig.understanding.use_stt_fallback !== false,
           enable_ad_filter: mockConfig.understanding.enable_ad_filter !== false,
           enable_scene_keyframes: mockConfig.understanding.enable_scene_keyframes !== false,
+          decision_supported: true,
+          decision_available: true,
+          decision_provider_id: isDecisionDisabledValue(mockConfig.decision.provider_id)
+            ? ""
+            : (String(mockConfig.decision.provider_id || "").trim() || "gemini_decision"),
+          decision_provider_label: isDecisionDisabledValue(mockConfig.decision.provider_id)
+            ? ""
+            : (String(mockConfig.decision.provider_id || "").trim() === "system_one_fast"
+              ? "system_one_decision/system_one_fast"
+              : "gemini_decision/gemini-decision-2"),
+          decision_supports_multimodal: !isDecisionDisabledValue(mockConfig.decision.provider_id)
+            && String(mockConfig.decision.provider_id || "").trim() !== "system_one_fast",
         },
         usage: {
           date: new Date().toISOString().slice(0, 10),
@@ -1298,6 +1356,33 @@
         await new Promise((r) => setTimeout(r, 120));
         if (clean === "status") return buildStatus();
         if (clean === "providers") {
+          const mockDecisionProviders = [
+            {
+              id: "gemini_decision",
+              model: "gemini-decision-2",
+              type: "gemini_decision",
+              provider_type: "decision",
+              display_label: "gemini_decision/gemini-decision-2",
+              is_active: true,
+              supports_multimodal: true,
+              is_fast: true,
+            },
+            {
+              id: "system_one_fast",
+              model: "jev-latest",
+              type: "system_one_decision",
+              provider_type: "decision",
+              display_label: "system_one_decision/system_one_fast",
+              is_active: false,
+              supports_multimodal: false,
+              is_fast: true,
+            },
+          ];
+          const cfgDec = String(mockConfig.decision?.provider_id || "").trim();
+          const effDec = isDecisionDisabledValue(cfgDec)
+            ? ""
+            : (cfgDec || "gemini_decision");
+          const effDecObj = mockDecisionProviders.find((d) => d.id === effDec) || null;
           return {
             chat_providers: [
               { id: "gemini-flash-vision", model: "gemini-2.5-flash", type: "google", modalities: ["text", "image", "video", "audio"], is_active: true, recommended: true },
@@ -1311,6 +1396,12 @@
               { id: "openai-emb-small", model: "text-embedding-3-small", type: "openai_embedding", dim: 1536, is_active: true },
               { id: "bge-m3-local", model: "bge-m3", type: "openai_embedding", dim: 1024, is_active: false },
             ],
+            decision_supported: true,
+            decision_providers: mockDecisionProviders,
+            active_decision_provider_id: "gemini_decision",
+            configured_decision_provider_id: cfgDec,
+            effective_decision_provider_id: effDec,
+            effective_decision_supports_multimodal: Boolean(effDecObj?.supports_multimodal),
             active_stt_provider_id: "whisper_default",
             active_embedding_provider_id: "openai-emb-small",
             effective_embedding_provider_id: String(mockConfig.memory.embedding_provider_id || "").trim() || "openai-emb-small",
@@ -1897,6 +1988,12 @@
       active_stt_provider_id: "",
       active_embedding_provider_id: "",
       effective_embedding_provider_id: "",
+      decision_supported: false,
+      decision_providers: [],
+      active_decision_provider_id: "",
+      configured_decision_provider_id: "",
+      effective_decision_provider_id: "",
+      effective_decision_supports_multimodal: false,
       active_chat_provider_id: "",
       active_chat_provider_name: "",
     },
@@ -1905,6 +2002,7 @@
     settingsDirty: false,
     settingsFallbackProviders: [],
     fallbackHydrated: false,
+    settingsDecisionScenes: [...ALL_DECISION_SCENES],
     settingsCompanionTargets: [],
     companionTargetsLoaded: false,
     companionTargetsLoading: false,
@@ -2445,6 +2543,12 @@
           active_stt_provider_id: String(providersData.active_stt_provider_id || ""),
           active_embedding_provider_id: String(providersData.active_embedding_provider_id || ""),
           effective_embedding_provider_id: String(providersData.effective_embedding_provider_id || ""),
+          decision_supported: Boolean(providersData.decision_supported),
+          decision_providers: Array.isArray(providersData.decision_providers) ? providersData.decision_providers : [],
+          active_decision_provider_id: String(providersData.active_decision_provider_id || ""),
+          configured_decision_provider_id: String(providersData.configured_decision_provider_id || ""),
+          effective_decision_provider_id: String(providersData.effective_decision_provider_id || ""),
+          effective_decision_supports_multimodal: Boolean(providersData.effective_decision_supports_multimodal),
           active_chat_provider_id: String(providersData.active_chat_provider_id || ""),
           active_chat_provider_name: String(providersData.active_chat_provider_name || ""),
           configured_long_video_provider_id: String(providersData.configured_long_video_provider_id || ""),
@@ -2456,6 +2560,7 @@
       populateLongVideoProviderSelect();
       populateSttProviderSelect();
       populateEmbeddingProviderSelect();
+      populateDecisionProviderSelect();
       populateSmartLlmSlotSelects();
       populateFallbackProviderPicker();
       if (configData && !state.settingsDirty) {
@@ -2678,6 +2783,200 @@
     }
 
     updateEmbeddingAvailabilityHint(currentVal);
+  }
+
+  function resolveLiveDecisionRuntimeState(selectedValOverride) {
+    const sel = $("cfg-decision-provider");
+    const rawVal = selectedValOverride !== undefined
+      ? String(selectedValOverride || "").trim()
+      : (sel && sel.dataset.hydrated === "1"
+        ? String(sel.value || "").trim()
+        : String(getNested(state.config, "decision.provider_id", state.providers.configured_decision_provider_id || "") || "").trim());
+    const disabled = isDecisionDisabledValue(rawVal);
+    const list = Array.isArray(state.providers.decision_providers) ? state.providers.decision_providers : [];
+    const mdl = state.status?.model || {};
+    const supported = Boolean(state.providers.decision_supported || mdl.decision_supported || list.length > 0);
+
+    let resolvedObj = null;
+    if (!disabled) {
+      if (rawVal) {
+        resolvedObj = list.find((p) => p.id === rawVal) || null;
+      } else {
+        const activeId = String(state.providers.active_decision_provider_id || state.providers.effective_decision_provider_id || mdl.decision_provider_id || "").trim();
+        resolvedObj = (activeId && list.find((p) => p.id === activeId))
+          || list.find((p) => p.is_active)
+          || list[0]
+          || null;
+      }
+    }
+
+    const available = Boolean(list.length > 0 || mdl.decision_available);
+    const active = Boolean(!disabled && (resolvedObj || (!rawVal && available)));
+    const supportsMultimodal = resolvedObj
+      ? Boolean(resolvedObj.supports_multimodal)
+      : Boolean(!disabled && active && (state.providers.effective_decision_supports_multimodal || mdl.decision_supports_multimodal));
+    const label = resolvedObj
+      ? (String(resolvedObj.display_label || "").trim() || formatProviderLabel(resolvedObj))
+      : (rawVal && !disabled
+        ? rawVal
+        : (String(mdl.decision_provider_label || state.providers.effective_decision_provider_id || "").trim() || "宿主默认决策模型"));
+    const scenes = new Set(
+      normalizeDecisionScenes(
+        state.settingsDirty
+          ? state.settingsDecisionScenes
+          : getNested(state.config, "decision.enabled_scenes", state.settingsDecisionScenes)
+      )
+    );
+    return {
+      rawVal,
+      disabled,
+      supported,
+      available,
+      active,
+      missingExplicit: Boolean(!disabled && rawVal && !resolvedObj && list.length > 0),
+      supportsMultimodal,
+      label,
+      scenes,
+      list,
+    };
+  }
+
+  function syncDecisionScenesUi(decStateOverride) {
+    const dec = decStateOverride || resolveLiveDecisionRuntimeState();
+    const wrap = $("cfg-decision-scenes-wrap");
+    const group = $("cfg-decision-scenes");
+    const triageLabel = $("decision-scene-triage-label");
+    const selectedSet = new Set(normalizeDecisionScenes(state.settingsDecisionScenes));
+
+    if (group) {
+      group.querySelectorAll("[data-decision-scene]").forEach((cb) => {
+        cb.checked = selectedSet.has(cb.dataset.decisionScene);
+      });
+    }
+    if (wrap) {
+      wrap.classList.toggle("is-muted", Boolean(dec.disabled || !dec.active));
+    }
+    if (triageLabel) {
+      triageLabel.textContent = dec.active && !dec.supportsMultimodal
+        ? "刷片候选批排（当前模型仅纯文本）"
+        : "刷片候选批排与封面预审";
+    }
+  }
+
+  function updateDecisionAvailabilityAndCrossSlotHints(selectedValOverride) {
+    const dec = resolveLiveDecisionRuntimeState(selectedValOverride);
+    syncDecisionScenesUi(dec);
+
+    const pill = $("decision-provider-status-pill");
+    if (pill) {
+      if (dec.disabled) {
+        pill.textContent = "已手动关闭";
+        pill.className = "mini-badge";
+      } else if (dec.missingExplicit) {
+        pill.textContent = "指定模型未找到 · 自动回退";
+        pill.className = "mini-badge is-warn";
+      } else if (dec.active) {
+        pill.textContent = dec.supportsMultimodal
+          ? `已就绪 · 支持看封面图`
+          : `已就绪 · 纯文本`;
+        pill.className = "mini-badge is-running";
+      } else {
+        pill.textContent = dec.supported ? "未配置 · 自动回退" : "宿主未启用 · 自动回退";
+        pill.className = "mini-badge";
+      }
+    }
+
+    const hint = $("decision-availability-hint");
+    if (hint) {
+      if (dec.disabled) {
+        hint.textContent = "已手动关闭决策模型加速；全部场景完全沿用原有对话/视觉模型与本地规则。";
+      } else if (dec.missingExplicit) {
+        hint.textContent = `未在 AstrBot 已加载决策列表中找到「${dec.rawVal}」，运行时将自动无感回退原有模型与规则。`;
+      } else if (dec.active) {
+        const modeDesc = dec.supportsMultimodal
+          ? "支持 0 输出 Token 批处理与封面多模态预审"
+          : "当前为纯文本决策模型，刷片候选初筛将自动走纯文本批排（跳过封面图传入）";
+        const srcPrefix = dec.rawVal ? "已指定决策模型" : "自动跟随宿主默认决策模型";
+        hint.textContent = `${srcPrefix}（${dec.label}）· ${modeDesc}；仅在已勾选的 ${dec.scenes.size} 个场景生效。`;
+      } else {
+        hint.textContent = "暂未检测到 AstrBot 决策模型提供商；在 AstrBot 添加决策供应商后即可自动加速，未配置时零延迟回退原有方案。";
+      }
+    }
+
+    // Cross-slot disambiguation notes on existing cards
+    const setOverrideNote = (id, show, text) => {
+      const el = $(id);
+      if (!el) return;
+      el.hidden = !show;
+      el.textContent = show ? text : "";
+    };
+    setOverrideNote(
+      "rg-judge-decision-note",
+      dec.active && dec.scenes.has("role_gate"),
+      `当前优先由决策模型（${dec.label}）极速判定状态门禁，异常或关闭时自动回退此槽位。`
+    );
+    setOverrideNote(
+      "taste-decision-note",
+      dec.active && dec.scenes.has("taste_and_gate"),
+      `当前优先由决策模型（${dec.label}）执行看后喜好校准与广告/记忆门禁，异常或关闭时自动回退此槽位。`
+    );
+    setOverrideNote(
+      "pick-decision-note",
+      dec.active && dec.scenes.has("candidate_triage"),
+      `当前优先由决策模型（${dec.label}，${dec.supportsMultimodal ? "含封面预审" : "纯文本批排"}）初筛挑片，异常或关闭时自动回退此槽位。`
+    );
+
+    // Sync Wizard Step 2 RoleGate summary line if visible
+    const rgHint = $("wiz-rg-summary-hint");
+    if (rgHint) {
+      const rgMode = String(getNested(state.config, "role_gate.gate_mode", state.status?.role_gate?.gate_mode || "auto"));
+      const rgProv = String(getNested(state.config, "role_gate.judge_provider_id", state.status?.role_gate?.judge_provider_id || ""));
+      const provText = rgProv ? resolveProviderDisplayName(rgProv) : "自动复用陪伴轻量模型";
+      rgHint.textContent = dec.active && dec.scenes.has("role_gate")
+        ? `当前：${labelGateMode(rgMode)} · 优先由决策模型（${dec.label}）极速判定，异常回退 ${provText}`
+        : `当前：${labelGateMode(rgMode)} · ${provText}`;
+    }
+  }
+
+  function populateDecisionProviderSelect(forceFromConfig = false) {
+    const sel = $("cfg-decision-provider");
+    const decList = Array.isArray(state.providers.decision_providers) ? state.providers.decision_providers : [];
+    let currentVal = "";
+
+    if (sel) {
+      const cfgVal = String(getNested(state.config, "decision.provider_id", "") || "").trim();
+      const preserveCurrent = !forceFromConfig && state.settingsDirty && sel.dataset.hydrated === "1";
+      currentVal = preserveCurrent ? String(sel.value || "").trim() : cfgVal;
+      sel.innerHTML = "";
+
+      const defOpt = document.createElement("option");
+      defOpt.value = "";
+      defOpt.textContent = "自动跟随 AstrBot 默认决策模型（推荐，未配置自动回退）";
+      sel.appendChild(defOpt);
+
+      for (const p of decList) {
+        const opt = document.createElement("option");
+        opt.value = p.id;
+        opt.textContent = formatDecisionProviderLabel(p);
+        sel.appendChild(opt);
+      }
+
+      const offOpt = document.createElement("option");
+      offOpt.value = "__off__";
+      offOpt.textContent = "不启用决策模型（沿用原有模型与规则）";
+      sel.appendChild(offOpt);
+
+      if (currentVal && ![...sel.options].some((o) => o.value === currentVal)) {
+        const extra = document.createElement("option");
+        extra.value = currentVal;
+        extra.textContent = `${currentVal}（当前未在宿主列表）`;
+        sel.insertBefore(extra, offOpt);
+      }
+      sel.value = currentVal;
+      sel.dataset.hydrated = "1";
+    }
+
+    updateDecisionAvailabilityAndCrossSlotHints(currentVal);
   }
 
   function buildGroupedVisionOptionsHtml(currentVal, defaultLabel, includeCurrentFallback = true) {
@@ -5914,7 +6213,10 @@
     const rgHint = $("wiz-rg-summary-hint");
     if (rgHint) {
       const provText = rgProv ? resolveProviderDisplayName(rgProv) : "自动复用陪伴轻量模型";
-      rgHint.textContent = `当前：${labelGateMode(rgMode)} · ${provText}`;
+      const dec = resolveLiveDecisionRuntimeState();
+      rgHint.textContent = dec.active && dec.scenes.has("role_gate")
+        ? `当前：${labelGateMode(rgMode)} · 优先由决策模型（${dec.label}）极速判定，异常回退 ${provText}`
+        : `当前：${labelGateMode(rgMode)} · ${provText}`;
     }
     const rgDisc = $("wiz-rg-disclosure");
     if (rgDisc && !rgDisc.dataset.userToggled && (rgProv || rgMode !== "auto")) {
@@ -7142,6 +7444,13 @@
       mark("general-basic");
     }
 
+    // 6. decision.enabled_scenes (models)
+    const curDecScenes = normalizeDecisionScenes(state.settingsDecisionScenes);
+    const snapDecScenes = normalizeDecisionScenes(getNested(snap, "decision.enabled_scenes", ALL_DECISION_SCENES));
+    if (curDecScenes.join("\n") !== snapDecScenes.join("\n")) {
+      mark("models");
+    }
+
     return { total, perPage };
   }
 
@@ -7299,6 +7608,7 @@
     populateLongVideoProviderSelect(true);
     populateSttProviderSelect(true);
     populateEmbeddingProviderSelect(true);
+    populateDecisionProviderSelect(true);
     populateSmartLlmSlotSelects(true);
     populateFallbackProviderPicker(true);
 
@@ -7342,6 +7652,13 @@
       getNested(cfg, "companion.target_user_ids", [])
     );
     renderCompanionTargetsPicker();
+
+    state.settingsDecisionScenes = normalizeDecisionScenes(
+      getNested(cfg, "decision.enabled_scenes", ALL_DECISION_SCENES)
+    );
+    updateDecisionAvailabilityAndCrossSlotHints(
+      String(getNested(cfg, "decision.provider_id", "") || "").trim()
+    );
 
     syncSettingsToggleRows();
     setSettingsDirty(false);
@@ -7411,6 +7728,11 @@
       payload,
       "companion.target_user_ids",
       normalizeCompanionTargetIdList(state.settingsCompanionTargets)
+    );
+    setNested(
+      payload,
+      "decision.enabled_scenes",
+      normalizeDecisionScenes(state.settingsDecisionScenes)
     );
 
     return payload;
@@ -8769,6 +9091,12 @@
         state.providers.active_stt_provider_id = String(data?.active_stt_provider_id || "");
         state.providers.active_embedding_provider_id = String(data?.active_embedding_provider_id || "");
         state.providers.effective_embedding_provider_id = String(data?.effective_embedding_provider_id || "");
+        state.providers.decision_supported = Boolean(data?.decision_supported);
+        state.providers.decision_providers = Array.isArray(data?.decision_providers) ? data.decision_providers : [];
+        state.providers.active_decision_provider_id = String(data?.active_decision_provider_id || "");
+        state.providers.configured_decision_provider_id = String(data?.configured_decision_provider_id || "");
+        state.providers.effective_decision_provider_id = String(data?.effective_decision_provider_id || "");
+        state.providers.effective_decision_supports_multimodal = Boolean(data?.effective_decision_supports_multimodal);
         state.providers.active_chat_provider_id = String(data?.active_chat_provider_id || "");
         state.providers.active_chat_provider_name = String(data?.active_chat_provider_name || "");
         state.providers.configured_long_video_provider_id = String(data?.configured_long_video_provider_id || "");
@@ -8778,6 +9106,7 @@
         populateLongVideoProviderSelect();
         populateSttProviderSelect();
         populateEmbeddingProviderSelect();
+        populateDecisionProviderSelect();
         populateSmartLlmSlotSelects();
         populateFallbackProviderPicker();
         populateWizardSlotSelects();
@@ -9260,6 +9589,28 @@
     if (embSel) {
       embSel.addEventListener("change", () => {
         updateEmbeddingAvailabilityHint(embSel.value);
+      });
+    }
+    const cfgDecisionSel = $("cfg-decision-provider");
+    if (cfgDecisionSel) {
+      cfgDecisionSel.addEventListener("change", () => {
+        updateDecisionAvailabilityAndCrossSlotHints(cfgDecisionSel.value);
+      });
+    }
+    const cfgDecisionScenesEl = $("cfg-decision-scenes");
+    if (cfgDecisionScenesEl) {
+      cfgDecisionScenesEl.addEventListener("change", (ev) => {
+        const cb = ev.target.closest("[data-decision-scene]");
+        if (!cb) return;
+        const next = [];
+        cfgDecisionScenesEl.querySelectorAll("[data-decision-scene]").forEach((el) => {
+          if (el.checked && el.dataset.decisionScene) {
+            next.push(el.dataset.decisionScene);
+          }
+        });
+        state.settingsDecisionScenes = normalizeDecisionScenes(next);
+        updateDecisionAvailabilityAndCrossSlotHints();
+        recomputeSettingsDirty();
       });
     }
     const cfgVisionSel = $("cfg-vision-provider");

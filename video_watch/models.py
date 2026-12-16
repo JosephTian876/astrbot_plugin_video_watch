@@ -36,6 +36,15 @@ VALID_WATCHLIST_STATES: frozenset[str] = frozenset(
 VALID_PERSONA_AFFINITIES: frozenset[str] = frozenset(
     ("", "love", "like", "neutral", "dislike")
 )
+ALL_DECISION_SCENES: tuple[str, ...] = (
+    "role_gate",
+    "candidate_triage",
+    "taste_and_gate",
+    "comment_gate",
+    "memory_recall",
+    "digest_refresh",
+)
+VALID_DECISION_SCENES: frozenset[str] = frozenset(ALL_DECISION_SCENES)
 
 UNLIMITED_CAP: int = -1
 
@@ -518,6 +527,8 @@ class VideoDigest:
     digest_version: int = 1
     digest_checked_at: float | None = None
     cover_url: str = ""
+    should_share_qq: bool | None = None
+    worth_companion_memory: bool | None = None
 
     def __post_init__(self) -> None:
         if not self.media_key and self.media_id:
@@ -535,6 +546,8 @@ class VideoDigest:
         self.digest_version = max(1, _safe_int(self.digest_version, 1))
         if self.digest_checked_at is not None:
             self.digest_checked_at = _safe_optional_float(self.digest_checked_at)
+        self.should_share_qq = _safe_optional_bool(self.should_share_qq)
+        self.worth_companion_memory = _safe_optional_bool(self.worth_companion_memory)
 
     @property
     def aweme_id(self) -> str:
@@ -596,6 +609,8 @@ class VideoDigest:
             digest_version=max(1, _safe_int(data.get("digest_version"), 1)),
             digest_checked_at=_safe_optional_float(data.get("digest_checked_at")),
             cover_url=str(data.get("cover_url", "")),
+            should_share_qq=_safe_optional_bool(data.get("should_share_qq")),
+            worth_companion_memory=_safe_optional_bool(data.get("worth_companion_memory")),
         )
 
     @classmethod
@@ -1120,6 +1135,9 @@ class WatchConfig:
     watchlist_ttl_hours: int = 72
     watchlist_nudge_lead_hours: int = 24
     watchlist_soft_demote_expired: bool = False
+    # Decision model (AstrBot ProviderType.DECISION)
+    decision_provider_id: str = ""
+    decision_enabled_scenes: tuple[str, ...] = ALL_DECISION_SCENES
 
     @classmethod
     def from_mapping(cls, cfg: Mapping[str, Any] | None) -> WatchConfig:
@@ -1143,6 +1161,7 @@ class WatchConfig:
             cfg.get("role_gate") if isinstance(cfg.get("role_gate"), Mapping) else {}
         )
         memory = cfg.get("memory") if isinstance(cfg.get("memory"), Mapping) else {}
+        decision = cfg.get("decision") if isinstance(cfg.get("decision"), Mapping) else {}
         policy = cfg.get("policy") if isinstance(cfg.get("policy"), Mapping) else {}
         network = cfg.get("network") if isinstance(cfg.get("network"), Mapping) else {}
         douyin_dm = (
@@ -1299,6 +1318,12 @@ class WatchConfig:
             if key in memory and key not in flat:
                 flat[key] = memory[key]
 
+        # Decision model (AstrBot ProviderType.DECISION)
+        if "provider_id" in decision and "decision_provider_id" not in flat:
+            flat["decision_provider_id"] = decision["provider_id"]
+        if "enabled_scenes" in decision and "decision_enabled_scenes" not in flat:
+            flat["decision_enabled_scenes"] = decision["enabled_scenes"]
+
         # Policy
         if (
             "captcha_cooldown_minutes" in policy
@@ -1373,6 +1398,13 @@ class WatchConfig:
         browse_plats = tuple(
             p.lower() for p in raw_browse_plats if p.lower() in VALID_PLATFORMS
         ) or defaults.browse_platforms
+        if "decision_enabled_scenes" in cfg and cfg["decision_enabled_scenes"] is not None:
+            decision_scenes = normalize_decision_scenes(
+                cfg["decision_enabled_scenes"],
+                default=defaults.decision_enabled_scenes,
+            )
+        else:
+            decision_scenes = defaults.decision_enabled_scenes
 
         dm_min = max(
             0.0,
@@ -1825,6 +1857,10 @@ class WatchConfig:
                 cfg.get("watchlist_soft_demote_expired"),
                 defaults.watchlist_soft_demote_expired,
             ),
+            decision_provider_id=str(
+                cfg.get("decision_provider_id", defaults.decision_provider_id) or ""
+            ).strip(),
+            decision_enabled_scenes=decision_scenes,
         )
 
     @classmethod
@@ -1872,6 +1908,21 @@ def _safe_bool(value: Any, default: bool = False) -> bool:
     if text in ("0", "false", "no", "off"):
         return False
     return default
+
+
+def _safe_optional_bool(value: Any) -> bool | None:
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    text = str(value).strip().lower()
+    if text in ("1", "true", "yes", "on"):
+        return True
+    if text in ("0", "false", "no", "off"):
+        return False
+    return None
 
 
 VALID_BILIBILI_PREFERRED_QNS: tuple[int, ...] = (16, 32, 64, 80)
@@ -1924,6 +1975,25 @@ def _parse_list_or_csv(value: Any) -> list[str]:
     if isinstance(value, str):
         return [p.strip() for p in value.split(",") if p.strip()]
     return _safe_str_list(value)
+
+
+def normalize_decision_scenes(
+    value: Any,
+    *,
+    default: tuple[str, ...] = ALL_DECISION_SCENES,
+) -> tuple[str, ...]:
+    """Filter and deduplicate `decision.enabled_scenes` preserving order (explicit `[]` -> `()`)."""
+    if value is None:
+        return default
+    raw_items = _parse_list_or_csv(value) if isinstance(value, (str, list, tuple, set)) else []
+    seen: set[str] = set()
+    out: list[str] = []
+    for item in raw_items:
+        cleaned = str(item or "").strip().lower()
+        if cleaned in VALID_DECISION_SCENES and cleaned not in seen:
+            seen.add(cleaned)
+            out.append(cleaned)
+    return tuple(out)
 
 
 def _safe_audio_status(value: Any) -> str:
