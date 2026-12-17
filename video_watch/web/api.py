@@ -2283,19 +2283,30 @@ class VideoWatchWebAPI:
             label = str(item.get("label") or call_name or display_name or tid or umo).strip()
             note = str(item.get("note") or "").strip()
             raw_auth = item.get("proactive_authorized")
-            proactive_authorized = True if raw_auth is None else bool(raw_auth)
+            raw_auth_status = str(item.get("auth_status") or "").strip().lower()
+            umo_parts = [p.strip() for p in umo.split(":")] if umo else []
+            raw_scope_kind = str(item.get("scope_kind") or item.get("kind") or "").strip().lower()
+            is_non_private_umo = (
+                len(umo_parts) >= 3
+                and bool(umo_parts[1])
+                and umo_parts[1].lower() not in {"friendmessage", "private", "dm", "directmessage"}
+            ) or (
+                bool(raw_scope_kind)
+                and raw_scope_kind not in {"private", "dm", "friend", "direct"}
+            )
+            if is_non_private_umo or raw_auth_status == "proactive_denied":
+                proactive_authorized = False
+            elif raw_auth is None:
+                proactive_authorized = True
+            else:
+                proactive_authorized = bool(raw_auth)
             is_core = bool(item.get("is_core", False))
             eff_id = tid or umo
             raw_id_masked = str(item.get("id_masked") or "").strip()
             id_masked = raw_id_masked or (redact_identifier(eff_id) if eff_id else "")
             raw_umo_masked = str(item.get("umo_masked") or "").strip()
             umo_masked = raw_umo_masked or (redact_identifier(umo) if umo else "")
-            raw_auth_status = str(item.get("auth_status") or "").strip().lower()
-            auth_status = (
-                raw_auth_status
-                if raw_auth_status in ("authorized", "proactive_denied")
-                else ("authorized" if proactive_authorized else "proactive_denied")
-            )
+            auth_status = "authorized" if proactive_authorized else "proactive_denied"
             out.append(
                 {
                     "id": eff_id,

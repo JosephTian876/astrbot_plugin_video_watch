@@ -855,10 +855,17 @@ class CompanionBridge:
     ) -> bool:
         """Read-only check whether a companion target permits `proactive.contact`.
 
+        - Hard boundary: non-private scopes (e.g. group / guild / channel chats) are never authorized.
         - Uses `application.proactive.proactive_denied` when available (`not denied`).
         - Fail-open (`True`) for older `private_companion` versions or minimal mocks lacking it.
         - On unexpected exception, returns `False` to skip that single target without affecting others.
         """
+        scope = getattr(target_ctx, "scope", None)
+        kind = getattr(scope, "kind", None)
+        if kind is not None:
+            kind_val = str(getattr(kind, "value", kind) or "").strip().lower()
+            if kind_val and kind_val != "private":
+                return False
         proactive = getattr(application, "proactive", None) if application is not None else None
         denied_fn = getattr(proactive, "proactive_denied", None) if proactive is not None else None
         if not callable(denied_fn):

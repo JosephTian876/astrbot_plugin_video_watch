@@ -356,3 +356,99 @@ async def test_config_validation_for_companion_target_user_ids(tmp_path: Path) -
         assert res_cap["status"] == "error"
     finally:
         await store.close()
+
+
+@pytest.mark.asyncio
+async def test_bridge_and_web_api_block_non_private_scopes_and_honor_proactive_denied(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Both CompanionBridge and Web API reject non-private scopes and explicit proactive_denied."""
+    # 1. CompanionBridge._is_target_proactive_authorized blocks non-private scope.kind (str or Enum-like)
+    #    even when legacy private_companion lacks `proactive_denied`.
+    app_without_denied = types.SimpleNamespace(proactive=types.SimpleNamespace())
+    private_ctx = types.SimpleNamespace(scope=types.SimpleNamespace(kind="private"))
+    group_ctx = types.SimpleNamespace(scope=types.SimpleNamespace(kind="group"))
+    guild_ctx = types.SimpleNamespace(
+        scope=types.SimpleNamespace(kind=types.SimpleNamespace(value="guild"))
+    )
+    assert CompanionBridge._is_target_proactive_authorized(app_without_denied, private_ctx) is True
+    assert CompanionBridge._is_target_proactive_authorized(app_without_denied, group_ctx) is False
+    assert CompanionBridge._is_target_proactive_authorized(app_without_denied, guild_ctx) is False
+
+    # 2. Legacy PC lacking proactive_denied -> paired private target works out of the box in BOTH API & bridge
+    legacy_api = _FakeMultiTargetPCAPI(
+        candidates=("10000033",),
+        core_candidates=("10000033",),
+        expose_proactive_denied=False,
+    )
+    _install_fake_pc(monkeypatch, legacy_api)
+    store = WatchStore(tmp_path / "non_private_guard.sqlite3")
+    await store.initialize()
+    try:
+        ctx = _FakeAstrBotContext()
+        bridge = CompanionBridge(context=ctx, config={})
+        plugin = _make_web_plugin(ctx=ctx, store=store, bridge=bridge)
+        req_holder = {"req": _FakeReq(username="admin", query={"platform": "companion"})}
+        web_api = VideoWatchWebAPI(plugin, request_getter=lambda: req_holder["req"])
+
+        res = await web_api.api_friends()
+        t0 = res["data"]["companion_targets"][0]
+        summary = res["data"]["companion_share_summary"]
+        assert t0["proactive_authorized"] is True
+        assert t0["auth_status"] == "authorized"
+        assert [t["id"] for t in summary["effective_targets"]] == ["10000033"]
+        assert bridge.resolve_qq_target_umos() == ["aiocqhttp_main:FriendMessage:10000033"]
+
+        # 3. Non-private UMOs, non-private scope_kind, and auth_status="proactive_denied" are blocked in Web API
+        stub_bridge = types.SimpleNamespace(
+            detect=lambda: True,
+            list_companion_targets_rich=lambda: [
+                {
+                    "id": "20000011",
+                    "umo": "aiocqhttp:GroupMessage:20000011",
+                    "platform": "aiocqhttp",
+                },
+                {
+                    "id": "20000012",
+                    "umo": "discord:GuildMessage:20000012",
+                    "platform": "discord",
+                },
+                {
+                    "id": "20000013",
+                    "umo": "slack:ChannelMessage:20000013",
+                    "platform": "slack",
+                },
+                {
+                    "id": "20000014",
+                    "umo": "aiocqhttp:FriendMessage:20000014",
+                    "platform": "aiocqhttp",
+                    "scope_kind": "group",
+                },
+                {
+                    "id": "20000022",
+                    "umo": "aiocqhttp:FriendMessage:20000022",
+                    "platform": "aiocqhttp",
+                    "auth_status": "proactive_denied",
+                },
+                {
+                    "id": "20000033",
+                    "umo": "aiocqhttp:FriendMessage:20000033",
+                    "platform": "aiocqhttp",
+                },
+            ],
+        )
+        plugin_stub = _make_web_plugin(ctx=ctx, store=store, bridge=stub_bridge)
+        web_api_stub = VideoWatchWebAPI(plugin_stub, request_getter=lambda: req_holder["req"])
+        res_stub = await web_api_stub.api_friends()
+        by_id = {t["id"]: t for t in res_stub["data"]["companion_targets"]}
+        for blocked_id in ("20000011", "20000012", "20000013", "20000014", "20000022"):
+            assert by_id[blocked_id]["proactive_authorized"] is False
+            assert by_id[blocked_id]["auth_status"] == "proactive_denied"
+        assert by_id["20000033"]["proactive_authorized"] is True
+        assert by_id["20000033"]["auth_status"] == "authorized"
+        assert [t["id"] for t in res_stub["data"]["companion_share_summary"]["effective_targets"]] == [
+            "20000033"
+        ]
+    finally:
+        await store.close()
