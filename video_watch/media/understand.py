@@ -125,15 +125,74 @@ _UNSUPPORTED_MEDIA_MARKERS: tuple[str, ...] = (
     "unsupported mime type",
     "invalid image input",
     "unsupported content type",
+    "invalid content type",
     "input_audio",
     "11101",
     "video/mp4",
+    "video_url",
+    "unknown variant",
+    "unprocessable entity",
     "audio/mp3",
     "audio/mpeg",
     "does not support audio",
     "does not support video",
     "multimodal",
 )
+
+_UNSUPPORTED_VIDEO_MARKERS: tuple[str, ...] = (
+    "video_url",
+    "unknown variant",
+    "does not support video",
+    "video/mp4",
+    "unsupported mime type",
+    "unsupported content type",
+    "invalid content type",
+    "unprocessable entity",
+)
+
+_TRANSIENT_CONNECTION_MARKERS: tuple[str, ...] = (
+    "all connection attempts failed",
+    "connection refused",
+    "connection reset",
+    "name or service not known",
+    "getaddrinfo failed",
+    "network is unreachable",
+    "nodename nor servname",
+    "failed to establish a new connection",
+    "cannot connect to host",
+)
+
+_MULTIMODAL_NAME_RE = re.compile(
+    r"(?:^|[^a-z0-9])(?:"
+    r"vl\d*|vision|omni|multimodal|gemini|"
+    r"gpt-4o|gpt-4\.1|gpt-4\.5|gpt-5|"
+    r"claude-3|claude-4|claude-(?:sonnet|opus|haiku)-4|"
+    r"internvl|minicpm-v|llava|pixtral|cogvlm|"
+    r"glm-[45](?:\.\d+)?v|qvq|video|"
+    r"kimi-k2\.[5-9]|qwen3\.[5-9]|qwen[4-9]|grok"
+    r")(?:$|[^a-z0-9])",
+    re.IGNORECASE,
+)
+
+_TEXT_ONLY_MODEL_RE = re.compile(
+    r"(?:^|[^a-z0-9])(?:"
+    r"deepseek(?:[-_/a-z0-9.]*)?|"
+    r"qwq(?:[-_.a-z0-9]*)?|"
+    r"qwen(?:1\.5|2(?:\.5)?|3(?:\.[0-4])?)?-(?:turbo|plus|max|coder|next|long)|"
+    r"glm-4-(?:air|flash|plus|long)|glm-3|"
+    r"gpt-3\.5|o1-mini|o3-mini|"
+    r"moonshot-v1|kimi-k2(?!\.[5-9])|"
+    r"doubao-(?:lite|pro)|"
+    r"text-embedding|bge-|rerank"
+    r")(?:$|[^a-z0-9.])",
+    re.IGNORECASE,
+)
+
+DEFAULT_TIER1_ATTEMPT_TIMEOUT_S = 20.0
+DEFAULT_TIER1_TOTAL_BUDGET_S = 45.0
+DEFAULT_TRANSIENT_COOLDOWN_TTL_S = 180.0
+DEFAULT_VIDEO_UNSUPPORTED_TTL_S = 1800.0
+DEFAULT_TRANSIENT_FAILURE_THRESHOLD = 2
 
 _VISION_REFUSAL_MARKERS: tuple[str, ...] = (
     "无法直接查看",
@@ -288,8 +347,44 @@ def is_model_not_found_error(err: Any) -> bool:
 
 
 def is_unsupported_media_error(err: Any) -> bool:
+    status = getattr(err, "status_code", None)
+    if status is None:
+        resp = getattr(err, "response", None)
+        status = getattr(resp, "status_code", None)
+    if status == 422:
+        return True
     text = str(err or "").lower()
     return any(marker in text for marker in _UNSUPPORTED_MEDIA_MARKERS)
+
+
+def is_unsupported_video_error(err: Any) -> bool:
+    """Detect HTTP 422 / schema / modality rejections for native video (`video_url` / `video/mp4`)."""
+    status = getattr(err, "status_code", None)
+    if status is None:
+        resp = getattr(err, "response", None)
+        status = getattr(resp, "status_code", None)
+    if status == 422:
+        return True
+    text = str(err or "").lower()
+    if any(tok in text for tok in ("error code: 422", "http 422", "status 422", "status_code=422")):
+        return True
+    return any(marker in text for marker in _UNSUPPORTED_VIDEO_MARKERS)
+
+
+def is_transient_connection_error(err: Any) -> bool:
+    """Detect hard network/DNS/connect failures that warrant short negative caching."""
+    if isinstance(err, (ConnectionError, httpx.ConnectError, httpx.ConnectTimeout)):
+        return True
+    cls_name = type(err).__name__.lower()
+    if cls_name in (
+        "apiconnectionerror",
+        "connecterror",
+        "connecttimeout",
+        "connectionrefusederror",
+    ):
+        return True
+    text = str(err or "").lower()
+    return any(marker in text for marker in _TRANSIENT_CONNECTION_MARKERS)
 
 
 def detect_vision_refusal(text: str, *, expect_visual: bool = True) -> str | None:
@@ -369,16 +464,93 @@ def get_provider_modalities(provider: Any) -> set[str] | None:
     raw = None
     if isinstance(cfg, Mapping):
         raw = cfg.get("modalities")
+        if raw is None and isinstance(cfg.get("model_config"), Mapping):
+            raw = cfg["model_config"].get("modalities")
     if raw is None:
         raw = getattr(provider, "modalities", None)
+    if raw is None:
+        meta_fn = getattr(provider, "meta", None)
+        if callable(meta_fn):
+            try:
+                raw = getattr(meta_fn(), "modalities", None)
+            except Exception:
+                raw = None
+    if isinstance(raw, str):
+        parts = [p.strip().lower() for p in re.split(r"[,;\s]+", raw) if p.strip()]
+        return set(parts) if parts else None
     if isinstance(raw, (list, tuple, set, frozenset)) and len(raw) > 0:
-        return {str(m).strip().lower() for m in raw if str(m).strip()}
+        cleaned = {str(m).strip().lower() for m in raw if str(m).strip()}
+        return cleaned or None
     return None
 
 
+def _explicit_provider_flag(provider: Any, *keys: str) -> bool | None:
+    cfg = getattr(provider, "provider_config", None)
+    if isinstance(cfg, Mapping):
+        for key in keys:
+            if key in cfg and isinstance(cfg[key], bool):
+                return cfg[key]
+    for key in keys:
+        val = getattr(provider, key, None)
+        if isinstance(val, bool):
+            return val
+    return None
+
+
+def _is_known_text_only_name(name: str) -> bool:
+    cleaned = str(name or "").strip()
+    if not cleaned:
+        return False
+    if _MULTIMODAL_NAME_RE.search(cleaned):
+        return False
+    return bool(_TEXT_ONLY_MODEL_RE.search(cleaned))
+
+
+def is_known_text_only_model(provider: Any) -> bool:
+    """Return True when provider model (or id/type if model absent) identifies a pure-text family."""
+    model = _get_provider_model(provider)
+    if model:
+        return _is_known_text_only_name(model)
+    fallback = " ".join(
+        part
+        for part in (
+            _get_provider_id(provider),
+            _get_provider_type(provider),
+        )
+        if part
+    )
+    return _is_known_text_only_name(fallback)
+
+
 def provider_supports_image(provider: Any) -> bool:
+    explicit = _explicit_provider_flag(provider, "supports_vision", "vision")
+    if explicit is False:
+        return False
     modalities = get_provider_modalities(provider)
-    return modalities is None or "image" in modalities
+    if modalities is not None:
+        return "image" in modalities or "vision" in modalities or "video" in modalities
+    return not is_known_text_only_model(provider)
+
+
+def provider_supports_video(provider: Any) -> bool:
+    """Explicitly check whether a provider may receive native video (`video_url` / `video/mp4`)."""
+    explicit = _explicit_provider_flag(provider, "supports_video", "video")
+    if explicit is False:
+        return False
+    modalities = get_provider_modalities(provider)
+    if modalities is not None:
+        if "video" in modalities:
+            return True
+        if "image" not in modalities and "vision" not in modalities:
+            return False
+        # Even if an OpenAI-compat template carries ["text", "image"], never dispatch
+        # `video_url` when the declared model itself is a known pure-text family
+        # (never block solely because of an arbitrary custom `provider_id`).
+        model = _get_provider_model(provider)
+        if model:
+            return not _is_known_text_only_name(model)
+        return True
+    return not is_known_text_only_model(provider)
 
 
 def provider_supports_audio(provider: Any) -> bool:
@@ -403,20 +575,20 @@ def is_gemini_native_provider(provider: Any) -> bool:
     if models is None or not hasattr(models, "generate_content"):
         return False
     modalities = get_provider_modalities(provider)
-    if modalities is not None and "video" not in modalities and "audio" not in modalities:
+    if modalities is not None and not (modalities & {"video", "audio", "image", "vision"}):
         return False
     return True
 
 
 def is_openai_compat_video_provider(provider: Any) -> bool:
-    """Identify non-Gemini, non-Anthropic OpenAI-compat providers with image modality."""
+    """Identify non-Gemini, non-Anthropic OpenAI-compat providers eligible for `video_url`."""
     if is_gemini_native_provider(provider):
         return False
     ptype = _get_provider_type(provider)
     cls_name = type(provider).__name__.lower()
     if "anthropic" in ptype or "claude" in ptype or "anthropic" in cls_name:
         return False
-    if not provider_supports_image(provider):
+    if not provider_supports_video(provider):
         return False
     client = getattr(provider, "client", None)
     chat = getattr(client, "chat", None)
@@ -2207,13 +2379,26 @@ class VideoUnderstandingEngine:
         clock: Callable[[], float] | None = None,
         dead_provider_ttl_s: float = 600.0,
         decision_client: Any = None,
+        tier1_attempt_timeout_s: float = DEFAULT_TIER1_ATTEMPT_TIMEOUT_S,
+        tier1_total_budget_s: float = DEFAULT_TIER1_TOTAL_BUDGET_S,
+        transient_cooldown_ttl_s: float = DEFAULT_TRANSIENT_COOLDOWN_TTL_S,
+        video_unsupported_ttl_s: float = DEFAULT_VIDEO_UNSUPPORTED_TTL_S,
+        transient_failure_threshold: int = DEFAULT_TRANSIENT_FAILURE_THRESHOLD,
     ) -> None:
         self.context = context
         self.config = config or WatchConfig()
         self._clock = clock or time.monotonic
         self._dead_provider_ttl_s = max(0.0, float(dead_provider_ttl_s))
+        self._tier1_attempt_timeout_s = max(0.05, float(tier1_attempt_timeout_s))
+        self._tier1_total_budget_s = max(0.05, float(tier1_total_budget_s))
+        self._transient_cooldown_ttl_s = max(0.0, float(transient_cooldown_ttl_s))
+        self._video_unsupported_ttl_s = max(0.0, float(video_unsupported_ttl_s))
+        self._transient_failure_threshold = max(1, int(transient_failure_threshold))
         self._dead_providers: dict[str, float] = {}
         self.decision_client: Any = decision_client
+        self._video_unsupported_providers: dict[str, float] = {}
+        self._transient_cooldown_providers: dict[str, float] = {}
+        self._transient_failure_counts: dict[str, int] = {}
 
     def _is_provider_marked_dead(self, provider_id: str) -> bool:
         if not provider_id:
@@ -2229,6 +2414,63 @@ class VideoUnderstandingEngine:
     def _mark_provider_dead(self, provider_id: str) -> None:
         if provider_id and self._dead_provider_ttl_s > 0:
             self._dead_providers[provider_id] = self._clock() + self._dead_provider_ttl_s
+
+    def _is_provider_video_unsupported(self, provider_id: str) -> bool:
+        if not provider_id:
+            return False
+        exp = self._video_unsupported_providers.get(provider_id)
+        if exp is None:
+            return False
+        if self._clock() >= exp:
+            self._video_unsupported_providers.pop(provider_id, None)
+            return False
+        return True
+
+    def _mark_provider_video_unsupported(self, provider_id: str) -> None:
+        if provider_id and self._video_unsupported_ttl_s > 0:
+            self._video_unsupported_providers[provider_id] = (
+                self._clock() + self._video_unsupported_ttl_s
+            )
+
+    def _is_provider_in_cooldown(self, provider_id: str) -> bool:
+        if not provider_id:
+            return False
+        exp = self._transient_cooldown_providers.get(provider_id)
+        if exp is None:
+            return False
+        if self._clock() >= exp:
+            self._transient_cooldown_providers.pop(provider_id, None)
+            self._transient_failure_counts.pop(provider_id, None)
+            return False
+        return True
+
+    def _record_provider_transient_failure(
+        self, provider_id: str, *, immediate: bool = False
+    ) -> None:
+        if not provider_id or self._transient_cooldown_ttl_s <= 0:
+            return
+        count = self._transient_failure_counts.get(provider_id, 0) + 1
+        self._transient_failure_counts[provider_id] = count
+        if immediate or count >= self._transient_failure_threshold:
+            self._transient_cooldown_providers[provider_id] = (
+                self._clock() + self._transient_cooldown_ttl_s
+            )
+
+    def _record_provider_success(self, provider_id: str) -> None:
+        if not provider_id:
+            return
+        self._transient_failure_counts.pop(provider_id, None)
+        self._transient_cooldown_providers.pop(provider_id, None)
+
+    def _handle_tier1_provider_error(self, provider_id: str, exc: BaseException) -> None:
+        if is_model_not_found_error(exc):
+            self._mark_provider_dead(provider_id)
+        elif is_unsupported_video_error(exc):
+            self._mark_provider_video_unsupported(provider_id)
+        elif is_transient_connection_error(exc):
+            self._record_provider_transient_failure(provider_id, immediate=True)
+        else:
+            self._record_provider_transient_failure(provider_id, immediate=False)
 
     def _all_context_providers(self) -> list[Any]:
         if self.context is None:
@@ -2309,7 +2551,7 @@ class VideoUnderstandingEngine:
             pid = _get_provider_id(prov)
             if not pid or pid in seen:
                 return False
-            if self._is_provider_marked_dead(pid):
+            if self._is_provider_marked_dead(pid) or self._is_provider_in_cooldown(pid):
                 return False
             if predicate is not None and not predicate(prov):
                 return False
@@ -2341,9 +2583,10 @@ class VideoUnderstandingEngine:
     ) -> list[tuple[str, Any, str]]:
         """Select eligible native-video providers: Gemini first, then OpenAI-compat relay.
 
-        When `preferred_provider_id` is supplied (e.g., dedicated long-video channel), it is
-        always placed at the very front regardless of Gemini vs OpenAI-compat transport,
-        followed by the normal fallback chain.
+        Uses a single bounded candidate pool (instead of two independent auto-pools) so
+        fallback cascades never sweep across 5–6 unrelated host providers, and strictly
+        excludes pure-text models as well as providers cached as `video_url`-unsupported
+        or transiently unreachable.
         """
         clean_pref = str(preferred_provider_id or "").strip()
         pref = (
@@ -2351,18 +2594,77 @@ class VideoUnderstandingEngine:
             if clean_pref
             else (self.config.native_video_provider_id, self.config.provider_id)
         )
-        gemini = [
-            (pid, prov, "native_video_gemini")
-            for pid, prov in self._ordered_candidate_providers(
-                preferred_ids=pref, predicate=is_gemini_native_provider
-            )
-        ]
-        openai_compat = [
-            (pid, prov, "native_video_openai")
-            for pid, prov in self._ordered_candidate_providers(
-                preferred_ids=pref, predicate=is_openai_compat_video_provider
-            )
-        ]
+
+        def _eligible(prov: Any) -> bool:
+            pid = _get_provider_id(prov)
+            if self._is_provider_video_unsupported(pid):
+                return False
+            return is_gemini_native_provider(prov) or is_openai_compat_video_provider(prov)
+
+        # Prefer Gemini native-video routes ahead of OpenAI-compat relays inside one shared
+        # candidate budget so auto-discovery neither misses Gemini nor stacks 5–6 fallbacks.
+        gemini_pool: list[Any] = []
+        oai_pool: list[Any] = []
+        active = self._active_chat_provider()
+        raw_auto = ([active] if active is not None else []) + self._all_context_providers()
+        for prov in raw_auto:
+            if not _eligible(prov):
+                continue
+            if is_gemini_native_provider(prov):
+                gemini_pool.append(prov)
+            else:
+                oai_pool.append(prov)
+
+        explicit_provs: list[Any] = []
+        for pid in pref:
+            if pid:
+                prov = self._lookup_provider(pid)
+                if prov is not None:
+                    explicit_provs.append(prov)
+
+        fallback_provs: list[Any] = []
+        for pid in self.config.fallback_provider_ids:
+            prov = self._lookup_provider(pid)
+            if prov is not None:
+                fallback_provs.append(prov)
+
+        seen: set[str] = set()
+        candidates: list[tuple[str, Any]] = []
+
+        def _try_add(prov: Any) -> bool:
+            pid = _get_provider_id(prov)
+            if not pid or pid in seen:
+                return False
+            if self._is_provider_marked_dead(pid) or self._is_provider_in_cooldown(pid):
+                return False
+            if not _eligible(prov):
+                return False
+            seen.add(pid)
+            candidates.append((pid, prov))
+            return True
+
+        explicit_added = 0
+        for prov in explicit_provs:
+            if _try_add(prov):
+                explicit_added += 1
+        for prov in fallback_provs:
+            _try_add(prov)
+
+        max_auto = 1 if explicit_added > 0 else 3
+        auto_added = 0
+        for prov in [*gemini_pool, *oai_pool]:
+            if auto_added >= max_auto:
+                break
+            if _try_add(prov):
+                auto_added += 1
+
+        gemini: list[tuple[str, Any, str]] = []
+        openai_compat: list[tuple[str, Any, str]] = []
+        for pid, prov in candidates:
+            if is_gemini_native_provider(prov):
+                gemini.append((pid, prov, "native_video_gemini"))
+            else:
+                openai_compat.append((pid, prov, "native_video_openai"))
         routes = [*gemini, *openai_compat]
         if clean_pref:
             for idx, entry in enumerate(routes):
@@ -2438,7 +2740,7 @@ class VideoUnderstandingEngine:
                     inspect.Parameter.POSITIONAL_OR_KEYWORD,
                 )
             ]
-            if len(positional_params) >= 6:
+            if len(positional_params) >= 6 and positional_params[5].name == "temperature":
                 config = await prep(
                     payloads, None, "auto", system_prompt, ["TEXT"], 0.4
                 )
@@ -2515,6 +2817,11 @@ class VideoUnderstandingEngine:
         timeout_override_s: float | None = None,
     ) -> tuple[str, int]:
         model = _get_provider_model(provider)
+        if not provider_supports_video(provider):
+            pid = _get_provider_id(provider) or model or "unknown"
+            raise ValueError(
+                f"Provider {pid} does not support video_url modality (text-only or non-video model)"
+            )
         eff_max_tokens = _resolve_thinking_safe_max_output_tokens(
             max_output_tokens,
             provider=provider,
@@ -2635,7 +2942,7 @@ class VideoUnderstandingEngine:
                     inspect.Parameter.POSITIONAL_OR_KEYWORD,
                 )
             ]
-            if len(positional_params) >= 6:
+            if len(positional_params) >= 6 and positional_params[5].name == "temperature":
                 config = await prep(
                     payloads, None, "auto", system_prompt, ["TEXT"], 0.4
                 )
@@ -2703,6 +3010,10 @@ class VideoUnderstandingEngine:
         timeout_override_s: float | None = None,
     ) -> tuple[str, int]:
         """Prefer direct non-streaming Gemini generate_content for local keyframes/audio; fall back to AstrBot llm_generate."""
+        if image_urls and prov is not None and not provider_supports_image(prov):
+            raise ValueError(
+                f"Provider {pid} does not support image modality (text-only model)"
+            )
         all_local_images = bool(image_urls) and all(
             not str(u).startswith(("http://", "https://")) and Path(u).is_file()
             for u in image_urls
@@ -3606,7 +3917,25 @@ class VideoUnderstandingEngine:
                 self.config.max_download_bytes <= 0
                 or len(mp4_bytes) <= self.config.max_download_bytes
             ):
-                for pid, prov, mode_name in self.select_native_video_providers():
+                seg_started = self._clock()
+                seg_per_attempt = min(
+                    float(self.config.llm_timeout_s), self._tier1_attempt_timeout_s
+                )
+                seg_total_budget = self._tier1_total_budget_s
+                seg_routes = self.select_native_video_providers()
+                for idx, (pid, prov, mode_name) in enumerate(seg_routes):
+                    elapsed = max(0.0, self._clock() - seg_started)
+                    remaining = seg_total_budget - elapsed
+                    if idx > 0 and remaining < min(2.0, seg_per_attempt):
+                        logger.info(
+                            "Segment inspection Tier 1 budget exhausted (%.1fs/%.1fs); cascading to keyframes.",
+                            elapsed,
+                            seg_total_budget,
+                        )
+                        break
+                    attempt_timeout = (
+                        min(seg_per_attempt, remaining) if remaining > 0 else seg_per_attempt
+                    )
                     try:
                         if mode_name == "native_video_gemini":
                             text, _tokens = await self._call_gemini_native_video(
@@ -3615,6 +3944,7 @@ class VideoUnderstandingEngine:
                                 prompt,
                                 max_output_tokens=max_out_tokens,
                                 system_prompt=_SEGMENT_INSPECT_SYSTEM_PROMPT,
+                                timeout_override_s=attempt_timeout,
                             )
                         else:
                             text, _tokens = await self._call_openai_compat_video(
@@ -3623,15 +3953,16 @@ class VideoUnderstandingEngine:
                                 prompt,
                                 max_output_tokens=max_out_tokens,
                                 system_prompt=_SEGMENT_INSPECT_SYSTEM_PROMPT,
+                                timeout_override_s=attempt_timeout,
                             )
                     except Exception as exc:
-                        if is_model_not_found_error(exc):
-                            self._mark_provider_dead(pid)
+                        self._handle_tier1_provider_error(pid, exc)
                         logger.info("Segment inspection (%s) failed on %s: %s", mode_name, pid, exc)
                         continue
 
                     if detect_vision_refusal(text, expect_visual=True) is not None:
                         continue
+                    self._record_provider_success(pid)
                     return parse_segment_inspection_response(
                         text,
                         start_s=clamped_start,
@@ -3846,7 +4177,46 @@ class VideoUnderstandingEngine:
             persona_taste_profile=persona_taste_profile,
         )
 
-        for pid, prov, mode_name in routes:
+        tier1_started = self._clock()
+        per_attempt_cap = min(
+            float(self.config.llm_timeout_s), self._tier1_attempt_timeout_s
+        )
+        total_budget_s = (
+            max(self._tier1_total_budget_s, float(timeout_override_s))
+            if timeout_override_s is not None
+            else self._tier1_total_budget_s
+        )
+        single_route_cap = min(float(self.config.llm_timeout_s), total_budget_s)
+        clean_pref = str(preferred_provider_id or "").strip()
+
+        for idx, (pid, prov, mode_name) in enumerate(routes):
+            elapsed = max(0.0, self._clock() - tier1_started)
+            remaining = total_budget_s - elapsed
+            if idx > 0 and remaining < min(2.0, per_attempt_cap):
+                logger.info(
+                    "Tier 1 cascade budget exhausted (%.1fs/%.1fs); skipping remaining %d route(s) and cascading to Tier 2/3.",
+                    elapsed,
+                    total_budget_s,
+                    len(routes) - idx,
+                )
+                break
+            if timeout_override_s is not None and clean_pref and pid == clean_pref:
+                attempt_timeout = (
+                    min(float(timeout_override_s), remaining)
+                    if remaining > 0
+                    else float(timeout_override_s)
+                )
+            elif len(routes) == 1:
+                attempt_timeout = (
+                    min(single_route_cap, remaining)
+                    if remaining > 0
+                    else single_route_cap
+                )
+            else:
+                attempt_timeout = (
+                    min(per_attempt_cap, remaining) if remaining > 0 else per_attempt_cap
+                )
+
             try:
                 if mode_name == "native_video_gemini":
                     text, tokens = await self._call_gemini_native_video(
@@ -3854,7 +4224,7 @@ class VideoUnderstandingEngine:
                         mp4_bytes,
                         prompt,
                         max_output_tokens=max_output_tokens,
-                        timeout_override_s=timeout_override_s,
+                        timeout_override_s=attempt_timeout,
                     )
                 else:
                     text, tokens = await self._call_openai_compat_video(
@@ -3862,11 +4232,10 @@ class VideoUnderstandingEngine:
                         mp4_bytes,
                         prompt,
                         max_output_tokens=max_output_tokens,
-                        timeout_override_s=timeout_override_s,
+                        timeout_override_s=attempt_timeout,
                     )
             except Exception as exc:
-                if is_model_not_found_error(exc):
-                    self._mark_provider_dead(pid)
+                self._handle_tier1_provider_error(pid, exc)
                 logger.info(
                     "Tier 1 (%s) failed on %s: %s (cascading)", mode_name, pid, exc
                 )
@@ -3882,6 +4251,7 @@ class VideoUnderstandingEngine:
                 )
                 continue
 
+            self._record_provider_success(pid)
             return parse_digest_response(
                 text,
                 media,
@@ -3942,6 +4312,10 @@ class VideoUnderstandingEngine:
                         exc,
                     )
                     continue
+                elif is_transient_connection_error(exc):
+                    self._record_provider_transient_failure(pid, immediate=True)
+                else:
+                    self._record_provider_transient_failure(pid, immediate=False)
                 logger.info("Tier 2 keyframes+audio failed on %s: %s", pid, exc)
                 continue
 
@@ -3950,6 +4324,7 @@ class VideoUnderstandingEngine:
                 logger.info("Tier 2 refused/blind on %s (%s)", pid, refusal)
                 continue
 
+            self._record_provider_success(pid)
             return parse_digest_response(
                 text,
                 media,
@@ -4076,6 +4451,10 @@ class VideoUnderstandingEngine:
             except Exception as exc:
                 if is_model_not_found_error(exc):
                     self._mark_provider_dead(pid)
+                elif is_transient_connection_error(exc):
+                    self._record_provider_transient_failure(pid, immediate=True)
+                elif isinstance(exc, (asyncio.TimeoutError, TimeoutError)):
+                    self._record_provider_transient_failure(pid, immediate=False)
                 logger.info("Tier 3 (%s) failed on %s: %s", mode_used, pid, exc)
                 continue
 
@@ -4084,6 +4463,7 @@ class VideoUnderstandingEngine:
                 logger.info("Tier 3 (%s) refused/blind on %s (%s)", mode_used, pid, refusal)
                 continue
 
+            self._record_provider_success(pid)
             digest = parse_digest_response(
                 text,
                 media,
