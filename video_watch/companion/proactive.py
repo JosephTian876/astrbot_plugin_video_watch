@@ -162,6 +162,107 @@ _DECISION_COVER_FETCH_TIMEOUT_S = 3.0
 _DECISION_COVER_MAX_BYTES = 2 * 1024 * 1024
 
 
+_NON_DELIVERED_CONTACT_STATES: frozenset[str] = frozenset(
+    {
+        "failed",
+        "error",
+        "crashed",
+        "unhandled_exception",
+        "skipped",
+        "cancelled",
+        "canceled",
+        "expired",
+        "aborted",
+        "pending",
+        "not_delivered",
+        "unknown",
+        "none",
+        "dead_letter",
+    }
+)
+
+
+def is_delivered_proactive_cooldown(
+    signal: Mapping[str, Any] | None,
+    *,
+    cooldown_minutes: float | None = None,
+) -> bool:
+    """Evaluate a cross-plugin companion cooldown signal strictly on confirmed deliveries.
+
+    - Failed, crashed, skipped, cancelled, or unconfirmed tasks NEVER trigger
+      `share_contact_recent_cooldown` even if legacy cooldown flags are truthy.
+    - Returns `True` when companion confirms an actual `delivered` proactive contact within
+      the cooldown window, or on a pure legacy boolean payload lacking delivery-state metadata.
+    """
+    if not isinstance(signal, Mapping) or not signal:
+        return False
+
+    # 1. Explicit non-delivered booleans always win (never block on failed/crashed tasks).
+    for neg_key in ("recent_contact_delivered", "delivered_within_cooldown", "delivered"):
+        if neg_key in signal and signal.get(neg_key) is False:
+            return False
+
+    # 2. Explicit non-delivered state fields always win.
+    saw_explicit_state = False
+    saw_delivered_state = False
+    for state_key in ("delivery_state", "last_contact_state", "contact_state", "task_state", "state", "status"):
+        if state_key in signal and signal.get(state_key) is not None:
+            saw_explicit_state = True
+            state_val = str(signal.get(state_key) or "").strip().lower()
+            if state_val in _NON_DELIVERED_CONTACT_STATES or not state_val:
+                return False
+            if state_val == "delivered":
+                saw_delivered_state = True
+
+    eff_cooldown_m: float | None = None
+    if cooldown_minutes is not None and not isinstance(cooldown_minutes, bool):
+        eff_cooldown_m = max(0.0, float(cooldown_minutes))
+    else:
+        for ck in ("cooldown_minutes", "mutual_cooldown_minutes", "interval_minutes"):
+            raw_c = signal.get(ck)
+            if isinstance(raw_c, (int, float)) and not isinstance(raw_c, bool) and raw_c >= 0:
+                eff_cooldown_m = float(raw_c)
+                break
+
+    # 3. Numeric elapsed time since last confirmed delivery (e.g. from `rhythm_snapshot`).
+    if "minutes_since_last_delivery" in signal:
+        mins = signal.get("minutes_since_last_delivery")
+        if mins is None:
+            return False
+        if isinstance(mins, (int, float)) and not isinstance(mins, bool):
+            limit_m = eff_cooldown_m if eff_cooldown_m is not None else 60.0
+            return 0.0 <= float(mins) < limit_m
+
+    if "seconds_since_last_delivery" in signal:
+        secs = signal.get("seconds_since_last_delivery")
+        if secs is None:
+            return False
+        if isinstance(secs, (int, float)) and not isinstance(secs, bool):
+            limit_s = (eff_cooldown_m if eff_cooldown_m is not None else 60.0) * 60.0
+            return 0.0 <= float(secs) < limit_s
+
+    # 4. Explicit delivered confirmation booleans or delivered state.
+    if (
+        signal.get("recent_contact_delivered") is True
+        or signal.get("delivered_within_cooldown") is True
+        or signal.get("delivered") is True
+        or saw_delivered_state
+    ):
+        return True
+
+    # Explicit null last_delivered_at without delivered state means zero deliveries.
+    if "last_delivered_at" in signal and not str(signal.get("last_delivered_at") or "").strip():
+        return False
+
+    # 5. Smooth backward compatibility for legacy payloads carrying only cooldown booleans.
+    if not saw_explicit_state:
+        for legacy_key in ("contact_recent_cooldown", "recent_contact_cooldown", "in_cooldown"):
+            if legacy_key in signal:
+                return bool(signal.get(legacy_key))
+
+    return False
+
+
 def choose_organic_session_share_count(
     share_count_hint: int,
     *,
@@ -980,24 +1081,75 @@ class ProactiveBrowseOrchestrator:
             or str(getattr(self.watch_config, "share_copy_provider_id", "") or "").strip()
         )
 
+    async def _probe_bridge_cooldown_signal(self) -> Mapping[str, Any] | None:
+        """Read optional cross-plugin cooldown metadata from bridge (supports new & legacy stubs)."""
+        for attr in ("get_recent_cooldown_signal", "recent_cooldown_signal"):
+            fn = getattr(self.bridge, attr, None)
+            if callable(fn):
+                try:
+                    raw = fn()
+                    if inspect.isawaitable(raw):
+                        raw = await raw
+                    if isinstance(raw, Mapping):
+                        return raw
+                except Exception as exc:
+                    logger.debug("Bridge %s() probe skipped: %s", attr, exc)
+        return None
+
     async def _invoke_submit_proactive_share(
         self,
         digest: VideoDigest,
         **kwargs: Any,
     ) -> ShareOutcome:
-        """Call `bridge.submit_proactive_share` forwarding `share_copy_provider_id` when supported."""
+        """Call `bridge.submit_proactive_share` forwarding `share_copy_provider_id` and guarding stale cooldowns."""
         fn = self.bridge.submit_proactive_share
         share_copy_pid = self._share_copy_provider_id()
-        if share_copy_pid:
-            try:
-                sig = inspect.signature(fn)
-                if "share_copy_provider_id" in sig.parameters or any(
-                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-                ):
-                    kwargs["share_copy_provider_id"] = share_copy_pid
-            except (TypeError, ValueError):
-                pass
-        return await fn(digest, **kwargs)
+        params: Mapping[str, inspect.Parameter] = {}
+        has_var_kw = False
+        try:
+            sig = inspect.signature(fn)
+            params = sig.parameters
+            has_var_kw = any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+            )
+            if share_copy_pid and ("share_copy_provider_id" in params or has_var_kw):
+                kwargs["share_copy_provider_id"] = share_copy_pid
+        except (TypeError, ValueError):
+            pass
+
+        outcome = await fn(digest, **kwargs)
+        reason_lower = str(outcome.reason or "").strip().lower()
+        if (
+            not outcome.accepted
+            and (
+                reason_lower == "contact_recent_cooldown"
+                or reason_lower.startswith("contact_recent_cooldown:")
+            )
+            and not kwargs.get("administrator_test")
+        ):
+            signal = await self._probe_bridge_cooldown_signal()
+            if signal is not None and not is_delivered_proactive_cooldown(signal):
+                logger.info(
+                    "Companion bridge reported contact_recent_cooldown without confirmed delivery (signal=%s); retrying once.",
+                    {k: signal[k] for k in ("delivery_state", "last_contact_state", "state", "delivered", "minutes_since_last_delivery") if k in signal},
+                )
+                retry_kwargs = dict(kwargs)
+                if "bypass_stale_cooldown" in params or has_var_kw:
+                    retry_kwargs["bypass_stale_cooldown"] = True
+                elif "ignore_stale_cooldown" in params:
+                    retry_kwargs["ignore_stale_cooldown"] = True
+                else:
+                    return ShareOutcome(
+                        accepted=False,
+                        channel=outcome.channel,
+                        reason="companion_non_delivered_cooldown",
+                        delivered_count=outcome.delivered_count,
+                        skipped_count=outcome.skipped_count,
+                        failed_count=outcome.failed_count,
+                        outcomes=outcome.outcomes,
+                    )
+                outcome = await fn(digest, **retry_kwargs)
+        return outcome
 
     async def _safe_build_persona_taste_profile(self) -> str:
         """Resolve safe character taste profile once per proactive run (strictly fail-open)."""

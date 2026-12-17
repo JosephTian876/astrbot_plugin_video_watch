@@ -116,6 +116,23 @@ def _ensure_utc(dt: datetime | None) -> datetime:
     return dt.astimezone(timezone.utc)
 
 
+def _parse_utc_datetime(raw: Any) -> datetime | None:
+    """Parse an ISO-8601 datetime string (including 'Z' or +/-HH:MM offsets) or datetime into UTC."""
+    if raw is None:
+        return None
+    if isinstance(raw, datetime):
+        return _ensure_utc(raw)
+    text = str(raw).strip()
+    if not text:
+        return None
+    if text.endswith(("Z", "z")):
+        text = text[:-1] + "+00:00"
+    try:
+        return _ensure_utc(datetime.fromisoformat(text))
+    except ValueError:
+        return None
+
+
 def _companion_encode(payload: Any) -> str:
     """Fallback encoder identical to companion_v2.execution.models.encode."""
     return json.dumps(
@@ -683,6 +700,12 @@ class CompanionBridge:
         # In-process unified per-(ctx_key, local_day) companion write-back tracker
         # (enforces W2+W3 daily cap even when role_life is unavailable).
         self._daily_companion_writes: dict[tuple[str, str], set[str]] = {}
+        # Latest observed delivered-only proactive cooldown signal (read by ProactiveBrowseOrchestrator).
+        self._last_cooldown_signal: dict[str, Any] | None = None
+
+    def get_recent_cooldown_signal(self) -> dict[str, Any] | None:
+        """Return a read-only copy of the latest observed proactive cooldown signal."""
+        return dict(self._last_cooldown_signal) if self._last_cooldown_signal is not None else None
 
     def discover_api(self) -> tuple[Any | None, str, str]:
         """Locate the active UnifiedCompanionExtensionAPI without hard imports."""
@@ -1987,8 +2010,10 @@ class CompanionBridge:
         include_url: bool = True,
         extra_context_note: str = "",
         share_copy_provider_id: str = "",
+        bypass_stale_cooldown: bool = False,
     ) -> ShareOutcome:
         """Submit a watched VideoDigest into Path 1A (private_companion) or Path 1B (standalone)."""
+        self._last_cooldown_signal = None
         effective_purpose = (purpose or self.config.contact_purpose or "chat").strip().lower()
         if effective_purpose not in VALID_COMPANION_PURPOSES:
             effective_purpose = "chat"
@@ -2103,6 +2128,7 @@ class CompanionBridge:
                             platform_filter=platform_filter,
                             include_url=include_url,
                             extra_context_note=extra_context_note,
+                            bypass_stale_cooldown=bypass_stale_cooldown,
                         )
                     logger.info(
                         "private_companion is loaded but no pairing targets were discovered; checking standalone fallback."
@@ -2143,6 +2169,7 @@ class CompanionBridge:
         platform_filter: str | None = None,
         include_url: bool = True,
         extra_context_note: str = "",
+        bypass_stale_cooldown: bool = False,
     ) -> ShareOutcome:
         resolve_ctx = getattr(api, "mobile_target_context", None)
         if not callable(resolve_ctx):
@@ -2335,6 +2362,27 @@ class CompanionBridge:
                         digest_fn=v2_types.digest,
                     )
 
+                contact_fn = application.proactive.contact
+                contact_bypass_key = self._resolve_contact_bypass_kwarg(contact_fn)
+                pre_delivered: bool | None = None
+                if bypass_stale_cooldown and not administrator_test:
+                    pre_delivered = await self.has_recent_delivered_contact(
+                        api=api,
+                        application=application,
+                        target_ctx=target_ctx,
+                        at=at,
+                        auto_origin=auto_origin,
+                    )
+                    if pre_delivered is False:
+                        auto_origin = None
+                    elif pre_delivered is True:
+                        self._last_cooldown_signal = {
+                            "delivery_state": "delivered",
+                            "delivered": True,
+                            "recent_contact_delivered": True,
+                            "contact_recent_cooldown": True,
+                        }
+
                 contact_kwargs: dict[str, Any] = {
                     "role_instruction": eff_role_instruction,
                     "selection_seed": opportunity.opportunity_id,
@@ -2342,13 +2390,95 @@ class CompanionBridge:
                 }
                 if administrator_test:
                     contact_kwargs["administrator_test"] = True
+                if bypass_stale_cooldown and pre_delivered is False and contact_bypass_key:
+                    contact_kwargs[contact_bypass_key] = True
 
-                result = await application.proactive.contact(
+                result = await contact_fn(
                     target_ctx,
                     opportunity,
                     (intent,),
                     **contact_kwargs,
                 )
+                if not administrator_test and self._is_recent_cooldown_outcome(result):
+                    delivered_recently = (
+                        pre_delivered
+                        if pre_delivered is not None
+                        else await self.has_recent_delivered_contact(
+                            api=api,
+                            application=application,
+                            target_ctx=target_ctx,
+                            at=at,
+                            auto_origin=auto_origin,
+                        )
+                    )
+                    if delivered_recently is True:
+                        self._last_cooldown_signal = {
+                            "delivery_state": "delivered",
+                            "delivered": True,
+                            "recent_contact_delivered": True,
+                            "contact_recent_cooldown": True,
+                        }
+                    elif delivered_recently is None:
+                        self._last_cooldown_signal = {
+                            "contact_recent_cooldown": True,
+                        }
+                    else:
+                        self._last_cooldown_signal = {
+                            "delivery_state": "failed",
+                            "delivered": False,
+                            "recent_contact_delivered": False,
+                            "contact_recent_cooldown": True,
+                        }
+                        if auto_origin is not None:
+                            if not self._is_target_proactive_authorized(application, target_ctx, at):
+                                skipped += 1
+                                outcomes.append(
+                                    ShareTargetOutcome(
+                                        redacted,
+                                        "private_companion",
+                                        False,
+                                        skipped=True,
+                                        reason="proactive_denied",
+                                        target_user_id=user_id,
+                                    )
+                                )
+                                continue
+                            retry_uid = uuid4().hex
+                            retry_opp_id = f"video-{_sha256_hex(f'{ctx_key}:{source_ref.source_id}:{retry_uid}')[:24]}"
+                            retry_thought_id = f"video-thought-{_sha256_hex(f'{source_ref.source_id}:{retry_uid}')[:24]}"
+                            retry_opportunity = v2_types.Opportunity(
+                                retry_opp_id,
+                                target_ctx.scope,
+                                at,
+                                expires_at,
+                            )
+                            retry_thought = v2_types.Thought(
+                                retry_thought_id,
+                                retry_opportunity,
+                                v2_types.ThoughtKind.CONVERSATION,
+                                summary_text,
+                                evidence,
+                                1.0,
+                            )
+                            retry_intent = v2_types.ContactIntent(purpose, retry_thought)
+                            retry_kwargs = dict(contact_kwargs)
+                            retry_kwargs["selection_seed"] = retry_opportunity.opportunity_id
+                            retry_kwargs["automatic_origin"] = None
+                            if contact_bypass_key:
+                                retry_kwargs[contact_bypass_key] = True
+                            logger.info(
+                                "Companion returned contact_recent_cooldown for %s with zero confirmed deliveries in cooldown window (failed/unconfirmed task); retrying once unanchored.",
+                                redacted,
+                            )
+                            opp_id = retry_opp_id
+                            result = await contact_fn(
+                                target_ctx,
+                                retry_opportunity,
+                                (retry_intent,),
+                                **retry_kwargs,
+                            )
+                            if not self._is_recent_cooldown_outcome(result):
+                                self._last_cooldown_signal = None
                 is_success = bool(getattr(result, "is_success", False))
                 if is_success:
                     val = getattr(result, "value", None)
@@ -2718,6 +2848,262 @@ class CompanionBridge:
             except Exception:
                 pass
         return datetime.now(timezone.utc)
+
+    @staticmethod
+    def _is_recent_cooldown_outcome(result: Any) -> bool:
+        """Return True when `application.proactive.contact()` refused with `contact_recent_cooldown`."""
+        is_success = bool(getattr(result, "is_success", False))
+        if not is_success:
+            failure = getattr(result, "failure", None)
+            if failure is not None:
+                fcode = str(getattr(failure, "code", None) or "").strip().lower()
+                if fcode == "contact_recent_cooldown":
+                    return True
+            err_text = _extract_outcome_error(result).strip().lower()
+            return (
+                err_text == "contact_recent_cooldown"
+                or err_text.startswith("contact_recent_cooldown:")
+                or "contact_recent_cooldown" in err_text
+            )
+        val = getattr(result, "value", None)
+        if val is None:
+            return False
+        stop_code = (
+            getattr(val, "stop_code", None)
+            or getattr(val, "failure_code", None)
+            or getattr(val, "refused", None)
+        )
+        if stop_code and "contact_recent_cooldown" in str(stop_code).strip().lower():
+            return True
+        task = getattr(val, "task", None)
+        if task is not None:
+            task_state = getattr(task, "state", None)
+            if task_state is not None and str(task_state) != "succeeded":
+                reason = str(getattr(task, "reason", None) or "").strip().lower()
+                if "contact_recent_cooldown" in reason:
+                    return True
+        return False
+
+    @staticmethod
+    def _resolve_contact_bypass_kwarg(contact_fn: Any) -> str | None:
+        """Detect optional stale-cooldown bypass parameter name on `application.proactive.contact`."""
+        try:
+            params = inspect.signature(contact_fn).parameters
+        except (TypeError, ValueError):
+            return None
+        for key in ("bypass_stale_cooldown", "ignore_stale_cooldown"):
+            if key in params:
+                return key
+        return None
+
+    def _resolve_proactive_cooldown_seconds(
+        self,
+        *,
+        api: Any,
+        application: Any,
+        target_ctx: Any,
+        at: datetime,
+        auto_origin: Mapping[str, Any] | None = None,
+        prefs: Any = None,
+    ) -> float:
+        """Resolve the companion's mutual proactive cooldown duration in seconds (default 3600s)."""
+        proactive_svc = getattr(application, "proactive", None)
+        if prefs is None and proactive_svc is not None:
+            prefs_svc = getattr(proactive_svc, "preferences", None)
+            read_fn = getattr(prefs_svc, "read", None) if prefs_svc is not None else None
+            if callable(read_fn):
+                try:
+                    out = read_fn(target_ctx, observed_at=at)
+                    if getattr(out, "is_success", False):
+                        prefs = out.unwrap()
+                    elif not hasattr(out, "is_success") and out is not None:
+                        prefs = out
+                except Exception:
+                    prefs = None
+
+        if prefs is not None:
+            svc_mod = self._import_v2_module(api, "proactive.service") if api is not None else None
+            cross_fn = getattr(svc_mod, "cross_trigger_cooldown", None) if svc_mod is not None else None
+            if callable(cross_fn):
+                try:
+                    td = cross_fn(prefs, dict(auto_origin) if isinstance(auto_origin, Mapping) else None)
+                    if isinstance(td, timedelta):
+                        return max(0.0, float(td.total_seconds()))
+                except Exception:
+                    pass
+            rhythm_mod = self._import_v2_module(api, "proactive.rhythm") if api is not None else None
+            base_fn = getattr(rhythm_mod, "base_interval_seconds", None) if rhythm_mod is not None else None
+            if callable(base_fn):
+                try:
+                    sec = float(base_fn(prefs))
+                    if sec >= 0.0:
+                        return sec
+                except Exception:
+                    pass
+            pvals = getattr(prefs, "values", None)
+            if isinstance(pvals, Mapping):
+                for key in (
+                    "contact_cooldown_minutes",
+                    "min_interval_minutes",
+                    "proactive_interval_minutes",
+                    "interval_minutes",
+                ):
+                    raw = pvals.get(key)
+                    if isinstance(raw, (int, float)) and not isinstance(raw, bool) and raw >= 0:
+                        return float(raw) * 60.0
+        return 3600.0
+
+    async def has_recent_delivered_contact(
+        self,
+        *,
+        application: Any,
+        target_ctx: Any,
+        at: datetime,
+        api: Any = None,
+        auto_origin: Mapping[str, Any] | None = None,
+        cooldown_s: float | None = None,
+    ) -> bool | None:
+        """Read-only check whether a companion proactive contact was ACTUALLY delivered within cooldown.
+
+        Returns:
+        - `True`: confirmed `state='delivered'` contact exists inside the cooldown window.
+        - `False`: delivery ledger/snapshot verified ZERO confirmed deliveries inside the window
+          (e.g., cooldown was falsely tripped by a failed/crashed `proactive.compose` task).
+        - `None`: legacy/minimal companion mock exposes no delivery ledger or rhythm snapshot
+          (callers should preserve fail-safe backward compatibility).
+        """
+        proactive_svc = getattr(application, "proactive", None) if application is not None else None
+        runtime = getattr(application, "runtime", None) if application is not None else None
+
+        def _probe() -> bool | None:
+            prefs = None
+            if proactive_svc is not None:
+                prefs_svc = getattr(proactive_svc, "preferences", None)
+                read_fn = getattr(prefs_svc, "read", None) if prefs_svc is not None else None
+                if callable(read_fn):
+                    try:
+                        out = read_fn(target_ctx, observed_at=at)
+                        if getattr(out, "is_success", False):
+                            prefs = out.unwrap()
+                        elif not hasattr(out, "is_success") and out is not None:
+                            prefs = out
+                    except Exception:
+                        prefs = None
+
+            eff_cooldown_s = (
+                max(0.0, float(cooldown_s))
+                if cooldown_s is not None
+                else self._resolve_proactive_cooldown_seconds(
+                    api=api,
+                    application=application,
+                    target_ctx=target_ctx,
+                    at=at,
+                    auto_origin=auto_origin,
+                    prefs=prefs,
+                )
+            )
+            if eff_cooldown_s <= 0.0:
+                return False
+
+            # 1. Prefer explicit delivered-only cooldown API if exposed.
+            for fn_name in ("recent_delivered_cooldown_blocking", "recent_delivered_contact_blocking"):
+                fn = getattr(proactive_svc, fn_name, None) if proactive_svc is not None else None
+                if callable(fn):
+                    try:
+                        return bool(fn(target_ctx, at, timedelta(seconds=eff_cooldown_s)))
+                    except Exception:
+                        pass
+
+            # 2. Prefer `proactive.budget.rhythm_snapshot()` (strictly queries `d.state = 'delivered'`).
+            budget_svc = getattr(proactive_svc, "budget", None) if proactive_svc is not None else None
+            rhythm_fn = getattr(budget_svc, "rhythm_snapshot", None) if budget_svc is not None else None
+            if callable(rhythm_fn) and prefs is not None:
+                try:
+                    snap = rhythm_fn(target_ctx, prefs, at)
+                    if isinstance(snap, Mapping):
+                        if "seconds_since_last_delivery" in snap:
+                            sec = snap.get("seconds_since_last_delivery")
+                            if sec is None:
+                                return False
+                            if isinstance(sec, (int, float)) and not isinstance(sec, bool):
+                                return 0.0 <= float(sec) < eff_cooldown_s
+                        if "minutes_since_last_delivery" in snap:
+                            mins = snap.get("minutes_since_last_delivery")
+                            if mins is None:
+                                return False
+                            if isinstance(mins, (int, float)) and not isinstance(mins, bool):
+                                return 0.0 <= float(mins) * 60.0 < eff_cooldown_s
+                except Exception as exc:
+                    logger.debug("rhythm_snapshot() delivered-cooldown probe skipped: %s", exc)
+
+            # 3. Direct read-only SQLite probe over `proactive_contacts` + `background_deliveries`
+            #    strictly requiring `d.state = 'delivered'`, comparing parsed canonical UTC datetimes
+            #    so 'Z' suffixes and non-UTC offsets (e.g. '+08:00') never miscompare lexicographically.
+            origin_key = str(getattr(target_ctx, "key", "") or "").strip()
+            if runtime is None or not origin_key:
+                return None
+
+            now_utc = _ensure_utc(at)
+            cutoff_utc = now_utc - timedelta(seconds=eff_cooldown_s)
+            now_iso = now_utc.isoformat()
+            delivered_base_sql = (
+                "SELECT d.delivered_at FROM proactive_contacts c "
+                "JOIN background_deliveries d "
+                "  ON json_extract(d.request_json, '$.source_ref') = c.contact_id "
+                "WHERE c.origin_key = ? AND d.owner = 'proactive.contact' "
+                "  AND d.state = 'delivered' "
+                "  AND d.delivered_at IS NOT NULL "
+                "  AND COALESCE(json_extract(c.record_json, '$.administrator_test'), 0) = 0 "
+                "  AND (julianday(d.delivered_at) IS NULL OR julianday(d.delivered_at) <= julianday(?)) "
+                "ORDER BY COALESCE(julianday(d.delivered_at), -1e99) DESC, d.delivered_at DESC "
+            )
+            params = (origin_key, now_iso)
+
+            def _extract_delivered_ts(row: Any) -> datetime | None:
+                if row is None:
+                    return None
+                if isinstance(row, Mapping):
+                    raw_ts = row.get("delivered_at")
+                elif isinstance(row, (tuple, list)):
+                    raw_ts = row[0] if row else None
+                else:
+                    try:
+                        raw_ts = row["delivered_at"]
+                    except Exception:
+                        try:
+                            raw_ts = row[0]
+                        except Exception:
+                            raw_ts = row
+                return _parse_utc_datetime(raw_ts)
+
+            def _any_in_window(rows: Sequence[Any]) -> bool:
+                for row in rows:
+                    ts = _extract_delivered_ts(row)
+                    if ts is not None and cutoff_utc < ts <= now_utc:
+                        return True
+                return False
+
+            try:
+                ro_ctx = getattr(runtime, "read_only_snapshot", None)
+                if callable(ro_ctx):
+                    with ro_ctx() as conn:
+                        if conn is not None and callable(getattr(conn, "execute", None)):
+                            rows = conn.execute(delivered_base_sql + "LIMIT 20", params).fetchall()
+                            return _any_in_window(rows)
+                read_one = getattr(runtime, "read_one", None)
+                if callable(read_one):
+                    row = read_one(delivered_base_sql + "LIMIT 1", params)
+                    return _any_in_window([row] if row is not None else [])
+            except Exception as exc:
+                logger.debug("SQLite delivered-cooldown probe skipped: %s", exc)
+                return None
+            return None
+
+        try:
+            return await self._run_read_only(runtime, _probe)
+        except Exception as exc:
+            logger.debug("has_recent_delivered_contact failed: %s", exc)
+            return None
 
     @staticmethod
     def _check_proactive_denied(application: Any, target_ctx: Any, at: datetime) -> bool:
@@ -3589,13 +3975,18 @@ class CompanionBridge:
         raw_lease = raw.get("life_lease")
         life_lease = dict(raw_lease) if isinstance(raw_lease, Mapping) else None
 
+        daily_used_raw = (
+            raw_proactive.get("daily_delivered")
+            if raw_proactive.get("daily_delivered") is not None
+            else raw_proactive.get("daily_used")
+        )
         chat_context: dict[str, Any] = {
             "foreground_busy": bool(raw_proactive.get("foreground_busy", False)),
             "proactive_denied": bool(raw_proactive.get("proactive_denied", False)),
             "proactive_policy_reason": str(raw_proactive.get("proactive_policy_reason") or ""),
             "quiet_hours_active": bool(raw_proactive.get("quiet_hours_active", False)),
             "quiet_window": str(raw_proactive.get("quiet_window") or ""),
-            "companion_daily_used": self._safe_nonneg_int(raw_proactive.get("daily_used"), 0),
+            "companion_daily_used": self._safe_nonneg_int(daily_used_raw, 0),
             "companion_daily_limit": self._safe_nonneg_int(raw_proactive.get("daily_limit"), 0),
             "last_input_at": raw_proactive.get("last_input_at"),
             "minutes_since_last_user_msg": raw_proactive.get("minutes_since_last_user_msg"),
@@ -3609,6 +4000,16 @@ class CompanionBridge:
                 if isinstance(item, Mapping)
             ],
         }
+        for opt_key in (
+            "recent_contact_delivered",
+            "delivered_within_cooldown",
+            "last_delivered_at",
+            "minutes_since_last_delivery",
+            "last_contact_state",
+            "recent_contact_cooldown",
+        ):
+            if opt_key in raw_proactive:
+                chat_context[opt_key] = raw_proactive.get(opt_key)
 
         return RoleContextSnapshot(
             companion_connected=True,
@@ -4123,10 +4524,32 @@ class CompanionBridge:
                             try:
                                 usage_doc = budget_svc.delivery_usage(target_ctx, prefs, at)
                                 sess_doc = usage_doc.get("session", {}) if isinstance(usage_doc, Mapping) else {}
-                                chat["companion_daily_used"] = int(sess_doc.get("used") or 0)
-                                chat["companion_daily_limit"] = int(sess_doc.get("limit") or 0)
+                                if sess_doc.get("delivered") is not None:
+                                    chat["companion_daily_used"] = self._safe_nonneg_int(
+                                        sess_doc.get("delivered"), 0
+                                    )
+                                elif sess_doc.get("actual") is not None:
+                                    chat["companion_daily_used"] = self._safe_nonneg_int(
+                                        sess_doc.get("actual"), 0
+                                    )
+                                else:
+                                    chat["companion_daily_used"] = self._safe_nonneg_int(
+                                        sess_doc.get("used"), 0
+                                    )
+                                chat["companion_daily_limit"] = self._safe_nonneg_int(
+                                    sess_doc.get("limit"), 0
+                                )
                             except Exception as exc:
                                 logger.debug("proactive.budget.delivery_usage() skipped: %s", exc)
+                        if budget_svc is not None and callable(getattr(budget_svc, "rhythm_snapshot", None)):
+                            try:
+                                rhythm_doc = budget_svc.rhythm_snapshot(target_ctx, prefs, at)
+                                if isinstance(rhythm_doc, Mapping) and "minutes_since_last_delivery" in rhythm_doc:
+                                    chat["minutes_since_last_delivery"] = rhythm_doc.get(
+                                        "minutes_since_last_delivery"
+                                    )
+                            except Exception as exc:
+                                logger.debug("proactive.budget.rhythm_snapshot() skipped: %s", exc)
 
                 bg_hist = getattr(application, "background_history", None) or getattr(
                     proactive_svc, "history", None
