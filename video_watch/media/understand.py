@@ -3924,7 +3924,7 @@ class VideoUnderstandingEngine:
                 seg_total_budget = self._tier1_total_budget_s
                 seg_routes = self.select_native_video_providers()
                 for idx, (pid, prov, mode_name) in enumerate(seg_routes):
-                    elapsed = max(0.0, self._clock() - seg_started)
+                    elapsed = 0.0 if idx == 0 else max(0.0, self._clock() - seg_started)
                     remaining = seg_total_budget - elapsed
                     if idx > 0 and remaining < min(2.0, seg_per_attempt):
                         logger.info(
@@ -4190,7 +4190,7 @@ class VideoUnderstandingEngine:
         clean_pref = str(preferred_provider_id or "").strip()
 
         for idx, (pid, prov, mode_name) in enumerate(routes):
-            elapsed = max(0.0, self._clock() - tier1_started)
+            elapsed = 0.0 if idx == 0 else max(0.0, self._clock() - tier1_started)
             remaining = total_budget_s - elapsed
             if idx > 0 and remaining < min(2.0, per_attempt_cap):
                 logger.info(

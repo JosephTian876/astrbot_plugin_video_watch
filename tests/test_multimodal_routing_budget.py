@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 import types
 from pathlib import Path
 from typing import Any
@@ -524,6 +525,7 @@ async def test_gemini_prepare_query_config_omits_temperature_from_conversation_i
     single_engine = VideoUnderstandingEngine(
         _FakeContext([prov]),
         WatchConfig(provider_id="gem_prep", llm_timeout_s=60.0),
+        clock=time.perf_counter,
         tier1_attempt_timeout_s=20.0,
         tier1_total_budget_s=45.0,
     )
