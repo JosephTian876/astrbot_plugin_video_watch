@@ -131,12 +131,32 @@ _UNSUPPORTED_MEDIA_MARKERS: tuple[str, ...] = (
     "video/mp4",
     "video_url",
     "unknown variant",
-    "unprocessable entity",
     "audio/mp3",
     "audio/mpeg",
     "does not support audio",
     "does not support video",
     "multimodal",
+)
+
+_HTTP_422_MEDIA_CUES: tuple[str, ...] = (
+    "video_url",
+    "video/mp4",
+    "video",
+    "image_url",
+    "image/",
+    "image",
+    "input_audio",
+    "audio/",
+    "audio",
+    "mime",
+    "media",
+    "variant",
+    "content_type",
+    "content type",
+    "content",
+    "multimodal",
+    "format",
+    "modality",
 )
 
 _UNSUPPORTED_VIDEO_MARKERS: tuple[str, ...] = (
@@ -162,6 +182,59 @@ _TRANSIENT_CONNECTION_MARKERS: tuple[str, ...] = (
     "cannot connect to host",
 )
 
+_CONTENT_SAFETY_ERROR_MARKERS: tuple[str, ...] = (
+    "prohibited_content",
+    "content_policy_violation",
+    "content_filter",
+    "content management policy",
+    "safety system",
+    "blocked by safety",
+    "safety_filter",
+    "harm_category",
+    "inappropriate content",
+    "sensitive content",
+    "内容安全",
+    "敏感内容",
+    "违规内容",
+)
+
+_TRANSIENT_PROVIDER_ERROR_MARKERS: tuple[str, ...] = (
+    "error code: 429",
+    "http 429",
+    "status 429",
+    "status_code=429",
+    "too many requests",
+    "rate limit",
+    "ratelimit",
+    "resource_exhausted",
+    "error code: 500",
+    "error code: 502",
+    "error code: 503",
+    "error code: 504",
+    "http 500",
+    "http 502",
+    "http 503",
+    "http 504",
+    "status 500",
+    "status 502",
+    "status 503",
+    "status 504",
+    "status_code=500",
+    "status_code=502",
+    "status_code=503",
+    "status_code=504",
+    "internal server error",
+    "bad gateway",
+    "service unavailable",
+    "gateway timeout",
+    "server disconnected",
+    "remote protocol error",
+    "read timeout",
+    "write timeout",
+    "timed out",
+    "overloaded",
+)
+
 _MULTIMODAL_NAME_RE = re.compile(
     r"(?:^|[^a-z0-9])(?:"
     r"vl\d*|vision|omni|multimodal|gemini|"
@@ -183,12 +256,13 @@ _TEXT_ONLY_MODEL_RE = re.compile(
     r"gpt-3\.5|o1-mini|o3-mini|"
     r"moonshot-v1|kimi-k2(?!\.[5-9])|"
     r"doubao-(?:lite|pro)|"
-    r"text-embedding|bge-|rerank"
+    r"text-embedding|bge-[a-z0-9._-]+|rerank"
     r")(?:$|[^a-z0-9.])",
     re.IGNORECASE,
 )
 
 DEFAULT_TIER1_ATTEMPT_TIMEOUT_S = 20.0
+DEFAULT_TIER1_PRIMARY_TIMEOUT_S = 30.0
 DEFAULT_TIER1_TOTAL_BUDGET_S = 45.0
 DEFAULT_TRANSIENT_COOLDOWN_TTL_S = 180.0
 DEFAULT_VIDEO_UNSUPPORTED_TTL_S = 1800.0
@@ -346,23 +420,45 @@ def is_model_not_found_error(err: Any) -> bool:
     return any(marker in text for marker in _MODEL_NOT_FOUND_MARKERS)
 
 
+def _extract_error_status_code(err: Any) -> int | None:
+    for raw in (
+        getattr(err, "status_code", None),
+        getattr(getattr(err, "response", None), "status_code", None),
+        getattr(err, "code", None),
+    ):
+        if isinstance(raw, int) and not isinstance(raw, bool):
+            return raw
+        if isinstance(raw, str) and raw.strip().isdigit():
+            try:
+                return int(raw.strip())
+            except ValueError:
+                pass
+    return None
+
+
 def is_unsupported_media_error(err: Any) -> bool:
-    status = getattr(err, "status_code", None)
-    if status is None:
-        resp = getattr(err, "response", None)
-        status = getattr(resp, "status_code", None)
-    if status == 422:
-        return True
+    status = _extract_error_status_code(err)
     text = str(err or "").lower()
+    is_422 = status == 422 or any(
+        tok in text
+        for tok in (
+            "error code: 422",
+            "http 422",
+            "status 422",
+            "status_code=422",
+            "unprocessable entity",
+        )
+    )
+    if is_422:
+        return any(cue in text for cue in _HTTP_422_MEDIA_CUES) or any(
+            marker in text for marker in _UNSUPPORTED_MEDIA_MARKERS
+        )
     return any(marker in text for marker in _UNSUPPORTED_MEDIA_MARKERS)
 
 
 def is_unsupported_video_error(err: Any) -> bool:
     """Detect HTTP 422 / schema / modality rejections for native video (`video_url` / `video/mp4`)."""
-    status = getattr(err, "status_code", None)
-    if status is None:
-        resp = getattr(err, "response", None)
-        status = getattr(resp, "status_code", None)
+    status = _extract_error_status_code(err)
     if status == 422:
         return True
     text = str(err or "").lower()
@@ -385,6 +481,51 @@ def is_transient_connection_error(err: Any) -> bool:
         return True
     text = str(err or "").lower()
     return any(marker in text for marker in _TRANSIENT_CONNECTION_MARKERS)
+
+
+def is_transient_provider_error(err: Any) -> bool:
+    """Detect transient timeout/429/5xx/network transport failures eligible for short cooldown.
+
+    Explicitly excludes local pre-send validation errors (`ValueError`, etc.) and content
+    safety refusals so a single video's policy rejection never cools down a healthy provider.
+    """
+    if isinstance(err, (ValueError, TypeError, KeyError, AttributeError)):
+        return False
+    if isinstance(
+        err,
+        (
+            asyncio.TimeoutError,
+            TimeoutError,
+            httpx.TimeoutException,
+            httpx.TransportError,
+        ),
+    ) or is_transient_connection_error(err):
+        return True
+    status = _extract_error_status_code(err)
+    if status is not None:
+        return status == 429 or 500 <= status <= 599
+    text = str(err or "").lower()
+    if any(marker in text for marker in _CONTENT_SAFETY_ERROR_MARKERS):
+        return False
+    cls_name = type(err).__name__.lower()
+    if cls_name in (
+        "ratelimiterror",
+        "apitimeouterror",
+        "internalservererror",
+        "serviceunavailable",
+        "serviceunavailableerror",
+        "badgatewayerror",
+        "gatewaytimeouterror",
+        "readtimeout",
+        "writetimeout",
+        "pooltimeout",
+        "remoteprotocolerror",
+        "protocolerror",
+        "networkerror",
+        "resourceexhausted",
+    ):
+        return True
+    return any(marker in text for marker in _TRANSIENT_PROVIDER_ERROR_MARKERS)
 
 
 def detect_vision_refusal(text: str, *, expect_visual: bool = True) -> str | None:
@@ -2379,7 +2520,7 @@ class VideoUnderstandingEngine:
         clock: Callable[[], float] | None = None,
         dead_provider_ttl_s: float = 600.0,
         decision_client: Any = None,
-        tier1_attempt_timeout_s: float = DEFAULT_TIER1_ATTEMPT_TIMEOUT_S,
+        tier1_attempt_timeout_s: float | None = None,
         tier1_total_budget_s: float = DEFAULT_TIER1_TOTAL_BUDGET_S,
         transient_cooldown_ttl_s: float = DEFAULT_TRANSIENT_COOLDOWN_TTL_S,
         video_unsupported_ttl_s: float = DEFAULT_VIDEO_UNSUPPORTED_TTL_S,
@@ -2389,7 +2530,15 @@ class VideoUnderstandingEngine:
         self.config = config or WatchConfig()
         self._clock = clock or time.monotonic
         self._dead_provider_ttl_s = max(0.0, float(dead_provider_ttl_s))
-        self._tier1_attempt_timeout_s = max(0.05, float(tier1_attempt_timeout_s))
+        self._tier1_attempt_timeout_explicit = tier1_attempt_timeout_s is not None
+        self._tier1_attempt_timeout_s = max(
+            0.05,
+            float(
+                DEFAULT_TIER1_ATTEMPT_TIMEOUT_S
+                if tier1_attempt_timeout_s is None
+                else tier1_attempt_timeout_s
+            ),
+        )
         self._tier1_total_budget_s = max(0.05, float(tier1_total_budget_s))
         self._transient_cooldown_ttl_s = max(0.0, float(transient_cooldown_ttl_s))
         self._video_unsupported_ttl_s = max(0.0, float(video_unsupported_ttl_s))
@@ -2469,7 +2618,7 @@ class VideoUnderstandingEngine:
             self._mark_provider_video_unsupported(provider_id)
         elif is_transient_connection_error(exc):
             self._record_provider_transient_failure(provider_id, immediate=True)
-        else:
+        elif is_transient_provider_error(exc):
             self._record_provider_transient_failure(provider_id, immediate=False)
 
     def _all_context_providers(self) -> list[Any]:
@@ -3922,6 +4071,26 @@ class VideoUnderstandingEngine:
                     float(self.config.llm_timeout_s), self._tier1_attempt_timeout_s
                 )
                 seg_total_budget = self._tier1_total_budget_s
+                seg_single_route_cap = min(
+                    float(self.config.llm_timeout_s), seg_total_budget
+                )
+                seg_explicit_primary_ids = {
+                    pid
+                    for pid in (
+                        str(self.config.native_video_provider_id or "").strip(),
+                        str(self.config.provider_id or "").strip(),
+                    )
+                    if pid
+                }
+                seg_primary_hop_cap = (
+                    min(
+                        float(self.config.llm_timeout_s),
+                        DEFAULT_TIER1_PRIMARY_TIMEOUT_S,
+                        seg_total_budget,
+                    )
+                    if not self._tier1_attempt_timeout_explicit
+                    else seg_per_attempt
+                )
                 seg_routes = self.select_native_video_providers()
                 for idx, (pid, prov, mode_name) in enumerate(seg_routes):
                     elapsed = 0.0 if idx == 0 else max(0.0, self._clock() - seg_started)
@@ -3933,9 +4102,28 @@ class VideoUnderstandingEngine:
                             seg_total_budget,
                         )
                         break
-                    attempt_timeout = (
-                        min(seg_per_attempt, remaining) if remaining > 0 else seg_per_attempt
-                    )
+                    if len(seg_routes) == 1:
+                        attempt_timeout = (
+                            min(seg_single_route_cap, remaining)
+                            if remaining > 0
+                            else seg_single_route_cap
+                        )
+                    elif (
+                        idx == 0
+                        and not self._tier1_attempt_timeout_explicit
+                        and pid in seg_explicit_primary_ids
+                    ):
+                        attempt_timeout = (
+                            min(seg_primary_hop_cap, remaining)
+                            if remaining > 0
+                            else seg_primary_hop_cap
+                        )
+                    else:
+                        attempt_timeout = (
+                            min(seg_per_attempt, remaining)
+                            if remaining > 0
+                            else seg_per_attempt
+                        )
                     try:
                         if mode_name == "native_video_gemini":
                             text, _tokens = await self._call_gemini_native_video(
@@ -4188,6 +4376,24 @@ class VideoUnderstandingEngine:
         )
         single_route_cap = min(float(self.config.llm_timeout_s), total_budget_s)
         clean_pref = str(preferred_provider_id or "").strip()
+        explicit_primary_ids = {
+            pid
+            for pid in (
+                clean_pref,
+                str(self.config.native_video_provider_id or "").strip(),
+                str(self.config.provider_id or "").strip(),
+            )
+            if pid
+        }
+        primary_hop_cap = (
+            min(
+                float(self.config.llm_timeout_s),
+                DEFAULT_TIER1_PRIMARY_TIMEOUT_S,
+                total_budget_s,
+            )
+            if not self._tier1_attempt_timeout_explicit
+            else per_attempt_cap
+        )
 
         for idx, (pid, prov, mode_name) in enumerate(routes):
             elapsed = 0.0 if idx == 0 else max(0.0, self._clock() - tier1_started)
@@ -4200,7 +4406,7 @@ class VideoUnderstandingEngine:
                     len(routes) - idx,
                 )
                 break
-            if timeout_override_s is not None and clean_pref and pid == clean_pref:
+            if timeout_override_s is not None and (not clean_pref or pid == clean_pref):
                 attempt_timeout = (
                     min(float(timeout_override_s), remaining)
                     if remaining > 0
@@ -4211,6 +4417,16 @@ class VideoUnderstandingEngine:
                     min(single_route_cap, remaining)
                     if remaining > 0
                     else single_route_cap
+                )
+            elif (
+                idx == 0
+                and not self._tier1_attempt_timeout_explicit
+                and pid in explicit_primary_ids
+            ):
+                attempt_timeout = (
+                    min(primary_hop_cap, remaining)
+                    if remaining > 0
+                    else primary_hop_cap
                 )
             else:
                 attempt_timeout = (
@@ -4314,7 +4530,7 @@ class VideoUnderstandingEngine:
                     continue
                 elif is_transient_connection_error(exc):
                     self._record_provider_transient_failure(pid, immediate=True)
-                else:
+                elif is_transient_provider_error(exc):
                     self._record_provider_transient_failure(pid, immediate=False)
                 logger.info("Tier 2 keyframes+audio failed on %s: %s", pid, exc)
                 continue
@@ -4453,7 +4669,7 @@ class VideoUnderstandingEngine:
                     self._mark_provider_dead(pid)
                 elif is_transient_connection_error(exc):
                     self._record_provider_transient_failure(pid, immediate=True)
-                elif isinstance(exc, (asyncio.TimeoutError, TimeoutError)):
+                elif is_transient_provider_error(exc):
                     self._record_provider_transient_failure(pid, immediate=False)
                 logger.info("Tier 3 (%s) failed on %s: %s", mode_used, pid, exc)
                 continue

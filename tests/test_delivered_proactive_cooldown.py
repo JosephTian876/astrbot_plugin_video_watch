@@ -482,3 +482,494 @@ async def test_real_bridge_wired_to_proactive_orchestrator_delivered_cooldown_co
     finally:
         await store.close()
         rt.close()
+
+
+@pytest.mark.asyncio
+async def test_inflight_proactive_contact_blocks_unanchored_retry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P0-1: In-flight window/linked-group/SQLite delivery or running task strictly blocks unanchored retry."""
+    now = datetime(2026, 12, 16, 13, 30, 41, tzinfo=timezone.utc)
+    bridge = CompanionBridge(context=None, config=CompanionBridgeConfig())
+
+    # A. proactive.has_inflight_contact returns active stage ("task_in_flight") -> strictly 1 call
+    api_stage = _FakeMultiTargetPCAPI(candidates=("10000033",), core_candidates=("10000033",))
+    api_stage.application.now = lambda: now
+    _attach_anchored_schedule(api_stage)
+    api_stage.proactive.has_inflight_contact = lambda _ctx, _at: "task_in_flight"
+    stage_calls: list[Any] = []
+
+    async def _contact_stage(ctx: Any, opp: Any, intents: Any, **kwargs: Any) -> Any:
+        stage_calls.append(kwargs.get("automatic_origin"))
+        return _cooldown_failure()
+
+    api_stage.proactive.contact = _contact_stage
+    _install_fake_pc(monkeypatch, api_stage)
+    out_stage = await bridge.submit_proactive_share(_sample_digest(), reason="inflight-stage", now=now)
+    assert out_stage.accepted is False
+    assert out_stage.reason.startswith("contact_recent_cooldown")
+    assert len(stage_calls) == 1
+    assert out_stage.cooldown_signal is not None and out_stage.cooldown_signal.get("delivered") is True
+
+    # B. Linked-group `group_has_inflight_contact` returns True -> strictly 1 call
+    api_group = _FakeMultiTargetPCAPI(candidates=("10000033",), core_candidates=("10000033",))
+    api_group.application.now = lambda: now
+    _attach_anchored_schedule(api_group)
+    api_group.proactive._linked_group_contexts = lambda ctx: (
+        SimpleNamespace(group_has_inflight_contact=lambda _ctxs, *, at=None, contacts=None: True),
+        SimpleNamespace(group_id="lg-1"),
+        (ctx,),
+    )
+    group_calls: list[Any] = []
+
+    async def _contact_group(ctx: Any, opp: Any, intents: Any, **kwargs: Any) -> Any:
+        group_calls.append(kwargs.get("automatic_origin"))
+        return _cooldown_failure()
+
+    api_group.proactive.contact = _contact_group
+    _install_fake_pc(monkeypatch, api_group)
+    out_group = await bridge.submit_proactive_share(_sample_digest(), reason="inflight-group", now=now)
+    assert out_group.accepted is False
+    assert len(group_calls) == 1
+
+    # C. SQLite unexpired pending/dispatched/accepted/unknown background_deliveries & running execution_tasks
+    rt = _InMemoryCompanionRuntime()
+    try:
+        api_sql = _FakeMultiTargetPCAPI(candidates=("10000033",), core_candidates=("10000033",))
+        api_sql.application.now = lambda: now
+        api_sql.application.runtime = rt
+        _attach_anchored_schedule(api_sql)
+        _sess, app, target_ctx = api_sql.mobile_target_context("10000033")
+
+        # Expired pending delivery (deadline <= now) must NOT block
+        rt.conn.execute(
+            "INSERT INTO proactive_contacts VALUES (?, ?, ?, ?, ?)",
+            ("cid-exp", "t-exp", "aiocqhttp_main:10000033", json.dumps({"administrator_test": 0}), "hi"),
+        )
+        rt.conn.execute(
+            "INSERT INTO background_deliveries VALUES (?, ?, ?, ?, ?, ?)",
+            (
+                "deliv-exp",
+                "proactive.contact",
+                "pending",
+                "",
+                json.dumps({"source_ref": "cid-exp", "deadline_at": (now - timedelta(minutes=1)).isoformat()}),
+                None,
+            ),
+        )
+        # Diagnostic task must NOT block
+        rt.conn.execute(
+            "INSERT INTO execution_tasks VALUES (?, ?, ?, ?, ?)",
+            ("diagnostic-1", "aiocqhttp_main:10000033", "proactive.compose", "running", now.isoformat()),
+        )
+        rt.conn.commit()
+        assert (
+            await bridge.has_recent_delivered_contact(
+                api=api_sql, application=app, target_ctx=target_ctx, at=now, cooldown_s=3600.0
+            )
+            is False
+        )
+
+        # Active unexpired dispatched delivery -> MUST block (True)
+        rt.conn.execute(
+            "INSERT INTO proactive_contacts VALUES (?, ?, ?, ?, ?)",
+            ("cid-act", "t-act", "aiocqhttp_main:10000033", json.dumps({"administrator_test": 0}), "hi"),
+        )
+        rt.conn.execute(
+            "INSERT INTO background_deliveries VALUES (?, ?, ?, ?, ?, ?)",
+            (
+                "deliv-act",
+                "proactive.contact",
+                "dispatched",
+                "",
+                json.dumps({"source_ref": "cid-act", "deadline_at": (now + timedelta(minutes=10)).isoformat()}),
+                None,
+            ),
+        )
+        rt.conn.commit()
+        sql_calls: list[Any] = []
+
+        async def _contact_sql(ctx: Any, opp: Any, intents: Any, **kwargs: Any) -> Any:
+            sql_calls.append(kwargs.get("automatic_origin"))
+            return _cooldown_failure()
+
+        api_sql.proactive.contact = _contact_sql
+        _install_fake_pc(monkeypatch, api_sql)
+        out_sql = await bridge.submit_proactive_share(_sample_digest(), reason="inflight-sql-deliv", now=now)
+        assert out_sql.accepted is False
+        assert len(sql_calls) == 1
+
+        # Remove active delivery, insert non-terminal execution_task (proactive.judge / running) -> MUST block
+        rt.conn.execute("DELETE FROM background_deliveries WHERE delivery_id = 'deliv-act'")
+        rt.conn.execute(
+            "INSERT INTO execution_tasks VALUES (?, ?, ?, ?, ?)",
+            ("task-running-1", "aiocqhttp_main:10000033", "proactive.judge", "running", now.isoformat()),
+        )
+        rt.conn.commit()
+        assert (
+            await bridge.has_recent_delivered_contact(
+                api=api_sql, application=app, target_ctx=target_ctx, at=now, cooldown_s=3600.0
+            )
+            is True
+        )
+    finally:
+        rt.close()
+
+
+@pytest.mark.asyncio
+async def test_kill_switch_blocks_inline_and_bypass_unanchored_retry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P0-2: Companion kill-switch / automatic_enabled=False blocks both inline and bypass retries."""
+    now = datetime(2026, 12, 16, 13, 30, 41, tzinfo=timezone.utc)
+    bridge = CompanionBridge(context=None, config=CompanionBridgeConfig())
+
+    # A. kill_switch_reason() = 'contact_intensity_off' blocks inline unanchored retry (0 automatic_origin=None calls)
+    rt = _InMemoryCompanionRuntime()
+    try:
+        api = _FakeMultiTargetPCAPI(candidates=("10000033",), core_candidates=("10000033",))
+        api.application.now = lambda: now
+        api.application.runtime = rt
+        _attach_anchored_schedule(api)
+        api.proactive.preferences = SimpleNamespace(
+            read=lambda _ctx, observed_at=None: SimpleNamespace(
+                kill_switch_reason=lambda: "contact_intensity_off",
+                values={"proactive_intensity_preset": "off"},
+            )
+        )
+        origins_seen: list[Any] = []
+
+        async def _contact(ctx: Any, opp: Any, intents: Any, **kwargs: Any) -> Any:
+            origins_seen.append(kwargs.get("automatic_origin"))
+            return _cooldown_failure()
+
+        api.proactive.contact = _contact
+        _install_fake_pc(monkeypatch, api)
+
+        out = await bridge.submit_proactive_share(_sample_digest(), reason="kill-inline", now=now)
+        assert out.accepted is False
+        assert out.skipped_count == 1
+        assert out.reason == "contact_intensity_off"
+        assert len(origins_seen) == 1
+        assert origins_seen[0] is not None  # NEVER downgraded to automatic_origin=None!
+        assert out.cooldown_signal is not None
+        assert out.cooldown_signal.get("kill_switch") is True
+        assert out.cooldown_signal.get("already_retried") is True
+
+        # B. bypass_stale_cooldown=True with automatic_enabled=False -> blocked BEFORE calling contact() (0 calls!)
+        origins_seen.clear()
+        api.proactive.preferences = SimpleNamespace(
+            read=lambda _ctx, observed_at=None: SimpleNamespace(
+                values={"enabled": True, "automatic_enabled": False},
+            )
+        )
+        out_bypass = await bridge.submit_proactive_share(
+            _sample_digest(), reason="kill-bypass", now=now, bypass_stale_cooldown=True
+        )
+        assert out_bypass.accepted is False
+        assert out_bypass.skipped_count == 1
+        assert out_bypass.reason == "contact_automatic_disabled"
+        assert origins_seen == []
+
+        # C. Master enabled=False -> blocked with proactive_disabled, 0 unanchored calls
+        api.proactive.preferences = SimpleNamespace(
+            read=lambda _ctx, observed_at=None: SimpleNamespace(values={"enabled": False})
+        )
+        out_master = await bridge.submit_proactive_share(
+            _sample_digest(), reason="kill-master", now=now, bypass_stale_cooldown=True
+        )
+        assert out_master.accepted is False
+        assert out_master.reason == "proactive_disabled"
+        assert origins_seen == []
+    finally:
+        rt.close()
+
+
+@pytest.mark.asyncio
+async def test_cross_account_linked_delivery_blocks_unanchored_retry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P0-3: Cross-account `runtime_metadata` (`account-link-delivery:`) blocks unanchored retry."""
+    now = datetime(2026, 12, 16, 13, 30, 41, tzinfo=timezone.utc)
+    bridge = CompanionBridge(context=None, config=CompanionBridgeConfig())
+    rt = _InMemoryCompanionRuntime()
+    try:
+        rt.conn.execute(
+            "CREATE TABLE runtime_metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
+        )
+        api = _FakeMultiTargetPCAPI(candidates=("10000033",), core_candidates=("10000033",))
+        api.application.now = lambda: now
+        api.application.runtime = rt
+        _attach_anchored_schedule(api)
+        _sess, app, target_ctx = api.mobile_target_context("10000033")
+
+        # 1. Expired (>60m) and administrator_test=1 linked deliveries must NOT block
+        rt.conn.execute(
+            "INSERT INTO proactive_contacts VALUES (?, ?, ?, ?, ?)",
+            ("cid-admin-link", "t-adm", "douyin_main:9999", json.dumps({"administrator_test": 1}), "test"),
+        )
+        rt.conn.execute(
+            "INSERT INTO runtime_metadata VALUES (?, ?)",
+            (
+                "account-link-delivery:expired",
+                json.dumps(
+                    {
+                        "source_key": "douyin_main:9999",
+                        "target_key": "aiocqhttp_main:10000033",
+                        "logical_key": "cid-old-link",
+                        "state": "delivered",
+                        "at": (now - timedelta(minutes=90)).isoformat(),
+                    }
+                ),
+            ),
+        )
+        rt.conn.execute(
+            "INSERT INTO runtime_metadata VALUES (?, ?)",
+            (
+                "account-link-delivery:adm",
+                json.dumps(
+                    {
+                        "source_key": "douyin_main:9999",
+                        "target_key": "aiocqhttp_main:10000033",
+                        "logical_key": "cid-admin-link",
+                        "state": "delivered",
+                        "at": (now - timedelta(minutes=5)).isoformat(),
+                    }
+                ),
+            ),
+        )
+        rt.conn.commit()
+        assert (
+            await bridge.has_recent_delivered_contact(
+                api=api, application=app, target_ctx=target_ctx, at=now, cooldown_s=3600.0
+            )
+            is False
+        )
+
+        # 2. Recent cross-account delivered row (with +08:00 offset) -> MUST block unanchored retry!
+        rt.conn.execute(
+            "INSERT INTO runtime_metadata VALUES (?, ?)",
+            (
+                "account-link-delivery:recent-delivered",
+                json.dumps(
+                    {
+                        "source_key": "douyin_main:9999",
+                        "target_key": "aiocqhttp_main:10000033",
+                        "logical_key": "cid-linked-real",
+                        "state": "delivered",
+                        "at": "2026-12-16T21:15:00+08:00",  # 13:15:00Z = 15m41s ago
+                    }
+                ),
+            ),
+        )
+        rt.conn.commit()
+
+        calls: list[Any] = []
+
+        async def _contact(ctx: Any, opp: Any, intents: Any, **kwargs: Any) -> Any:
+            calls.append(kwargs.get("automatic_origin"))
+            return _cooldown_failure()
+
+        api.proactive.contact = _contact
+        _install_fake_pc(monkeypatch, api)
+        out = await bridge.submit_proactive_share(_sample_digest(), reason="linked-delivered", now=now)
+        assert out.accepted is False
+        assert out.reason.startswith("contact_recent_cooldown")
+        assert len(calls) == 1  # Strictly NO retry!
+
+        # 3. Cross-account in-flight `dispatching` row blocks EVEN when rhythm_snapshot returns None!
+        rt.conn.execute("DELETE FROM runtime_metadata WHERE key = 'account-link-delivery:recent-delivered'")
+        rt.conn.execute(
+            "INSERT INTO runtime_metadata VALUES (?, ?)",
+            (
+                "account-link-delivery:inflight",
+                json.dumps(
+                    {
+                        "source_key": "douyin_main:9999",
+                        "target_key": "aiocqhttp_main:10000033",
+                        "logical_key": "cid-linked-dispatching",
+                        "state": "dispatching",
+                        "at": (now - timedelta(minutes=2)).isoformat(),
+                    }
+                ),
+            ),
+        )
+        rt.conn.commit()
+        api.proactive.preferences = SimpleNamespace(
+            read=lambda _ctx, observed_at=None: SimpleNamespace(values={"min_interval_minutes": 60})
+        )
+        api.proactive.budget = SimpleNamespace(
+            rhythm_snapshot=lambda _ctx, _prefs, _at: {"minutes_since_last_delivery": None, "delivered_today": 0}
+        )
+        assert (
+            await bridge.has_recent_delivered_contact(
+                api=api, application=app, target_ctx=target_ctx, at=now, cooldown_s=3600.0
+            )
+            is True
+        )
+    finally:
+        rt.close()
+
+
+@pytest.mark.asyncio
+async def test_inline_retry_sets_already_retried_and_prevents_triple_contact_call(
+    tmp_path: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P1-1: Bridge inline unanchored retry MUST NOT be followed by a 3rd outer retry from proactive.py."""
+    now = datetime(2026, 12, 16, 13, 30, 41, tzinfo=timezone.utc)
+    api = _FakeMultiTargetPCAPI(candidates=("10000033",), core_candidates=("10000033",))
+    api.application.now = lambda: now
+    _attach_anchored_schedule(api)
+
+    rt = _InMemoryCompanionRuntime()
+    store = WatchStore(tmp_path / "no_triple_retry.sqlite3")
+    await store.initialize()
+    try:
+        api.application.runtime = rt
+        call_log: list[dict[str, Any]] = []
+
+        async def _always_cooldown(
+            ctx: Any, opp: Any, intents: Any, *, bypass_stale_cooldown: bool = False, **kwargs: Any
+        ) -> Any:
+            call_log.append(
+                {"origin": kwargs.get("automatic_origin"), "bypass": bypass_stale_cooldown}
+            )
+            return _cooldown_failure()
+
+        api.proactive.contact = _always_cooldown
+        _install_fake_pc(monkeypatch, api)
+
+        bridge = CompanionBridge(context=None, config=CompanionBridgeConfig())
+        orch = ProactiveBrowseOrchestrator(
+            http_transport=SimpleNamespace(),  # type: ignore[arg-type]
+            browser_transport=None,
+            watch_service=SimpleNamespace(),  # type: ignore[arg-type]
+            bridge=bridge,
+            store=store,
+            watch_config=WatchConfig(),
+            proactive_config=ProactiveConfig(),
+        )
+
+        # End-to-end: anchored call #1 -> inline unanchored retry #2 -> STOP (strictly 2 calls, NEVER 3!)
+        out = await orch._invoke_submit_proactive_share(_sample_digest(), reason="no-triple", now=now)
+        assert out.accepted is False
+        assert out.reason.startswith("contact_recent_cooldown")
+        assert len(call_log) == 2
+        assert call_log[0]["origin"] is not None and call_log[0]["bypass"] is False
+        assert call_log[1]["origin"] is None and call_log[1]["bypass"] is True
+        assert out.cooldown_signal is not None
+        assert out.cooldown_signal.get("already_retried") is True
+
+        # Direct call with bypass_stale_cooldown=True MUST NOT trigger outer retry (strictly 1 call!)
+        call_log.clear()
+        out_direct = await orch._invoke_submit_proactive_share(
+            _sample_digest(), reason="direct-bypass", now=now, bypass_stale_cooldown=True
+        )
+        assert out_direct.accepted is False
+        assert len(call_log) == 1
+        assert call_log[0]["origin"] is None and call_log[0]["bypass"] is True
+        assert out_direct.cooldown_signal is not None
+        assert out_direct.cooldown_signal.get("already_retried") is True
+    finally:
+        await store.close()
+        rt.close()
+
+
+@pytest.mark.asyncio
+async def test_multitarget_cooldown_signal_conservative_aggregation_and_concurrency_isolation(
+    tmp_path: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P1-2: Multi-target signal preserves any blocking target regardless of order; orchestrator reads outcome signal."""
+    now = datetime(2026, 12, 16, 13, 30, 41, tzinfo=timezone.utc)
+    rt = _InMemoryCompanionRuntime()
+    store = WatchStore(tmp_path / "multi_target_cooldown.sqlite3")
+    await store.initialize()
+    try:
+        # Target 10000011 has a REAL confirmed delivery; Target 10000022 has ZERO deliveries.
+        rt.conn.execute(
+            "INSERT INTO proactive_contacts VALUES (?, ?, ?, ?, ?)",
+            ("cid-11", "t-11", "aiocqhttp_main:10000011", json.dumps({"administrator_test": 0}), "hi"),
+        )
+        rt.conn.execute(
+            "INSERT INTO background_deliveries VALUES (?, ?, ?, ?, ?, ?)",
+            (
+                "deliv-11",
+                "proactive.contact",
+                "delivered",
+                "",
+                json.dumps({"source_ref": "cid-11"}),
+                (now - timedelta(minutes=15)).isoformat(),
+            ),
+        )
+        rt.conn.commit()
+
+        for order in (("10000011", "10000022"), ("10000022", "10000011")):
+            api = _FakeMultiTargetPCAPI(candidates=order, core_candidates=())
+            api.application.now = lambda: now
+            api.application.runtime = rt
+            _attach_anchored_schedule(api)
+            calls_by_target: dict[str, int] = {}
+
+            async def _contact_multi(ctx: Any, opp: Any, intents: Any, **kwargs: Any) -> Any:
+                uid = str(ctx.scope.native_scope_id)
+                calls_by_target[uid] = calls_by_target.get(uid, 0) + 1
+                return _cooldown_failure()
+
+            api.proactive.contact = _contact_multi
+            _install_fake_pc(monkeypatch, api)
+
+            bridge = CompanionBridge(
+                context=None, config=CompanionBridgeConfig(target_user_ids=order)
+            )
+            out = await bridge.submit_proactive_share(_sample_digest(), reason="multi-order", now=now)
+            assert out.accepted is False
+            assert calls_by_target.get("10000011") == 1  # Confirmed delivered target NEVER retried!
+            assert out.cooldown_signal is not None
+            assert out.cooldown_signal.get("delivered") is True
+            assert is_delivered_proactive_cooldown(out.cooldown_signal) is True
+            bridge_sig = bridge.get_recent_cooldown_signal()
+            assert bridge_sig is not None and bridge_sig.get("delivered") is True
+
+        # Concurrency isolation: even if shared bridge.get_recent_cooldown_signal() is overwritten to
+        # delivered=False by another coroutine, orchestrator honors outcome.cooldown_signal (delivered=True)!
+        orch_calls: list[bool] = []
+
+        class _ClobberedBridge:
+            def get_recent_cooldown_signal(self) -> dict[str, Any]:
+                return {"delivery_state": "failed", "delivered": False, "contact_recent_cooldown": True}
+
+            async def submit_proactive_share(
+                self, digest: Any, *, bypass_stale_cooldown: bool = False, **kw: Any
+            ) -> ShareOutcome:
+                orch_calls.append(bypass_stale_cooldown)
+                return ShareOutcome(
+                    accepted=False,
+                    channel="private_companion",
+                    reason="contact_recent_cooldown",
+                    skipped_count=1,
+                    cooldown_signal={
+                        "delivery_state": "delivered",
+                        "delivered": True,
+                        "recent_contact_delivered": True,
+                        "contact_recent_cooldown": True,
+                    },
+                )
+
+        orch = ProactiveBrowseOrchestrator(
+            http_transport=SimpleNamespace(),  # type: ignore[arg-type]
+            browser_transport=None,
+            watch_service=SimpleNamespace(),  # type: ignore[arg-type]
+            bridge=_ClobberedBridge(),  # type: ignore[arg-type]
+            store=store,
+            watch_config=WatchConfig(),
+            proactive_config=ProactiveConfig(),
+        )
+        out_iso = await orch._invoke_submit_proactive_share(_sample_digest(), reason="concurrency-iso")
+        assert out_iso.accepted is False
+        assert out_iso.reason == "contact_recent_cooldown"
+        assert orch_calls == [False]  # Did NOT retry because outcome.cooldown_signal said delivered=True!
+    finally:
+        await store.close()
+        rt.close()

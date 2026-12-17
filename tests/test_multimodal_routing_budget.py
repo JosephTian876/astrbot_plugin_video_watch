@@ -25,6 +25,8 @@ from video_watch.media.understand import (
     is_known_text_only_model,
     is_openai_compat_video_provider,
     is_transient_connection_error,
+    is_transient_provider_error,
+    is_unsupported_media_error,
     is_unsupported_video_error,
     provider_supports_image,
     provider_supports_video,
@@ -539,3 +541,285 @@ async def test_gemini_prepare_query_config_omits_temperature_from_conversation_i
     )
     assert res is not None
     assert observed == [45.0]
+
+
+@pytest.mark.asyncio
+async def test_tier1_default_primary_hop_gets_30s_and_timeout_override_without_pref(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Explicit primary route gets 30s (not 20s) under default settings even with auto fallbacks,
+    and `timeout_override_s` takes effect even when `preferred_provider_id` is empty."""
+    _install_fake_google_genai(monkeypatch)
+    fake_mp4 = tmp_path / "primary_hop.mp4"
+    fake_mp4.write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"0" * 512)
+
+    async def _fake_compress(src: Path, dst: Path, **_kw: Any) -> Path:
+        dst.write_bytes(src.read_bytes())
+        return dst
+
+    monkeypatch.setattr(understand_mod, "compress_for_native_video", _fake_compress)
+
+    now = [200.0]
+    observed: list[float] = []
+
+    async def _timeout_wait_for(coro: Any, timeout: float | None = None) -> Any:
+        eff = float(timeout or 0.0)
+        observed.append(eff)
+        now[0] += eff
+        try:
+            coro.close()
+        except Exception:
+            pass
+        raise asyncio.TimeoutError()
+
+    monkeypatch.setattr(understand_mod.asyncio, "wait_for", _timeout_wait_for)
+
+    p_gem = _FakeGeminiProvider("gem_primary", lambda **_kw: None)
+    p_oai1 = _FakeOAIProvider("oai_auto_1", model="gpt-4o", modalities=["text", "image"])
+    p_oai2 = _FakeOAIProvider("oai_auto_2", model="gpt-4o", modalities=["text", "image"])
+
+    # 1. Default tier1_attempt_timeout_s (None) with explicit provider_id + 1 auto fallback:
+    #    primary hop gets 30.0s (not slashed to 20.0s!), auto fallback gets remaining 15.0s.
+    eng_default = VideoUnderstandingEngine(
+        _FakeContext([p_gem, p_oai1]),
+        WatchConfig(provider_id="gem_primary", llm_timeout_s=60.0),
+        clock=lambda: now[0],
+        tier1_total_budget_s=45.0,
+    )
+    res1 = await eng_default._try_tier1_native_video(
+        _make_bili_media(),
+        video_path=fake_mp4,
+        workdir=tmp_path,
+        preset=understand_mod.ANALYSIS_DEPTH_PRESETS["standard"],
+        max_output_tokens=1024,
+        native_limit_s=120.0,
+    )
+    assert res1 is None
+    assert observed == [30.0, 15.0]
+
+    # 2. Auto-only discovery (no explicit provider_id / native_video_provider_id):
+    #    stays capped at 20.0s per hop across 3 auto candidates -> [20.0, 20.0, 5.0].
+    observed.clear()
+    eng_auto = VideoUnderstandingEngine(
+        _FakeContext([p_gem, p_oai1, p_oai2]),
+        WatchConfig(provider_id="", llm_timeout_s=60.0),
+        clock=lambda: now[0],
+        tier1_total_budget_s=45.0,
+    )
+    res2 = await eng_auto._try_tier1_native_video(
+        _make_bili_media(),
+        video_path=fake_mp4,
+        workdir=tmp_path,
+        preset=understand_mod.ANALYSIS_DEPTH_PRESETS["standard"],
+        max_output_tokens=1024,
+        native_limit_s=120.0,
+    )
+    assert res2 is None
+    assert observed == [20.0, 20.0, 5.0]
+
+    # 3. Explicit timeout_override_s with empty preferred_provider_id takes effect!
+    observed.clear()
+    eng_override = VideoUnderstandingEngine(
+        _FakeContext([p_gem, p_oai1]),
+        WatchConfig(provider_id="gem_primary", llm_timeout_s=60.0),
+        clock=lambda: now[0],
+        tier1_total_budget_s=45.0,
+    )
+    res3 = await eng_override._try_tier1_native_video(
+        _make_bili_media(),
+        video_path=fake_mp4,
+        workdir=tmp_path,
+        preset=understand_mod.ANALYSIS_DEPTH_PRESETS["standard"],
+        max_output_tokens=1024,
+        native_limit_s=120.0,
+        preferred_provider_id="",
+        timeout_override_s=36.0,
+    )
+    assert res3 is None
+    assert observed == [36.0, 9.0]
+
+    # 4. Larger timeout_override_s (> total_budget_s) with empty preferred_provider_id
+    #    expands budget to 55.0s and applies to first hop cleanly.
+    observed.clear()
+    eng_override_large = VideoUnderstandingEngine(
+        _FakeContext([p_gem, p_oai1]),
+        WatchConfig(provider_id="gem_primary", llm_timeout_s=60.0),
+        clock=lambda: now[0],
+        tier1_total_budget_s=45.0,
+    )
+    res4 = await eng_override_large._try_tier1_native_video(
+        _make_bili_media(),
+        video_path=fake_mp4,
+        workdir=tmp_path,
+        preset=understand_mod.ANALYSIS_DEPTH_PRESETS["standard"],
+        max_output_tokens=1024,
+        native_limit_s=120.0,
+        preferred_provider_id="",
+        timeout_override_s=55.0,
+    )
+    assert res4 is None
+    assert observed == [55.0]
+
+
+@pytest.mark.asyncio
+async def test_transient_cooldown_excludes_value_error_and_safety_but_counts_429_and_5xx(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only TimeoutError / HTTP 429 / 5xx / transport errors count toward transient cooldown;
+    local ValueError guards and content safety refusals must never cool down a healthy provider."""
+
+    class _StatusErr(RuntimeError):
+        def __init__(self, msg: str, status_code: int) -> None:
+            super().__init__(msg)
+            self.status_code = status_code
+
+    # Classifier checks
+    assert is_transient_provider_error(ValueError("Provider x does not support image modality")) is False
+    assert is_transient_provider_error(RuntimeError("blocked by safety system: PROHIBITED_CONTENT")) is False
+    assert is_transient_provider_error(_StatusErr("content_policy_violation", 400)) is False
+    assert is_transient_provider_error(_StatusErr("invalid temperature", 422)) is False
+
+    assert is_transient_provider_error(asyncio.TimeoutError()) is True
+    assert is_transient_provider_error(httpx.ReadTimeout("read timed out")) is True
+    assert is_transient_provider_error(httpx.RemoteProtocolError("server disconnected")) is True
+    assert is_transient_provider_error(_StatusErr("Too Many Requests", 429)) is True
+    assert is_transient_provider_error(_StatusErr("Service Unavailable", 503)) is True
+    assert is_transient_provider_error(RuntimeError("Error code: 502 - Bad Gateway")) is True
+
+    now = [800.0]
+    p1 = _FakeOAIProvider("oai_main", model="gpt-4o", modalities=["text", "image", "audio"])
+    p2 = _FakeOAIProvider("oai_bak", model="gpt-4o", modalities=["text", "image", "audio"])
+    engine = VideoUnderstandingEngine(
+        _FakeContext([p1, p2]),
+        WatchConfig(provider_id="oai_main", fallback_provider_ids=["oai_bak"]),
+        clock=lambda: now[0],
+        transient_cooldown_ttl_s=180.0,
+        transient_failure_threshold=2,
+    )
+
+    # Tier 1: repeated ValueError / safety refusals MUST NOT cool down oai_main
+    for _ in range(3):
+        engine._handle_tier1_provider_error("oai_main", ValueError("pre-send validation error"))
+        engine._handle_tier1_provider_error(
+            "oai_main", RuntimeError("Request blocked by safety system: PROHIBITED_CONTENT")
+        )
+    assert engine._is_provider_in_cooldown("oai_main") is False
+    assert engine._transient_failure_counts.get("oai_main", 0) == 0
+    assert "oai_main" in [r[0] for r in engine.select_native_video_providers()]
+
+    # Tier 1: two consecutive HTTP 429s trigger cooldown cleanly
+    engine._handle_tier1_provider_error("oai_main", _StatusErr("rate limit exceeded", 429))
+    assert engine._is_provider_in_cooldown("oai_main") is False
+    engine._handle_tier1_provider_error("oai_main", _StatusErr("rate limit exceeded", 429))
+    assert engine._is_provider_in_cooldown("oai_main") is True
+    assert [r[0] for r in engine.select_native_video_providers()] == ["oai_bak"]
+
+    # Tier 2: verify ValueError & safety refusals don't cool down, while 2x HTTP 503 does
+    now[0] += 200.0
+    assert engine._is_provider_in_cooldown("oai_main") is False
+
+    frame = tmp_path / "f1.jpg"
+    frame.write_bytes(b"\xff\xd8\xff\xd9")
+    audio = tmp_path / "a.mp3"
+    audio.write_bytes(b"ID3" + b"\x00" * 16)
+
+    exc_to_raise: list[Exception] = [
+        ValueError("local guard"),
+        RuntimeError("content_policy_violation"),
+    ]
+
+    async def _fake_call_vlm(pid: str, *_a: Any, **_kw: Any) -> tuple[str, int]:
+        if pid == "oai_main":
+            raise exc_to_raise[0]
+        raise RuntimeError("content_policy_violation")
+
+    monkeypatch.setattr(engine, "_call_vlm_for_provider", _fake_call_vlm)
+    for err in (
+        ValueError("local guard"),
+        ValueError("local guard 2"),
+        RuntimeError("blocked by safety system: PROHIBITED_CONTENT"),
+        RuntimeError("content_policy_violation"),
+    ):
+        exc_to_raise[0] = err
+        await engine._try_tier2_keyframes_audio(
+            _make_bili_media(),
+            frame_strs=[str(frame)],
+            audio_path=audio,
+            preset=understand_mod.ANALYSIS_DEPTH_PRESETS["standard"],
+            max_output_tokens=512,
+        )
+    assert engine._is_provider_in_cooldown("oai_main") is False
+    assert engine._transient_failure_counts.get("oai_main", 0) == 0
+
+    # Two consecutive HTTP 503s in Tier 2 DO put oai_main into short cooldown
+    exc_to_raise[0] = _StatusErr("Service Unavailable", 503)
+    await engine._try_tier2_keyframes_audio(
+        _make_bili_media(),
+        frame_strs=[str(frame)],
+        audio_path=audio,
+        preset=understand_mod.ANALYSIS_DEPTH_PRESETS["standard"],
+        max_output_tokens=512,
+    )
+    assert engine._is_provider_in_cooldown("oai_main") is False
+    await engine._try_tier2_keyframes_audio(
+        _make_bili_media(),
+        frame_strs=[str(frame)],
+        audio_path=audio,
+        preset=understand_mod.ANALYSIS_DEPTH_PRESETS["standard"],
+        max_output_tokens=512,
+    )
+    assert engine._is_provider_in_cooldown("oai_main") is True
+
+
+def test_bge_embedding_models_blocked_while_multimodal_vl_stays_allowed() -> None:
+    """`bge-m3`, `bge-large`, `bge-small`, `bge-reranker` must be recognized as text-only."""
+    bge_text_models = [
+        _FakeOAIProvider("sf/bge-m3", model="bge-m3", modalities=None),
+        _FakeOAIProvider("sf/bge-large", model="BAAI/bge-large-zh-v1.5", modalities=None),
+        _FakeOAIProvider("sf/bge-small", model="bge-small-en-v1.5", modalities=["text", "image"]),
+        _FakeOAIProvider("sf/bge-rerank", model="Pro/BAAI/bge-reranker-v2-m3", modalities=None),
+    ]
+    for prov in bge_text_models:
+        assert is_known_text_only_model(prov) is True, f"missed bge model {prov._model}"
+        assert provider_supports_video(prov) is False
+        assert is_openai_compat_video_provider(prov) is False
+
+    # Undeclared bge embedding models must also fail image check
+    assert provider_supports_image(bge_text_models[0]) is False
+    assert provider_supports_image(bge_text_models[1]) is False
+
+    # Hypothetical multimodal BGE-VL remains eligible via `_MULTIMODAL_NAME_RE`
+    bge_vl = _FakeOAIProvider("sf/bge-vl", model="BAAI/bge-vl-large", modalities=["text", "image"])
+    assert is_known_text_only_model(bge_vl) is False
+    assert provider_supports_image(bge_vl) is True
+    assert provider_supports_video(bge_vl) is True
+
+
+def test_http_422_unsupported_media_requires_media_clues() -> None:
+    """Plain parameter-validation HTTP 422 must not be misclassified as unsupported media,
+    while media/MIME/variant/content HTTP 422 rejections remain detected."""
+
+    class _Err422(RuntimeError):
+        status_code = 422
+
+    # Non-media 422 validation errors -> False
+    assert is_unsupported_media_error(
+        _Err422("Error code: 422 - Unprocessable Entity: temperature must be between 0 and 2")
+    ) is False
+    assert is_unsupported_media_error(_Err422("max_tokens must be <= 4096")) is False
+    assert is_unsupported_media_error(
+        RuntimeError("Error code: 422 Unprocessable Entity - invalid tool_choice value")
+    ) is False
+
+    # Genuine media/format/MIME/variant/content 422 errors -> True
+    assert is_unsupported_media_error(
+        _Err422("Error code: 422 - unknown variant `video_url`, expected `text` or `image_url`")
+    ) is True
+    assert is_unsupported_media_error(_Err422("Unsupported audio format")) is True
+    assert is_unsupported_media_error(_Err422("invalid mime type provided")) is True
+    assert is_unsupported_media_error(_Err422("invalid content part in messages[0]")) is True
+    assert is_unsupported_media_error(
+        RuntimeError("HTTP 422 Unprocessable Entity: invalid image payload")
+    ) is True
+    # PR #36 existing 422 video check continues working
+    assert is_unsupported_video_error(_Err422("unknown variant video_url")) is True

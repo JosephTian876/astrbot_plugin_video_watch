@@ -8,7 +8,7 @@ from typing import Any
 
 import pytest
 
-from tests.test_issues_30_31_companion import _FakeMultiTargetPCAPI, _install_fake_pc
+from tests.test_issues_30_31_companion import _FakeMultiTargetPCAPI, _install_fake_pc, _sample_digest
 from tests.test_web_api import (
     _FakeAstrBotContext,
     _FakeBiliAuthForWeb,
@@ -452,3 +452,120 @@ async def test_bridge_and_web_api_block_non_private_scopes_and_honor_proactive_d
         ]
     finally:
         await store.close()
+
+
+@pytest.mark.asyncio
+async def test_submit_proactive_share_explicit_non_private_target_user_ids_rejected(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """PR #35 P2: Manually configured target_user_ids pointing to non-private scopes are rejected in Path 1A."""
+    # Case 1: proactive_denied() returns False for all targets, yet group/guild scopes are strictly
+    # skipped with proactive_denied while the paired private target in the same list still succeeds.
+    api = _FakeMultiTargetPCAPI(
+        candidates=("90000001", "90000002", "90000003"),
+        core_candidates=("90000003",),
+        denied_ids=set(),
+        expose_proactive_denied=True,
+    )
+    orig_resolve = api.mobile_target_context
+
+    def _mixed_scope_resolve(uid: str) -> Any:
+        session, app, target_ctx = orig_resolve(uid)
+        if uid == "90000001":
+            target_ctx.scope = types.SimpleNamespace(
+                platform=target_ctx.scope.platform,
+                native_scope_id=target_ctx.scope.native_scope_id,
+                kind="group",
+            )
+        elif uid == "90000002":
+            target_ctx.scope = types.SimpleNamespace(
+                platform=target_ctx.scope.platform,
+                native_scope_id=target_ctx.scope.native_scope_id,
+                kind=types.SimpleNamespace(value="guild"),
+            )
+        elif uid == "90000003":
+            target_ctx.scope = types.SimpleNamespace(
+                platform=target_ctx.scope.platform,
+                native_scope_id=target_ctx.scope.native_scope_id,
+                kind="private",
+            )
+        return (session, app, target_ctx)
+
+    api.mobile_target_context = _mixed_scope_resolve  # type: ignore[assignment]
+    contacted_uids: list[str] = []
+    orig_contact = api.proactive.contact
+
+    async def _recording_contact(ctx: Any, opp: Any, intents: Any, **kwargs: Any) -> Any:
+        contacted_uids.append(str(ctx.scope.native_scope_id))
+        return await orig_contact(ctx, opp, intents, **kwargs)
+
+    api.proactive.contact = _recording_contact
+    _install_fake_pc(monkeypatch, api)
+
+    # 1A. Only non-private targets configured -> 0 contact() calls, both skipped with proactive_denied
+    bridge_only_non_private = CompanionBridge(
+        context=None,
+        config=CompanionBridgeConfig(target_user_ids=("90000001", "90000002")),
+    )
+    out_blocked = await bridge_only_non_private.submit_proactive_share(
+        _sample_digest(), reason="p2-non-private-explicit"
+    )
+    assert out_blocked.accepted is False
+    assert out_blocked.delivered_count == 0
+    assert out_blocked.skipped_count == 2
+    assert out_blocked.failed_count == 0
+    assert all(item.skipped is True and item.reason == "proactive_denied" for item in out_blocked.outcomes)
+    assert contacted_uids == []
+
+    # 1B. Mixed explicit list (group + guild + private) -> only private target receives contact()
+    bridge_mixed = CompanionBridge(
+        context=None,
+        config=CompanionBridgeConfig(target_user_ids=("90000001", "90000002", "90000003")),
+    )
+    out_mixed = await bridge_mixed.submit_proactive_share(
+        _sample_digest(), reason="p2-mixed-explicit"
+    )
+    assert out_mixed.accepted is True
+    assert out_mixed.delivered_count == 1
+    assert out_mixed.skipped_count == 2
+    assert out_mixed.failed_count == 0
+    assert contacted_uids == ["90000003"]
+
+    # Case 2: Legacy PC without proactive_denied also blocks non-private targets before contact()
+    legacy_api = _FakeMultiTargetPCAPI(
+        candidates=("90000001",),
+        core_candidates=(),
+        denied_ids=set(),
+        expose_proactive_denied=False,
+    )
+    orig_legacy_resolve = legacy_api.mobile_target_context
+
+    def _legacy_group_resolve(uid: str) -> Any:
+        session, app, target_ctx = orig_legacy_resolve(uid)
+        target_ctx.scope = types.SimpleNamespace(
+            platform=target_ctx.scope.platform,
+            native_scope_id=target_ctx.scope.native_scope_id,
+            kind="group",
+        )
+        return (session, app, target_ctx)
+
+    legacy_api.mobile_target_context = _legacy_group_resolve  # type: ignore[assignment]
+    legacy_calls: list[Any] = []
+
+    async def _legacy_contact(*args: Any, **kwargs: Any) -> Any:
+        legacy_calls.append((args, kwargs))
+        raise AssertionError("proactive.contact must NEVER be called for non-private scopes")
+
+    legacy_api.proactive.contact = _legacy_contact
+    _install_fake_pc(monkeypatch, legacy_api)
+
+    bridge_legacy = CompanionBridge(
+        context=None,
+        config=CompanionBridgeConfig(target_user_ids=("90000001",)),
+    )
+    out_legacy = await bridge_legacy.submit_proactive_share(
+        _sample_digest(), reason="p2-non-private-legacy"
+    )
+    assert out_legacy.accepted is False
+    assert out_legacy.delivered_count == 0
+    assert legacy_calls == []

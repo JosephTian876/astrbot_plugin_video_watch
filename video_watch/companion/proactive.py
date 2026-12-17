@@ -1126,12 +1126,35 @@ class ProactiveBrowseOrchestrator:
                 or reason_lower.startswith("contact_recent_cooldown:")
             )
             and not kwargs.get("administrator_test")
+            and not kwargs.get("bypass_stale_cooldown")
+            and not kwargs.get("ignore_stale_cooldown")
         ):
-            signal = await self._probe_bridge_cooldown_signal()
-            if signal is not None and not is_delivered_proactive_cooldown(signal):
+            outcome_signal = getattr(outcome, "cooldown_signal", None)
+            signal = (
+                outcome_signal
+                if isinstance(outcome_signal, Mapping)
+                else await self._probe_bridge_cooldown_signal()
+            )
+            if (
+                signal is not None
+                and not signal.get("already_retried")
+                and not signal.get("kill_switch")
+                and not signal.get("inflight")
+                and not is_delivered_proactive_cooldown(signal)
+            ):
                 logger.info(
                     "Companion bridge reported contact_recent_cooldown without confirmed delivery (signal=%s); retrying once.",
-                    {k: signal[k] for k in ("delivery_state", "last_contact_state", "state", "delivered", "minutes_since_last_delivery") if k in signal},
+                    {
+                        k: signal[k]
+                        for k in (
+                            "delivery_state",
+                            "last_contact_state",
+                            "state",
+                            "delivered",
+                            "minutes_since_last_delivery",
+                        )
+                        if k in signal
+                    },
                 )
                 retry_kwargs = dict(kwargs)
                 if "bypass_stale_cooldown" in params or has_var_kw:
