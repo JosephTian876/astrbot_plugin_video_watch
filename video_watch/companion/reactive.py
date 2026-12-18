@@ -2556,6 +2556,11 @@ class VideoWatchService:
 
         override_text = build_reactive_override_block(results)
         parts.append(_make_text_part(override_text))
+        if not str(getattr(req, "prompt", "") or "").strip():
+            try:
+                req.prompt = "[用户分享了视频卡片]"
+            except Exception:
+                pass
 
         if (
             self.reactive_config.inject_keyframes_to_chat

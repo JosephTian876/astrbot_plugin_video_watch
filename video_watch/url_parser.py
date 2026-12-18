@@ -9,7 +9,7 @@ import time
 from collections import OrderedDict
 from collections.abc import Callable, Mapping
 from typing import Any
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 from .models import MediaHint, MediaPlatform, MediaRef
 
@@ -37,10 +37,17 @@ _BARE_AVID_RE = re.compile(
     r"(?<![A-Za-z0-9/._-])av([1-9][0-9]{2,11})(?![A-Za-z0-9])",
     re.IGNORECASE,
 )
-# Bilibili QQ/WeChat mini-program relative page routes (e.g. pages/video/video?bvid=... or ?avid=...)
+# Bilibili QQ/WeChat mini-program relative page routes (e.g. pages/video/video?bvid=... or .html?avid=...)
 _BILI_MINIAPP_PATH_RE = re.compile(
-    r"pages/video/video\?[^\s<>\"'`\\\u3000]+",
+    r"pages/video/video(?:\.html)?\?[^\s<>\"'`\\\u3000]+",
     re.IGNORECASE,
+)
+_GENERIC_HTTP_URL_RE = re.compile(
+    r"https?://[^\s<>\"'`\\\u3000\u3002\uff0c\uff01\uff1f\uff1b\uff1a\u3010\u3011\uff08\uff09\u300a\u300b\u201c\u201d\u2018\u2019]+",
+    re.IGNORECASE,
+)
+_WRAPPER_URL_QUERY_KEYS: frozenset[str] = frozenset(
+    ("pfurl", "url", "target", "redirect", "jumpurl", "jump_url", "qqdocurl", "u")
 )
 
 # Douyin path patterns
@@ -68,6 +75,9 @@ _CARD_URL_KEYS: frozenset[str] = frozenset(
         "jumpurl",
         "jump_url",
         "url",
+        "weburl",
+        "web_url",
+        "pfurl",
         "path",
         "targeturl",
         "target_url",
@@ -80,6 +90,9 @@ _CARD_URL_KEYS: frozenset[str] = frozenset(
         "share_url",
         "uri",
         "jump_uri",
+        "actiondata",
+        "action_data",
+        "xml",
     )
 )
 _CARD_TITLE_KEYS: tuple[str, ...] = ("desc", "title", "prompt")
@@ -97,6 +110,10 @@ _GENERIC_CARD_TITLES: frozenset[str] = frozenset(
     )
 )
 _CQ_JSON_RE = re.compile(r"\[CQ:json,[^\]]*data=([^\]]+)\]", re.IGNORECASE)
+_CQ_XML_RE = re.compile(r"\[CQ:xml,[^\]]*data=([^\]]+)\]", re.IGNORECASE)
+_XML_TITLE_TAG_RE = re.compile(r"<title[^>]*>([^<]{1,200})</title>", re.IGNORECASE)
+_XML_BRIEF_ATTR_RE = re.compile(r'\b(?:brief|summary)\s*=\s*"([^"]{1,200})"', re.IGNORECASE)
+_CARD_PREFIX_NOISE_RE = re.compile(r"^(?:\[(?:qq小程序|微信小程序|分享|卡片)\]\s*)+", re.IGNORECASE)
 
 
 def is_valid_aweme_id(aweme_id: str | None) -> bool:
@@ -407,27 +424,87 @@ def _dedupe_refs(refs: list[MediaRef]) -> list[MediaRef]:
     return ordered
 
 
+def _unescape_cq_param(raw: str) -> str:
+    cleaned = (
+        raw.replace("&#44;", ",")
+        .replace("&#91;", "[")
+        .replace("&#93;", "]")
+        .replace("&amp;", "&")
+    )
+    return html.unescape(cleaned)
+
+
+def _extract_xml_title(raw_xml: str) -> str:
+    if not raw_xml or not isinstance(raw_xml, str):
+        return ""
+    for pattern in (_XML_TITLE_TAG_RE, _XML_BRIEF_ATTR_RE):
+        for m in pattern.finditer(raw_xml):
+            cand = " ".join(html.unescape(m.group(1)).split()).strip()
+            cand = _CARD_PREFIX_NOISE_RE.sub("", cand).strip()
+            if cand and not cand.startswith("http") and not _is_generic_card_title(cand):
+                return cand[:160]
+    return ""
+
+
+def _extract_wrapped_query_urls(raw_url: str) -> list[str]:
+    """Decode percent-encoded target URLs nested in QQ redirect wrappers (e.g. `pfurl=`)."""
+    cleaned = _clean_matched_url(raw_url)
+    if "?" not in cleaned:
+        return []
+    try:
+        parsed = urlparse(cleaned)
+    except ValueError:
+        return []
+    if not parsed.query:
+        return []
+    out: list[str] = []
+    query = parse_qs(parsed.query, keep_blank_values=False)
+    for key, values in query.items():
+        if key.lower() not in _WRAPPER_URL_QUERY_KEYS:
+            continue
+        for val in values[:4]:
+            cur = str(val or "").strip()
+            if not cur:
+                continue
+            for _ in range(2):
+                unq = unquote(cur)
+                if unq == cur:
+                    break
+                cur = unq
+            low = cur.lower()
+            if (
+                "douyin" in low
+                or "iesdouyin" in low
+                or "bilibili" in low
+                or "b23.tv" in low
+                or "bili2233.cn" in low
+                or "pages/video/video" in low
+                or "bv1" in low
+            ):
+                out.append(cur)
+    return out
+
+
 def extract_media_refs_from_text(
     text: str,
     *,
     source: str = "text",
     title_hint: str = "",
+    _depth: int = 0,
 ) -> list[MediaRef]:
-    """Extract all valid Douyin and Bilibili references from text, share copy, or CQ-json."""
-    if not text or not isinstance(text, str):
+    """Extract all valid Douyin and Bilibili references from text, share copy, CQ-json, or CQ-xml."""
+    if not text or not isinstance(text, str) or _depth > 2:
         return []
 
     refs: list[MediaRef] = []
 
     for cq_match in _CQ_JSON_RE.finditer(text):
-        raw_cq = (
-            cq_match.group(1)
-            .replace("&#44;", ",")
-            .replace("&#91;", "[")
-            .replace("&#93;", "]")
-        )
-        raw_cq = html.unescape(raw_cq)
+        raw_cq = _unescape_cq_param(cq_match.group(1))
         refs.extend(extract_media_refs_from_json_card(raw_cq))
+
+    for xml_match in _CQ_XML_RE.finditer(text):
+        raw_xml = _unescape_cq_param(xml_match.group(1))
+        refs.extend(extract_media_refs_from_xml_card(raw_xml))
 
     normalized = html.unescape(text).replace("\\/", "/")
 
@@ -449,6 +526,26 @@ def extract_media_refs_from_text(
                 bvid_seen_in_urls.add(parsed.media_id)
             if parsed.aid > 0:
                 aid_seen_in_urls.add(parsed.aid)
+
+    # Decode QQ redirect/wrapper URLs (e.g. `c.pc.qq.com/middlem.html?pfurl=https%3A%2F%2F...`).
+    if _depth < 2 and "?" in normalized:
+        for match in _GENERIC_HTTP_URL_RE.finditer(normalized):
+            raw_url = match.group(0)
+            if "?" not in raw_url:
+                continue
+            for nested_val in _extract_wrapped_query_urls(raw_url):
+                nested_refs = extract_media_refs_from_text(
+                    nested_val,
+                    source=source,
+                    title_hint=title_hint,
+                    _depth=_depth + 1,
+                )
+                for nref in nested_refs:
+                    url_spans.append((match.start(), nref))
+                    if nref.media_id and is_valid_bvid(nref.media_id):
+                        bvid_seen_in_urls.add(nref.media_id)
+                    if nref.aid > 0:
+                        aid_seen_in_urls.add(nref.aid)
 
     # Also detect Bilibili mini-program relative paths like `pages/video/video?bvid=...` or `?avid=...`.
     for match in _BILI_MINIAPP_PATH_RE.finditer(normalized):
@@ -663,6 +760,40 @@ def extract_media_refs_from_json_card(
     return _collapse_card_duplicate_shortlinks(_dedupe_refs(refs))
 
 
+def extract_media_refs_from_xml_card(
+    raw_data: str | Mapping[str, Any] | Any,
+) -> list[MediaRef]:
+    """Extract Douyin and Bilibili references from QQ XML cards."""
+    if raw_data is None:
+        return []
+    xml_text = ""
+    if isinstance(raw_data, Mapping):
+        for key in ("data", "xml", "text", "content"):
+            val = raw_data.get(key)
+            if isinstance(val, str) and val.strip():
+                xml_text = val
+                break
+    elif isinstance(raw_data, str):
+        xml_text = raw_data
+    if not xml_text.strip():
+        return []
+    unescaped = _unescape_cq_param(xml_text)
+    xml_title = _extract_xml_title(unescaped)
+    refs = extract_media_refs_from_text(unescaped, source="qq_xml", title_hint=xml_title)
+    return _collapse_card_duplicate_shortlinks(_dedupe_refs(refs))
+
+
+def _iter_chain_items(chain: Any) -> list[Any]:
+    if chain is None:
+        return []
+    if isinstance(chain, (list, tuple)):
+        return list(chain)
+    inner = getattr(chain, "chain", None)
+    if isinstance(inner, (list, tuple)):
+        return list(inner)
+    return []
+
+
 def _extract_from_segment(seg: Any, refs: list[MediaRef], *, depth: int = 0) -> None:
     if seg is None or depth > 4:
         return
@@ -677,6 +808,9 @@ def _extract_from_segment(seg: Any, refs: list[MediaRef], *, depth: int = 0) -> 
         if seg_type == "json":
             refs.extend(extract_media_refs_from_json_card(data))
             return
+        if seg_type == "xml":
+            refs.extend(extract_media_refs_from_xml_card(data))
+            return
         if seg_type == "share":
             if isinstance(data, Mapping):
                 title = _collect_card_title(data)
@@ -689,6 +823,17 @@ def _extract_from_segment(seg: Any, refs: list[MediaRef], *, depth: int = 0) -> 
                             )
                         )
             return
+        if seg_type == "reply":
+            if isinstance(data, Mapping):
+                for key in ("message_str", "text", "raw"):
+                    val = data.get(key)
+                    if isinstance(val, str):
+                        refs.extend(extract_media_refs_from_text(val, source="reply"))
+                    elif isinstance(val, Mapping):
+                        _extract_from_segment(val, refs, depth=depth + 1)
+                for child in _iter_chain_items(data.get("chain") or data.get("message")):
+                    _extract_from_segment(child, refs, depth=depth + 1)
+            return
         for key in ("text", "url", "data", "content"):
             val = seg.get(key)
             if isinstance(val, str):
@@ -698,12 +843,21 @@ def _extract_from_segment(seg: Any, refs: list[MediaRef], *, depth: int = 0) -> 
     cls_name = type(seg).__name__.lower()
     seg_type_attr = str(getattr(seg, "type", "") or "").lower()
 
-    if cls_name == "json" or seg_type_attr == "json":
+    if cls_name == "json" or seg_type_attr == "json" or seg_type_attr.endswith(".json"):
         payload = getattr(seg, "data", None)
         refs.extend(extract_media_refs_from_json_card(payload))
         return
 
-    if cls_name == "share" or seg_type_attr == "share":
+    if cls_name == "xml" or seg_type_attr == "xml" or seg_type_attr.endswith(".xml"):
+        payload = (
+            getattr(seg, "data", None)
+            or getattr(seg, "xml", None)
+            or getattr(seg, "text", None)
+        )
+        refs.extend(extract_media_refs_from_xml_card(payload))
+        return
+
+    if cls_name == "share" or seg_type_attr == "share" or seg_type_attr.endswith(".share"):
         title = str(getattr(seg, "title", "") or getattr(seg, "content", "") or "").strip()
         for attr in ("url", "content", "data"):
             val = getattr(seg, attr, None)
@@ -717,15 +871,17 @@ def _extract_from_segment(seg: Any, refs: list[MediaRef], *, depth: int = 0) -> 
                 refs.extend(extract_media_refs_from_json_card(val))
         return
 
-    if cls_name == "reply" or seg_type_attr == "reply":
-        for attr in ("message_str", "text"):
+    if cls_name == "reply" or seg_type_attr == "reply" or seg_type_attr.endswith(".reply"):
+        for attr in ("message_str", "text", "raw"):
             val = getattr(seg, attr, None)
             if isinstance(val, str):
                 refs.extend(extract_media_refs_from_text(val, source="reply"))
-        chain = getattr(seg, "chain", None) or getattr(seg, "message", None)
-        if isinstance(chain, (list, tuple)):
-            for child in chain:
-                _extract_from_segment(child, refs, depth=depth + 1)
+            elif isinstance(val, Mapping):
+                _extract_from_segment(val, refs, depth=depth + 1)
+        for child in _iter_chain_items(
+            getattr(seg, "chain", None) or getattr(seg, "message", None)
+        ):
+            _extract_from_segment(child, refs, depth=depth + 1)
         return
 
     for attr in ("text", "url", "data"):
@@ -733,10 +889,192 @@ def _extract_from_segment(seg: Any, refs: list[MediaRef], *, depth: int = 0) -> 
         if isinstance(val, str) and val:
             if val.strip().startswith("{"):
                 refs.extend(extract_media_refs_from_json_card(val))
+            elif val.strip().startswith("<"):
+                refs.extend(extract_media_refs_from_xml_card(val))
             else:
                 refs.extend(extract_media_refs_from_text(val, source="text"))
         elif isinstance(val, Mapping):
             refs.extend(extract_media_refs_from_json_card(val))
+
+
+def _extract_from_raw_onebot_payload(raw_payload: Any, refs: list[MediaRef]) -> None:
+    """Fallback reader for raw OneBot11 payloads (recovers `xml`/`json`/`share` segments dropped by adapter)."""
+    if raw_payload is None:
+        return
+    if isinstance(raw_payload, str):
+        if "[CQ:json" in raw_payload or "[CQ:xml" in raw_payload:
+            refs.extend(extract_media_refs_from_text(raw_payload, source="raw_cq"))
+        return
+
+    raw_segments = None
+    raw_cq_str = None
+    if isinstance(raw_payload, Mapping):
+        raw_segments = raw_payload.get("message")
+        raw_cq_str = raw_payload.get("raw_message")
+    else:
+        raw_segments = getattr(raw_payload, "message", None)
+        raw_cq_str = getattr(raw_payload, "raw_message", None)
+
+    if isinstance(raw_segments, (list, tuple)):
+        for seg in raw_segments:
+            if isinstance(seg, Mapping):
+                st = str(seg.get("type", "")).lower()
+                if st in ("json", "xml", "share", "reply"):
+                    _extract_from_segment(seg, refs)
+    elif isinstance(raw_segments, str):
+        if "[CQ:json" in raw_segments or "[CQ:xml" in raw_segments:
+            refs.extend(extract_media_refs_from_text(raw_segments, source="raw_cq"))
+
+    if isinstance(raw_cq_str, str) and ("[CQ:json" in raw_cq_str or "[CQ:xml" in raw_cq_str):
+        refs.extend(extract_media_refs_from_text(raw_cq_str, source="raw_cq"))
+
+
+def _clean_card_title(raw: str, *, max_chars: int = 80) -> str:
+    cleaned = " ".join(html.unescape(str(raw or "")).split()).strip()
+    cleaned = _CARD_PREFIX_NOISE_RE.sub("", cleaned).strip()
+    if not cleaned or cleaned.startswith("http") or _is_generic_card_title(cleaned):
+        return ""
+    if len(cleaned) > max_chars:
+        return cleaned[: max_chars - 1].rstrip() + "…"
+    return cleaned
+
+
+def _extract_title_from_json_card(raw_data: Any, *, max_chars: int = 80) -> str:
+    decoded = _decode_json_value(raw_data, max_depth=3)
+    if not isinstance(decoded, Mapping):
+        return ""
+    meta = decoded.get("meta")
+    if isinstance(meta, Mapping):
+        for subkey in ("detail_1", "news", "music", "video", "contact"):
+            sub = meta.get(subkey)
+            if isinstance(sub, Mapping):
+                for tkey in ("desc", "title", "tag"):
+                    val = sub.get(tkey)
+                    if isinstance(val, str):
+                        cand = _clean_card_title(val, max_chars=max_chars)
+                        if cand:
+                            return cand
+        for sub in meta.values():
+            if isinstance(sub, Mapping):
+                cand = _clean_card_title(_collect_card_title(sub), max_chars=max_chars)
+                if cand:
+                    return cand
+    for tkey in ("desc", "title", "prompt"):
+        val = decoded.get(tkey)
+        if isinstance(val, str):
+            cand = _clean_card_title(val, max_chars=max_chars)
+            if cand:
+                return cand
+    return ""
+
+
+def _extract_title_from_segment(seg: Any, *, max_chars: int = 80, depth: int = 0) -> str:
+    if seg is None or depth > 4:
+        return ""
+    if isinstance(seg, Mapping):
+        st = str(seg.get("type", "")).lower()
+        data = seg.get("data", seg)
+        if st == "json":
+            return _extract_title_from_json_card(data, max_chars=max_chars)
+        if st == "xml":
+            xml_text = data.get("data") if isinstance(data, Mapping) else data
+            if isinstance(xml_text, str):
+                return _clean_card_title(_extract_xml_title(_unescape_cq_param(xml_text)), max_chars=max_chars)
+            return ""
+        if st == "share" and isinstance(data, Mapping):
+            return _clean_card_title(_collect_card_title(data), max_chars=max_chars)
+        if st == "reply" and isinstance(data, Mapping):
+            for child in _iter_chain_items(data.get("chain") or data.get("message")):
+                found = _extract_title_from_segment(child, max_chars=max_chars, depth=depth + 1)
+                if found:
+                    return found
+        return ""
+
+    cls_name = type(seg).__name__.lower()
+    seg_type_attr = str(getattr(seg, "type", "") or "").lower()
+    if cls_name == "json" or seg_type_attr == "json" or seg_type_attr.endswith(".json"):
+        return _extract_title_from_json_card(getattr(seg, "data", None), max_chars=max_chars)
+    if cls_name == "xml" or seg_type_attr == "xml" or seg_type_attr.endswith(".xml"):
+        payload = getattr(seg, "data", None) or getattr(seg, "xml", None) or getattr(seg, "text", None)
+        if isinstance(payload, str):
+            return _clean_card_title(_extract_xml_title(_unescape_cq_param(payload)), max_chars=max_chars)
+        return ""
+    if cls_name == "share" or seg_type_attr == "share" or seg_type_attr.endswith(".share"):
+        for attr in ("title", "content"):
+            val = getattr(seg, attr, None)
+            if isinstance(val, str):
+                cand = _clean_card_title(val, max_chars=max_chars)
+                if cand:
+                    return cand
+        return ""
+    if cls_name == "reply" or seg_type_attr == "reply" or seg_type_attr.endswith(".reply"):
+        for child in _iter_chain_items(
+            getattr(seg, "chain", None) or getattr(seg, "message", None)
+        ):
+            found = _extract_title_from_segment(child, max_chars=max_chars, depth=depth + 1)
+            if found:
+                return found
+    return ""
+
+
+def extract_card_title_from_event(event: Any, *, max_chars: int = 80) -> str:
+    """Extract a concise, non-generic video card title from Json/Share/Xml/Reply/raw_message."""
+    if event is None:
+        return ""
+
+    segments: list[Any] = []
+    message_obj = getattr(event, "message_obj", None)
+    if message_obj is not None:
+        raw_message = getattr(message_obj, "message", None)
+        if isinstance(raw_message, (list, tuple)):
+            segments.extend(raw_message)
+
+    get_messages = getattr(event, "get_messages", None)
+    if callable(get_messages):
+        try:
+            segs = get_messages()
+        except Exception:
+            segs = None
+        if isinstance(segs, (list, tuple)):
+            segments.extend(segs)
+
+    for seg in segments:
+        found = _extract_title_from_segment(seg, max_chars=max_chars)
+        if found:
+            return found
+
+    for raw_payload in (
+        getattr(message_obj, "raw_message", None) if message_obj is not None else None,
+        getattr(event, "raw_message", None),
+    ):
+        if raw_payload is None:
+            continue
+        raw_segs = (
+            raw_payload.get("message")
+            if isinstance(raw_payload, Mapping)
+            else getattr(raw_payload, "message", None)
+        )
+        if isinstance(raw_segs, (list, tuple)):
+            for seg in raw_segs:
+                found = _extract_title_from_segment(seg, max_chars=max_chars)
+                if found:
+                    return found
+        raw_cq = (
+            raw_payload.get("raw_message")
+            if isinstance(raw_payload, Mapping)
+            else getattr(raw_payload, "raw_message", None)
+        )
+        if isinstance(raw_cq, str):
+            for m in _CQ_JSON_RE.finditer(raw_cq):
+                found = _extract_title_from_json_card(_unescape_cq_param(m.group(1)), max_chars=max_chars)
+                if found:
+                    return found
+            for m in _CQ_XML_RE.finditer(raw_cq):
+                found = _clean_card_title(_extract_xml_title(_unescape_cq_param(m.group(1))), max_chars=max_chars)
+                if found:
+                    return found
+
+    return ""
 
 
 def extract_media_refs_from_event(event: Any) -> list[MediaRef]:
@@ -762,6 +1100,16 @@ def extract_media_refs_from_event(event: Any) -> list[MediaRef]:
         raw_str = getattr(message_obj, "message_str", None)
         if isinstance(raw_str, str) and raw_str and raw_str != message_str:
             refs.extend(extract_media_refs_from_text(raw_str, source="text"))
+
+        raw_payload = getattr(message_obj, "raw_message", None)
+        if raw_payload is not None:
+            _extract_from_raw_onebot_payload(raw_payload, refs)
+
+    event_raw = getattr(event, "raw_message", None)
+    if event_raw is not None and (
+        message_obj is None or event_raw is not getattr(message_obj, "raw_message", None)
+    ):
+        _extract_from_raw_onebot_payload(event_raw, refs)
 
     get_messages = getattr(event, "get_messages", None)
     if callable(get_messages):

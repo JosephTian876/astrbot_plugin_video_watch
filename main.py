@@ -9,6 +9,7 @@ import inspect
 import math
 import re
 import time
+import types
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -101,6 +102,7 @@ if __package__:
     )
     from .video_watch.store import WatchStore, migrate_legacy_douyin_data
     from .video_watch.url_parser import (
+        extract_card_title_from_event,
         extract_media_refs_from_event,
         extract_media_refs_from_text,
         is_valid_avid,
@@ -189,6 +191,7 @@ else:
     )
     from video_watch.store import WatchStore, migrate_legacy_douyin_data
     from video_watch.url_parser import (
+        extract_card_title_from_event,
         extract_media_refs_from_event,
         extract_media_refs_from_text,
         is_valid_avid,
@@ -246,6 +249,92 @@ def _on_astrbot_loaded_hook() -> Any:
     if callable(dec):
         return dec()
     return lambda fn: fn
+
+
+def _on_message_all_hook(*, priority: int = 300000) -> Any:
+    """Apply `@filter.event_message_type(EventMessageType.ALL, priority=...)` when exposed by AstrBot."""
+    dec = getattr(filter, "event_message_type", None)
+    msg_types = getattr(filter, "EventMessageType", None)
+    all_type = getattr(msg_types, "ALL", None) if msg_types is not None else None
+    if callable(dec) and all_type is not None:
+        return dec(all_type, priority=priority)
+    return lambda fn: fn
+
+
+def _make_plain_component(text: str) -> Any:
+    """Create a Plain message segment lazily compatible with both live AstrBot and test stubs."""
+    comp: Any = None
+    try:
+        from astrbot.api.message_components import Plain as _HostPlain
+
+        try:
+            comp = _HostPlain(text=text)
+        except TypeError:
+            comp = _HostPlain(text)
+    except Exception:
+        comp = None
+    if comp is None:
+        try:
+            comp = Plain(text=text)
+        except TypeError:
+            try:
+                comp = Plain(text)
+            except Exception:
+                comp = types.SimpleNamespace(type="Plain", text=text)
+        except Exception:
+            comp = types.SimpleNamespace(type="Plain", text=text)
+    if getattr(comp, "text", None) != text:
+        try:
+            setattr(comp, "text", text)
+        except Exception:
+            return types.SimpleNamespace(type="Plain", text=text)
+    return comp
+
+
+def _is_group_message_event(event: Any) -> bool:
+    is_private = getattr(event, "is_private_chat", None)
+    if callable(is_private):
+        try:
+            return not bool(is_private())
+        except Exception:
+            pass
+    get_gid = getattr(event, "get_group_id", None)
+    if callable(get_gid):
+        try:
+            gid = get_gid()
+            if gid:
+                return True
+        except Exception:
+            pass
+    msg_obj = getattr(event, "message_obj", None)
+    if msg_obj is not None and getattr(msg_obj, "group_id", None):
+        return True
+    umo = str(getattr(event, "unified_msg_origin", "") or "")
+    return "GroupMessage" in umo
+
+
+def _get_event_flag(event: Any, key: str) -> bool:
+    getter = getattr(event, "get_extra", None)
+    if callable(getter):
+        try:
+            return bool(getter(key))
+        except Exception:
+            pass
+    return bool(getattr(event, key, False))
+
+
+def _set_event_flag(event: Any, key: str, value: bool) -> None:
+    setter = getattr(event, "set_extra", None)
+    if callable(setter):
+        try:
+            setter(key, value)
+            return
+        except Exception:
+            pass
+    try:
+        setattr(event, key, value)
+    except Exception:
+        pass
 
 PLUGIN_NAME = "astrbot_plugin_video_watch"
 LEGACY_PLUGIN_NAME = "astrbot_plugin_douyin_watch"
@@ -1246,6 +1335,102 @@ class VideoWatchPlugin(Star):
             dry_run=bool(dry_run),
         )
         return dict(result) if isinstance(result, Mapping) else {"ok": bool(result), "items": []}
+
+    # ------------------------------------------------------------------
+    # Issue #38: Non-blocking Inbound Video Card Hydration (priority=300000)
+    # ------------------------------------------------------------------
+
+    def _reactive_card_hydration_flags(self) -> tuple[bool, bool, bool]:
+        """Return `(enabled, auto_inject_on_link, ignore_groups)` from live reactive/watch config."""
+        reac_cfg = getattr(self, "reactive_config", None)
+        watch_cfg = getattr(self, "watch_config", None)
+        watch_enabled = bool(getattr(watch_cfg, "enabled", True)) if watch_cfg is not None else True
+        if reac_cfg is not None:
+            return (
+                bool(watch_enabled and getattr(reac_cfg, "enable", True)),
+                bool(getattr(reac_cfg, "auto_inject_on_link", True)),
+                bool(getattr(reac_cfg, "ignore_groups", False)),
+            )
+        raw_cfg = getattr(self, "config", None)
+        reac = raw_cfg.get("reactive") if isinstance(raw_cfg, Mapping) else {}
+        reac_map = reac if isinstance(reac, Mapping) else {}
+        return (
+            bool(watch_enabled and reac_map.get("enable", True)),
+            bool(reac_map.get("auto_inject_on_link", True)),
+            bool(reac_map.get("ignore_groups", False)),
+        )
+
+    @_on_message_all_hook(priority=300000)
+    async def on_message_hydrate_video_card(
+        self,
+        event: AstrMessageEvent,
+    ) -> None:
+        """Hydrate pure QQ video share cards (empty `message_str`) so AstrBot & companion don't drop them.
+
+        Strictly non-blocking: never calls `stop_event()`, never triggers `request_llm()`,
+        never mutates `is_wake` / `is_at_or_wake_command`, and ignores non-video JSON cards.
+        """
+        if event is None:
+            return
+        enabled, auto_inject, ignore_groups = self._reactive_card_hydration_flags()
+        if not enabled or not auto_inject:
+            return
+        if ignore_groups and _is_group_message_event(event):
+            return
+        if str(getattr(event, "message_str", "") or "").strip():
+            return
+        if _get_event_flag(event, "_vw_card_hydrated"):
+            return
+
+        refs = extract_media_refs_from_event(event)
+        if not refs:
+            return
+
+        primary = refs[0]
+        primary_url = str(primary.raw_url or "").strip()
+        if not primary_url and primary.media_id:
+            if primary.platform == "bilibili":
+                primary_url = f"https://www.bilibili.com/video/{primary.media_id}"
+            else:
+                primary_url = f"https://www.douyin.com/video/{primary.media_id}"
+        if not primary_url:
+            return
+
+        raw_title = extract_card_title_from_event(event, max_chars=80) or str(
+            primary.title_hint or ""
+        ).strip()
+        clean_title = " ".join(raw_title.split()).strip()
+        if len(clean_title) > 80:
+            clean_title = clean_title[:79].rstrip() + "…"
+        hydrated_text = (
+            f"[分享视频卡片：{clean_title}] {primary_url}"
+            if clean_title
+            else f"[分享视频卡片] {primary_url}"
+        )
+
+        try:
+            event.message_str = hydrated_text
+        except Exception:
+            return
+
+        msg_obj = getattr(event, "message_obj", None)
+        if msg_obj is not None:
+            if hasattr(msg_obj, "message_str"):
+                try:
+                    msg_obj.message_str = hydrated_text
+                except Exception:
+                    pass
+            msg_list = getattr(msg_obj, "message", None)
+            if isinstance(msg_list, list):
+                msg_list.append(_make_plain_component(hydrated_text))
+
+        _set_event_flag(event, "_vw_card_hydrated", True)
+        logger.debug(
+            "[%s] Hydrated pure video share card (%s:%s) into event.message_str",
+            PLUGIN_NAME,
+            primary.platform,
+            primary.media_id or "shortlink",
+        )
 
     # ------------------------------------------------------------------
     # Reactive LLM Request Hook (priority=100000: after private_companion 250000)
