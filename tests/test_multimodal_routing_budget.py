@@ -579,12 +579,13 @@ async def test_tier1_default_primary_hop_gets_30s_and_timeout_override_without_p
     p_oai2 = _FakeOAIProvider("oai_auto_2", model="gpt-4o", modalities=["text", "image"])
 
     # 1. Default tier1_attempt_timeout_s (None) with explicit provider_id + 1 auto fallback:
-    #    primary hop gets 30.0s (not slashed to 20.0s!), auto fallback gets remaining 15.0s.
+    #    primary hop gets DEFAULT_TIER1_PRIMARY_TIMEOUT_S (60.0s, not slashed to 20.0s!),
+    #    auto fallback gets per-attempt cap (20.0s) within the 90.0s total budget.
     eng_default = VideoUnderstandingEngine(
         _FakeContext([p_gem, p_oai1]),
-        WatchConfig(provider_id="gem_primary", llm_timeout_s=60.0),
+        WatchConfig(provider_id="gem_primary", llm_timeout_s=120.0),
         clock=lambda: now[0],
-        tier1_total_budget_s=45.0,
+        tier1_total_budget_s=90.0,
     )
     res1 = await eng_default._try_tier1_native_video(
         _make_bili_media(),
@@ -595,7 +596,7 @@ async def test_tier1_default_primary_hop_gets_30s_and_timeout_override_without_p
         native_limit_s=120.0,
     )
     assert res1 is None
-    assert observed == [30.0, 15.0]
+    assert observed == [60.0, 20.0]
 
     # 2. Auto-only discovery (no explicit provider_id / native_video_provider_id):
     #    stays capped at 20.0s per hop across 3 auto candidates -> [20.0, 20.0, 5.0].
