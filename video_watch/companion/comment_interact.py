@@ -829,6 +829,8 @@ class BilibiliCommentInteractor:
         self._last_gate_decision: RoleCommentDecision | None = None
         self._web_search_used_today: int = 0
         self._web_search_used_day: str = ""
+        # In-memory mirror of uncertain comment posts awaiting thread reconciliation (Issue #43)
+        self._pending_reconcile: dict[int, dict[str, Any]] = {}
 
     def update_config(self, config: CommentInteractConfig | Mapping[str, Any]) -> None:
         new_cfg = (
@@ -871,6 +873,110 @@ class BilibiliCommentInteractor:
 
     def _web_search_pref_key(self, day_str: str | None = None) -> str:
         return f"comment_web_search:{day_str or self._today_date_str()}"
+
+    _PENDING_RECONCILE_PREF_KEY = "bili_comment_pending_reconcile_v1"
+    _MAX_PENDING_RECONCILE_ITEMS = 200
+    _MAX_UNCERTAIN_RECONCILE_RETRIES = 1
+
+    async def _load_pending_reconcile(self) -> dict[int, dict[str, Any]]:
+        """Load persisted uncertain-post reconciliation entries (Issue #43)."""
+        merged: dict[int, dict[str, Any]] = {
+            int(k): dict(v)
+            for k, v in self._pending_reconcile.items()
+            if isinstance(v, Mapping)
+        }
+        getter = getattr(self.store, "get_ui_pref", None)
+        if callable(getter):
+            try:
+                raw = getter(self._PENDING_RECONCILE_PREF_KEY, "")
+                if inspect.isawaitable(raw):
+                    raw = await raw
+                if isinstance(raw, str) and raw.strip():
+                    parsed = json.loads(raw)
+                    if isinstance(parsed, Mapping):
+                        for k, v in parsed.items():
+                            try:
+                                rpid_int = int(k)
+                            except (TypeError, ValueError):
+                                continue
+                            if rpid_int > 0 and isinstance(v, Mapping):
+                                merged[rpid_int] = dict(v)
+            except Exception as exc:
+                logger.debug("Load pending comment reconcile map skipped: %s", exc)
+        self._pending_reconcile = merged
+        return merged
+
+    async def _save_pending_reconcile(self, pending_map: Mapping[int, Mapping[str, Any]]) -> None:
+        """Persist bounded pending-reconcile map into SQLite `ui_prefs`."""
+        ordered = sorted(
+            (
+                (int(rpid), dict(rec))
+                for rpid, rec in pending_map.items()
+                if int(rpid) > 0 and isinstance(rec, Mapping)
+            ),
+            key=lambda kv: float(kv[1].get("created_at") or 0.0),
+            reverse=True,
+        )[: self._MAX_PENDING_RECONCILE_ITEMS]
+        trimmed = {rpid: rec for rpid, rec in ordered}
+        self._pending_reconcile = trimmed
+        setter = getattr(self.store, "set_ui_pref", None)
+        if callable(setter):
+            try:
+                payload = json.dumps(
+                    {str(k): v for k, v in trimmed.items()},
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                )
+                res = setter(self._PENDING_RECONCILE_PREF_KEY, payload)
+                if inspect.isawaitable(res):
+                    await res
+            except Exception as exc:
+                logger.debug("Persist pending comment reconcile map skipped: %s", exc)
+
+    async def _reconcile_pending_reply(
+        self,
+        item: CommentInboxItem,
+        pending_rec: Mapping[str, Any],
+        *,
+        self_mid: str,
+    ) -> dict[str, Any]:
+        """Probe Bilibili comment thread to determine whether an uncertain reply already landed."""
+        finder = getattr(self.comment_client, "find_self_reply_in_thread", None)
+        if not callable(finder):
+            return {
+                "checked": False,
+                "found": False,
+                "rpid": 0,
+                "matched_text": "",
+                "permanent_gone": False,
+                "error": "reconcile_unsupported",
+            }
+        try:
+            res = await finder(
+                item,
+                self_mid=self_mid,
+                reply_text_hint=str(pending_rec.get("reply_text") or ""),
+                min_ctime=float(pending_rec.get("created_at") or 0.0),
+            )
+            if isinstance(res, Mapping):
+                return dict(res)
+        except Exception as exc:
+            return {
+                "checked": False,
+                "found": False,
+                "rpid": 0,
+                "matched_text": "",
+                "permanent_gone": False,
+                "error": f"reconcile_exc:{type(exc).__name__}",
+            }
+        return {
+            "checked": False,
+            "found": False,
+            "rpid": 0,
+            "matched_text": "",
+            "permanent_gone": False,
+            "error": "invalid_reconcile_result",
+        }
 
     async def _get_web_search_used_today(self) -> int:
         day = self._today_date_str()
@@ -1867,6 +1973,7 @@ class BilibiliCommentInteractor:
                 "fetched_count": 0,
                 "actionable_count": 0,
                 "replied_count": 0,
+                "reconciled_count": 0,
                 "skipped_count": 0,
                 "failed_count": 0,
                 "gate": None,
@@ -1939,11 +2046,186 @@ class BilibiliCommentInteractor:
                 else max(3600.0, float(self.config.max_item_age_hours) * 3600.0)
             )
             actionable: list[tuple[CommentInboxItem, dict[str, Any]]] = []
+            pending_map = await self._load_pending_reconcile()
+            pending_dirty = False
+            reconcile_retry_map: dict[int, dict[str, Any]] = {}
 
             for item in merged:
                 norm_sender = normalize_bili_mid(item.sender_mid)
                 if self_mid_str and norm_sender == self_mid_str:
                     continue
+
+                pending_rec = pending_map.get(item.rpid)
+                if pending_rec is not None:
+                    sender_info = self._resolve_sender_identity(item.sender_mid)
+                    bound_umo_p = str(
+                        pending_rec.get("companion_umo") or sender_info.get("companion_umo") or ""
+                    ).strip()
+                    bound_uid_p = str(sender_info.get("companion_user_id") or "").strip()
+                    bound_label_p = str(
+                        pending_rec.get("bound_user_label") or sender_info.get("user_label") or ""
+                    ).strip()
+                    saved_reply_text = str(pending_rec.get("reply_text") or "")
+                    saved_reason = str(pending_rec.get("reason") or "reconciled")
+                    saved_provider = str(pending_rec.get("provider_used") or "")
+
+                    if dry_run:
+                        summary["skipped_count"] += 1
+                        summary["items"].append(
+                            {
+                                "rpid": item.rpid,
+                                "sender_name": item.sender_name,
+                                "decision": "pending_reconcile",
+                                "reason": "dry_run_pending_reconcile",
+                                "matched_companion_user": bound_label_p,
+                                "provider_used": saved_provider,
+                                "provider_source": "reconcile",
+                                "persona_name": "",
+                            }
+                        )
+                        continue
+
+                    probe = await self._reconcile_pending_reply(
+                        item, pending_rec, self_mid=self_mid_str
+                    )
+                    if probe.get("checked") and probe.get("found"):
+                        # Verified reply already exists on Bilibili — mark replied, NEVER repost!
+                        pending_map.pop(item.rpid, None)
+                        pending_dirty = True
+                        summary["reconciled_count"] += 1
+                        summary["replied_count"] += 1
+                        summary["items"].append(
+                            {
+                                "rpid": item.rpid,
+                                "posted_rpid": int(probe.get("rpid") or 0),
+                                "bvid": item.bvid,
+                                "sender_name": item.sender_name,
+                                "reply_text": saved_reply_text or str(probe.get("matched_text") or ""),
+                                "decision": "reconciled_reply",
+                                "reason": f"reconciled:{saved_reason}",
+                                "matched_companion_user": bound_label_p,
+                                "provider_used": saved_provider,
+                                "provider_source": "reconcile",
+                                "persona_name": "",
+                            }
+                        )
+                        await self._safe_record_interaction(
+                            item,
+                            reply_text=saved_reply_text or str(probe.get("matched_text") or ""),
+                            decision="reply",
+                            reason=f"reconciled:{saved_reason}",
+                            created_at=float(self._clock()),
+                            companion_umo=bound_umo_p,
+                            bound_user_label=bound_label_p,
+                            provider_used=saved_provider,
+                        )
+                        if self.config.record_to_companion:
+                            await self._safe_writeback_to_companion(
+                                item,
+                                saved_reply_text or str(probe.get("matched_text") or ""),
+                                user_id=bound_uid_p,
+                                umo=bound_umo_p,
+                                bound_user_label=bound_label_p,
+                            )
+                        continue
+
+                    if probe.get("checked") and probe.get("permanent_gone"):
+                        pending_map.pop(item.rpid, None)
+                        pending_dirty = True
+                        summary["skipped_count"] += 1
+                        summary["items"].append(
+                            {
+                                "rpid": item.rpid,
+                                "sender_name": item.sender_name,
+                                "decision": "skip",
+                                "reason": "reconcile_target_gone",
+                                "matched_companion_user": bound_label_p,
+                                "provider_used": saved_provider,
+                                "provider_source": "reconcile",
+                                "persona_name": "",
+                            }
+                        )
+                        await self._safe_record_interaction(
+                            item,
+                            reply_text="",
+                            decision="skip",
+                            reason="reconcile_target_gone",
+                            created_at=float(self._clock()),
+                            companion_umo=bound_umo_p,
+                            bound_user_label=bound_label_p,
+                            provider_used=saved_provider,
+                        )
+                        continue
+
+                    if not probe.get("checked"):
+                        # Probe failed (network/risk/cooldown): conservatively hold pending, NEVER blind-repost!
+                        summary["skipped_count"] += 1
+                        summary["items"].append(
+                            {
+                                "rpid": item.rpid,
+                                "sender_name": item.sender_name,
+                                "decision": "pending_reconcile",
+                                "reason": f"reconcile_probe_failed:{probe.get('error') or 'unknown'}",
+                                "matched_companion_user": bound_label_p,
+                                "provider_used": saved_provider,
+                                "provider_source": "reconcile",
+                                "persona_name": "",
+                            }
+                        )
+                        continue
+
+                    # Verified NOT present on Bilibili (`checked=True, found=False`).
+                    retry_count = int(pending_rec.get("retry_count") or 0)
+                    if retry_count >= self._MAX_UNCERTAIN_RECONCILE_RETRIES:
+                        pending_map.pop(item.rpid, None)
+                        pending_dirty = True
+                        summary["failed_count"] += 1
+                        summary["items"].append(
+                            {
+                                "rpid": item.rpid,
+                                "sender_name": item.sender_name,
+                                "decision": "failed",
+                                "reason": "reconcile_retry_exhausted",
+                                "matched_companion_user": bound_label_p,
+                                "provider_used": saved_provider,
+                                "provider_source": "reconcile",
+                                "persona_name": "",
+                            }
+                        )
+                        await self._safe_record_interaction(
+                            item,
+                            reply_text="",
+                            decision="failed",
+                            reason="reconcile_retry_exhausted",
+                            created_at=float(self._clock()),
+                            companion_umo=bound_umo_p,
+                            bound_user_label=bound_label_p,
+                            provider_used=saved_provider,
+                        )
+                        continue
+
+                    if not age_unlimited and item.event_time > 0 and (now_ts - float(item.event_time)) > max_age_s:
+                        pending_map.pop(item.rpid, None)
+                        pending_dirty = True
+                        await self._safe_record_interaction(
+                            item,
+                            reply_text="",
+                            decision="skip",
+                            reason="reconcile_expired",
+                            created_at=float(self._clock()),
+                            companion_umo=bound_umo_p,
+                            bound_user_label=bound_label_p,
+                            provider_used=saved_provider,
+                        )
+                        continue
+                    if not sender_info["in_scope"]:
+                        pending_map.pop(item.rpid, None)
+                        pending_dirty = True
+                        continue
+                    reconcile_retry_map[item.rpid] = dict(pending_rec)
+                    actionable.append((item, sender_info))
+                    continue
+
                 if await self.store.is_comment_handled(item.rpid):
                     continue
                 if not age_unlimited and item.event_time > 0 and (now_ts - float(item.event_time)) > max_age_s:
@@ -1979,9 +2261,12 @@ class BilibiliCommentInteractor:
                     continue
                 actionable.append((item, sender_info))
 
+            if pending_dirty:
+                await self._save_pending_reconcile(pending_map)
+
             summary["actionable_count"] = len(actionable)
             if not actionable:
-                summary["status"] = "no_actionable_items"
+                summary["status"] = "ok" if summary["reconciled_count"] > 0 else "no_actionable_items"
                 self._next_recheck_minutes = self.config.poll_interval_minutes
                 summary["next_recheck_minutes"] = self._next_recheck_minutes
                 self._last_result = summary
@@ -2030,99 +2315,111 @@ class BilibiliCommentInteractor:
                 bound_umo = str(sender_info.get("companion_umo") or "").strip()
                 bound_uid = str(sender_info.get("companion_user_id") or "").strip()
                 bound_label = str(sender_info.get("user_label") or "").strip()
+                prev_pending = reconcile_retry_map.get(item.rpid)
 
-                p_key = (bound_umo, bound_uid)
-                if p_key not in persona_cache:
-                    persona_cache[p_key] = await self._resolve_persona_for_sender(
-                        umo=bound_umo,
-                        user_id=bound_uid,
-                    )
-                persona_prompt, persona_name = persona_cache[p_key]
-
-                pre_gate = await self._evaluate_comment_pre_gate(
-                    platform="bilibili",
-                    feed_kind=item.feed_kind,
-                    content=item.content,
-                    parent_content=item.parent_content,
-                    video_title=item.title,
-                    media_key=f"bilibili:{item.bvid}" if item.bvid else "",
-                    has_video_target=bool(
-                        item.business_id == 1 and (item.bvid or item.oid > 0)
-                    ),
-                    sender_info=sender_info,
-                    persona_prompt=persona_prompt,
-                )
-                if pre_gate is not None and not pre_gate.should_reply:
-                    summary["skipped_count"] += 1
-                    summary["items"].append(
-                        {
-                            "rpid": item.rpid,
-                            "sender_name": item.sender_name,
-                            "decision": "skip",
-                            "reason": pre_gate.skip_reason or "decision_gate:skip",
-                            "matched_companion_user": bound_label,
-                            "provider_used": pre_gate.provider_id,
-                            "provider_source": "decision_gate",
-                            "persona_name": persona_name,
-                        }
-                    )
-                    if not dry_run:
-                        await self._safe_record_interaction(
-                            item,
-                            decision="skip",
-                            reason=pre_gate.skip_reason or "decision_gate:skip",
-                            created_at=float(self._clock()),
-                            companion_umo=bound_umo,
-                            bound_user_label=bound_label,
-                            provider_used=pre_gate.provider_id,
+                if prev_pending is not None and str(prev_pending.get("reply_text") or "").strip():
+                    decision = "reply"
+                    reply_text = str(prev_pending.get("reply_text") or "").strip()
+                    reason = str(prev_pending.get("reason") or "reconcile_resend")
+                    provider_used = str(prev_pending.get("provider_used") or "")
+                    provider_source = "reconcile_retry"
+                    persona_name = str(prev_pending.get("persona_name") or "")
+                else:
+                    p_key = (bound_umo, bound_uid)
+                    if p_key not in persona_cache:
+                        persona_cache[p_key] = await self._resolve_persona_for_sender(
+                            umo=bound_umo,
+                            user_id=bound_uid,
                         )
-                    continue
+                    persona_prompt, persona_name = persona_cache[p_key]
 
-                allow_video_watch = pre_gate.allow_video_watch if pre_gate is not None else True
-                web_override = pre_gate.web_search_override if pre_gate is not None else None
-                video_grounding = await self._resolve_video_grounding(
-                    item,
-                    allow_watch=allow_video_watch,
-                )
-                await self._writeback_comment_context_watch(
-                    video_grounding, sender_info, dry_run=dry_run
-                )
-                try:
-                    decision, reply_text, reason, provider_used, provider_source = (
-                        await self._compose_reply_decision(
-                            item,
-                            persona_prompt=persona_prompt,
-                            persona_name=persona_name,
-                            role_summary=role_summary,
-                            tone_hint=tone_hint,
-                            video_grounding=video_grounding,
-                            sender_info=sender_info,
-                            web_search_override=web_override,
+                    pre_gate = await self._evaluate_comment_pre_gate(
+                        platform="bilibili",
+                        feed_kind=item.feed_kind,
+                        content=item.content,
+                        parent_content=item.parent_content,
+                        video_title=item.title,
+                        media_key=f"bilibili:{item.bvid}" if item.bvid else "",
+                        has_video_target=bool(
+                            item.business_id == 1 and (item.bvid or item.oid > 0)
+                        ),
+                        sender_info=sender_info,
+                        persona_prompt=persona_prompt,
+                    )
+                    if pre_gate is not None and not pre_gate.should_reply:
+                        summary["skipped_count"] += 1
+                        summary["items"].append(
+                            {
+                                "rpid": item.rpid,
+                                "sender_name": item.sender_name,
+                                "decision": "skip",
+                                "reason": pre_gate.skip_reason or "decision_gate:skip",
+                                "matched_companion_user": bound_label,
+                                "provider_used": pre_gate.provider_id,
+                                "provider_source": "decision_gate",
+                                "persona_name": persona_name,
+                            }
                         )
+                        if not dry_run:
+                            await self._safe_record_interaction(
+                                item,
+                                decision="skip",
+                                reason=pre_gate.skip_reason or "decision_gate:skip",
+                                created_at=float(self._clock()),
+                                companion_umo=bound_umo,
+                                bound_user_label=bound_label,
+                                provider_used=pre_gate.provider_id,
+                            )
+                        continue
+
+                    allow_video_watch = pre_gate.allow_video_watch if pre_gate is not None else True
+                    web_override = pre_gate.web_search_override if pre_gate is not None else None
+                    video_grounding = await self._resolve_video_grounding(
+                        item,
+                        allow_watch=allow_video_watch,
                     )
-                except Exception as exc:
-                    logger.warning(
-                        "Comment reply composition/validation failed for rpid=%s (sender=%s): %s",
-                        item.rpid,
-                        redact_identifier(item.sender_mid),
-                        exc,
+                    await self._writeback_comment_context_watch(
+                        video_grounding, sender_info, dry_run=dry_run
                     )
-                    summary["failed_count"] += 1
-                    summary["items"].append(
-                        {
-                            "rpid": item.rpid,
-                            "sender_name": item.sender_name,
-                            "decision": "failed",
-                            "reason": f"compose_invalid:{type(exc).__name__}",
-                            "matched_companion_user": bound_label,
-                            "provider_used": "",
-                            "provider_source": "",
-                            "persona_name": persona_name,
-                        }
-                    )
-                    continue
+                    try:
+                        decision, reply_text, reason, provider_used, provider_source = (
+                            await self._compose_reply_decision(
+                                item,
+                                persona_prompt=persona_prompt,
+                                persona_name=persona_name,
+                                role_summary=role_summary,
+                                tone_hint=tone_hint,
+                                video_grounding=video_grounding,
+                                sender_info=sender_info,
+                                web_search_override=web_override,
+                            )
+                        )
+                    except Exception as exc:
+                        logger.warning(
+                            "Comment reply composition/validation failed for rpid=%s (sender=%s): %s",
+                            item.rpid,
+                            redact_identifier(item.sender_mid),
+                            exc,
+                        )
+                        summary["failed_count"] += 1
+                        summary["items"].append(
+                            {
+                                "rpid": item.rpid,
+                                "sender_name": item.sender_name,
+                                "decision": "failed",
+                                "reason": f"compose_invalid:{type(exc).__name__}",
+                                "matched_companion_user": bound_label,
+                                "provider_used": "",
+                                "provider_source": "",
+                                "persona_name": persona_name,
+                            }
+                        )
+                        continue
 
                 if decision == "skip":
+                    if prev_pending is not None:
+                        pending_map.pop(item.rpid, None)
+                        await self._save_pending_reconcile(pending_map)
                     summary["skipped_count"] += 1
                     summary["items"].append(
                         {
@@ -2169,6 +2466,9 @@ class BilibiliCommentInteractor:
 
                 post_res = await self.comment_client.post_comment_reply(item, reply_text)
                 if post_res.get("ok"):
+                    if prev_pending is not None or item.rpid in pending_map:
+                        pending_map.pop(item.rpid, None)
+                        await self._save_pending_reconcile(pending_map)
                     summary["replied_count"] += 1
                     summary["items"].append(
                         {
@@ -2208,27 +2508,86 @@ class BilibiliCommentInteractor:
                         await self._sleep(gap_s)
                 else:
                     status_code = str(post_res.get("status") or "failed")
+                    err_code = str(post_res.get("code") or status_code)
                     err_msg = str(post_res.get("error") or status_code)
+                    is_uncertain = bool(post_res.get("uncertain")) or status_code in (
+                        "uncertain",
+                        "timeout",
+                    )
                     summary["failed_count"] += 1
                     summary["items"].append(
                         {
                             "rpid": item.rpid,
                             "sender_name": item.sender_name,
-                            "decision": status_code,
+                            "decision": "pending_reconcile" if is_uncertain else status_code,
                             "reason": err_msg,
+                            "uncertain": is_uncertain,
                             "matched_companion_user": bound_label,
                             "provider_used": provider_used,
                             "provider_source": provider_source,
                             "persona_name": persona_name,
                         }
                     )
-                    # Record terminal/timeout outcomes so we NEVER double-post on the next poll
-                    if status_code in ("skipped_permanent", "duplicate", "timeout"):
+                    if is_uncertain:
+                        # Outcome uncertain (timeout / stream break / HTTP 200 bad JSON):
+                        # persist pending_reconcile so next poll verifies the Bilibili thread
+                        # BEFORE ever allowing a single safe resend (Issue #43).
+                        next_retry_count = (
+                            int(prev_pending.get("retry_count") or 0) + 1
+                            if prev_pending is not None
+                            else 0
+                        )
+                        pending_map[item.rpid] = {
+                            "rpid": int(item.rpid),
+                            "oid": int(item.oid),
+                            "reply_type": int(item.reply_type),
+                            "root_id": int(item.root_id),
+                            "parent_id": int(item.parent_id),
+                            "reply_text": reply_text[:400],
+                            "reason": reason[:160],
+                            "error_code": err_code[:48],
+                            "retry_count": next_retry_count,
+                            "created_at": float(self._clock()),
+                            "companion_umo": bound_umo,
+                            "bound_user_label": bound_label,
+                            "provider_used": provider_used,
+                            "persona_name": persona_name,
+                        }
+                        await self._save_pending_reconcile(pending_map)
+                        await self._safe_record_interaction(
+                            item,
+                            reply_text=reply_text,
+                            decision="pending_reconcile",
+                            reason=f"{status_code}:{err_code}:{err_msg}",
+                            created_at=float(self._clock()),
+                            companion_umo=bound_umo,
+                            bound_user_label=bound_label,
+                            provider_used=provider_used,
+                        )
+                    elif status_code in ("skipped_permanent", "duplicate"):
+                        if prev_pending is not None or item.rpid in pending_map:
+                            pending_map.pop(item.rpid, None)
+                            await self._save_pending_reconcile(pending_map)
                         await self._safe_record_interaction(
                             item,
                             reply_text="",
                             decision="skip" if status_code == "skipped_permanent" else "failed",
                             reason=f"{status_code}:{err_msg}",
+                            created_at=float(self._clock()),
+                            companion_umo=bound_umo,
+                            bound_user_label=bound_label,
+                            provider_used=provider_used,
+                        )
+                    elif prev_pending is not None:
+                        # A verified reconcile resend failed with a definite pre-send/API error:
+                        # clear pending state and record terminal failure to prevent endless retries.
+                        pending_map.pop(item.rpid, None)
+                        await self._save_pending_reconcile(pending_map)
+                        await self._safe_record_interaction(
+                            item,
+                            reply_text="",
+                            decision="failed",
+                            reason=f"reconcile_resend_failed:{status_code}:{err_msg}",
                             created_at=float(self._clock()),
                             companion_umo=bound_umo,
                             bound_user_label=bound_label,

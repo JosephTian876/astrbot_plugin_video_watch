@@ -267,6 +267,28 @@ DEFAULT_TIER1_TOTAL_BUDGET_S = 90.0
 DEFAULT_TRANSIENT_COOLDOWN_TTL_S = 180.0
 DEFAULT_VIDEO_UNSUPPORTED_TTL_S = 1800.0
 DEFAULT_TRANSIENT_FAILURE_THRESHOLD = 2
+DEFAULT_INLINE_VIDEO_MAX_ENCODED_BYTES = 24 * 1024 * 1024
+_INLINE_VIDEO_TARGET_HEADROOM_RATIO = 1.25
+
+
+def estimate_base64_encoded_bytes(raw_bytes: int) -> int:
+    """Return exact ASCII Base64 encoded length (`4/3` expansion) for `raw_bytes`."""
+    n = max(0, int(raw_bytes))
+    return ((n + 2) // 3) * 4
+
+
+def resolve_inline_video_encoded_cap(
+    target_bytes: int,
+    *,
+    hard_encoded_cap_bytes: int = DEFAULT_INLINE_VIDEO_MAX_ENCODED_BYTES,
+) -> int:
+    """Compute max allowed Base64-encoded inline video payload independently of `max_download_bytes`."""
+    hard_cap = max(1, int(hard_encoded_cap_bytes))
+    if target_bytes > 0:
+        target_encoded = estimate_base64_encoded_bytes(int(target_bytes))
+        target_cap = int(target_encoded * _INLINE_VIDEO_TARGET_HEADROOM_RATIO)
+        return min(hard_cap, max(target_encoded, target_cap))
+    return hard_cap
 
 _VISION_REFUSAL_MARKERS: tuple[str, ...] = (
     "无法直接查看",
@@ -2525,6 +2547,7 @@ class VideoUnderstandingEngine:
         transient_cooldown_ttl_s: float = DEFAULT_TRANSIENT_COOLDOWN_TTL_S,
         video_unsupported_ttl_s: float = DEFAULT_VIDEO_UNSUPPORTED_TTL_S,
         transient_failure_threshold: int = DEFAULT_TRANSIENT_FAILURE_THRESHOLD,
+        max_inline_video_encoded_bytes: int = DEFAULT_INLINE_VIDEO_MAX_ENCODED_BYTES,
     ) -> None:
         self.context = context
         self.config = config or WatchConfig()
@@ -2543,6 +2566,9 @@ class VideoUnderstandingEngine:
         self._transient_cooldown_ttl_s = max(0.0, float(transient_cooldown_ttl_s))
         self._video_unsupported_ttl_s = max(0.0, float(video_unsupported_ttl_s))
         self._transient_failure_threshold = max(1, int(transient_failure_threshold))
+        self._max_inline_video_encoded_bytes = max(
+            1, int(max_inline_video_encoded_bytes)
+        )
         self._dead_providers: dict[str, float] = {}
         self.decision_client: Any = decision_client
         self._video_unsupported_providers: dict[str, float] = {}
@@ -2978,6 +3004,12 @@ class VideoUnderstandingEngine:
             thinking_mode=self.config.thinking_mode,
             config_max_output_tokens=self.config.max_output_tokens,
         )
+        encoded_bytes = estimate_base64_encoded_bytes(len(mp4_bytes))
+        if encoded_bytes > self._max_inline_video_encoded_bytes:
+            raise ValueError(
+                f"Inline Base64 video payload too large ({encoded_bytes / (1024 * 1024):.1f} MiB > "
+                f"{self._max_inline_video_encoded_bytes / (1024 * 1024):.1f} MiB cap)"
+            )
         b64 = base64.b64encode(mp4_bytes).decode("ascii")
         data_uri = f"data:video/mp4;base64,{b64}"
         messages = [
@@ -4062,9 +4094,13 @@ class VideoUnderstandingEngine:
 
             # Route 1: Native non-streaming video (Gemini / OpenAI-compat)
             mp4_bytes = await asyncio.to_thread(seg_path.read_bytes)
-            if mp4_bytes and (
-                self.config.max_download_bytes <= 0
-                or len(mp4_bytes) <= self.config.max_download_bytes
+            seg_encoded_cap = resolve_inline_video_encoded_cap(
+                8_000_000,
+                hard_encoded_cap_bytes=self._max_inline_video_encoded_bytes,
+            )
+            if (
+                mp4_bytes
+                and estimate_base64_encoded_bytes(len(mp4_bytes)) <= seg_encoded_cap
             ):
                 seg_started = self._clock()
                 seg_per_attempt = min(
@@ -4349,12 +4385,22 @@ class VideoUnderstandingEngine:
             )
             return None
 
-        eff_max_inline = (
-            max(int(self.config.max_download_bytes), eff_target_bytes)
-            if self.config.max_download_bytes > 0
-            else -1
+        if not mp4_bytes:
+            return None
+        encoded_bytes = estimate_base64_encoded_bytes(len(mp4_bytes))
+        eff_encoded_cap = resolve_inline_video_encoded_cap(
+            eff_target_bytes,
+            hard_encoded_cap_bytes=self._max_inline_video_encoded_bytes,
         )
-        if not mp4_bytes or (eff_max_inline > 0 and len(mp4_bytes) > eff_max_inline):
+        if encoded_bytes > eff_encoded_cap:
+            logger.info(
+                "Tier 1 inline video too large for %s (raw=%.1f MiB, base64=%.1f MiB > cap=%.1f MiB); "
+                "cascading to Tier 2/3 keyframes.",
+                media.media_key,
+                len(mp4_bytes) / (1024 * 1024),
+                encoded_bytes / (1024 * 1024),
+                eff_encoded_cap / (1024 * 1024),
+            )
             return None
 
         prompt = _build_user_prompt(

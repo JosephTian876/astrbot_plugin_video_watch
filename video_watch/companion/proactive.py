@@ -96,6 +96,7 @@ from .role_gate import RoleBrowseDecision, RoleBrowseGate
 QqShareMode = Literal["off", "message_only", "video_only", "video_and_message"]
 BilibiliQqShareMode = Literal[
     "smart_video_miniapp_link",
+    "smart_miniapp_video_link",
     "smart_video_or_link",
     "link_only",
     "off",
@@ -109,13 +110,33 @@ VALID_QQ_SHARE_MODES: frozenset[str] = frozenset(
     {"off", "message_only", "video_only", "video_and_message"}
 )
 VALID_BILIBILI_QQ_SHARE_MODES: frozenset[str] = frozenset(
-    {"smart_video_miniapp_link", "smart_video_or_link", "link_only", "off"}
+    {
+        "smart_video_miniapp_link",
+        "smart_miniapp_video_link",
+        "smart_video_or_link",
+        "link_only",
+        "off",
+    }
 )
 VALID_DM_SHARE_MODES: frozenset[str] = frozenset(
     {"off", "card_only", "message_only", "card_and_message"}
 )
 VALID_DOUYIN_SHARE_MODES = VALID_DM_SHARE_MODES
 VALID_BILIBILI_SHARE_MODES = VALID_DM_SHARE_MODES
+
+_SCOPED_PAGE_SUFFIX_RE = re.compile(r":p\d+$", re.IGNORECASE)
+_SAFE_TEMP_STEM_RE = re.compile(r"[^A-Za-z0-9_-]+")
+
+
+def _safe_temp_media_stem(media_id: str) -> str:
+    """Sanitize a scoped media ID (e.g. `BV1xx:p2`) for safe temp filenames (no Windows NTFS ADS)."""
+    cleaned = _SAFE_TEMP_STEM_RE.sub("_", str(media_id or "").strip()).strip("_")
+    return cleaned or "media"
+
+
+def _strip_page_suffix(media_id: str) -> str:
+    """Strip trailing `:p<N>` multi-page scope suffix to recover base BV/av ID for Bilibili APIs."""
+    return _SCOPED_PAGE_SUFFIX_RE.sub("", str(media_id or "").strip())
 
 _AD_SPAM_MARKERS: tuple[str, ...] = (
     "商品橱窗",
@@ -2240,6 +2261,7 @@ class ProactiveBrowseOrchestrator:
         """Execute source-platform-aware sharing (QQ Smart Hybrid × Douyin DM × Bilibili DM)."""
         digest_plat = _digest_platform(digest)
         digest_mid = _digest_media_id(digest)
+        safe_mid = _safe_temp_media_stem(digest_mid)
         canonical_url = _digest_canonical_url(digest)
 
         want_douyin, want_bili, want_qq = self._resolve_channel_flags(
@@ -2879,6 +2901,7 @@ class ProactiveBrowseOrchestrator:
     ) -> ShareOutcome:
         """Execute Bilibili -> QQ Smart Hybrid 3-Tier Chain with strict zero-orphan guarantee."""
         digest_mid = _digest_media_id(digest)
+        safe_mid = _safe_temp_media_stem(digest_mid)
         canonical_url = _digest_canonical_url(digest)
         raw_max_mb = int(self.proactive_config.qq_video_max_mb)
         max_mb = UNLIMITED_CAP if is_unlimited_cap(raw_max_mb) else max(1, raw_max_mb)
@@ -2886,9 +2909,14 @@ class ProactiveBrowseOrchestrator:
         raw_max_dur = int(self.proactive_config.qq_video_max_duration_s)
         max_dur_s = float(UNLIMITED_CAP) if is_unlimited_cap(raw_max_dur) else float(max(15, raw_max_dur))
 
-        try_mp4 = smart_mode in ("smart_video_miniapp_link", "smart_video_or_link")
+        miniapp_first = smart_mode == "smart_miniapp_video_link"
+        try_mp4 = smart_mode in (
+            "smart_video_miniapp_link",
+            "smart_miniapp_video_link",
+            "smart_video_or_link",
+        )
         try_miniapp = (
-            smart_mode == "smart_video_miniapp_link"
+            smart_mode in ("smart_video_miniapp_link", "smart_miniapp_video_link")
             and self.proactive_config.enable_qq_miniapp_card
         )
 
@@ -2915,7 +2943,7 @@ class ProactiveBrowseOrchestrator:
             ):
                 try:
                     resolved_media = await self.bili_http_client.fetch_media(
-                        digest_mid,
+                        canonical_url or digest_mid,
                         include_comments=False,
                         include_subtitles=False,
                         include_danmaku=False,
@@ -2929,8 +2957,10 @@ class ProactiveBrowseOrchestrator:
             staged_note_paths: list[Path] | None = None
             staged_ark: dict[str, Any] | None = None
 
-            # ---- Phase 1A: Pre-check & Pre-download Tier 1 (compact H.264 MP4 or opus images) ----
-            if try_mp4 and resolved_media is not None and self.bili_http_client is not None:
+            async def _stage_tier1_media() -> None:
+                nonlocal chosen_tier, staged_video_path, staged_note_paths
+                if not try_mp4 or resolved_media is None or self.bili_http_client is None:
+                    return
                 if resolved_media.media_type == "note" and hasattr(
                     self.bili_http_client, "download_note_images"
                 ):
@@ -2966,7 +2996,7 @@ class ProactiveBrowseOrchestrator:
                             dl_path = await _invoke_download_video(
                                 self.bili_http_client,
                                 resolved_media,
-                                workdir / f"qq_bilibili_{digest_mid}.mp4",
+                                workdir / f"qq_bilibili_{safe_mid}.mp4",
                                 max_bytes=max_bytes,
                                 prefer_lowbr=self.watch_config.prefer_lowbr,
                                 require_h264=True,
@@ -2982,30 +3012,32 @@ class ProactiveBrowseOrchestrator:
                                 dl_path.unlink(missing_ok=True)
                         except MediaTooLargeError as exc:
                             logger.info(
-                                "Bilibili %s exceeded qq_video_max_mb=%dMB (%s); stepping to Tier 2/3.",
+                                "Bilibili %s exceeded qq_video_max_mb=%dMB (%s); stepping to fallback tier.",
                                 digest_mid,
                                 max_mb,
                                 exc,
                             )
                         except Exception as exc:
                             logger.info(
-                                "Bilibili %s Tier 1 H.264 MP4 unavailable (%s); stepping to Tier 2/3.",
+                                "Bilibili %s Tier 1 H.264 MP4 unavailable (%s); stepping to fallback tier.",
                                 digest_mid,
                                 exc,
                             )
                     else:
                         logger.info(
-                            "Bilibili %s skipped Tier 1 MP4 (%s); stepping to Tier 2/3.",
+                            "Bilibili %s skipped Tier 1 MP4 (%s); stepping to fallback tier.",
                             digest_mid,
                             feas_reason,
                         )
 
-            # ---- Phase 1B: Pre-sign Tier 2 Bilibili QQ Mini-App Ark (ZERO QQ messages sent!) ----
-            if chosen_tier == "tier3_link" and try_miniapp and qq_umos:
-                bvid = (
+            async def _pre_sign_miniapp() -> None:
+                nonlocal chosen_tier, staged_ark
+                if not try_miniapp or not qq_umos:
+                    return
+                bvid = _strip_page_suffix(
                     (resolved_media.bvid if resolved_media is not None else "")
                     or digest_mid
-                ).strip()
+                )
                 cover_url = (
                     resolved_media.cover_url if resolved_media is not None else ""
                 ).strip()
@@ -3036,10 +3068,22 @@ class ProactiveBrowseOrchestrator:
                     chosen_tier = "tier2_miniapp"
                 else:
                     logger.info(
-                        "Bilibili %s Tier 2 QQ Mini-App pre-sign skipped (%s); falling back to Tier 3 clean link.",
+                        "Bilibili %s QQ Mini-App pre-sign skipped (%s); stepping to fallback tier.",
                         digest_mid,
                         sign_reason,
                     )
+
+            # ---- Phase 1: Pre-stage attachment BEFORE any QQ message (strict zero-orphan) ----
+            if miniapp_first:
+                # smart_miniapp_video_link: Mini-App Card -> compact H.264 MP4 -> Clean Link
+                await _pre_sign_miniapp()
+                if chosen_tier == "tier3_link":
+                    await _stage_tier1_media()
+            else:
+                # smart_video_miniapp_link / smart_video_or_link: compact H.264 MP4 -> Mini-App -> Link
+                await _stage_tier1_media()
+                if chosen_tier == "tier3_link":
+                    await _pre_sign_miniapp()
 
             # ---- Phase 2: Submit Pure In-Character Message FIRST ----
             note_bits_bili: list[str] = []
@@ -3216,6 +3260,38 @@ class ProactiveBrowseOrchestrator:
                 attachment_ok = any_sent
                 final_tier_reason = "tier2_miniapp_card" if attachment_ok else "tier2_miniapp_late_fallback"
 
+                # Issue #39: under `smart_miniapp_video_link`, if card sending failed after
+                # character text delivery, degrade to Tier 1 compact MP4 / note images before clean link!
+                if not attachment_ok and miniapp_first and try_mp4 and target_qq_umos:
+                    chosen_tier = "tier3_link"
+                    await _stage_tier1_media()
+                    if chosen_tier == "tier1_video" and staged_video_path is not None:
+                        media_out = await self._invoke_send_qq_video_media(
+                            digest,
+                            media_file_path=staged_video_path,
+                            max_mb=max_mb,
+                            target_umos=target_qq_umos if confirmed_ids is not None else None,
+                        )
+                        attachment_ok = media_out.accepted
+                        delivered_total += media_out.delivered_count
+                        failed_total += media_out.failed_count
+                        outcomes.extend(media_out.outcomes)
+                        if attachment_ok:
+                            final_tier_reason = "tier2_miniapp_to_tier1_video_mp4"
+                    elif chosen_tier == "tier1_note" and staged_note_paths:
+                        media_out = await self._invoke_send_qq_video_media(
+                            digest,
+                            note_image_paths=staged_note_paths,
+                            max_mb=max_mb,
+                            target_umos=target_qq_umos if confirmed_ids is not None else None,
+                        )
+                        attachment_ok = media_out.accepted
+                        delivered_total += media_out.delivered_count
+                        failed_total += media_out.failed_count
+                        outcomes.extend(media_out.outcomes)
+                        if attachment_ok:
+                            final_tier_reason = "tier2_miniapp_to_tier1_note_images"
+
             # Late post-delivery attachment failure -> silently send clean URL ONLY to confirmed targets!
             if not attachment_ok and canonical_url and target_qq_umos:
                 for umo in target_qq_umos:
@@ -3257,6 +3333,7 @@ class ProactiveBrowseOrchestrator:
     ) -> ShareOutcome:
         """Zero-orphan delivery for Douyin videos when `qq_share_mode == 'video_and_message'`."""
         digest_mid = _digest_media_id(digest)
+        safe_mid = _safe_temp_media_stem(digest_mid)
         canonical_url = _digest_canonical_url(digest)
         raw_max_mb = int(self.proactive_config.qq_video_max_mb)
         max_mb = UNLIMITED_CAP if is_unlimited_cap(raw_max_mb) else max(1, raw_max_mb)
@@ -3305,7 +3382,7 @@ class ProactiveBrowseOrchestrator:
                         try:
                             dl = await self.http_transport.download_video(
                                 resolved_media,
-                                workdir / f"qq_douyin_{digest_mid}.mp4",
+                                workdir / f"qq_douyin_{_safe_temp_media_stem(digest_mid)}.mp4",
                                 max_bytes=max_bytes,
                                 prefer_lowbr=self.watch_config.prefer_lowbr,
                             )
@@ -3475,6 +3552,8 @@ class ProactiveBrowseOrchestrator:
         max_bytes = UNLIMITED_CAP if is_unlimited_cap(max_mb) else max_mb * 1_000_000
         digest_plat = _digest_platform(digest)
         digest_mid = _digest_media_id(digest)
+        safe_mid = _safe_temp_media_stem(digest_mid)
+        canonical_url = _digest_canonical_url(digest)
         provider: Any = self.bili_http_client if digest_plat == "bilibili" else self.http_transport
 
         async with async_media_workdir(self.watch_config.temp_dir or None) as workdir:
@@ -3483,7 +3562,7 @@ class ProactiveBrowseOrchestrator:
                 try:
                     if digest_plat == "bilibili":
                         resolved_media = await provider.fetch_media(
-                            digest_mid,
+                            canonical_url or digest_mid,
                             include_comments=False,
                             include_subtitles=False,
                             include_danmaku=False,
@@ -3521,7 +3600,7 @@ class ProactiveBrowseOrchestrator:
                         video_path = await _invoke_download_video(
                             provider,
                             resolved_media,
-                            workdir / f"qq_{digest_plat}_{digest_mid}.mp4",
+                            workdir / f"qq_{digest_plat}_{safe_mid}.mp4",
                             max_bytes=max_bytes,
                             prefer_lowbr=self.watch_config.prefer_lowbr,
                             require_h264=(digest_plat == "bilibili"),
@@ -3537,7 +3616,7 @@ class ProactiveBrowseOrchestrator:
                         logger.warning("QQ video download failed for %s: %s", digest_mid, exc)
 
                 if video_path is None and not note_paths and resolved_media.cover_url:
-                    cover_dst = workdir / f"qq_cover_{digest_plat}_{digest_mid}.jpg"
+                    cover_dst = workdir / f"qq_cover_{digest_plat}_{safe_mid}.jpg"
                     try:
                         if digest_plat == "bilibili" and hasattr(provider, "_stream_cdn_file"):
                             await provider._stream_cdn_file(

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import time
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field
@@ -35,6 +36,13 @@ VALID_WATCHLIST_STATES: frozenset[str] = frozenset(
 )
 VALID_PERSONA_AFFINITIES: frozenset[str] = frozenset(
     ("", "love", "like", "neutral", "dislike")
+)
+VALID_BILIBILI_QQ_SHARE_MODES: tuple[str, ...] = (
+    "smart_video_miniapp_link",
+    "smart_miniapp_video_link",
+    "smart_video_or_link",
+    "link_only",
+    "off",
 )
 ALL_DECISION_SCENES: tuple[str, ...] = (
     "role_gate",
@@ -136,13 +144,41 @@ def format_cap_display(value: int | float | None) -> str:
         return str(value)
 
 
-def make_media_key(platform: str, media_id: str) -> str:
-    """Build canonical composite key `<platform>:<media_id>`."""
+_PAGE_SUFFIX_RE = re.compile(r":p(\d+)$", re.IGNORECASE)
+
+
+def format_scoped_media_id(media_id: str, page: int = 1) -> str:
+    """Scope a media ID with `:p<page>` for multi-page (`page > 1`) videos idempotently.
+
+    - `page <= 1`: returns stripped `media_id` unchanged (backward compatible with single-P / P1).
+    - `page > 1`: appends `:p{int(page)}` unless already carrying `:p{int(page)}` (never `:p2:p2`).
+    """
+    cleaned = str(media_id or "").strip()
+    if not cleaned:
+        return ""
+    try:
+        eff_page = int(page or 1)
+    except (TypeError, ValueError):
+        eff_page = 1
+    if eff_page <= 1:
+        return cleaned
+    m = _PAGE_SUFFIX_RE.search(cleaned)
+    if m:
+        if int(m.group(1)) == eff_page:
+            return cleaned
+        base = cleaned[: m.start()]
+        return f"{base}:p{eff_page}"
+    return f"{cleaned}:p{eff_page}"
+
+
+def make_media_key(platform: str, media_id: str, *, page: int = 1) -> str:
+    """Build canonical composite key `<platform>:<media_id>` (with `:p<page>` when `page > 1`)."""
     plat = (platform or "douyin").strip().lower()
     mid = (media_id or "").strip()
-    if mid.startswith(f"{plat}:"):
-        return mid
-    return f"{plat}:{mid}"
+    prefix = f"{plat}:"
+    base_mid = mid[len(prefix) :] if mid.startswith(prefix) else mid
+    scoped_mid = format_scoped_media_id(base_mid, page)
+    return f"{plat}:{scoped_mid}"
 
 
 @dataclass(slots=True)
@@ -169,10 +205,15 @@ class MediaRef:
     @property
     def canonical_key(self) -> str:
         if self.media_id:
-            suffix = f":p{self.page_num}" if self.platform == "bilibili" and self.page_num > 1 else ""
-            return f"{self.platform}:{self.media_id}{suffix}"
+            scoped = (
+                format_scoped_media_id(self.media_id, self.page_num)
+                if self.platform == "bilibili" and self.page_num > 1
+                else self.media_id
+            )
+            return f"{self.platform}:{scoped}"
         if self.platform == "bilibili" and self.aid > 0:
-            return f"bilibili:av{self.aid}"
+            scoped_av = format_scoped_media_id(f"av{self.aid}", self.page_num)
+            return f"bilibili:{scoped_av}"
         return f"{self.platform}:url:{self.raw_url.strip().rstrip('/')}"
 
     @property
@@ -340,7 +381,12 @@ class VideoMedia:
 
     @property
     def media_key(self) -> str:
-        return make_media_key(self.platform, self.media_id)
+        eff_page = max(1, _safe_int(getattr(self, "page_num", 1), 1))
+        if eff_page <= 1:
+            alt_page = _safe_int(getattr(self, "page", 1), 1)
+            if alt_page > 1:
+                eff_page = alt_page
+        return make_media_key(self.platform, self.media_id, page=eff_page)
 
     @property
     def aweme_id(self) -> str:
@@ -365,7 +411,7 @@ class VideoMedia:
         if self.platform == "bilibili":
             if self.media_type == "note" and not (self.bvid or self.media_id.upper().startswith("BV")):
                 return f"https://www.bilibili.com/opus/{self.media_id}"
-            vid = self.bvid or self.media_id
+            vid = self.bvid or _PAGE_SUFFIX_RE.sub("", self.media_id)
             base = f"https://www.bilibili.com/video/{vid}"
             return f"{base}?p={self.page_num}" if self.page_num > 1 else base
         kind = "note" if self.media_type == "note" else "video"
@@ -755,7 +801,12 @@ class BrowseCandidate:
 
     @property
     def media_key(self) -> str:
-        return make_media_key(self.platform, self.media_id)
+        eff_page = max(1, _safe_int(getattr(self, "page_num", 1), 1))
+        if eff_page <= 1:
+            alt_page = _safe_int(getattr(self, "page", 1), 1)
+            if alt_page > 1:
+                eff_page = alt_page
+        return make_media_key(self.platform, self.media_id, page=eff_page)
 
     @property
     def aweme_id(self) -> str:

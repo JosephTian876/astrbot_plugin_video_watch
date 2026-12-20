@@ -1420,6 +1420,26 @@ def test_v1_3_3_settings_6_scoped_pages_compact_picker_and_non_streaming_contrac
     ):
         assert html_tok in html, f"Missing HTML ergonomics marker: {html_tok}"
 
+    # Issue #39: bilibili_qq_share_mode 5-option parity across _conf_schema.json, Settings & Wizard selects
+    expected_bili_qq_modes = [
+        "smart_video_miniapp_link",
+        "smart_miniapp_video_link",
+        "smart_video_or_link",
+        "link_only",
+        "off",
+    ]
+    bili_qq_schema = schema["proactive"]["items"]["bilibili_qq_share_mode"]
+    assert bili_qq_schema["options"] == expected_bili_qq_modes
+    assert len(bili_qq_schema["labels"]) == len(expected_bili_qq_modes)
+    assert bili_qq_schema["default"] == "smart_video_miniapp_link"
+    for sel_pat, sel_name in (
+        (r'<select\b[^>]*data-cfg="proactive\.bilibili_qq_share_mode"[^>]*>([\s\S]*?)</select>', "settings bilibili_qq_share_mode"),
+        (r'<select\b[^>]*id="wiz-mode-bili-qq"[^>]*>([\s\S]*?)</select>', "wizard #wiz-mode-bili-qq"),
+    ):
+        m_sel = re.search(sel_pat, html)
+        assert m_sel, f"Missing select for {sel_name}"
+        assert re.findall(r'<option\s+value="([^"]+)"', m_sel.group(1)) == expected_bili_qq_modes
+
     # Verify zero <11.5px tiny font sizes remain in styles.css
     assert re.findall(r"font-size:\s*(?:10(?:\.\d+)?|11(?:\.[0-4]\d*)?)px\b", css) == []
 
@@ -1453,6 +1473,8 @@ def test_v1_3_3_settings_6_scoped_pages_compact_picker_and_non_streaming_contrac
         "resolveAudioStatusBadge",
         "renderCommentInteractDouyinStatus",
         "handleRunDouyinCommentInteract",
+        "smart_miniapp_video_link",
+        "小程序卡片优先（卡片 → 短 MP4 → 链接）",
         "proactive_authorized",
         "is_core",
         "核心主人",

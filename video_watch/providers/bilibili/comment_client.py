@@ -38,6 +38,7 @@ BILI_MSGFEED_AT_URL = "https://api.bilibili.com/x/msgfeed/at"
 BILI_MSGFEED_REPLY_URL = "https://api.bilibili.com/x/msgfeed/reply"
 BILI_REPLY_ADD_URL = "https://api.bilibili.com/x/v2/reply/add"
 BILI_REPLY_MAIN_URL = "https://api.bilibili.com/x/v2/reply/main"
+BILI_REPLY_SUB_URL = "https://api.bilibili.com/x/v2/reply/reply"
 
 # Allowlist mapping `item.business_id` -> `/x/v2/reply/add` `type`
 BUSINESS_ID_TO_REPLY_TYPE: dict[int, int] = {
@@ -594,6 +595,38 @@ class BilibiliCommentClient:
                 headers=headers,
                 timeout=max(5.0, float(self.config.http_timeout_s)),
             )
+        except (
+            httpx.ConnectTimeout,
+            httpx.PoolTimeout,
+            httpx.ConnectError,
+            httpx.ProxyError,
+            httpx.LocalProtocolError,
+            httpx.UnsupportedProtocol,
+        ) as exc:
+            # Connection never reached Bilibili / request definitely not delivered.
+            err_code = (
+                "connect_timeout"
+                if isinstance(exc, httpx.ConnectTimeout)
+                else (
+                    "pool_timeout"
+                    if isinstance(exc, httpx.PoolTimeout)
+                    else (
+                        "connect_error"
+                        if isinstance(exc, httpx.ConnectError)
+                        else "network_error"
+                    )
+                )
+            )
+            return {
+                "ok": False,
+                "rpid": 0,
+                "code": err_code,
+                "status": "failed",
+                "uncertain": False,
+                "error": f"连接失败（请求未发出）：{exc}",
+                "abort_round": False,
+                "at_verified_in_response": False,
+            }
         except httpx.TimeoutException as exc:
             logger.warning(
                 "Bilibili /x/v2/reply/add timed out for %s (NO RETRY to prevent duplicate post): %s",
@@ -605,17 +638,32 @@ class BilibiliCommentClient:
                 "rpid": 0,
                 "code": "timeout",
                 "status": "timeout",
-                "error": "评论提交超时（为防重复发评不自动重试）",
+                "uncertain": True,
+                "error": "评论提交超时（结果不明，为防重复发评进入核对状态）",
                 "abort_round": False,
                 "at_verified_in_response": False,
             }
         except httpx.HTTPError as exc:
+            # ReadError / WriteError / RemoteProtocolError / DecodingError / stream reset:
+            # request may have already been accepted by Bilibili before the response stream broke.
+            err_code = (
+                "decoding_error"
+                if isinstance(exc, httpx.DecodingError)
+                else "response_stream_error"
+            )
+            logger.info(
+                "Bilibili /x/v2/reply/add outcome uncertain for %s (%s): %s",
+                log_ref or f"oid={oid}",
+                type(exc).__name__,
+                exc,
+            )
             return {
                 "ok": False,
                 "rpid": 0,
-                "code": "network_error",
-                "status": "failed",
-                "error": f"网络错误：{exc}",
+                "code": err_code,
+                "status": "uncertain",
+                "uncertain": True,
+                "error": f"响应读取中断（结果不明，需核对是否已发评）：{exc}",
                 "abort_round": False,
                 "at_verified_in_response": False,
             }
@@ -627,6 +675,7 @@ class BilibiliCommentClient:
                 "rpid": 0,
                 "code": -412,
                 "status": "risk_blocked",
+                "uncertain": False,
                 "error": "B站评论接口返回 HTTP 412 风控限流",
                 "abort_round": True,
                 "at_verified_in_response": False,
@@ -637,6 +686,7 @@ class BilibiliCommentClient:
                 "rpid": 0,
                 "code": resp.status_code,
                 "status": "failed",
+                "uncertain": False,
                 "error": f"HTTP {resp.status_code}",
                 "abort_round": False,
                 "at_verified_in_response": False,
@@ -645,12 +695,17 @@ class BilibiliCommentClient:
         try:
             payload = resp.json()
         except ValueError:
+            logger.info(
+                "Bilibili /x/v2/reply/add returned HTTP 200 with invalid/empty JSON for %s; marking outcome uncertain",
+                log_ref or f"oid={oid}",
+            )
             return {
                 "ok": False,
                 "rpid": 0,
                 "code": "invalid_json",
-                "status": "failed",
-                "error": "评论接口返回无效 JSON",
+                "status": "uncertain",
+                "uncertain": True,
+                "error": "评论接口返回 HTTP 200 但 JSON 解析失败（结果不明，需核对）",
                 "abort_round": False,
                 "at_verified_in_response": False,
             }
@@ -660,8 +715,9 @@ class BilibiliCommentClient:
                 "ok": False,
                 "rpid": 0,
                 "code": "invalid_payload",
-                "status": "failed",
-                "error": "评论接口返回结构异常",
+                "status": "uncertain",
+                "uncertain": True,
+                "error": "评论接口返回 HTTP 200 但结构异常（结果不明，需核对）",
                 "abort_round": False,
                 "at_verified_in_response": False,
             }
@@ -680,6 +736,7 @@ class BilibiliCommentClient:
                 "rpid": posted_rpid,
                 "code": 0,
                 "status": "posted",
+                "uncertain": False,
                 "error": "",
                 "abort_round": False,
                 "at_verified_in_response": at_verified,
@@ -691,6 +748,7 @@ class BilibiliCommentClient:
                 "rpid": 0,
                 "code": code,
                 "status": "auth_expired",
+                "uncertain": False,
                 "error": msg or "登录已过期或 CSRF 失效",
                 "abort_round": True,
                 "at_verified_in_response": False,
@@ -702,6 +760,7 @@ class BilibiliCommentClient:
                 "rpid": 0,
                 "code": code,
                 "status": "risk_blocked",
+                "uncertain": False,
                 "error": msg or f"触发风控拦截 ({code})",
                 "abort_round": True,
                 "at_verified_in_response": False,
@@ -713,6 +772,7 @@ class BilibiliCommentClient:
                 "rpid": 0,
                 "code": 12015,
                 "status": "captcha_required",
+                "uncertain": False,
                 "error": msg or "需要验证码，已暂停本轮评论互动并冷却",
                 "abort_round": True,
                 "at_verified_in_response": False,
@@ -723,6 +783,7 @@ class BilibiliCommentClient:
                 "rpid": 0,
                 "code": 12051,
                 "status": "duplicate",
+                "uncertain": False,
                 "error": msg or "重复评论 (12051)",
                 "abort_round": False,
                 "at_verified_in_response": False,
@@ -733,6 +794,7 @@ class BilibiliCommentClient:
                 "rpid": 0,
                 "code": 12025,
                 "status": "failed",
+                "uncertain": False,
                 "error": msg or "评论字数超限 (12025)",
                 "abort_round": False,
                 "at_verified_in_response": False,
@@ -743,6 +805,7 @@ class BilibiliCommentClient:
                 "rpid": 0,
                 "code": 12016,
                 "status": "skipped_permanent",
+                "uncertain": False,
                 "error": msg or "评论含敏感词被拦截 (12016)",
                 "abort_round": False,
                 "at_verified_in_response": False,
@@ -753,6 +816,7 @@ class BilibiliCommentClient:
                 "rpid": 0,
                 "code": code,
                 "status": "skipped_permanent",
+                "uncertain": False,
                 "error": msg or f"评论区不可回复 ({code})",
                 "abort_round": False,
                 "at_verified_in_response": False,
@@ -762,6 +826,7 @@ class BilibiliCommentClient:
             "rpid": 0,
             "code": code,
             "status": "failed",
+            "uncertain": False,
             "error": msg or f"发送失败 ({code})",
             "abort_round": False,
             "at_verified_in_response": False,
@@ -1036,12 +1101,290 @@ class BilibiliCommentClient:
             "error": "",
         }
 
+    async def find_self_reply_in_thread(
+        self,
+        item: CommentInboxItem,
+        *,
+        self_mid: str | int = "",
+        reply_text_hint: str = "",
+        min_ctime: float = 0.0,
+    ) -> dict[str, Any]:
+        """Query Bilibili sub-reply thread (`/x/v2/reply/reply`) to verify whether our reply landed.
+
+        Used to reconcile uncertain post outcomes (stream break, read timeout, HTTP 200 bad JSON)
+        before deciding whether a single safe resend is permitted (Issue #43).
+        """
+        endpoint = "reply_reconcile"
+        if item.reply_type not in BUSINESS_ID_TO_REPLY_TYPE.values() or item.oid <= 0 or item.rpid <= 0:
+            return {
+                "checked": False,
+                "found": False,
+                "rpid": 0,
+                "matched_text": "",
+                "permanent_gone": False,
+                "code": 12009,
+                "error": "invalid_item",
+            }
+        norm_mid = str(self_mid or getattr(self.auth, "self_mid", "") or "").strip()
+        if not norm_mid:
+            return {
+                "checked": False,
+                "found": False,
+                "rpid": 0,
+                "matched_text": "",
+                "permanent_gone": False,
+                "code": -101,
+                "error": "missing_self_mid",
+            }
+        if not self.auth.is_logged_in():
+            return {
+                "checked": False,
+                "found": False,
+                "rpid": 0,
+                "matched_text": "",
+                "permanent_gone": False,
+                "code": -101,
+                "error": "not_logged_in",
+            }
+        in_cd, rem_s, cd_reason = self._is_in_cooldown(endpoint)
+        if in_cd:
+            return {
+                "checked": False,
+                "found": False,
+                "rpid": 0,
+                "matched_text": "",
+                "permanent_gone": False,
+                "code": -412,
+                "error": f"cooldown:{rem_s}s:{cd_reason}",
+            }
+
+        root_id, parent_id = compute_reply_root_and_parent(item)
+        hint_clean = _LEADING_REPLY_PREFIX_RE.sub("", str(reply_text_hint or "")).strip()
+        hint_compact = re.sub(r"\s+", "", hint_clean)
+        hint_prefix = hint_compact[:16] if len(hint_compact) >= 16 else hint_compact
+
+        headers = self._build_auth_headers(
+            referer=_safe_bili_referer(item.uri),
+            origin="https://www.bilibili.com",
+        )
+        client = self._get_client()
+        timeout_s = max(5.0, float(self.config.http_timeout_s))
+
+        async def _fetch_page(pn: int, ps: int = 20) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+            params = {
+                "type": str(int(item.reply_type)),
+                "oid": str(int(item.oid)),
+                "root": str(int(root_id)),
+                "pn": str(max(1, int(pn))),
+                "ps": str(max(1, int(ps))),
+            }
+            try:
+                resp = await client.get(
+                    BILI_REPLY_SUB_URL,
+                    params=params,
+                    headers=headers,
+                    timeout=timeout_s,
+                )
+            except httpx.HTTPError as exc:
+                return None, {
+                    "checked": False,
+                    "found": False,
+                    "rpid": 0,
+                    "matched_text": "",
+                    "permanent_gone": False,
+                    "code": -1,
+                    "error": f"http_error:{exc}",
+                }
+            if resp.status_code == 412:
+                self._trip_backoff(endpoint, "http_412")
+                return None, {
+                    "checked": False,
+                    "found": False,
+                    "rpid": 0,
+                    "matched_text": "",
+                    "permanent_gone": False,
+                    "code": -412,
+                    "error": "http_412",
+                }
+            if resp.status_code != 200:
+                return None, {
+                    "checked": False,
+                    "found": False,
+                    "rpid": 0,
+                    "matched_text": "",
+                    "permanent_gone": False,
+                    "code": resp.status_code,
+                    "error": f"http_{resp.status_code}",
+                }
+            try:
+                payload = resp.json()
+            except ValueError:
+                return None, {
+                    "checked": False,
+                    "found": False,
+                    "rpid": 0,
+                    "matched_text": "",
+                    "permanent_gone": False,
+                    "code": -1,
+                    "error": "invalid_json",
+                }
+            if not isinstance(payload, Mapping):
+                return None, {
+                    "checked": False,
+                    "found": False,
+                    "rpid": 0,
+                    "matched_text": "",
+                    "permanent_gone": False,
+                    "code": -1,
+                    "error": "invalid_payload",
+                }
+            code = int(payload.get("code", -1))
+            if code in _RISK_CODES:
+                self._trip_backoff(endpoint, f"code_{code}")
+                return None, {
+                    "checked": False,
+                    "found": False,
+                    "rpid": 0,
+                    "matched_text": "",
+                    "permanent_gone": False,
+                    "code": code,
+                    "error": f"risk_{code}",
+                }
+            if code in _PERMANENT_SKIP_CODES:
+                return None, {
+                    "checked": True,
+                    "found": False,
+                    "rpid": 0,
+                    "matched_text": "",
+                    "permanent_gone": True,
+                    "code": code,
+                    "error": str(payload.get("message") or f"code_{code}"),
+                }
+            if code != 0:
+                return None, {
+                    "checked": False,
+                    "found": False,
+                    "rpid": 0,
+                    "matched_text": "",
+                    "permanent_gone": False,
+                    "code": code,
+                    "error": str(payload.get("message") or f"code_{code}"),
+                }
+            self._clear_backoff(endpoint)
+            data = payload.get("data")
+            return (dict(data) if isinstance(data, Mapping) else {}), None
+
+        def _match_in_data(data: Mapping[str, Any]) -> tuple[int, str] | None:
+            candidates: list[Mapping[str, Any]] = []
+            raw_replies = data.get("replies")
+            if isinstance(raw_replies, list):
+                candidates.extend(r for r in raw_replies if isinstance(r, Mapping))
+            root_obj = data.get("root")
+            if isinstance(root_obj, Mapping):
+                nested = root_obj.get("replies")
+                if isinstance(nested, list):
+                    candidates.extend(r for r in nested if isinstance(r, Mapping))
+
+            for entry in candidates:
+                try:
+                    entry_rpid = int(entry.get("rpid") or 0)
+                except (TypeError, ValueError):
+                    entry_rpid = 0
+                if entry_rpid <= 0 or entry_rpid == item.rpid:
+                    continue
+
+                member = entry.get("member") if isinstance(entry.get("member"), Mapping) else {}
+                entry_mid = str(member.get("mid") or entry.get("mid") or "").strip()
+                if entry_mid != norm_mid:
+                    continue
+
+                try:
+                    entry_parent = int(entry.get("parent") or 0)
+                except (TypeError, ValueError):
+                    entry_parent = 0
+                if entry_parent > 0 and entry_parent != parent_id:
+                    continue
+
+                content_obj = entry.get("content") if isinstance(entry.get("content"), Mapping) else {}
+                raw_msg = str(content_obj.get("message") or entry.get("message") or "").strip()
+                clean_msg = _LEADING_REPLY_PREFIX_RE.sub("", raw_msg).strip()
+                compact_msg = re.sub(r"\s+", "", clean_msg)
+
+                if hint_compact:
+                    if (
+                        compact_msg == hint_compact
+                        or (len(hint_prefix) >= 4 and (compact_msg.startswith(hint_prefix) or hint_prefix in compact_msg))
+                        or (len(compact_msg) >= 4 and hint_compact.startswith(compact_msg))
+                    ):
+                        return entry_rpid, clean_msg[:200]
+                else:
+                    try:
+                        ctime = int(entry.get("ctime") or 0)
+                    except (TypeError, ValueError):
+                        ctime = 0
+                    floor_ts = max(int(item.event_time or 0) - 5, int(min_ctime) - 120 if min_ctime > 0 else 0)
+                    if ctime <= 0 or ctime >= floor_ts:
+                        return entry_rpid, clean_msg[:200]
+            return None
+
+        page1_data, err1 = await _fetch_page(1, ps=20)
+        if err1 is not None:
+            return err1
+        assert page1_data is not None
+        hit = _match_in_data(page1_data)
+        if hit is not None:
+            return {
+                "checked": True,
+                "found": True,
+                "rpid": hit[0],
+                "matched_text": hit[1],
+                "permanent_gone": False,
+                "code": 0,
+                "error": "",
+            }
+
+        page_info = page1_data.get("page") if isinstance(page1_data.get("page"), Mapping) else {}
+        try:
+            total_count = max(0, int(page_info.get("count") or 0))
+            page_size = max(1, int(page_info.get("size") or 20))
+        except (TypeError, ValueError):
+            total_count, page_size = 0, 20
+        last_pn = (total_count + page_size - 1) // page_size if total_count > 0 else 1
+
+        if last_pn > 1:
+            last_data, err_last = await _fetch_page(last_pn, ps=page_size)
+            if err_last is not None:
+                return err_last
+            assert last_data is not None
+            hit_last = _match_in_data(last_data)
+            if hit_last is not None:
+                return {
+                    "checked": True,
+                    "found": True,
+                    "rpid": hit_last[0],
+                    "matched_text": hit_last[1],
+                    "permanent_gone": False,
+                    "code": 0,
+                    "error": "",
+                }
+
+        return {
+            "checked": True,
+            "found": False,
+            "rpid": 0,
+            "matched_text": "",
+            "permanent_gone": False,
+            "code": 0,
+            "error": "",
+        }
+
 
 __all__ = [
     "BILI_MSGFEED_AT_URL",
     "BILI_MSGFEED_REPLY_URL",
     "BILI_REPLY_ADD_URL",
     "BILI_REPLY_MAIN_URL",
+    "BILI_REPLY_SUB_URL",
     "BUSINESS_ID_TO_REPLY_TYPE",
     "BilibiliCommentClient",
     "CommentInboxItem",

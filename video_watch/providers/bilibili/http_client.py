@@ -1284,6 +1284,8 @@ class BilibiliHttpClient:
                 f"Bilibili short link did not redirect to a video/opus: {final_url}"
             )
         resolved.source = ref.source
+        if ref.page_num > 1 and resolved.page_num <= 1:
+            resolved.page_num = ref.page_num
         if ref.title_hint and not resolved.title_hint:
             resolved.title_hint = ref.title_hint
         return resolved
@@ -1674,9 +1676,20 @@ class BilibiliHttpClient:
         if ref.media_hint == "opus":
             return await self._fetch_opus_media(ref)
 
+        raw_mid = str(ref.media_id or "").strip()
+        effective_page = max(1, int(getattr(ref, "page_num", 1) or 1))
+        page_suffix_m = re.search(r":p(\d+)$", raw_mid, re.IGNORECASE)
+        if page_suffix_m is not None:
+            raw_mid = raw_mid[: page_suffix_m.start()].strip()
+            if effective_page <= 1:
+                try:
+                    effective_page = max(1, int(page_suffix_m.group(1)))
+                except ValueError:
+                    effective_page = 1
+
         view_params: dict[str, Any] = {}
-        if ref.media_id and is_valid_bvid(ref.media_id):
-            view_params["bvid"] = ref.media_id
+        if raw_mid and is_valid_bvid(raw_mid):
+            view_params["bvid"] = raw_mid
         elif ref.aid > 0:
             view_params["aid"] = ref.aid
         else:
@@ -1692,13 +1705,13 @@ class BilibiliHttpClient:
         if not isinstance(data, Mapping):
             raise NotFoundError("Bilibili /view returned empty data")
 
-        bvid = str(data.get("bvid") or ref.media_id or "").strip()
+        bvid = str(data.get("bvid") or raw_mid or "").strip()
         aid = int(data.get("aid") or ref.aid or 0)
         if not bvid:
             raise NotFoundError("Bilibili /view missing bvid")
 
         pages = [p for p in (data.get("pages") or []) if isinstance(p, Mapping)]
-        page_num = max(1, ref.page_num)
+        page_num = effective_page
         cid = int(data.get("cid") or 0)
         duration_s = float(data.get("duration") or 0.0)
         part_title = ""

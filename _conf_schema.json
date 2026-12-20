@@ -507,16 +507,18 @@
       },
       "bilibili_qq_share_mode": {
         "description": "B 站视频 QQ 智能分享策略（默认直发 QQ）",
-        "hint": "smart_video_miniapp_link（推荐：① ≤3分钟短小H.264直发MP4+角色消息 → ② B站QQ小程序卡片+角色消息 → ③ 纯净B站链接+角色消息）/ smart_video_or_link（跳过小程序卡片，仅MP4或链接）/ link_only（始终纯净链接+角色消息）/ off（关闭B站自动发QQ）。",
+        "hint": "smart_video_miniapp_link（推荐：① ≤3分钟短小H.264直发MP4+角色消息 → ② B站QQ小程序卡片+角色消息 → ③ 纯净B站链接+角色消息）/ smart_miniapp_video_link（小程序卡片优先：① B站QQ小程序卡片+角色消息，免下载转码 → ② 卡片未开启或失败时降级短MP4 → ③ 纯净B站链接）/ smart_video_or_link（跳过小程序卡片，仅MP4或链接）/ link_only（始终纯净链接+角色消息）/ off（关闭B站自动发QQ）。",
         "type": "string",
         "options": [
           "smart_video_miniapp_link",
+          "smart_miniapp_video_link",
           "smart_video_or_link",
           "link_only",
           "off"
         ],
         "labels": [
           "智能三级：短 MP4 → 小程序卡片 → 链接 · 推荐 (smart_video_miniapp_link)",
+          "小程序卡片优先：小程序卡片 → 短 MP4 → 链接 (smart_miniapp_video_link)",
           "短 MP4 或纯净链接，跳过小程序卡片 (smart_video_or_link)",
           "始终只发纯净链接 + 角色消息 (link_only)",
           "关闭 B 站自动发 QQ (off)"

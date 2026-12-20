@@ -29,7 +29,13 @@ from uuid import uuid4
 from astrbot.api import logger
 
 from ..decision_client import inspect_decision_providers
-from ..models import ALL_DECISION_SCENES, UNLIMITED_CAP, VALID_DECISION_SCENES, is_unlimited_cap
+from ..models import (
+    ALL_DECISION_SCENES,
+    UNLIMITED_CAP,
+    VALID_BILIBILI_QQ_SHARE_MODES,
+    VALID_DECISION_SCENES,
+    is_unlimited_cap,
+)
 from ..network import validate_proxy_url
 from ..provider_guard import host_chat_providers_ready, host_stt_providers_ready
 from .cover_helper import CoverBackfillManager, CoverProxyFetcher
@@ -282,6 +288,14 @@ def _load_schema_defaults() -> tuple[
             defaults[s_str] = sec_defaults
             allowed[s_str] = sec_keys
             meta_map[s_str] = sec_meta
+    pro_meta = meta_map.setdefault("proactive", {})
+    bili_qq_meta = pro_meta.get("bilibili_qq_share_mode")
+    if isinstance(bili_qq_meta, dict):
+        existing_opts = list(bili_qq_meta.get("options") or [])
+        for mode in VALID_BILIBILI_QQ_SHARE_MODES:
+            if mode not in existing_opts:
+                existing_opts.append(mode)
+        bili_qq_meta["options"] = existing_opts
     dec_defaults = defaults.setdefault("decision", {})
     dec_allowed = allowed.setdefault("decision", set())
     dec_meta = meta_map.setdefault("decision", {})

@@ -41,6 +41,12 @@ _DEFAULT_BREAKER_FAILURES = 3
 _DEFAULT_BREAKER_COOLDOWN_S = 60.0
 _FLOAT32_SUM_REL_TOL = 2e-2
 _FLOAT32_SUM_ABS_TOL = 2e-2
+_SINGLE_ANSWER_SUM_TOL = 1e-2
+_SINGLE_ANSWER_CHOICE_MAX_TOL = 1e-2
+_SINGLE_ANSWER_HEAD_RE = re.compile(
+    r"\binvalid\s+(?:score|choice|boolean)\s+answer\s+for\s+([A-Za-z0-9_.-]+)\s*:",
+    re.IGNORECASE,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -675,6 +681,138 @@ def _normalize_probability_map(raw_probs: Mapping[str, Any]) -> dict[str, float]
     return probs
 
 
+def _parse_single_host_raw_answer(
+    raw_answer: Mapping[str, Any],
+    *,
+    spec: QuestionSpec,
+    option_restore: Mapping[str, str],
+) -> NormalizedAnswer | None:
+    """Strictly validate and recover a single AstrBot `raw_answer` dict from `DecisionError`.
+
+    Requires complete keys/legend matching the question spec and tight float32 drift tolerance
+    (`<= 1e-2`), refusing truncated, mismatched, or out-of-tolerance payloads.
+    """
+    if not isinstance(raw_answer, Mapping):
+        return None
+
+    if isinstance(spec, ChoiceQuestionSpec):
+        raw_choice = raw_answer.get("choice")
+        raw_probs = raw_answer.get("probabilities")
+        if not isinstance(raw_choice, str) or not isinstance(raw_probs, Mapping):
+            return None
+        expected_safe_keys = (
+            set(option_restore.keys())
+            if option_restore
+            else set(spec.normalized_options().keys())
+        )
+        if not expected_safe_keys:
+            return None
+        actual_keys = {str(k) for k in raw_probs.keys()}
+        if actual_keys != expected_safe_keys or raw_choice not in expected_safe_keys:
+            return None
+        conf_raw = raw_answer.get("confidence")
+        conf: float | None = None
+        if conf_raw is not None:
+            conf = _coerce_float(conf_raw)
+            if conf is None or conf < -1e-4 or conf > 1.0 + 1e-4:
+                return None
+            conf = max(0.0, min(1.0, conf))
+
+        clamped_probs: dict[str, float] = {}
+        total = 0.0
+        for k, v in raw_probs.items():
+            fv = _coerce_float(v)
+            if fv is None or fv < -1e-4 or fv > 1.0 + 1e-4:
+                return None
+            cv = max(0.0, min(1.0, fv))
+            clamped_probs[str(k)] = cv
+            total += cv
+        if total <= 0.0 or abs(total - 1.0) > _SINGLE_ANSWER_SUM_TOL:
+            return None
+        max_p = max(clamped_probs.values())
+        if abs(clamped_probs[raw_choice] - max_p) > _SINGLE_ANSWER_CHOICE_MAX_TOL:
+            return None
+
+        restored: dict[str, float] = {
+            option_restore.get(sk, sk): pv / total for sk, pv in clamped_probs.items()
+        }
+        restored_choice = option_restore.get(raw_choice, raw_choice)
+        return NormalizedAnswer(
+            kind="choice",
+            choice=restored_choice,
+            probability=restored[restored_choice],
+            probabilities=restored,
+            confidence=conf,
+        )
+
+    if isinstance(spec, ScoreQuestionSpec):
+        raw_score = raw_answer.get("score")
+        raw_probs = raw_answer.get("probabilities")
+        raw_legend = raw_answer.get("legend")
+        if not isinstance(raw_probs, Mapping) or not isinstance(raw_legend, Mapping):
+            return None
+        expected_legend = {str(i): str(level) for i, level in enumerate(spec.criteria)}
+        if not expected_legend:
+            return None
+        if {str(k): str(v) for k, v in raw_legend.items()} != expected_legend:
+            return None
+        if {str(k) for k in raw_probs.keys()} != set(expected_legend.keys()):
+            return None
+        score_val = _coerce_float(raw_score)
+        max_idx = float(len(spec.criteria) - 1)
+        if score_val is None or score_val < -_SINGLE_ANSWER_SUM_TOL or score_val > max_idx + _SINGLE_ANSWER_SUM_TOL:
+            return None
+        conf_raw = raw_answer.get("confidence")
+        conf: float | None = None
+        if conf_raw is not None:
+            conf = _coerce_float(conf_raw)
+            if conf is None or conf < -1e-4 or conf > 1.0 + 1e-4:
+                return None
+            conf = max(0.0, min(1.0, conf))
+
+        clamped_probs = {}
+        total = 0.0
+        for k, v in raw_probs.items():
+            fv = _coerce_float(v)
+            if fv is None or fv < -1e-4 or fv > 1.0 + 1e-4:
+                return None
+            cv = max(0.0, min(1.0, fv))
+            clamped_probs[str(k)] = cv
+            total += cv
+        if total <= 0.0 or abs(total - 1.0) > _SINGLE_ANSWER_SUM_TOL:
+            return None
+        norm_probs = {k: v / total for k, v in clamped_probs.items()}
+        return NormalizedAnswer(
+            kind="score",
+            score=max(0.0, min(max_idx, score_val)),
+            probabilities=norm_probs,
+            num_levels=len(spec.criteria),
+            confidence=conf,
+        )
+
+    if isinstance(spec, BooleanQuestionSpec):
+        if "noul" not in raw_answer:
+            return None
+        prob = _coerce_float(raw_answer.get("noul"))
+        if prob is None or prob < -_SINGLE_ANSWER_SUM_TOL or prob > 1.0 + _SINGLE_ANSWER_SUM_TOL:
+            return None
+        return NormalizedAnswer(kind="boolean", probability=max(0.0, min(1.0, prob)))
+
+    return None
+
+
+def _looks_like_single_host_raw_answer(obj: Mapping[str, Any]) -> bool:
+    if not isinstance(obj, Mapping) or not obj:
+        return False
+    if "choice" in obj and "probabilities" in obj:
+        return True
+    if "score" in obj and "probabilities" in obj and "legend" in obj:
+        return True
+    if "noul" in obj:
+        return True
+    return False
+
+
 def _recover_answers_from_error(
     exc: BaseException,
     *,
@@ -683,7 +821,8 @@ def _recover_answers_from_error(
     choice_safe_to_orig: Mapping[str, Mapping[str, str]],
 ) -> dict[str, NormalizedAnswer] | None:
     """Zero-cost recovery of valid float32-drifted answers embedded inside `DecisionError` text."""
-    objs = _extract_embedded_json_objects(str(exc))
+    err_text = str(exc)
+    objs = _extract_embedded_json_objects(err_text)
     if not objs:
         return None
 
@@ -712,6 +851,43 @@ def _recover_answers_from_error(
                 recovered[orig_k] = parsed
         if recovered:
             return recovered
+
+    # Host AstrBot `system_one_decision_source.py` single-question `raw_answer` format:
+    # "System One endpoint returned an invalid <kind> answer for <head>: {raw_answer}"
+    head_match = _SINGLE_ANSWER_HEAD_RE.search(err_text)
+    target_orig: str | None = None
+    candidate_single_objs: list[dict[str, Any]] = []
+
+    if head_match is not None:
+        head_key = head_match.group(1).strip()
+        if head_key in safe_q_to_orig:
+            target_orig = safe_q_to_orig[head_key]
+        else:
+            orig_matches = [ok for ok in safe_q_to_orig.values() if ok == head_key]
+            if len(orig_matches) == 1:
+                target_orig = orig_matches[0]
+        if target_orig is None:
+            return None
+        candidate_single_objs = _extract_embedded_json_objects(err_text[head_match.end() :])
+    elif len(safe_q_to_orig) == 1:
+        target_orig = next(iter(safe_q_to_orig.values()))
+        candidate_single_objs = objs
+    else:
+        return None
+
+    spec = spec_by_orig.get(target_orig)
+    if spec is None:
+        return None
+    for obj in candidate_single_objs:
+        if not _looks_like_single_host_raw_answer(obj):
+            continue
+        parsed = _parse_single_host_raw_answer(
+            obj,
+            spec=spec,
+            option_restore=choice_safe_to_orig.get(target_orig, {}),
+        )
+        if parsed is not None:
+            return {target_orig: parsed}
     return None
 
 

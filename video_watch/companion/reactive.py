@@ -97,6 +97,7 @@ _RECENT_BROWSE_MARKER = SELF_HEADER
 _SESSION_SHARE_MARKER = SESSION_SHARE_FOLLOWUP_HEADER
 _FAILURE_INJECT_MARKER = "（是视频/卡片，不是图片），你这次点开没看成"
 _SAFE_KEY_RE = re.compile(r"[^A-Za-z0-9_-]+")
+_PAGE_SUFFIX_RE = re.compile(r":p(\d+)$", re.IGNORECASE)
 
 SESSION_SHARE_TTL_SECONDS = 900.0  # 15-minute per-session follow-up continuity
 SESSION_SHARE_MAX_ITEMS = 2
@@ -105,6 +106,90 @@ SESSION_SHARE_MAX_SCOPES = 200
 
 def _safe_thumb_prefix(media_key: str) -> str:
     return _SAFE_KEY_RE.sub("_", str(media_key or "").strip()).strip("_")
+
+
+def _resolve_page_num(obj: Any) -> int:
+    """Read positive 1-based page number from `MediaRef` / `VideoMedia` (`page_num` or `page`)."""
+    raw = getattr(obj, "page_num", None)
+    if raw is None:
+        raw = getattr(obj, "page", 1)
+    try:
+        return max(1, int(raw or 1))
+    except (TypeError, ValueError):
+        return 1
+
+
+def _split_scoped_media_id(media_id: str) -> tuple[str, int]:
+    """Split an optional `:pN` page suffix from `media_id` -> `(base_id, page_num)`."""
+    cleaned = str(media_id or "").strip()
+    if not cleaned:
+        return "", 1
+    m = _PAGE_SUFFIX_RE.search(cleaned)
+    if m is None:
+        return cleaned, 1
+    try:
+        page = max(1, int(m.group(1)))
+    except ValueError:
+        page = 1
+    base = cleaned[: m.start()].strip()
+    return base, page
+
+
+def _format_scoped_media_id(media_id: str, page_num: int = 1) -> str:
+    """Idempotently attach `:p{page}` for `page > 1`; keep `base_id` for `page <= 1`."""
+    base, existing_page = _split_scoped_media_id(media_id)
+    if not base:
+        return ""
+    try:
+        page = max(1, int(page_num or 1))
+    except (TypeError, ValueError):
+        page = 1
+    eff_page = page if page > 1 else existing_page
+    if eff_page <= 1:
+        return base
+    return f"{base}:p{eff_page}"
+
+
+def _scoped_media_key_for_ref(ref: MediaRef) -> str:
+    """Build canonical page-scoped media_key for a `MediaRef` (Issue #40)."""
+    raw_id = (ref.media_id or "").strip() or (
+        f"av{ref.aid}" if int(getattr(ref, "aid", 0) or 0) > 0 else ""
+    )
+    if not raw_id:
+        return ref.canonical_key
+    if ref.platform == "bilibili":
+        scoped_id = _format_scoped_media_id(raw_id, _resolve_page_num(ref))
+        return make_media_key("bilibili", scoped_id)
+    return make_media_key(ref.platform, raw_id)
+
+
+def _scoped_media_key_for_media(media: VideoMedia) -> str:
+    """Build canonical page-scoped media_key for a `VideoMedia` (Issue #40)."""
+    if media.platform == "bilibili":
+        page = _resolve_page_num(media)
+        scoped_id = _format_scoped_media_id(media.media_id, page)
+        if scoped_id:
+            return make_media_key("bilibili", scoped_id)
+    return media.media_key
+
+
+def _build_canonical_url_from_id(
+    platform: str,
+    media_id: str,
+    media_type: str = "video",
+    page_num: int = 1,
+) -> str:
+    """Build canonical web URL from a possibly `:pN`-scoped `media_id`."""
+    base_id, embedded_page = _split_scoped_media_id(media_id)
+    eff_page = max(1, int(page_num or 1))
+    if eff_page <= 1 and embedded_page > 1:
+        eff_page = embedded_page
+    if platform == "bilibili":
+        if media_type == "note":
+            return f"https://www.bilibili.com/opus/{base_id}"
+        url = f"https://www.bilibili.com/video/{base_id}"
+        return f"{url}?p={eff_page}" if eff_page > 1 else url
+    return f"https://www.douyin.com/{'note' if media_type == 'note' else 'video'}/{base_id}"
 
 
 def _ensure_part_no_save(part: Any, fallback_dict: dict[str, Any]) -> Any:
@@ -346,7 +431,13 @@ class ThumbnailLruCache:
         prefix = _safe_thumb_prefix(media_key)
         if not prefix or limit <= 0 or not self.cache_dir.is_dir():
             return []
-        matches = sorted(self.cache_dir.glob(f"{prefix}_*.jpg"))[:limit]
+        prefix_with_sep = f"{prefix}_"
+        matches = sorted(
+            path
+            for path in self.cache_dir.glob(f"{prefix}_*.jpg")
+            if path.stem.startswith(prefix_with_sep)
+            and path.stem[len(prefix_with_sep) :].isdigit()
+        )[:limit]
         now = time.time()
         valid: list[Path] = []
         for path in matches:
@@ -531,14 +622,14 @@ def build_reactive_override_block(
         media = item.media
         if digest.platform == "bilibili":
             kind_label = "B站图文动态" if digest.media_type == "note" else "B站视频"
-            default_url = (
-                f"https://www.bilibili.com/opus/{digest.media_id}"
-                if digest.media_type == "note"
-                else f"https://www.bilibili.com/video/{digest.media_id}"
-            )
         else:
             kind_label = "抖音图文" if digest.media_type == "note" else "抖音视频"
-            default_url = f"https://www.douyin.com/{'note' if digest.media_type == 'note' else 'video'}/{digest.media_id}"
+        default_url = _build_canonical_url_from_id(
+            digest.platform,
+            digest.media_id,
+            digest.media_type,
+            _resolve_page_num(media) if media is not None else 1,
+        )
 
         canonical_url = digest.share_url or (
             media.canonical_url if media is not None else default_url
@@ -1201,16 +1292,12 @@ class VideoWatchService:
     ) -> None:
         digest = res.digest
         mkey = digest.media_key or make_media_key(digest.platform, digest.media_id)
-        if digest.platform == "bilibili":
-            default_url = (
-                f"https://www.bilibili.com/opus/{digest.media_id}"
-                if digest.media_type == "note"
-                else f"https://www.bilibili.com/video/{digest.media_id}"
-            )
-        else:
-            default_url = (
-                f"https://www.douyin.com/{'note' if digest.media_type == 'note' else 'video'}/{digest.media_id}"
-            )
+        default_url = _build_canonical_url_from_id(
+            digest.platform,
+            digest.media_id,
+            digest.media_type,
+            _resolve_page_num(res.media) if res.media is not None else 1,
+        )
         canonical_url = digest.share_url or (
             res.media.canonical_url if res.media is not None else default_url
         )
@@ -1254,8 +1341,8 @@ class VideoWatchService:
         now_ts: float,
     ) -> None:
         mkey = (
-            make_media_key(ref.platform, ref.media_id)
-            if ref.media_id
+            _scoped_media_key_for_ref(ref)
+            if ref.media_id or int(getattr(ref, "aid", 0) or 0) > 0
             else ref.canonical_key
         )
         entries = self._prune_session_shares(scope_key, now_ts=now_ts)
@@ -1437,7 +1524,7 @@ class VideoWatchService:
         if max_thumbs <= 0:
             return []
 
-        mkey = media.media_key
+        mkey = _scoped_media_key_for_media(media)
         if media.media_type == "note" and note_image_paths:
             return self.thumb_cache.save_images(mkey, note_image_paths, limit=max_thumbs)
 
@@ -1491,7 +1578,7 @@ class VideoWatchService:
         download_timeout_override: float | None = None,
     ) -> tuple[VideoDigest, list[Path]]:
         """Download media/note assets into a temp workdir, run multimodal understanding, and cache thumbs."""
-        mkey = media.media_key
+        mkey = _scoped_media_key_for_media(media)
         provider = self._provider_for_platform(media.platform)
         eff_profile, eff_taste_pid = await self._resolve_persona_taste_and_provider(
             persona_taste_profile=persona_taste_profile,
@@ -1658,7 +1745,7 @@ class VideoWatchService:
             depth if depth in VALID_ANALYSIS_DEPTHS else self.watch_config.analysis_depth
         )
         ttl_s = self.reactive_config.cache_ttl_seconds
-        mkey = media.media_key
+        mkey = _scoped_media_key_for_media(media)
 
         if not force_refresh and ttl_s > 0:
             cached = await self.store.get_cached_digest(mkey, ttl_seconds=ttl_s)
@@ -1689,6 +1776,13 @@ class VideoWatchService:
             download_timeout_override=download_timeout_override,
         )
 
+        if media.platform == "bilibili":
+            scoped_id = _format_scoped_media_id(media.media_id, _resolve_page_num(media))
+            if scoped_id:
+                digest.media_id = scoped_id
+        digest.media_key = mkey
+        if not digest.share_url:
+            digest.share_url = media.canonical_url
         if not digest.tname and media.tname:
             digest.tname = media.tname
         if not digest.up_mid and media.author.uid:
@@ -1831,23 +1925,22 @@ class VideoWatchService:
                 }
 
         media_type = "note" if str(row.get("media_type") or "").strip().lower() == "note" else "video"
+        base_media_id, page_from_id = _split_scoped_media_id(media_id)
+        _, page_from_key = _split_scoped_media_id(mkey)
+        refresh_page = page_from_id if page_from_id > 1 else page_from_key
         share_url = str(row.get("share_url") or "").strip()
-        if not share_url and media_id:
-            if platform == "bilibili":
-                share_url = (
-                    f"https://www.bilibili.com/opus/{media_id}"
-                    if media_type == "note"
-                    else f"https://www.bilibili.com/video/{media_id}"
-                )
-            else:
-                share_url = f"https://www.douyin.com/{'note' if media_type == 'note' else 'video'}/{media_id}"
+        if not share_url and base_media_id:
+            share_url = _build_canonical_url_from_id(
+                platform, base_media_id, media_type, refresh_page
+            )
 
         ref = MediaRef(
             platform=platform,  # type: ignore[arg-type]
-            raw_url=share_url or media_id,
-            media_id=media_id or None,
+            raw_url=share_url or base_media_id,
+            media_id=base_media_id or None,
             media_hint="note" if media_type == "note" else "video",
             source=f"refresh:{reason}",
+            page_num=refresh_page,
         )
         eff_depth: AnalysisDepth = (
             depth if depth in VALID_ANALYSIS_DEPTHS else self.watch_config.analysis_depth
@@ -1877,6 +1970,13 @@ class VideoWatchService:
                 "digest_version": old_version,
             }
 
+        if media.platform == "bilibili":
+            scoped_id = _format_scoped_media_id(media.media_id, _resolve_page_num(media))
+            if scoped_id:
+                new_digest.media_id = scoped_id
+        new_digest.media_key = mkey
+        if not new_digest.share_url:
+            new_digest.share_url = media.canonical_url
         if not new_digest.tname and media.tname:
             new_digest.tname = media.tname
         if not new_digest.up_mid and media.author.uid:
@@ -2039,8 +2139,7 @@ class VideoWatchService:
         """Resolve any Douyin or Bilibili URL / share text / BV / av / aweme_id and watch it."""
         resolved = await self._parse_and_resolve_ref(ref_or_text, source_channel=source_channel)
 
-        cache_id = resolved.media_id or (f"av{resolved.aid}" if resolved.aid > 0 else "")
-        mkey = make_media_key(resolved.platform, cache_id)
+        mkey = _scoped_media_key_for_ref(resolved)
         ttl_s = self.reactive_config.cache_ttl_seconds
         if not force_refresh and ttl_s > 0 and resolved.media_id:
             cached = await self.store.get_cached_digest(mkey, ttl_seconds=ttl_s)
@@ -2060,7 +2159,7 @@ class VideoWatchService:
                     ref=resolved,
                 )
 
-        # Deduplicate concurrent in-flight watches for the same media_key
+        # Deduplicate concurrent in-flight watches for the same page-scoped media_key
         inflight_key = f"{mkey}:{depth or self.watch_config.analysis_depth}:{force_refresh}"
         existing_task = self._inflight.get(inflight_key)
         if existing_task is not None and not existing_task.done():
@@ -2092,13 +2191,26 @@ class VideoWatchService:
             result.ref = resolved
             return result
 
+        # Keep `_inflight[inflight_key]` alive until the shielded underlying task actually
+        # finishes (Issue #41): outer `wait_for` timeout must NOT evict a still-running task.
         task = asyncio.create_task(_execute())
         self._inflight[inflight_key] = task
-        try:
-            return await asyncio.shield(task)
-        finally:
-            if self._inflight.get(inflight_key) is task:
-                self._inflight.pop(inflight_key, None)
+
+        def _cleanup_inflight(
+            finished: asyncio.Task[WatchResult],
+            *,
+            _key: str = inflight_key,
+        ) -> None:
+            if self._inflight.get(_key) is finished:
+                self._inflight.pop(_key, None)
+            if not finished.cancelled():
+                try:
+                    _ = finished.exception()
+                except Exception:
+                    pass
+
+        task.add_done_callback(_cleanup_inflight)
+        return await asyncio.shield(task)
 
     async def handle_llm_request(self, event: Any, req: Any) -> list[WatchResult]:
         """`@filter.on_llm_request(priority=100000)` hook: watch Douyin & Bilibili refs and inject W1 hint."""
@@ -2159,7 +2271,7 @@ class VideoWatchService:
                     was_recent = self.debounce.check_and_mark(ref.canonical_key, scope=scope_key)
                     try:
                         if was_recent and ref.media_id:
-                            mkey = make_media_key(ref.platform, ref.media_id)
+                            mkey = _scoped_media_key_for_ref(ref)
                             cached = await self.store.get_cached_digest(
                                 mkey, ttl_seconds=self.reactive_config.cache_ttl_seconds
                             )
@@ -2216,13 +2328,20 @@ class VideoWatchService:
                         failures.append((ref, _humanize_watch_failure_reason(exc)))
                         continue
 
-                # Drop redundant failures for any video that already succeeded in this turn
+                # Drop redundant failures for any video (exact page-scoped key) that already succeeded in this turn
                 if results and failures:
-                    succeeded_ids = {r.digest.media_id for r in results if r.digest.media_id}
+                    succeeded_keys = {
+                        r.digest.media_key or make_media_key(r.digest.platform, r.digest.media_id)
+                        for r in results
+                        if r.digest.media_id or r.digest.media_key
+                    }
                     failures = [
                         (fref, freason)
                         for fref, freason in failures
-                        if not (fref.media_id and fref.media_id in succeeded_ids)
+                        if not (
+                            (fref.media_id or int(getattr(fref, "aid", 0) or 0) > 0)
+                            and _scoped_media_key_for_ref(fref) in succeeded_keys
+                        )
                     ]
 
                 if results:

@@ -1645,8 +1645,7 @@ class WatchStore:
                 (clean_cover, mkey, clean_cover),
             ) as cur:
                 updated = int(cur.rowcount or 0) > 0
-            if updated:
-                await conn.commit()
+            await conn.commit()
         return updated
 
     async def mark_skipped(
@@ -2557,8 +2556,8 @@ class WatchStore:
         params.append(max(1, int(limit)))
         async with self._lock:
             conn = self._require_conn()
-            if await self._expire_stale_watchlist_locked(conn, now) > 0:
-                await conn.commit()
+            await self._expire_stale_watchlist_locked(conn, now)
+            await conn.commit()
             async with conn.execute(
                 f"SELECT * FROM watchlist {where} {order} LIMIT ?",
                 tuple(params),
@@ -2634,7 +2633,7 @@ class WatchStore:
         )
         async with self._lock:
             conn = self._require_conn()
-            expired = await self._expire_stale_watchlist_locked(conn, now)
+            await self._expire_stale_watchlist_locked(conn, now)
             async with conn.execute(
                 f"""
                 SELECT * FROM watchlist
@@ -2647,8 +2646,7 @@ class WatchStore:
             ) as cur:
                 row = await cur.fetchone()
             if row is None:
-                if expired > 0:
-                    await conn.commit()
+                await conn.commit()
                 return None
             if lease_s > 0.0:
                 claimed_until = now + lease_s
@@ -2666,7 +2664,7 @@ class WatchStore:
                 await conn.commit()
                 if not claimed_ok:
                     return None
-            elif expired > 0:
+            else:
                 await conn.commit()
             return self._row_to_watchlist_item(row)
 

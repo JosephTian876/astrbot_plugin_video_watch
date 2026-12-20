@@ -217,6 +217,7 @@
 
   const BILI_QQ_MODE_LABELS = {
     smart_video_miniapp_link: "短视频直发 → 小程序卡片 → 链接",
+    smart_miniapp_video_link: "小程序卡片优先（卡片 → 短 MP4 → 链接）",
     smart_video_or_link: "短视频直发 或纯净链接",
     link_only: "纯净链接 + 角色消息",
     off: "已关闭自动发 QQ",
