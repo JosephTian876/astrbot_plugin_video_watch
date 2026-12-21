@@ -1997,6 +1997,103 @@ class CompanionBridge:
             "contact_purpose": self.config.contact_purpose,
         }
 
+    async def check_proactive_share_cooldown(
+        self,
+        *,
+        target_user_ids: Sequence[str] | None = None,
+        platform_filter: str | None = None,
+        now: datetime | None = None,
+    ) -> tuple[bool, str]:
+        """Strictly read-only pre-check whether ALL authorized companion targets are in proactive cooldown.
+
+        Fail-open guarantee:
+        - Returns `(False, "")` when standalone, disconnected, no authorized targets, legacy stub
+          exposing no delivery ledger/rhythm (`has_recent_delivered_contact() is None`), or at least
+          one authorized target is clear of confirmed delivered / in-flight proactive cooldown.
+        - Returns `(True, reason)` ONLY when companion is connected, >= 1 authorized target was checked,
+          and EVERY checked authorized target is confirmed blocked by a real delivered/in-flight
+          proactive contact cooldown (`has_recent_delivered_contact() is True`) or proactive kill-switch.
+        - Zero writes: never publishes sources and never invokes `proactive.contact()`.
+        """
+        if not self.config.prefer_private_companion:
+            return False, ""
+
+        api, _source, _version = self.discover_api()
+        if api is None:
+            return False, ""
+
+        resolve_ctx = getattr(api, "mobile_target_context", None)
+        if not callable(resolve_ctx):
+            return False, ""
+
+        resolved_targets = [
+            str(uid).strip()
+            for uid in (target_user_ids or self.config.target_user_ids or ())
+            if str(uid).strip()
+        ]
+        if not resolved_targets:
+            auth_ids, _denied_ids = self._discover_authorized_pairing_targets(
+                api,
+                prefer_platform=platform_filter,
+                now=now,
+            )
+            resolved_targets = auth_ids
+        if not resolved_targets:
+            return False, ""
+
+        checked_targets = 0
+        blocked_reasons: list[str] = []
+        for user_id in resolved_targets:
+            try:
+                triple = resolve_ctx(user_id)
+            except Exception:
+                continue
+            if not (isinstance(triple, tuple) and len(triple) == 3):
+                continue
+            _session, application, target_ctx = triple
+            if application is None or target_ctx is None:
+                continue
+            if platform_filter and not self._matches_platform_filter(target_ctx, platform_filter):
+                continue
+            if not self._has_proactive_contract(application):
+                continue
+
+            at = self._resolve_timestamp(application, now)
+            if not self._is_target_proactive_authorized(application, target_ctx, at):
+                continue
+
+            checked_targets += 1
+
+            kill_reason = await self._check_proactive_kill_switch(
+                application=application,
+                target_ctx=target_ctx,
+                at=at,
+            )
+            if kill_reason:
+                blocked_reasons.append(kill_reason)
+                continue
+
+            delivered_recently = await self.has_recent_delivered_contact(
+                api=api,
+                application=application,
+                target_ctx=target_ctx,
+                at=at,
+            )
+            if delivered_recently is True:
+                blocked_reasons.append("contact_recent_cooldown")
+            else:
+                # Verified clear (`False`) or legacy/minimal stub (`None`) -> fail-open
+                return False, ""
+
+        if checked_targets > 0 and len(blocked_reasons) == checked_targets:
+            reason = (
+                "contact_recent_cooldown"
+                if "contact_recent_cooldown" in blocked_reasons
+                else blocked_reasons[0]
+            )
+            return True, reason
+        return False, ""
+
     async def submit_proactive_share(
         self,
         digest: Any,

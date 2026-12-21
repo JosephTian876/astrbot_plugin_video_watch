@@ -32,6 +32,10 @@ _PAID_DECISION_TYPES: frozenset[str] = frozenset(
 _FAST_DECISION_TYPES: frozenset[str] = frozenset(
     {"gemini_decision", "system_one_decision", "system_one", "laya", "jev"}
 )
+_SYSTEM_ONE_DECISION_TYPES: frozenset[str] = frozenset(
+    {"system_one_decision", "system_one", "laya", "jev"}
+)
+_SYSTEM_ONE_MAX_QUESTIONS = 16
 _SAFE_KEY_RE = re.compile(r"\A[A-Za-z0-9_-]{1,64}\Z")
 
 _DEFAULT_TIMEOUT_S = 12.0
@@ -353,6 +357,18 @@ def is_fast_decision_provider(prov: Any) -> bool:
     return any(
         tok in ptype or tok in cls_name
         for tok in ("gemini_decision", "system_one", "laya", "jev")
+    )
+
+
+def _is_system_one_provider(prov: Any, ptype: str = "") -> bool:
+    """Return True when the provider uses the SystemOne / JEV endpoint (max 16 questions/request)."""
+    pt = str(ptype or extract_decision_provider_type(prov) or "").strip().lower()
+    cls_name = type(prov).__name__.lower() if prov is not None else ""
+    if pt in _SYSTEM_ONE_DECISION_TYPES:
+        return True
+    return any(
+        tok in pt or tok in cls_name
+        for tok in ("system_one", "systemone", "laya", "jev")
     )
 
 
@@ -1155,11 +1171,10 @@ class AstrBotDecisionClient:
         self._mock_providers: tuple[Any, ...] = tuple(p for p in mock_providers if p is not None)
         self._provider_id: str = ""
         self._enabled_scenes: tuple[str, ...] = ALL_DECISION_SCENES
-        self._breaker = _DecisionCircuitBreaker(
-            failure_threshold=failure_threshold,
-            cooldown_s=cooldown_s,
-            clock=clock,
-        )
+        self._breaker_failure_threshold: int = max(1, int(failure_threshold))
+        self._breaker_cooldown_s: float = max(1.0, float(cooldown_s))
+        self._breaker_clock: Callable[[], float] | None = clock
+        self._scene_breakers: dict[str, _DecisionCircuitBreaker] = {}
         self.update_config(config)
 
     @property
@@ -1170,9 +1185,59 @@ class AstrBotDecisionClient:
     def enabled_scenes(self) -> tuple[str, ...]:
         return self._enabled_scenes
 
+    @staticmethod
+    def _normalize_breaker_scene(scene: str) -> str:
+        return str(scene or "").strip().lower() or "default"
+
+    def _get_breaker(self, scene: str) -> _DecisionCircuitBreaker:
+        key = self._normalize_breaker_scene(scene)
+        breaker = self._scene_breakers.get(key)
+        if breaker is None:
+            breaker = _DecisionCircuitBreaker(
+                failure_threshold=self._breaker_failure_threshold,
+                cooldown_s=self._breaker_cooldown_s,
+                clock=self._breaker_clock,
+            )
+            self._scene_breakers[key] = breaker
+        return breaker
+
+    def breaker_state_for(self, scene: str) -> str:
+        """Return the isolated 3-state breaker status (`closed`/`open`/`half_open`) for `scene`."""
+        key = self._normalize_breaker_scene(scene)
+        breaker = self._scene_breakers.get(key)
+        return breaker.state if breaker is not None else "closed"
+
     @property
     def breaker_state(self) -> str:
-        return self._breaker.state
+        """Aggregate breaker status across scenes (`open` > `half_open` > `closed`)."""
+        states = [b.state for b in self._scene_breakers.values()]
+        if "open" in states:
+            return "open"
+        if "half_open" in states:
+            return "half_open"
+        return "closed"
+
+    def _breaker_snapshot(self) -> dict[str, Any]:
+        scenes_map: dict[str, dict[str, Any]] = {}
+        overall_state = "closed"
+        max_failures = 0
+        max_remaining = 0.0
+        for sc, brk in sorted(self._scene_breakers.items()):
+            snap = brk.snapshot()
+            scenes_map[sc] = snap
+            st = str(snap["state"])
+            if st == "open":
+                overall_state = "open"
+            elif st == "half_open" and overall_state != "open":
+                overall_state = "half_open"
+            max_failures = max(max_failures, int(snap["consecutive_failures"]))
+            max_remaining = max(max_remaining, float(snap["cooldown_remaining_s"]))
+        return {
+            "state": overall_state,
+            "consecutive_failures": max_failures,
+            "cooldown_remaining_s": round(max_remaining, 1),
+            "scenes": scenes_map,
+        }
 
     def update_config(self, config: WatchConfig | Mapping[str, Any] | None) -> None:
         """Hot-sync `decision.provider_id` and `decision.enabled_scenes` cleanly."""
@@ -1217,7 +1282,9 @@ class AstrBotDecisionClient:
         self._provider_id = new_pid
         self._enabled_scenes = new_scenes
         if new_pid != prev_pid:
-            self._breaker.reset()
+            for brk in self._scene_breakers.values():
+                brk.reset()
+            self._scene_breakers.clear()
 
     def is_scene_enabled(self, scene: str) -> bool:
         """Return True when `scene` is enabled and decision model is not explicitly disabled."""
@@ -1250,7 +1317,7 @@ class AstrBotDecisionClient:
         """Fast check whether `scene` can currently execute via a ready decision provider."""
         if not self.is_scene_enabled(scene):
             return False
-        if self._breaker.state == "open":
+        if self.breaker_state_for(scene) == "open":
             return False
         rtypes = self._injected_types if self._injected_types is not None else load_decision_runtime_types()
         if rtypes is None:
@@ -1273,7 +1340,7 @@ class AstrBotDecisionClient:
             "effective_provider_label": info["effective_decision_provider_label"],
             "supports_multimodal": info["effective_decision_supports_multimodal"],
             "enabled_scenes": list(self._enabled_scenes),
-            "breaker": self._breaker.snapshot(),
+            "breaker": self._breaker_snapshot(),
         }
 
     async def ask_batch(
@@ -1306,7 +1373,8 @@ class AstrBotDecisionClient:
         if require_fast and not is_fast_decision_provider(provider):
             return None
 
-        allowed, is_probe = self._breaker.try_acquire()
+        breaker = self._get_breaker(scene)
+        allowed, is_probe = breaker.try_acquire()
         if not allowed:
             return None
 
@@ -1363,12 +1431,12 @@ class AstrBotDecisionClient:
                 else:
                     raise TypeError(f"Unsupported question spec type: {type(spec).__name__}")
         except Exception as exc:
-            self._breaker.release_cancelled(was_probe=is_probe)
+            breaker.release_cancelled(was_probe=is_probe)
             logger.debug("Decision question construction failed for scene=%s: %s", scene, exc)
             return None
 
         if not q_map:
-            self._breaker.release_cancelled(was_probe=is_probe)
+            breaker.release_cancelled(was_probe=is_probe)
             return None
 
         supports_mm = bool(info.get("effective_decision_supports_multimodal", False))
@@ -1401,78 +1469,119 @@ class AstrBotDecisionClient:
 
         eff_timeout = max(0.5, float(timeout_s))
         started = time.monotonic()
+        deadline = started + eff_timeout
         ptype = extract_decision_provider_type(provider)
 
-        try:
-            coro = (
-                ask_fn(q_map, payload, request_max_retries=1)
-                if pass_retries
-                else ask_fn(q_map, payload)
-            )
-            raw_answers = await asyncio.wait_for(coro, timeout=eff_timeout)
-        except asyncio.CancelledError:
-            self._breaker.release_cancelled(was_probe=is_probe)
-            raise
-        except Exception as exc:
-            # Attempt zero-cost recovery for SystemOne float32 softmax DecisionError
-            if isinstance(exc, rtypes.DecisionError) or type(exc).__name__ == "DecisionError":
-                recovered = _recover_answers_from_error(
-                    exc,
-                    safe_q_to_orig=safe_q_to_orig,
-                    spec_by_orig=spec_by_orig,
-                    choice_safe_to_orig=choice_safe_to_orig,
-                )
-                if recovered:
-                    self._breaker.record_success()
-                    return DecisionBatchResult(
-                        provider_id=eff_id,
-                        provider_type=ptype,
-                        supports_multimodal=supports_mm,
-                        used_images=used_images,
-                        answers=recovered,
-                        recovered_from_float32=True,
-                        latency_ms=round((time.monotonic() - started) * 1000.0, 1),
-                    )
-            self._breaker.record_failure()
-            logger.debug(
-                "Decision batch failed (scene=%s, provider=%s, breaker=%s): %s: %s",
-                scene,
-                eff_id,
-                self._breaker.state,
-                type(exc).__name__,
-                exc,
-            )
-            return None
-
-        if not isinstance(raw_answers, Mapping):
-            self._breaker.record_failure()
-            return None
+        # SystemOne / JEV endpoints enforce a hard server-side cap of 16 questions per HTTP request
+        # (returning HTTP 422 JEV_INVALID_REQUEST when len(questions) >= 17). Transparently chunk
+        # larger batches (e.g., 25-question `candidate_triage` or 20-question `digest_refresh`)
+        # into <=16-question slices sharing the same state payload and merge answers cleanly.
+        max_chunk = (
+            _SYSTEM_ONE_MAX_QUESTIONS
+            if _is_system_one_provider(provider, ptype)
+            else len(q_map)
+        )
+        if max_chunk > 0 and len(q_map) > max_chunk:
+            q_items = list(q_map.items())
+            chunks = [
+                dict(q_items[i : i + max_chunk])
+                for i in range(0, len(q_items), max_chunk)
+            ]
+        else:
+            chunks = [q_map]
 
         normalized: dict[str, NormalizedAnswer] = {}
-        for safe_k, orig_k in safe_q_to_orig.items():
-            raw_ans = raw_answers.get(safe_k)
-            if raw_ans is None and orig_k in raw_answers:
-                raw_ans = raw_answers.get(orig_k)
-            parsed = _normalize_host_answer(
-                raw_ans,
-                spec=spec_by_orig[orig_k],
-                option_restore=choice_safe_to_orig.get(orig_k, {}),
-            )
-            if parsed is not None:
-                normalized[orig_k] = parsed
+        recovered_any = False
+
+        for chunk_idx, chunk_q_map in enumerate(chunks):
+            chunk_timeout = eff_timeout if chunk_idx == 0 else (deadline - time.monotonic())
+            if chunk_timeout <= 0.05:
+                breaker.record_failure()
+                logger.debug(
+                    "Decision batch timed out before chunk %d/%d (scene=%s, provider=%s, breaker=%s)",
+                    chunk_idx + 1,
+                    len(chunks),
+                    scene,
+                    eff_id,
+                    breaker.state,
+                )
+                return None
+
+            chunk_safe_to_orig = {k: safe_q_to_orig[k] for k in chunk_q_map}
+            chunk_spec_by_orig = {
+                orig: spec_by_orig[orig] for orig in chunk_safe_to_orig.values()
+            }
+
+            try:
+                coro = (
+                    ask_fn(chunk_q_map, payload, request_max_retries=1)
+                    if pass_retries
+                    else ask_fn(chunk_q_map, payload)
+                )
+                raw_answers = await asyncio.wait_for(coro, timeout=chunk_timeout)
+            except asyncio.CancelledError:
+                breaker.release_cancelled(was_probe=is_probe)
+                raise
+            except Exception as exc:
+                # Attempt zero-cost recovery for SystemOne float32 softmax DecisionError
+                if isinstance(exc, rtypes.DecisionError) or type(exc).__name__ == "DecisionError":
+                    recovered = _recover_answers_from_error(
+                        exc,
+                        safe_q_to_orig=chunk_safe_to_orig,
+                        spec_by_orig=chunk_spec_by_orig,
+                        choice_safe_to_orig=choice_safe_to_orig,
+                    )
+                    if recovered:
+                        normalized.update(recovered)
+                        recovered_any = True
+                        continue
+                breaker.record_failure()
+                logger.debug(
+                    "Decision batch failed (scene=%s, provider=%s, chunk=%d/%d, breaker=%s): %s: %s",
+                    scene,
+                    eff_id,
+                    chunk_idx + 1,
+                    len(chunks),
+                    breaker.state,
+                    type(exc).__name__,
+                    exc,
+                )
+                return None
+
+            if not isinstance(raw_answers, Mapping):
+                breaker.record_failure()
+                return None
+
+            chunk_norm_count = 0
+            for safe_k, orig_k in chunk_safe_to_orig.items():
+                raw_ans = raw_answers.get(safe_k)
+                if raw_ans is None and orig_k in raw_answers:
+                    raw_ans = raw_answers.get(orig_k)
+                parsed = _normalize_host_answer(
+                    raw_ans,
+                    spec=spec_by_orig[orig_k],
+                    option_restore=choice_safe_to_orig.get(orig_k, {}),
+                )
+                if parsed is not None:
+                    normalized[orig_k] = parsed
+                    chunk_norm_count += 1
+
+            if chunk_norm_count == 0:
+                breaker.record_failure()
+                return None
 
         if not normalized:
-            self._breaker.record_failure()
+            breaker.record_failure()
             return None
 
-        self._breaker.record_success()
+        breaker.record_success()
         return DecisionBatchResult(
             provider_id=eff_id,
             provider_type=ptype,
             supports_multimodal=supports_mm,
             used_images=used_images,
             answers=normalized,
-            recovered_from_float32=False,
+            recovered_from_float32=recovered_any,
             latency_ms=round((time.monotonic() - started) * 1000.0, 1),
         )
 

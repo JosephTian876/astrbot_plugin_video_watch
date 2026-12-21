@@ -5004,6 +5004,57 @@ class ProactiveBrowseOrchestrator:
             notes=notes,
         )
 
+    def _resolve_precheck_share_platform_filter(
+        self,
+        channel_override: ChannelOverride,
+    ) -> tuple[bool, str | None]:
+        """Return `(should_precheck, platform_filter)` for read-only companion share cooldown pre-check."""
+        want_qq = channel_override in ("all", "qq") and (
+            self.proactive_config.qq_share_mode != "off"
+            or self.proactive_config.bilibili_qq_share_mode != "off"
+        )
+        want_douyin = (
+            channel_override in ("all", "douyin")
+            and self.proactive_config.douyin_share_mode != "off"
+        )
+        want_bili = (
+            channel_override in ("all", "bilibili")
+            and self.proactive_config.bilibili_share_mode != "off"
+        )
+        enabled = [
+            plat
+            for flag, plat in (
+                (want_qq, "aiocqhttp"),
+                (want_douyin, "douyin"),
+                (want_bili, "bilibili"),
+            )
+            if flag
+        ]
+        if not enabled:
+            return False, None
+        if len(enabled) == 1:
+            return True, enabled[0]
+        return True, None
+
+    async def _safe_check_proactive_share_cooldown(
+        self,
+        *,
+        platform_filter: str | None = None,
+    ) -> tuple[bool, str]:
+        """Read-only companion proactive cooldown pre-check before candidate download/watching."""
+        fn = getattr(self.bridge, "check_proactive_share_cooldown", None)
+        if not callable(fn):
+            return False, ""
+        try:
+            res = fn(platform_filter=platform_filter)
+            if inspect.isawaitable(res):
+                res = await res
+            if isinstance(res, tuple) and len(res) >= 2:
+                return bool(res[0]), str(res[1] or "").strip()
+        except Exception as exc:
+            logger.debug("check_proactive_share_cooldown skipped: %s", exc)
+        return False, ""
+
     async def run_once(
         self,
         *,
@@ -5112,6 +5163,42 @@ class ProactiveBrowseOrchestrator:
                 not share_unlimited
                 and (self.proactive_config.daily_share_limit == 0 or remaining_share_cap <= 0)
             )
+
+            # ---- Read-Only Pre-Watch Proactive Cooldown Pre-Check (zero download/VLM waste!) ----
+            # Only applies to autonomous background runs targeting active sharing; manual/keyword/dry_run
+            # and intentionally silent/share-capped runs remain unaffected.
+            if (
+                is_background
+                and not eff_dry_run
+                and not keyword.strip()
+                and not silent_by_gate
+                and not share_capped
+            ):
+                should_precheck, precheck_plat = self._resolve_precheck_share_platform_filter(
+                    channel_override
+                )
+                if should_precheck:
+                    in_cooldown, cooldown_reason = await self._safe_check_proactive_share_cooldown(
+                        platform_filter=precheck_plat
+                    )
+                    if in_cooldown:
+                        eff_reason = cooldown_reason or "contact_recent_cooldown"
+                        self._last_status = f"share_{eff_reason}"
+                        if self._next_recheck_minutes is None or self._next_recheck_minutes > 30:
+                            self._next_recheck_minutes = 30
+                        notes.append(
+                            f"只读冷却前置预检命中（{eff_reason}）：陪伴目标处于确认送达/在途主动联系冷却期，跳过本轮下载与看片"
+                        )
+                        return BrowseRunResult(
+                            status=self._last_status,
+                            keyword=keyword,
+                            dry_run=False,
+                            role_decision=role_decision,
+                            watched_count=0,
+                            shared_count=0,
+                            notes=notes,
+                        )
+
             interest_profile = await self._safe_load_interest_profile()
             persona_taste_profile = await self._safe_build_persona_taste_profile()
             profile_prompt_sup = interest_profile.to_prompt_summary()
