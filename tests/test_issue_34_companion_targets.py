@@ -153,8 +153,8 @@ async def test_api_friends_platform_companion_fast_path_skips_douyin_and_keeps_4
         req_holder = {"req": _FakeReq(username="admin", query={"platform": "companion"})}
         web_api = VideoWatchWebAPI(plugin, request_getter=lambda: req_holder["req"])
 
-        # Route count contract MUST stay strictly 42
-        assert web_api.register() == 42
+        # 42 upstream routes + 1 operator-only room-access route
+        assert web_api.register() == 43
 
         res_fast = await web_api.api_friends()
         assert res_fast["status"] == "ok"

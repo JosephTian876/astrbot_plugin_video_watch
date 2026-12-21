@@ -596,8 +596,8 @@ async def test_web_api_providers_status_and_config_validation_for_decision(tmp_p
         req_holder = {"req": _FakeReq(username="admin")}
         web_api = VideoWatchWebAPI(plugin, request_getter=lambda: req_holder["req"])
 
-        # Strict 42 routes unchanged!
-        assert web_api.register() == 42
+        # 42 upstream routes + 1 operator-only room-access route
+        assert web_api.register() == 43
         post_config = next(
             h for r, h, m, _d in ctx.registered_web_apis if r.endswith("/config") and "POST" in m
         )

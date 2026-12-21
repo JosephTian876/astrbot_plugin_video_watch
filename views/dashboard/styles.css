@@ -1443,6 +1443,39 @@ button.kpi-card:hover {
 .dm-strip-info { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .dm-strip-title { font-size: 13px; font-weight: 650; }
 
+.room-access, .room-access .dm-strip-info { min-width: 0; }
+.room-access .dm-strip { flex-wrap: wrap; }
+.room-access .btn { min-height: 40px; }
+#room-access-panel {
+  margin-top: 10px;
+  padding: 14px;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: var(--surface-muted);
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+}
+.room-access-state { color: var(--accent-ink); margin-block: 9px 4px; }
+.room-access-entry {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  align-items: center;
+  padding-block: 10px;
+  border-bottom: 1px solid var(--line);
+  font-size: 13px;
+  font-weight: 600;
+}
+.room-access-entry span { min-width: 0; flex: 1 1 10rem; }
+#room-access-refresh { margin-top: 6px; }
+@media (prefers-reduced-motion: no-preference) {
+  #room-access-panel:not([hidden]) { animation: room-access-open 160ms ease-out; }
+  @keyframes room-access-open {
+    from { opacity: 0; transform: translateY(-3px); }
+    to { opacity: 1; transform: translateY(0); }
+  }
+}
+
 /* Info Cards Row */
 .info-card { display: flex; flex-direction: column; gap: 13px; }
 .info-card-head { display: flex; align-items: center; gap: 10px; }

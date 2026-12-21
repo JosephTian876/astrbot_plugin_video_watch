@@ -973,6 +973,7 @@ class VideoWatchWebAPI:
             (f"{API_PREFIX}/auth/bilibili/qr/start", self.api_bili_qr_start, ["POST"], "Start Bilibili QR login"),
             (f"{API_PREFIX}/auth/bilibili/qr/poll", self.api_bili_qr_poll, ["GET"], "Poll Bilibili QR login"),
             (f"{API_PREFIX}/auth/bilibili/logout", self.api_bili_logout, ["POST"], "Logout Bilibili account"),
+            (f"{API_PREFIX}/auth/bilibili/rooms", self.api_room_media, ["POST"], "Manage temporary private room access"),
             (f"{API_PREFIX}/auth/bilibili/cookie", self.api_bili_cookie_import, ["POST"], "Import Bilibili credentials"),
             (f"{API_PREFIX}/auth/douyin/qr/start", self.api_douyin_qr_start, ["POST"], "Start Douyin QR login"),
             (f"{API_PREFIX}/auth/douyin/qr/poll", self.api_douyin_qr_poll, ["GET"], "Poll Douyin QR login"),
@@ -2708,6 +2709,14 @@ class VideoWatchWebAPI:
         elif status == "expired":
             self._bili_qr_sessions.pop(session_id, None)
         return _ok(payload)
+
+    async def api_room_media(self) -> dict[str, Any]:
+        self._require_operator()
+        body = await self._read_json_body()
+        result = self.plugin.room_media.dashboard(body.get("action"), body.get("selector"))
+        if result is None:
+            return _err("登录账号或窗口已变更，请刷新后再选择。", code="room_access_changed")
+        return _ok(result)
 
     async def api_bili_logout(self) -> dict[str, Any]:
         self._require_operator()

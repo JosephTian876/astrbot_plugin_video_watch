@@ -281,24 +281,24 @@ class CepMobileHubAdapter:
     ) -> dict[str, Any] | None:
         """CEP v1 media_resolver callback returning a Together-compatible stream dictionary."""
         del context
+        if not self._is_enabled() or not self._is_active():
+            return None
         normalized = _normalize_share_input(url)
         ref = parse_single_url(normalized)
         if ref is None:
-            logger.info("[video_watch] CEP media_resolver skipped unrecognized input: %s", normalized[:120])
+            logger.debug("[video_watch] CEP media_resolver skipped unrecognized input")
             return None
         if str(getattr(ref, "media_hint", "") or "").strip().lower() in _EXCLUDED_MEDIA_HINTS:
             logger.debug(
-                "[video_watch] CEP media_resolver skipped non-video media_hint=%s raw=%s",
+                "[video_watch] CEP media_resolver skipped non-video media_hint=%s",
                 ref.media_hint,
-                ref.raw_url[:120],
             )
             return None
 
         logger.info(
-            "[video_watch] CEP media_resolver resolving platform=%s short=%s raw=%s",
+            "[video_watch] CEP media_resolver resolving platform=%s short=%s",
             ref.platform,
             ref.is_short_link,
-            ref.raw_url[:120],
         )
         if ref.platform == "bilibili" and self._bili_http is not None:
             try:
@@ -312,14 +312,12 @@ class CepMobileHubAdapter:
                 raise
             except Exception as exc:
                 logger.warning(
-                    "[video_watch] CEP media_resolver Bilibili fetch failed (%s): %s: %s",
-                    ref.raw_url[:120],
+                    "[video_watch] CEP media_resolver Bilibili fetch failed (%s)",
                     type(exc).__name__,
-                    exc,
                 )
                 return None
 
-            if media is None:
+            if media is None or not self._is_enabled() or not self._is_active():
                 return None
             if str(getattr(media, "media_type", "") or "").strip().lower() in _EXCLUDED_MEDIA_HINTS:
                 return None
@@ -378,14 +376,12 @@ class CepMobileHubAdapter:
                 raise
             except Exception as exc:
                 logger.warning(
-                    "[video_watch] CEP media_resolver Douyin fetch failed (%s): %s: %s",
-                    ref.raw_url[:120],
+                    "[video_watch] CEP media_resolver Douyin fetch failed (%s)",
                     type(exc).__name__,
-                    exc,
                 )
                 return None
 
-            if media is None:
+            if media is None or not self._is_enabled() or not self._is_active():
                 return None
             if str(getattr(media, "media_type", "") or "").strip().lower() in _EXCLUDED_MEDIA_HINTS:
                 return None

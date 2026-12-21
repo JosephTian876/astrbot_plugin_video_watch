@@ -446,7 +446,7 @@ async def test_web_api_douyin_comment_status_and_run_platform_routing(tmp_path: 
     req_holder: dict[str, Any] = {"req": _FakeReq(username="admin")}
     api = VideoWatchWebAPI(_Plugin(), request_getter=lambda: req_holder["req"])
     try:
-        assert len(api.route_specs()) == 42
+        assert len(api.route_specs()) == 43
         routes = {spec[0] for spec in api.route_specs()}
         assert any(r.endswith("/comment-interact/status") for r in routes)
         assert any(r.endswith("/comment-interact/run") for r in routes)

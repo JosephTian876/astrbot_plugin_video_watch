@@ -211,14 +211,14 @@ class BilibiliAuthManager:
 
     def __init__(
         self,
-        data_dir: str | Path,
+        data_dir: str | Path | None,
         *,
         http_client: httpx.AsyncClient | None = None,
         timeout_s: float | None = None,
         config: WatchConfig | None = None,
     ) -> None:
-        self.data_dir = Path(data_dir)
-        self.session_path = self.data_dir / "bili_session.json"
+        self.data_dir = Path(data_dir) if data_dir is not None else None
+        self.session_path = self.data_dir / "bili_session.json" if self.data_dir else None
         self.config = config or WatchConfig()
         eff_timeout = (
             float(timeout_s)
@@ -230,6 +230,8 @@ class BilibiliAuthManager:
         self._owns_client = http_client is None
         self._buvid_lock = asyncio.Lock()
         self._refresh_lock = asyncio.Lock()
+        # Changed on every explicit login/logout, even when the same account logs in again.
+        self.login_generation = object()
 
         # Fingerprints (kept even after logout!)
         self.buvid3: str = ""
@@ -278,7 +280,7 @@ class BilibiliAuthManager:
     # ------------------------------------------------------------------
 
     def _load_session(self) -> None:
-        if not self.session_path.is_file():
+        if self.session_path is None or not self.session_path.is_file():
             return
         try:
             raw = json.loads(self.session_path.read_text(encoding="utf-8"))
@@ -321,6 +323,8 @@ class BilibiliAuthManager:
             self._last_refreshed_at = 0.0
 
     def _save_session(self) -> None:
+        if self.session_path is None or self.data_dir is None:
+            return
         self.data_dir.mkdir(parents=True, exist_ok=True)
         payload = {
             "buvid3": self.buvid3,
@@ -590,6 +594,7 @@ class BilibiliAuthManager:
 
     async def poll_qr_login(self, qrcode_key: str) -> dict[str, Any]:
         """Poll Bilibili Web QR login status once (`86101`/`86090`/`86038`/`0`)."""
+        generation = self.login_generation
         key = (qrcode_key or "").strip()
         if not key:
             return {"status": "expired", "code": 86038, "message": "二维码参数缺失"}
@@ -658,6 +663,13 @@ class BilibiliAuthManager:
                     "code": -2,
                     "message": "扫码成功但未收到完整登录凭证，请重试",
                 }
+            if self.login_generation is not generation:
+                return {"status": "expired", "code": 86038, "message": "登录状态已变更，请重新扫码"}
+            self.login_generation = generation = object()
+            self._mid = 0
+            self._uname = ""
+            self._face = ""
+            self._level = 0
             self._sessdata = sessdata
             self._bili_jct = bili_jct
             self._dede_user_id = cookies.get("DedeUserID", "")
@@ -674,6 +686,8 @@ class BilibiliAuthManager:
             except Exception as exc:
                 logger.debug("Non-fatal profile hydration after QR login: %s", exc)
 
+            if self.login_generation is not generation:
+                return {"status": "expired", "code": 86038, "message": "登录状态已变更，请重新扫码"}
             info = self.get_account_info()
             return {
                 "status": "logged_in",
@@ -703,6 +717,7 @@ class BilibiliAuthManager:
         Verifies via `/x/web-interface/nav` BEFORE mutating in-memory state or `bili_session.json`.
         Never logs or returns raw secret values (`SESSDATA`, `bili_jct`, `refresh_token`).
         """
+        generation = self.login_generation
         detected_fmt = detect_import_format(raw_cookie_str)
         cookie_map = extract_cookie_map(
             raw_cookie_str,
@@ -766,6 +781,8 @@ class BilibiliAuthManager:
                 "message": f"核验 B 站凭证时网络异常（{type(exc).__name__}），原登录态未改动",
             }
 
+        if self.login_generation is not generation:
+            return {"ok": False, "reason": "login_changed", "message": "登录状态已变更，请刷新后重试"}
         if resp.status_code == 412:
             return {
                 "ok": False,
@@ -838,6 +855,7 @@ class BilibiliAuthManager:
         else:
             final_refresh = ""
 
+        self.login_generation = object()
         self._sessdata = sessdata
         self._bili_jct = bili_jct
         self._dede_user_id = dede_uid or (str(new_mid) if new_mid > 0 else "")
@@ -885,8 +903,9 @@ class BilibiliAuthManager:
 
     async def refresh_account_profile(self) -> BiliAccountInfo:
         """Hydrate `mid`/`uname`/`face`/`level` from `/x/web-interface/nav`."""
+        generation = self.login_generation
         await self.ensure_buvid()
-        if not self.is_logged_in():
+        if self.login_generation is not generation or not self.is_logged_in():
             return self.get_account_info()
 
         client = self._get_client()
@@ -894,6 +913,8 @@ class BilibiliAuthManager:
         headers["Cookie"] = self.get_cookie_header(include_auth=True)
 
         resp = await client.get(BILI_NAV_URL, headers=headers, timeout=self.timeout_s)
+        if self.login_generation is not generation:
+            return self.get_account_info()
         if resp.status_code == 412:
             raise RateLimitError("Bilibili /nav returned HTTP 412")
         if resp.status_code != 200:
@@ -927,7 +948,10 @@ class BilibiliAuthManager:
                 f"Bilibili /nav unexpected response (code={code}); keeping existing session intact"
             )
 
-        self._mid = int(data.get("mid") or self._mid or 0)
+        new_mid = int(data.get("mid") or self._mid or 0)
+        if self.self_mid and new_mid != self.self_mid:
+            raise BilibiliTransportError("Account changed during profile check")
+        self._mid = new_mid
         self._uname = str(data.get("uname") or self._uname or "").strip()
         self._face = str(data.get("face") or self._face or "").strip()
         level_info = data.get("level_info")
@@ -939,6 +963,11 @@ class BilibiliAuthManager:
         self._save_session()
         return self.get_account_info()
 
+    @staticmethod
+    def _changed_login() -> dict[str, Any]:
+        # An older request must never return the replacement account's profile.
+        return {"ok": False, "refreshed": False, "reason": "login_changed"}
+
     async def refresh_cookies(
         self,
         *,
@@ -948,7 +977,10 @@ class BilibiliAuthManager:
 
         Keeps existing session intact on any network/protocol error and never logs credentials.
         """
+        generation = self.login_generation
         async with self._refresh_lock:
+            if self.login_generation is not generation:
+                return self._changed_login()
             if not self.is_logged_in():
                 return {
                     "ok": False,
@@ -971,6 +1003,8 @@ class BilibiliAuthManager:
             except Exception as exc:
                 logger.debug("Non-fatal buvid fetch before cookie refresh: %s", exc)
 
+            if self.login_generation is not generation:
+                return self._changed_login()
             ts_ms = int(timestamp_ms) if timestamp_ms else int(time.time() * 1000)
             try:
                 correspond_path = build_correspond_path(ts_ms)
@@ -1002,6 +1036,8 @@ class BilibiliAuthManager:
                     "reason": f"correspond_http_error:{type(exc).__name__}",
                     "account": self.get_account_info().to_dict(),
                 }
+            if self.login_generation is not generation:
+                return self._changed_login()
             if corr_resp.status_code != 200:
                 return {
                     "ok": False,
@@ -1040,6 +1076,8 @@ class BilibiliAuthManager:
                     "reason": f"refresh_http_error:{type(exc).__name__}",
                     "account": self.get_account_info().to_dict(),
                 }
+            if self.login_generation is not generation:
+                return self._changed_login()
             if rot_resp.status_code != 200:
                 return {
                     "ok": False,
@@ -1080,6 +1118,9 @@ class BilibiliAuthManager:
                     "account": self.get_account_info().to_dict(),
                 }
 
+            new_id = new_cookies.get("DedeUserID")
+            if new_id and self.self_mid and new_id != str(self.self_mid):
+                return self._changed_login()
             # Atomically commit new credentials before confirmation call
             self._sessdata = new_sessdata
             self._bili_jct = new_bili_jct
@@ -1120,11 +1161,15 @@ class BilibiliAuthManager:
             except Exception as exc:
                 logger.debug("Bilibili confirm/refresh failed softly: %s", type(exc).__name__)
 
+            if self.login_generation is not generation:
+                return self._changed_login()
             try:
                 await self.refresh_account_profile()
             except Exception as exc:
                 logger.debug("Non-fatal profile hydration after cookie refresh: %s", type(exc).__name__)
 
+            if self.login_generation is not generation:
+                return self._changed_login()
             logger.info(
                 "Bilibili cookies silently refreshed (uid=%s, confirmed=%s)",
                 _mask_uid(self.self_mid),
@@ -1144,7 +1189,10 @@ class BilibiliAuthManager:
         When ``auto_refresh=True`` and Bilibili reports ``refresh=True`` with a persisted
         ``refresh_token``, silently performs RSA-OAEP cookie rotation before returning.
         """
+        generation = self.login_generation
         await self.ensure_buvid()
+        if self.login_generation is not generation:
+            return self._changed_login()
         if not self.is_logged_in():
             return {
                 "ok": False,
@@ -1168,6 +1216,8 @@ class BilibiliAuthManager:
                 "account": info.to_dict(),
             }
 
+        if self.login_generation is not generation:
+            return self._changed_login()
         client = self._get_client()
         headers = dict(BILI_DEFAULT_HEADERS)
         headers["Cookie"] = self.get_cookie_header(include_auth=True)
@@ -1179,6 +1229,8 @@ class BilibiliAuthManager:
                 headers=headers,
                 timeout=self.timeout_s,
             )
+            if self.login_generation is not generation:
+                return self._changed_login()
             if resp.status_code == 200:
                 payload = resp.json()
                 code = int(payload.get("code", -1)) if isinstance(payload, Mapping) else -1
@@ -1206,11 +1258,15 @@ class BilibiliAuthManager:
         except Exception as exc:
             logger.debug("cookie/info health probe failed softly: %s", exc)
 
+        if self.login_generation is not generation:
+            return self._changed_login()
         refreshed = False
         if auto_refresh and self._need_refresh and self._refresh_token:
             rot = await self.refresh_cookies(timestamp_ms=info_timestamp_ms)
             refreshed = bool(rot.get("refreshed"))
 
+        if self.login_generation is not generation:
+            return self._changed_login()
         now_mono = time.monotonic()
         self._last_health_check_at = now_mono
         if refreshed or self._need_refresh:
@@ -1307,6 +1363,7 @@ class BilibiliAuthManager:
 
     def _clear_auth_only(self) -> None:
         """Clear auth tokens and profile while preserving `buvid3`/`buvid4` anti-412 cookies."""
+        self.login_generation = object()
         self._sessdata = ""
         self._bili_jct = ""
         self._dede_user_id = ""

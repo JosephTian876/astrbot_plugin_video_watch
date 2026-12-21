@@ -279,6 +279,22 @@
               <span id="bili-auto-refresh-meta" class="muted-text text-xs">免重扫静默续期</span>
             </div>
 
+            <section class="room-access" aria-labelledby="room-access-title">
+              <div class="dm-strip">
+                <div class="dm-strip-info">
+                  <span class="dm-strip-title" id="room-access-title">一起看 · 临时授权</span>
+                </div>
+                <button id="room-access-toggle" type="button" class="btn btn-ghost btn-sm"
+                        aria-controls="room-access-panel" aria-expanded="false">管理</button>
+              </div>
+              <div id="room-access-panel" hidden>
+                <p class="muted-text text-xs">允许选中的私聊窗口在独处时使用当前账号。每次播放仍需房主确认。授权最长 2 小时，换号、退出或重启后失效。</p>
+                <p class="room-access-state text-xs" id="room-access-state" role="status"></p>
+                <div id="room-access-list"></div>
+                <button id="room-access-refresh" type="button" class="btn btn-ghost btn-xs">刷新窗口</button>
+              </div>
+            </section>
+
             <div class="dm-strip">
               <div class="dm-strip-info">
                 <span class="dm-strip-title">QQ 智能分享</span>

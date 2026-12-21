@@ -5312,6 +5312,11 @@
       : "扫码可解锁高清视频、AI 字幕与热门刷片防风控，收看与分享全部在 QQ 内完成");
     $("btn-bili-login").textContent = bili.logged_in ? "切换扫码" : "扫码登录";
     $("btn-bili-logout").hidden = !bili.logged_in;
+    const roomOwner = bili.logged_in ? String(bili.uid || bili.nickname || "active") : "";
+    if (roomOwner !== currentRoomOwner) {
+      currentRoomOwner = roomOwner;
+      closeRoomAccess();
+    }
 
     const biliArBadge = $("bili-auto-refresh-badge");
     const biliArMeta = $("bili-auto-refresh-meta");
@@ -8866,6 +8871,75 @@
      14. Event Binding & Boot
      ======================================================================== */
 
+  let roomAccessRequest = 0;
+  let currentRoomOwner = "";
+
+  function closeRoomAccess() {
+    roomAccessRequest += 1;
+    const toggle = $("room-access-toggle");
+    const panel = $("room-access-panel");
+    const list = $("room-access-list");
+    const stateEl = $("room-access-state");
+    if (toggle) {
+      toggle.setAttribute("aria-expanded", "false");
+      toggle.textContent = "管理";
+    }
+    if (panel) panel.hidden = true;
+    if (list) list.replaceChildren();
+    if (stateEl) stateEl.textContent = "";
+  }
+
+  async function updateRoomAccess(action = "list", selector = "", focusIndex = -1) {
+    const request = ++roomAccessRequest;
+    const panel = $("room-access-panel");
+    const list = $("room-access-list");
+    const status = $("room-access-state");
+    const refresh = $("room-access-refresh");
+    panel.setAttribute("aria-busy", "true");
+    status.textContent = action === "list" ? "正在确认登录账号与私聊窗口…" : "正在更新授权…";
+    refresh.disabled = true;
+    list.querySelectorAll("button").forEach((button) => { button.disabled = true; });
+    try {
+      const data = await apiPost("auth/bilibili/rooms", { action, selector });
+      if (request !== roomAccessRequest) return;
+      const targets = data.targets || [];
+      list.replaceChildren();
+      status.textContent = !data.available ? "请先登录 B 站账号。"
+        : !targets.length ? "未找到可用的私聊窗口。请确认陪伴插件已开启，并已选择对应账号和角色。"
+        : action === "grant" ? "授权已开启，可随时撤销。"
+        : action === "revoke" ? "已撤销授权。"
+        : "请选择允许使用当前账号的窗口。";
+      targets.forEach((target, index) => {
+        const row = document.createElement("div");
+        row.className = "room-access-entry";
+        const label = document.createElement("span");
+        const minutes = Math.max(1, Math.ceil(target.seconds_left / 60));
+        label.textContent = target.label + (target.active ? " · 剩余约 " + minutes + " 分钟" : "");
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = "btn btn-sm " + (target.active ? "btn-ghost" : "btn-bilibili");
+        button.textContent = target.active ? "撤销" : "授权 2 小时";
+        button.setAttribute("aria-label", button.textContent + " · " + target.label);
+        button.addEventListener("click", () => {
+          updateRoomAccess(target.active ? "revoke" : "grant", target.selector, index);
+        });
+        row.append(label, button);
+        list.append(row);
+      });
+      if (focusIndex >= 0) list.querySelectorAll("button")[focusIndex]?.focus({ preventScroll: true });
+    } catch {
+      if (request === roomAccessRequest) {
+        list.replaceChildren();
+        status.textContent = "账号、窗口或连接发生变化。请刷新后确认当前授权。";
+      }
+    } finally {
+      if (request === roomAccessRequest) {
+        panel.removeAttribute("aria-busy");
+        refresh.disabled = false;
+      }
+    }
+  }
+
   function bindEvents() {
     // Always-visible topbar Theme Switcher popover + 6 private_companion themes
     $("btn-theme-menu").addEventListener("click", (ev) => {
@@ -8909,6 +8983,17 @@
     });
     $("btn-dy-login").addEventListener("click", () => openQrModal("douyin"));
     $("btn-bili-login").addEventListener("click", () => openQrModal("bilibili"));
+    $("room-access-toggle")?.addEventListener("click", () => {
+      if (!$("room-access-panel").hidden) {
+        closeRoomAccess();
+        return;
+      }
+      $("room-access-panel").hidden = false;
+      $("room-access-toggle").setAttribute("aria-expanded", "true");
+      $("room-access-toggle").textContent = "收起";
+      updateRoomAccess();
+    });
+    $("room-access-refresh")?.addEventListener("click", () => updateRoomAccess());
     $("btn-dy-logout").addEventListener("click", () => handleLogout("douyin"));
     $("btn-bili-logout").addEventListener("click", () => handleLogout("bilibili"));
 
