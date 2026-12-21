@@ -104,7 +104,8 @@ BilibiliQqShareMode = Literal[
 DmShareMode = Literal["off", "card_only", "message_only", "card_and_message"]
 DouyinShareMode = DmShareMode
 BilibiliShareMode = DmShareMode
-ChannelOverride = Literal["all", "qq", "douyin", "bilibili"]
+ChannelOverride = Literal["all", "qq", "douyin", "bilibili", "none"]
+PlatformFilter = Literal["all", "douyin", "bilibili"]
 
 VALID_QQ_SHARE_MODES: frozenset[str] = frozenset(
     {"off", "message_only", "video_only", "video_and_message"}
@@ -627,6 +628,7 @@ class BrowseRunResult:
     watched_count: int = 0
     shared_count: int = 0
     session_items: list[dict[str, Any]] = field(default_factory=list)
+    retry_after_seconds: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -644,6 +646,138 @@ class BrowseRunResult:
             "watched_count": self.watched_count,
             "shared_count": self.shared_count,
             "session_items": list(self.session_items),
+            "retry_after_seconds": int(self.retry_after_seconds or 0),
+            "notes": list(self.notes),
+        }
+
+    def to_tool_dict(self) -> dict[str, Any]:
+        """Return compact, structured payload for private-chat LLM tool `video_proactive_browse`."""
+        ok_statuses = {
+            "shared",
+            "watched_shared",
+            "watched_silent",
+            "watched_dry_run",
+            "watched_share_capped",
+            "watched",
+            "dry_run_ok",
+        }
+        is_ok = self.status in ok_statuses
+
+        if self.notes:
+            reason = "；".join(str(n).strip() for n in self.notes if str(n).strip())[:300]
+        elif self.status == "role_gate_blocked" and self.role_decision is not None:
+            reason = str(self.role_decision.reason or self.status)[:300]
+        elif self.share_outcome is not None and self.share_outcome.reason:
+            reason = str(self.share_outcome.reason)[:300]
+        else:
+            reason = str(self.status or "")
+
+        def _extract_shared_channels(raw: Mapping[str, Any]) -> list[str]:
+            existing = raw.get("shared_channels")
+            if isinstance(existing, list):
+                return [str(c).strip() for c in existing if str(c).strip() and str(c).strip() != "none"]
+            action = str(raw.get("action") or "").strip().lower()
+            ch = str(raw.get("channel") or "").strip()
+            if action == "shared" and ch and ch != "none":
+                return [part.strip() for part in ch.split("+") if part.strip() and part.strip() != "none"]
+            return []
+
+        items: list[dict[str, Any]] = []
+        primary_digest = self.digest
+        for raw in self.session_items:
+            if not isinstance(raw, Mapping):
+                continue
+            action = str(raw.get("action") or "").strip().lower()
+            if action in ("skipped_cover_prescreen", "skipped_pure_ad", "watch_failed"):
+                continue
+            mkey = str(raw.get("media_key") or "").strip()
+            match_digest = (
+                primary_digest
+                if (
+                    primary_digest is not None
+                    and (not mkey or primary_digest.media_key == mkey)
+                )
+                else None
+            )
+            raw_score = raw.get("self_score")
+            if raw_score is None and match_digest is not None:
+                raw_score = getattr(match_digest, "self_score", None)
+            try:
+                norm_score: float | None = float(raw_score) if raw_score is not None else None
+            except (TypeError, ValueError):
+                norm_score = None
+            items.append(
+                {
+                    "platform": str(
+                        raw.get("platform")
+                        or (match_digest.platform if match_digest is not None else "")
+                        or ""
+                    ),
+                    "media_key": mkey or (match_digest.media_key if match_digest is not None else ""),
+                    "title": str(
+                        raw.get("title")
+                        or (match_digest.title_or_desc if match_digest is not None else "")
+                        or ""
+                    )[:160],
+                    "author_name": str(
+                        raw.get("author_name")
+                        or (match_digest.author_name if match_digest is not None else "")
+                        or ""
+                    )[:80],
+                    "share_url": str(
+                        raw.get("share_url")
+                        or (_digest_canonical_url(match_digest) if match_digest is not None else "")
+                        or ""
+                    )[:300],
+                    "self_score": norm_score,
+                    "taste_reason": str(
+                        raw.get("taste_reason")
+                        or (getattr(match_digest, "taste_reason", "") if match_digest is not None else "")
+                        or ""
+                    )[:200],
+                    "impression": str(
+                        raw.get("impression")
+                        or (getattr(match_digest, "impression", "") if match_digest is not None else "")
+                        or (match_digest.summary if match_digest is not None else "")
+                        or ""
+                    )[:300],
+                    "shared_channels": _extract_shared_channels(raw),
+                }
+            )
+
+        if not items and primary_digest is not None and not getattr(primary_digest, "is_pure_ad", False):
+            sc = getattr(primary_digest, "self_score", None)
+            ch_list: list[str] = []
+            if self.share_outcome is not None and self.share_outcome.accepted:
+                ch_str = str(self.share_outcome.channel or "").strip()
+                if ch_str and ch_str != "none":
+                    ch_list = [p.strip() for p in ch_str.split("+") if p.strip() and p.strip() != "none"]
+            items.append(
+                {
+                    "platform": primary_digest.platform,
+                    "media_key": primary_digest.media_key,
+                    "title": str(primary_digest.title_or_desc or "")[:160],
+                    "author_name": str(primary_digest.author_name or "")[:80],
+                    "share_url": str(_digest_canonical_url(primary_digest) or "")[:300],
+                    "self_score": float(sc) if sc is not None else None,
+                    "taste_reason": str(getattr(primary_digest, "taste_reason", "") or "")[:200],
+                    "impression": str(
+                        getattr(primary_digest, "impression", "") or primary_digest.summary or ""
+                    )[:300],
+                    "shared_channels": ch_list,
+                }
+            )
+
+        return {
+            "ok": bool(is_ok),
+            "status": str(self.status or ""),
+            "reason": reason,
+            "retry_after_seconds": int(self.retry_after_seconds or 0),
+            "watched_count": int(self.watched_count or 0),
+            "shared_count": int(self.shared_count or 0),
+            "items": items,
+            "share_outcome": self.share_outcome.to_dict() if self.share_outcome is not None else None,
+            "role_decision": self.role_decision.to_dict() if self.role_decision is not None else None,
             "notes": list(self.notes),
         }
 
@@ -2023,6 +2157,8 @@ class ProactiveBrowseOrchestrator:
         """
         pcfg = self.proactive_config
         eff = (channel_override or "all").strip().lower()
+        if eff == "none":
+            return False, False, False
         if eff not in ("all", "qq", "douyin", "bilibili"):
             eff = "all"
 
@@ -2062,99 +2198,321 @@ class ProactiveBrowseOrchestrator:
             logger.debug("Loading editable interest profile skipped: %s", exc)
             return InterestProfile()
 
-    async def share_via_bili_comment_at(
+    async def _count_bili_comment_at_today(self) -> int:
+        """Count today's Bilibili comment `@` shares (including active pending_reconcile entries)."""
+        for attr in ("count_bili_comment_at_today", "count_comment_verifications_today"):
+            fn = getattr(self.store, attr, None)
+            if callable(fn):
+                try:
+                    raw = fn()
+                    if inspect.isawaitable(raw):
+                        raw = await raw
+                    return max(0, int(raw or 0))
+                except Exception as exc:
+                    logger.debug("%s() count failed: %s", attr, exc)
+        return 0
+
+    async def _resolve_comment_at_copy_provider_id(self) -> str:
+        """Resolve an optional lightweight non-streaming text provider for natural `@` comments."""
+        raw_slot = self._share_copy_provider_id()
+        slot_fn = getattr(self.bridge, "resolve_slot_provider_id_async", None)
+        if raw_slot and callable(slot_fn):
+            try:
+                pid, _src = await slot_fn(raw_slot, default_policy="disabled")
+                if pid:
+                    return str(pid).strip()
+            except Exception as exc:
+                logger.debug("share_copy_provider_id resolution failed: %s", exc)
+
+        for attr in ("resolve_judge_provider_id_async", "resolve_judge_provider_id"):
+            fn = getattr(self.bridge, attr, None)
+            if callable(fn):
+                try:
+                    res = fn()
+                    if inspect.isawaitable(res):
+                        res = await res
+                    if isinstance(res, str) and res.strip():
+                        return res.strip()
+                except Exception:
+                    pass
+
+        ctx = getattr(self.bridge, "context", None) or getattr(self.watch_service, "context", None)
+        get_using = getattr(ctx, "get_using_provider", None) if ctx is not None else None
+        if callable(get_using):
+            try:
+                prov = get_using()
+                pid = CompanionBridge._extract_provider_id(prov)
+                if pid:
+                    return pid
+            except Exception:
+                pass
+        return ""
+
+    async def _compose_bili_comment_at_text(
+        self,
+        digest: VideoDigest,
+        *,
+        reason: str = "",
+    ) -> str:
+        """Generate a short, natural, grounded Bilibili comment body (no fabricated visuals)."""
+        impression = " ".join(str(getattr(digest, "impression", "") or "").split()).strip()
+        taste_reason = " ".join(str(getattr(digest, "taste_reason", "") or "").split()).strip()
+        summary = " ".join(str(getattr(digest, "summary", "") or "").split()).strip()
+        fallback_body = (
+            impression[:140]
+            or taste_reason[:140]
+            or summary[:120]
+            or " ".join(str(reason or "").split()).strip()[:120]
+            or "刚看完这个视频挺有意思的，来一起看看～"
+        )
+
+        ctx = getattr(self.bridge, "context", None) or getattr(self.watch_service, "context", None)
+        llm_generate = getattr(ctx, "llm_generate", None) if ctx is not None else None
+        if not callable(llm_generate):
+            return fallback_body
+
+        provider_id = await self._resolve_comment_at_copy_provider_id()
+        if not provider_id:
+            return fallback_body
+
+        persona_hint = ""
+        try:
+            persona_hint = (await self._safe_build_persona_taste_profile()).strip()[:240]
+        except Exception:
+            persona_hint = ""
+
+        facts: list[str] = []
+        title = " ".join(str(digest.title_or_desc or "").split()).strip()[:120]
+        if title:
+            facts.append(f"标题：{title}")
+        if digest.author_name:
+            facts.append(f"UP主：{digest.author_name[:50]}")
+        if summary:
+            facts.append(f"观看摘要：{summary[:300]}")
+        visuals = [
+            " ".join(str(v).split()).strip()[:90]
+            for v in (getattr(digest, "visual_highlights", None) or ())[:3]
+            if str(v).strip()
+        ]
+        if visuals:
+            facts.append("真实画面亮点：" + "；".join(visuals))
+        spoken = [
+            " ".join(str(s).split()).strip()[:90]
+            for s in (getattr(digest, "spoken_points", None) or ())[:3]
+            if str(s).strip()
+        ]
+        if spoken:
+            facts.append("真实口播/字幕要点：" + "；".join(spoken))
+        if impression:
+            facts.append(f"观后感：{impression[:180]}")
+        if taste_reason:
+            facts.append(f"打动点：{taste_reason[:140]}")
+
+        system_prompt = (
+            "你刚看完一条 B 站视频，准备在视频评论区顺手 @ 熟人来一起看。"
+            "请结合下方已核实的观看内容，写一段简短、自然、口语化的中文评论（1~2 句，20~90 字）。\n"
+            "硬性规则：\n"
+            "1. 只能引用下方真实观看内容，严禁编造没出现过的画面、剧情或台词。\n"
+            "2. 不要自己写 @用户名（系统会自动拼接准确的 @ 提及），不要输出引号、Markdown 或解释。\n"
+            "3. 不要生硬复读标题或像机器人模板。"
+        )
+        prompt_sections: list[str] = []
+        if persona_hint:
+            prompt_sections.append(f"【说话风格参考】\n{persona_hint}")
+        prompt_sections.append("【真实观看记录】\n" + "\n".join(facts))
+
+        try:
+            resp = await asyncio.wait_for(
+                llm_generate(
+                    chat_provider_id=provider_id,
+                    prompt="\n\n".join(prompt_sections),
+                    system_prompt=system_prompt,
+                ),
+                timeout=15.0,
+            )
+            raw_text = str(getattr(resp, "completion_text", None) or "").strip()
+            cleaned = _RERANK_THINK_RE.sub("", raw_text).strip()
+            cleaned = _RERANK_FENCE_RE.sub("", cleaned).strip()
+            cleaned = cleaned.strip("「」\"'“”‘’ \t\r\n")
+            cleaned = re.sub(r"^@\S+\s*", "", cleaned).strip()
+            cleaned = " ".join(cleaned.split())[:160]
+            if len(cleaned) >= 4:
+                return cleaned
+        except Exception as exc:
+            logger.debug("LLM comment-at copy composition skipped (using grounded fallback): %s", exc)
+        return fallback_body
+
+    async def _execute_bili_comment_at(
         self,
         digest: VideoDigest,
         *,
         media: VideoMedia | None = None,
         reason: str = "",
+        comment_text: str = "",
         bypass_score_floor: bool = False,
-    ) -> ShareTargetOutcome:
-        """Optionally recommend a high-scoring Bilibili video by real `@` mention in its comment section.
-
-        Strictly enforces:
-        - Opt-in toggle + configured numeric `owner_mid` and exact `owner_name`
-        - High-score threshold (`bili_comment_at_min_score`) & daily hard cap
-        - Single-attempt zero-retry POST with `at_name_to_mid` + `plat=1`
-        - Optional two-checkpoint anonymous/logged-in shadowban verification
-        """
+        skip_duplicate_check: bool = False,
+    ) -> dict[str, Any]:
+        """Core single-attempt Bilibili comment `@` posting with dedup & pending_reconcile protection."""
         pcfg = self.proactive_config
+        base_bvid = _strip_page_suffix(digest.media_id or _digest_media_id(digest))
+
+        def _wrap(
+            outcome: ShareTargetOutcome,
+            *,
+            rpid: int = 0,
+            at_verified: bool = False,
+            final_msg: str = "",
+            verification_status: str = "",
+            pending_reconcile: bool = False,
+            oid: int = 0,
+        ) -> dict[str, Any]:
+            return {
+                "outcome": outcome,
+                "rpid": rpid,
+                "at_verified": at_verified,
+                "comment_text": final_msg,
+                "verification_status": verification_status,
+                "pending_reconcile": pending_reconcile,
+                "oid": oid,
+                "base_bvid": base_bvid,
+            }
+
         if not pcfg.enable_bili_comment_at_share:
-            return ShareTargetOutcome(
-                target_redacted="bili_comment_at",
-                channel="bili_comment_at",
-                accepted=False,
-                skipped=True,
-                reason="disabled",
+            return _wrap(
+                ShareTargetOutcome(
+                    target_redacted="bili_comment_at",
+                    channel="bili_comment_at",
+                    accepted=False,
+                    skipped=True,
+                    reason="disabled",
+                )
             )
         if _digest_platform(digest) != "bilibili":
-            return ShareTargetOutcome(
-                target_redacted="bili_comment_at",
-                channel="bili_comment_at",
-                accepted=False,
-                skipped=True,
-                reason="non_bilibili_video",
+            return _wrap(
+                ShareTargetOutcome(
+                    target_redacted="bili_comment_at",
+                    channel="bili_comment_at",
+                    accepted=False,
+                    skipped=True,
+                    reason="non_bilibili_video",
+                )
             )
         if self.bili_comment_client is None:
-            return ShareTargetOutcome(
-                target_redacted="bili_comment_at",
-                channel="bili_comment_at",
-                accepted=False,
-                skipped=True,
-                reason="comment_client_unavailable",
+            return _wrap(
+                ShareTargetOutcome(
+                    target_redacted="bili_comment_at",
+                    channel="bili_comment_at",
+                    accepted=False,
+                    skipped=True,
+                    reason="comment_client_unavailable",
+                )
             )
+
+        auth = getattr(self.bili_comment_client, "auth", None)
+        is_logged_in = getattr(auth, "is_logged_in", None) if auth is not None else None
+        if callable(is_logged_in):
+            try:
+                if not is_logged_in():
+                    return _wrap(
+                        ShareTargetOutcome(
+                            target_redacted="bili_comment_at",
+                            channel="bili_comment_at",
+                            accepted=False,
+                            skipped=True,
+                            reason="not_logged_in",
+                        )
+                    )
+            except Exception:
+                pass
 
         owner_mid = str(pcfg.bili_comment_at_owner_mid or "").strip()
         owner_name = str(pcfg.bili_comment_at_owner_name or "").strip()
         if not owner_mid.isdigit() or not owner_name:
-            return ShareTargetOutcome(
-                target_redacted="bili_comment_at",
-                channel="bili_comment_at",
-                accepted=False,
-                skipped=True,
-                reason="owner_mid_or_name_missing",
+            return _wrap(
+                ShareTargetOutcome(
+                    target_redacted="bili_comment_at",
+                    channel="bili_comment_at",
+                    accepted=False,
+                    skipped=True,
+                    reason="owner_mid_or_name_missing",
+                )
             )
 
         score = getattr(digest, "self_score", None)
-        if not bypass_score_floor and (score is None or float(score) < float(pcfg.bili_comment_at_min_score)):
-            return ShareTargetOutcome(
-                target_redacted=redact_identifier(owner_mid),
-                channel="bili_comment_at",
-                accepted=False,
-                skipped=True,
-                reason="below_comment_at_min_score",
+        if not bypass_score_floor and (
+            score is None or float(score) < float(pcfg.bili_comment_at_min_score)
+        ):
+            return _wrap(
+                ShareTargetOutcome(
+                    target_redacted=redact_identifier(owner_mid),
+                    channel="bili_comment_at",
+                    accepted=False,
+                    skipped=True,
+                    reason="below_comment_at_min_score",
+                )
             )
 
         daily_cap = int(pcfg.bili_comment_at_daily_limit)
         if not is_unlimited_cap(daily_cap):
             if daily_cap <= 0:
-                return ShareTargetOutcome(
-                    target_redacted=redact_identifier(owner_mid),
-                    channel="bili_comment_at",
-                    accepted=False,
-                    skipped=True,
-                    reason="daily_cap_zero",
+                return _wrap(
+                    ShareTargetOutcome(
+                        target_redacted=redact_identifier(owner_mid),
+                        channel="bili_comment_at",
+                        accepted=False,
+                        skipped=True,
+                        reason="daily_cap_zero",
+                    )
                 )
-            count_fn = getattr(self.store, "count_comment_verifications_today", None)
-            if callable(count_fn):
+            used = await self._count_bili_comment_at_today()
+            if used >= daily_cap:
+                return _wrap(
+                    ShareTargetOutcome(
+                        target_redacted=redact_identifier(owner_mid),
+                        channel="bili_comment_at",
+                        accepted=False,
+                        skipped=True,
+                        reason=f"daily_cap_reached({used}/{daily_cap})",
+                    )
+                )
+
+        if not skip_duplicate_check:
+            status_fn = getattr(self.store, "get_bili_comment_at_status", None)
+            if callable(status_fn):
                 try:
-                    used = int(await count_fn())
-                    if used >= daily_cap:
-                        return ShareTargetOutcome(
-                            target_redacted=redact_identifier(owner_mid),
-                            channel="bili_comment_at",
-                            accepted=False,
-                            skipped=True,
-                            reason=f"daily_cap_reached({used}/{daily_cap})",
-                        )
-                except Exception:
-                    pass
+                    st = await status_fn(base_bvid or digest.media_key, owner_mid=owner_mid)
+                    if isinstance(st, Mapping):
+                        if st.get("pending_reconcile"):
+                            return _wrap(
+                                ShareTargetOutcome(
+                                    target_redacted=redact_identifier(owner_mid),
+                                    channel="bili_comment_at",
+                                    accepted=False,
+                                    skipped=False,
+                                    reason="pending_reconcile",
+                                ),
+                                pending_reconcile=True,
+                            )
+                        if st.get("already_commented"):
+                            return _wrap(
+                                ShareTargetOutcome(
+                                    target_redacted=redact_identifier(owner_mid),
+                                    channel="bili_comment_at",
+                                    accepted=False,
+                                    skipped=True,
+                                    reason="already_commented",
+                                ),
+                                rpid=int(st.get("rpid") or 0),
+                                verification_status=str(st.get("verification_status") or ""),
+                            )
+                except Exception as exc:
+                    logger.debug("get_bili_comment_at_status check skipped: %s", exc)
 
         oid = int(getattr(media, "aid", 0) or 0) if media is not None else 0
-        if oid <= 0 and self.bili_http_client is not None and digest.media_id:
+        if oid <= 0 and self.bili_http_client is not None and base_bvid:
             try:
                 fetched = await self.bili_http_client.fetch_media(
-                    digest.media_id,
+                    base_bvid,
                     include_comments=False,
                     include_subtitles=False,
                     include_danmaku=False,
@@ -2163,19 +2521,18 @@ class ProactiveBrowseOrchestrator:
             except Exception:
                 oid = 0
         if oid <= 0:
-            return ShareTargetOutcome(
-                target_redacted=redact_identifier(owner_mid),
-                channel="bili_comment_at",
-                accepted=False,
-                reason="missing_video_aid",
+            return _wrap(
+                ShareTargetOutcome(
+                    target_redacted=redact_identifier(owner_mid),
+                    channel="bili_comment_at",
+                    accepted=False,
+                    reason="missing_video_aid",
+                )
             )
 
-        note_body = (
-            str(getattr(digest, "taste_reason", "") or "").strip()
-            or str(getattr(digest, "impression", "") or "").strip()
-            or str(reason or "").strip()
-            or "这个视频挺有意思，快来看看！"
-        )
+        note_body = " ".join(str(comment_text or "").split()).strip()
+        if not note_body:
+            note_body = await self._compose_bili_comment_at_text(digest, reason=reason)
         try:
             final_msg, at_map = build_at_mention_payload(
                 note_body,
@@ -2183,11 +2540,14 @@ class ProactiveBrowseOrchestrator:
                 owner_name=owner_name,
             )
         except ValueError as exc:
-            return ShareTargetOutcome(
-                target_redacted=redact_identifier(owner_mid),
-                channel="bili_comment_at",
-                accepted=False,
-                reason=str(exc),
+            return _wrap(
+                ShareTargetOutcome(
+                    target_redacted=redact_identifier(owner_mid),
+                    channel="bili_comment_at",
+                    accepted=False,
+                    reason=str(exc),
+                ),
+                oid=oid,
             )
 
         res = await self.bili_comment_client.post_video_comment(
@@ -2197,16 +2557,54 @@ class ProactiveBrowseOrchestrator:
             uri=_digest_canonical_url(digest),
             at_name_to_mid=at_map,
         )
+        if isinstance(res, Mapping) and res.get("uncertain") is True:
+            rec_fn = getattr(self.store, "record_bili_comment_at_pending_reconcile", None)
+            if callable(rec_fn):
+                try:
+                    await rec_fn(
+                        bvid=base_bvid or digest.media_id,
+                        oid=oid,
+                        owner_mid=owner_mid,
+                        comment_prefix=final_msg[:80],
+                        reason=str(res.get("status") or res.get("code") or "uncertain_post_outcome"),
+                    )
+                except Exception as exc:
+                    logger.debug("record_bili_comment_at_pending_reconcile skipped: %s", exc)
+            return _wrap(
+                ShareTargetOutcome(
+                    target_redacted=redact_identifier(owner_mid),
+                    channel="bili_comment_at",
+                    accepted=False,
+                    skipped=False,
+                    reason="pending_reconcile",
+                ),
+                final_msg=final_msg,
+                pending_reconcile=True,
+                oid=oid,
+            )
+
         if not isinstance(res, Mapping) or not res.get("ok"):
-            return ShareTargetOutcome(
-                target_redacted=redact_identifier(owner_mid),
-                channel="bili_comment_at",
-                accepted=False,
-                reason=str((res or {}).get("status") or (res or {}).get("error") or "post_failed"),
+            return _wrap(
+                ShareTargetOutcome(
+                    target_redacted=redact_identifier(owner_mid),
+                    channel="bili_comment_at",
+                    accepted=False,
+                    reason=str((res or {}).get("status") or (res or {}).get("error") or "post_failed"),
+                ),
+                final_msg=final_msg,
+                oid=oid,
             )
 
         rpid = int(res.get("rpid") or 0)
         at_verified = bool(res.get("at_verified_in_response", False))
+        clear_fn = getattr(self.store, "clear_bili_comment_at_pending_reconcile", None)
+        if callable(clear_fn) and base_bvid:
+            try:
+                await clear_fn(base_bvid)
+            except Exception:
+                pass
+
+        verification_status = "posted"
         if rpid > 0:
             if pcfg.bili_comment_verify_enabled:
                 verifier = self.comment_verifier
@@ -2220,10 +2618,11 @@ class ProactiveBrowseOrchestrator:
                     oid=oid,
                     rpid=rpid,
                     reply_type=1,
-                    bvid=digest.media_id,
+                    bvid=base_bvid or digest.media_id,
                     owner_mid=owner_mid,
                     at_verified=at_verified,
                 )
+                verification_status = "scheduled"
             elif callable(getattr(self.store, "upsert_comment_verification", None)):
                 try:
                     await self.store.upsert_comment_verification(
@@ -2231,7 +2630,7 @@ class ProactiveBrowseOrchestrator:
                             "rpid": rpid,
                             "oid": oid,
                             "reply_type": 1,
-                            "bvid": digest.media_id,
+                            "bvid": base_bvid or digest.media_id,
                             "owner_mid": owner_mid,
                             "at_verified": at_verified,
                             "status": "posted",
@@ -2241,11 +2640,548 @@ class ProactiveBrowseOrchestrator:
                 except Exception:
                     pass
 
-        return ShareTargetOutcome(
-            target_redacted=redact_identifier(owner_mid),
-            channel="bili_comment_at",
-            accepted=True,
-            reason=f"posted_rpid={rpid}:at_verified={at_verified}",
+        return _wrap(
+            ShareTargetOutcome(
+                target_redacted=redact_identifier(owner_mid),
+                channel="bili_comment_at",
+                accepted=True,
+                reason=f"posted_rpid={rpid}:at_verified={at_verified}",
+            ),
+            rpid=rpid,
+            at_verified=at_verified,
+            final_msg=final_msg,
+            verification_status=verification_status,
+            pending_reconcile=False,
+            oid=oid,
+        )
+
+    async def share_via_bili_comment_at(
+        self,
+        digest: VideoDigest,
+        *,
+        media: VideoMedia | None = None,
+        reason: str = "",
+        comment_text: str = "",
+        bypass_score_floor: bool = False,
+        skip_duplicate_check: bool = False,
+    ) -> ShareTargetOutcome:
+        """Optionally recommend a high-scoring Bilibili video by real `@` mention in its comment section.
+
+        Strictly enforces:
+        - Opt-in toggle + configured numeric `owner_mid` and exact `owner_name`
+        - High-score threshold (`bili_comment_at_min_score`) & daily hard cap (`-1` unlimited)
+        - Persistent duplicate & uncertain-post `pending_reconcile` protection
+        - Single-attempt zero-retry POST with `at_name_to_mid` + `plat=1`
+        - Optional two-checkpoint anonymous/logged-in shadowban verification
+        """
+        detail = await self._execute_bili_comment_at(
+            digest,
+            media=media,
+            reason=reason,
+            comment_text=comment_text,
+            bypass_score_floor=bypass_score_floor,
+            skip_duplicate_check=skip_duplicate_check,
+        )
+        return detail["outcome"]
+
+    async def comment_at_owner_from_chat(
+        self,
+        *,
+        video: str = "",
+        recent_days: int = 1,
+        min_score: float | None = None,
+        comment: str = "",
+        dry_run: bool = False,
+        ignore_foreground_busy: bool = True,
+    ) -> dict[str, Any]:
+        """Select a recently watched Bilibili video and `@` mention the owner in its comment section."""
+        pcfg = self.proactive_config
+
+        def _result(
+            *,
+            ok: bool,
+            status: str,
+            reason: str = "",
+            bvid: str = "",
+            media_key: str = "",
+            title: str = "",
+            share_url: str = "",
+            self_score: float | None = None,
+            comment_text: str = "",
+            rpid: int = 0,
+            verification_status: str = "",
+            pending_reconcile: bool = False,
+            candidates_checked: int = 0,
+            remaining_daily_quota: int | None = None,
+        ) -> dict[str, Any]:
+            return {
+                "ok": bool(ok),
+                "status": str(status),
+                "reason": str(reason or ""),
+                "bvid": str(bvid or ""),
+                "media_key": str(media_key or ""),
+                "title": str(title or ""),
+                "share_url": str(share_url or ""),
+                "self_score": float(self_score) if self_score is not None else None,
+                "comment_text": str(comment_text or ""),
+                "rpid": int(rpid or 0),
+                "verification_status": str(verification_status or ""),
+                "pending_reconcile": bool(pending_reconcile),
+                "dry_run": bool(dry_run),
+                "candidates_checked": int(candidates_checked or 0),
+                "remaining_daily_quota": remaining_daily_quota,
+            }
+
+        if not pcfg.enable_bili_comment_at_share:
+            return _result(
+                ok=False,
+                status="disabled",
+                reason="未开启 B 站评论区 @ 分享功能（enable_bili_comment_at_share=false）",
+            )
+        if self.bili_comment_client is None:
+            return _result(
+                ok=False,
+                status="disabled",
+                reason="B 站评论客户端不可用",
+            )
+
+        auth = getattr(self.bili_comment_client, "auth", None)
+        is_logged_in = getattr(auth, "is_logged_in", None) if auth is not None else None
+        if callable(is_logged_in):
+            try:
+                if not is_logged_in():
+                    return _result(
+                        ok=False,
+                        status="not_logged_in",
+                        reason="B 站账号未登录或登录态已过期，无法在评论区 @ 主人",
+                    )
+            except Exception:
+                pass
+
+        owner_mid = str(pcfg.bili_comment_at_owner_mid or "").strip()
+        owner_name = str(pcfg.bili_comment_at_owner_name or "").strip()
+        if not owner_mid.isdigit() or not owner_name:
+            return _result(
+                ok=False,
+                status="disabled",
+                reason="未配置有效的主人 B 站 UID（bili_comment_at_owner_mid）或精确昵称（bili_comment_at_owner_name）",
+            )
+
+        # ---- Daily quotas: video_watch share limit + bili_comment_at limit (-1 unlimited) ----
+        usage = await self.store.get_daily_usage()
+        vw_limit = int(pcfg.daily_share_limit)
+        vw_unlimited = is_unlimited_cap(vw_limit)
+        vw_used = int(usage.get("shares", 0))
+        vw_remaining: int | None = None if vw_unlimited else max(0, vw_limit - vw_used)
+
+        at_limit = int(pcfg.bili_comment_at_daily_limit)
+        at_unlimited = is_unlimited_cap(at_limit)
+        at_used = await self._count_bili_comment_at_today()
+        at_remaining: int | None = None if at_unlimited else max(0, at_limit - at_used)
+
+        if vw_remaining is None and at_remaining is None:
+            eff_remaining: int | None = None
+        elif vw_remaining is None:
+            eff_remaining = at_remaining
+        elif at_remaining is None:
+            eff_remaining = vw_remaining
+        else:
+            eff_remaining = min(vw_remaining, at_remaining)
+
+        if not vw_unlimited and (vw_limit <= 0 or (vw_remaining is not None and vw_remaining <= 0)):
+            return _result(
+                ok=False,
+                status="quota_exceeded",
+                reason=f"视频插件今日分享次数已达上限（{vw_used}/{vw_limit}）",
+                remaining_daily_quota=0,
+            )
+        if not at_unlimited and (at_limit <= 0 or (at_remaining is not None and at_remaining <= 0)):
+            return _result(
+                ok=False,
+                status="quota_exceeded",
+                reason=f"B 站评论区 @ 分享今日已达上限（{at_used}/{at_limit}）",
+                remaining_daily_quota=0,
+            )
+
+        # ---- Role-State Gate (Bilibili comment @ does NOT consume PC 24h QQ budget!) ----
+        if self.role_gate is not None:
+            role_decision = await self._safe_evaluate_role_gate(
+                share_quota_remaining=vw_remaining,
+                taste_summary="",
+                pending_watchlist_count=0,
+                ignore_foreground_busy=ignore_foreground_busy,
+                ignore_companion_qq_budget=True,
+            )
+            if role_decision is not None and not role_decision.allow_share:
+                return _result(
+                    ok=False,
+                    status="role_gate_blocked",
+                    reason=str(role_decision.reason or "角色状态门禁暂不允许在评论区 @ 推荐"),
+                    remaining_daily_quota=eff_remaining,
+                )
+
+        # ---- Candidate selection (strictly from already-watched Bilibili videos) ----
+        eff_min_score = (
+            float(min_score)
+            if (min_score is not None and float(min_score) > 0)
+            else float(pcfg.bili_comment_at_min_score)
+        )
+        eff_days = max(1, min(30, int(recent_days or 1)))
+        status_fn = getattr(self.store, "get_bili_comment_at_status", None)
+
+        def _extract_row_fields(
+            row: Mapping[str, Any],
+        ) -> tuple[str, str, str, str, float | None, str, dict[str, Any]]:
+            raw_digest = row.get("digest_dict")
+            d_dict = dict(raw_digest) if isinstance(raw_digest, Mapping) else {}
+            mkey = str(row.get("media_key") or d_dict.get("media_key") or "").strip()
+            raw_mid = str(
+                row.get("base_bvid")
+                or row.get("media_id")
+                or d_dict.get("media_id")
+                or (mkey.split(":", 1)[1] if ":" in mkey else "")
+            ).strip()
+            base_bvid = _strip_page_suffix(raw_mid)
+            title = str(row.get("title") or d_dict.get("title_or_desc") or "").strip()[:160]
+            share_url = str(
+                row.get("share_url")
+                or d_dict.get("share_url")
+                or (f"https://www.bilibili.com/video/{base_bvid}" if base_bvid else "")
+            ).strip()
+            raw_sc = row.get("self_score")
+            if raw_sc is None:
+                raw_sc = d_dict.get("self_score")
+            try:
+                sc: float | None = float(raw_sc) if raw_sc is not None else None
+            except (TypeError, ValueError):
+                sc = None
+            mode_used = str(row.get("mode_used") or d_dict.get("mode_used") or "").strip().lower()
+            return base_bvid, mkey, title, share_url, sc, mode_used, d_dict
+
+        def _is_real_watched_digest(mode_used: str, d_dict: Mapping[str, Any]) -> bool:
+            if not d_dict:
+                return False
+            eff_mode = str(mode_used or d_dict.get("mode_used") or "").strip().lower()
+            confidence = str(d_dict.get("confidence") or "").strip().lower()
+            if bool(d_dict.get("is_pure_ad", False)) or eff_mode == "pure_ad_skipped":
+                return False
+            if d_dict.get("cacheable") is False:
+                return False
+            if eff_mode in ("", "metadata_only") or confidence == "metadata_only":
+                return False
+            summary = str(d_dict.get("summary") or "").strip()
+            raw_visuals = d_dict.get("visual_highlights")
+            has_visuals = isinstance(raw_visuals, (list, tuple)) and any(
+                str(item or "").strip() for item in raw_visuals
+            )
+            raw_spoken = d_dict.get("spoken_points")
+            has_spoken = isinstance(raw_spoken, (list, tuple)) and any(
+                str(item or "").strip() for item in raw_spoken
+            )
+            return bool(summary or has_visuals or has_spoken)
+
+        chosen: Mapping[str, Any] | None = None
+        candidates_checked = 0
+        raw_video = str(video or "").strip()
+
+        if raw_video:
+            find_fn = getattr(self.store, "find_watched_bili_video", None)
+            row = await find_fn(raw_video) if callable(find_fn) else None
+            if not isinstance(row, Mapping):
+                return _result(
+                    ok=False,
+                    status="video_not_watched",
+                    reason=f"未在已观看的 B 站视频中找到「{raw_video[:60]}」，禁止未看先评",
+                    remaining_daily_quota=eff_remaining,
+                )
+            row_state = str(row.get("state") or "watched").strip().lower()
+            if row_state not in ("", "watched", "shared"):
+                return _result(
+                    ok=False,
+                    status="video_not_watched",
+                    reason=f"视频「{raw_video[:60]}」尚未完成真实观看（状态：{row_state}）",
+                    remaining_daily_quota=eff_remaining,
+                )
+            candidates_checked = 1
+            base_bvid, mkey, title, share_url, sc, mode_used, d_dict = _extract_row_fields(row)
+            if not _is_real_watched_digest(mode_used, d_dict):
+                return _result(
+                    ok=False,
+                    status="metadata_only_not_supported",
+                    reason="该视频仅有元数据或无真实观看解读，禁止未看先评",
+                    bvid=base_bvid,
+                    media_key=mkey,
+                    title=title,
+                    share_url=share_url,
+                    self_score=sc,
+                    candidates_checked=1,
+                    remaining_daily_quota=eff_remaining,
+                )
+            if sc is None or sc < eff_min_score:
+                sc_label = f"{sc:.1f}" if sc is not None else "无评分"
+                return _result(
+                    ok=False,
+                    status="score_below_threshold",
+                    reason=f"该视频自评（{sc_label}）低于评论区 @ 分享门槛 {eff_min_score:.1f}",
+                    bvid=base_bvid,
+                    media_key=mkey,
+                    title=title,
+                    share_url=share_url,
+                    self_score=sc,
+                    candidates_checked=1,
+                    remaining_daily_quota=eff_remaining,
+                )
+            chosen = row
+        else:
+            list_fn = getattr(self.store, "list_bili_comment_at_candidates", None)
+            cands = (
+                await list_fn(
+                    recent_days=eff_days,
+                    min_score=eff_min_score,
+                    limit=10,
+                    exclude_shared=True,
+                    exclude_commented=True,
+                    include_metadata_only=False,
+                    owner_mid=owner_mid,
+                )
+                if callable(list_fn)
+                else []
+            )
+            candidates_checked = len(cands)
+            if not cands:
+                return _result(
+                    ok=False,
+                    status="no_candidate",
+                    reason=f"近 {eff_days} 天内未找到符合条件（自评 >= {eff_min_score:.1f}、已真实观看且未分享/@过）的 B 站视频",
+                    candidates_checked=0,
+                    remaining_daily_quota=eff_remaining,
+                )
+            first_blocked: dict[str, Any] | None = None
+            for cand_row in cands:
+                if not isinstance(cand_row, Mapping):
+                    continue
+                cbvid, cmkey, ctitle, curl, csc, cmode, cd_dict = _extract_row_fields(cand_row)
+                if not _is_real_watched_digest(cmode, cd_dict):
+                    continue
+                if callable(status_fn):
+                    try:
+                        st = await status_fn(cbvid or cmkey, owner_mid=owner_mid)
+                        if isinstance(st, Mapping):
+                            if st.get("pending_reconcile"):
+                                if first_blocked is None:
+                                    first_blocked = _result(
+                                        ok=False,
+                                        status="pending_reconcile",
+                                        reason="候选视频上次发评结果不明，处于待核对冻结期，暂不重复发评",
+                                        bvid=cbvid,
+                                        media_key=cmkey,
+                                        title=ctitle,
+                                        share_url=curl,
+                                        self_score=csc,
+                                        pending_reconcile=True,
+                                        candidates_checked=candidates_checked,
+                                        remaining_daily_quota=eff_remaining,
+                                    )
+                                continue
+                            if st.get("already_commented"):
+                                if first_blocked is None:
+                                    first_blocked = _result(
+                                        ok=False,
+                                        status="already_commented",
+                                        reason="候选视频已经在评论区 @ 过主人",
+                                        bvid=cbvid,
+                                        media_key=cmkey,
+                                        title=ctitle,
+                                        share_url=curl,
+                                        self_score=csc,
+                                        rpid=int(st.get("rpid") or 0),
+                                        verification_status=str(st.get("verification_status") or ""),
+                                        candidates_checked=candidates_checked,
+                                        remaining_daily_quota=eff_remaining,
+                                    )
+                                continue
+                    except Exception:
+                        pass
+                chosen = cand_row
+                break
+            if chosen is None:
+                if first_blocked is not None:
+                    return first_blocked
+                return _result(
+                    ok=False,
+                    status="no_candidate",
+                    reason=f"近 {eff_days} 天内候选视频均不满足真实观看或去重条件",
+                    candidates_checked=candidates_checked,
+                    remaining_daily_quota=eff_remaining,
+                )
+
+        base_bvid, mkey, title, share_url, sc, _mode, d_dict = _extract_row_fields(chosen)
+
+        # ---- Explicit duplicate & pending_reconcile guard ----
+        if callable(status_fn):
+            try:
+                st = await status_fn(base_bvid or mkey, owner_mid=owner_mid)
+                if isinstance(st, Mapping):
+                    if st.get("pending_reconcile"):
+                        return _result(
+                            ok=False,
+                            status="pending_reconcile",
+                            reason="该视频上次发评结果不明，处于待核对冻结期，严禁重复发评",
+                            bvid=base_bvid,
+                            media_key=mkey,
+                            title=title,
+                            share_url=share_url,
+                            self_score=sc,
+                            pending_reconcile=True,
+                            candidates_checked=candidates_checked,
+                            remaining_daily_quota=eff_remaining,
+                        )
+                    if st.get("already_commented"):
+                        return _result(
+                            ok=False,
+                            status="already_commented",
+                            reason="已经在当前视频评论区 @ 过主人，无需重复评论",
+                            bvid=base_bvid,
+                            media_key=mkey,
+                            title=title,
+                            share_url=share_url,
+                            self_score=sc,
+                            rpid=int(st.get("rpid") or 0),
+                            verification_status=str(st.get("verification_status") or ""),
+                            candidates_checked=candidates_checked,
+                            remaining_daily_quota=eff_remaining,
+                        )
+            except Exception as exc:
+                logger.debug("comment_at_owner_from_chat status check skipped: %s", exc)
+
+        # ---- Reconstruct VideoDigest & prepare natural comment body ----
+        merged_digest = dict(d_dict)
+        merged_digest["platform"] = "bilibili"
+        if not merged_digest.get("media_id"):
+            merged_digest["media_id"] = base_bvid or str(chosen.get("media_id") or "")
+        if not merged_digest.get("media_key"):
+            merged_digest["media_key"] = mkey or (
+                f"bilibili:{merged_digest['media_id']}" if merged_digest["media_id"] else ""
+            )
+        if not merged_digest.get("title_or_desc"):
+            merged_digest["title_or_desc"] = title
+        if not merged_digest.get("author_name"):
+            merged_digest["author_name"] = str(chosen.get("author_name") or "")
+        if not merged_digest.get("share_url"):
+            merged_digest["share_url"] = share_url
+        if merged_digest.get("self_score") is None and sc is not None:
+            merged_digest["self_score"] = sc
+        digest = VideoDigest.from_dict(merged_digest)
+
+        body_text = " ".join(str(comment or "").split()).strip()
+        if not body_text:
+            body_text = await self._compose_bili_comment_at_text(digest)
+        try:
+            preview_msg, _at_map = build_at_mention_payload(
+                body_text,
+                owner_mid=owner_mid,
+                owner_name=owner_name,
+            )
+        except ValueError as exc:
+            return _result(
+                ok=False,
+                status="error",
+                reason=str(exc),
+                bvid=base_bvid,
+                media_key=mkey,
+                title=title,
+                share_url=share_url,
+                self_score=sc,
+                candidates_checked=candidates_checked,
+                remaining_daily_quota=eff_remaining,
+            )
+
+        if dry_run:
+            return _result(
+                ok=True,
+                status="dry_run",
+                reason="演练模式：已选出视频并生成评论预览，未实际发评",
+                bvid=base_bvid,
+                media_key=mkey,
+                title=title,
+                share_url=share_url,
+                self_score=sc,
+                comment_text=preview_msg,
+                candidates_checked=candidates_checked,
+                remaining_daily_quota=eff_remaining,
+            )
+
+        detail = await self._execute_bili_comment_at(
+            digest,
+            comment_text=body_text,
+            bypass_score_floor=True,
+            skip_duplicate_check=True,
+        )
+        outcome: ShareTargetOutcome = detail["outcome"]
+        final_text = str(detail.get("comment_text") or preview_msg)
+
+        if detail.get("pending_reconcile") or outcome.reason == "pending_reconcile":
+            return _result(
+                ok=False,
+                status="pending_reconcile",
+                reason="发评接口超时或返回结构异常，已写入待核对冻结以防重复评论",
+                bvid=base_bvid,
+                media_key=mkey,
+                title=title,
+                share_url=share_url,
+                self_score=sc,
+                comment_text=final_text,
+                pending_reconcile=True,
+                candidates_checked=candidates_checked,
+                remaining_daily_quota=eff_remaining,
+            )
+
+        if not outcome.accepted:
+            return _result(
+                ok=False,
+                status="error",
+                reason=str(outcome.reason or "post_failed"),
+                bvid=base_bvid,
+                media_key=mkey,
+                title=title,
+                share_url=share_url,
+                self_score=sc,
+                comment_text=final_text,
+                candidates_checked=candidates_checked,
+                remaining_daily_quota=eff_remaining,
+            )
+
+        eff_author_id = self._resolve_author_id(digest=digest)
+        await self._safe_mark_shared(
+            mkey or digest.media_key,
+            platform="bilibili",
+            digest=digest,
+            content_hash=make_content_hash(
+                digest.author_name,
+                digest.title_or_desc,
+                author_id=eff_author_id,
+            ),
+            author_id=eff_author_id,
+        )
+        await self.store.increment_usage(shares=1)
+        await self._safe_record_watch_to_companion(digest, silent=False, shared=True)
+
+        post_remaining = max(0, eff_remaining - 1) if eff_remaining is not None else None
+        return _result(
+            ok=True,
+            status="sent",
+            reason="已在 B 站视频评论区 @ 推荐给主人",
+            bvid=base_bvid,
+            media_key=mkey or digest.media_key,
+            title=title,
+            share_url=share_url,
+            self_score=sc,
+            comment_text=final_text,
+            rpid=int(detail.get("rpid") or 0),
+            verification_status=str(detail.get("verification_status") or "posted"),
+            pending_reconcile=False,
+            candidates_checked=candidates_checked,
+            remaining_daily_quota=post_remaining,
         )
 
     async def deliver_cross_channel_share(
@@ -2268,8 +3204,13 @@ class ProactiveBrowseOrchestrator:
             digest_platform=digest_plat,
             channel_override=channel_override,
         )
+        want_bili_comment_at = (
+            digest_plat == "bilibili"
+            and self.proactive_config.enable_bili_comment_at_share
+            and channel_override in ("all", "bilibili")
+        )
 
-        if not want_douyin and not want_bili and not want_qq:
+        if not want_douyin and not want_bili and not want_qq and not want_bili_comment_at:
             return ShareOutcome(
                 accepted=False,
                 channel="none",
@@ -2677,7 +3618,7 @@ class ProactiveBrowseOrchestrator:
             total_failed += qq_out.failed_count
             combined_outcomes.extend(qq_out.outcomes)
 
-        if digest_plat == "bilibili" and self.proactive_config.enable_bili_comment_at_share and channel_override in ("all", "bilibili"):
+        if want_bili_comment_at:
             at_outcome = await self.share_via_bili_comment_at(
                 digest,
                 media=media,
@@ -2691,6 +3632,10 @@ class ProactiveBrowseOrchestrator:
                     total_delivered += 1
                 else:
                     total_failed += 1
+            elif not active_channels:
+                active_channels.append("bili_comment_at")
+                combined_outcomes.append(at_outcome)
+                total_skipped += 1
 
         channel_label = "+".join(active_channels) if active_channels else "none"
         if total_delivered > 0:
@@ -3698,6 +4643,7 @@ class ProactiveBrowseOrchestrator:
         limit: int,
         mood_keywords: list[str] | None = None,
         platform_preference: str = "any",
+        platform_filter: PlatformFilter = "all",
         is_background: bool = False,
     ) -> tuple[list[BrowseCandidate], list[HotTopic], list[str]]:
         candidates: list[BrowseCandidate] = []
@@ -3705,6 +4651,9 @@ class ProactiveBrowseOrchestrator:
         notes: list[str] = []
 
         enabled_platforms = set(self.proactive_config.browse_platforms or ("douyin", "bilibili"))
+        pf = str(platform_filter or "all").strip().lower()
+        if pf in ("douyin", "bilibili"):
+            enabled_platforms = enabled_platforms.intersection({pf})
         want_dy = "douyin" in enabled_platforms
         want_bi = "bilibili" in enabled_platforms and self.bili_http_client is not None
 
@@ -3737,7 +4686,7 @@ class ProactiveBrowseOrchestrator:
 
         if int(limit) < 0:
             limit = 50
-        pref = (platform_preference or "any").strip().lower()
+        pref = pf if pf in ("douyin", "bilibili") else (platform_preference or "any").strip().lower()
         bili_budget_unlimited = is_unlimited_cap(self.proactive_config.max_bili_gets_per_run)
         bili_budget = (
             UNLIMITED_CAP
@@ -4342,9 +5291,12 @@ class ProactiveBrowseOrchestrator:
     async def _safe_evaluate_role_gate(
         self,
         *,
-        share_quota_remaining: int,
+        share_quota_remaining: int | None,
         taste_summary: str,
         pending_watchlist_count: int,
+        ignore_foreground_busy: bool = False,
+        ignore_companion_qq_budget: bool = False,
+        force_fresh: bool = False,
     ) -> RoleBrowseDecision | None:
         if self.role_gate is None:
             return None
@@ -4359,6 +5311,16 @@ class ProactiveBrowseOrchestrator:
                 kwargs["taste_summary"] = taste_summary
             if has_varkw or "pending_watchlist_count" in sig.parameters:
                 kwargs["pending_watchlist_count"] = pending_watchlist_count
+            if ignore_foreground_busy and (
+                has_varkw or "ignore_foreground_busy" in sig.parameters
+            ):
+                kwargs["ignore_foreground_busy"] = True
+            if ignore_companion_qq_budget and (
+                has_varkw or "ignore_companion_qq_budget" in sig.parameters
+            ):
+                kwargs["ignore_companion_qq_budget"] = True
+            if force_fresh and (has_varkw or "force_fresh" in sig.parameters):
+                kwargs["force_fresh"] = True
         except (TypeError, ValueError):
             pass
         return await fn(**kwargs)
@@ -4774,6 +5736,95 @@ class ProactiveBrowseOrchestrator:
             )
         return triaged
 
+    @staticmethod
+    def _build_session_item(
+        digest: VideoDigest,
+        *,
+        action: str,
+        channel: str = "",
+        reason: str = "",
+        source_tag: str = "",
+        score: float | None = None,
+        share_outcome: ShareOutcome | None = None,
+    ) -> dict[str, Any]:
+        """Build a normalized `session_items` entry carrying rich digest metadata for tools & logs."""
+        self_score = getattr(digest, "self_score", None)
+        persona_affinity = str(getattr(digest, "persona_affinity", "") or "").strip().lower()
+        shared_channels: list[str] = []
+        if share_outcome is not None and share_outcome.accepted:
+            ch_str = str(share_outcome.channel or "").strip()
+            if ch_str and ch_str != "none":
+                shared_channels = [
+                    p.strip() for p in ch_str.split("+") if p.strip() and p.strip() != "none"
+                ]
+        elif action == "shared" and channel and channel != "none":
+            shared_channels = [
+                p.strip() for p in channel.split("+") if p.strip() and p.strip() != "none"
+            ]
+        rec: dict[str, Any] = {
+            "media_key": digest.media_key,
+            "platform": digest.platform,
+            "action": action,
+            "title": str(digest.title_or_desc or "")[:160],
+            "author_name": str(digest.author_name or "")[:80],
+            "share_url": str(_digest_canonical_url(digest) or "")[:300],
+            "self_score": float(self_score) if self_score is not None else None,
+            "taste_reason": str(getattr(digest, "taste_reason", "") or "")[:200],
+            "impression": str(
+                getattr(digest, "impression", "") or digest.summary or ""
+            )[:300],
+            "shared_channels": shared_channels,
+        }
+        if channel:
+            rec["channel"] = channel
+        if reason:
+            rec["reason"] = reason
+        if source_tag:
+            rec["source_tag"] = source_tag
+        if score is not None:
+            rec["score"] = score
+        if persona_affinity:
+            rec["persona_affinity"] = persona_affinity
+        return rec
+
+    @staticmethod
+    def _watchlist_item_matches_platform(
+        wl_item: Any,
+        platform_filter: PlatformFilter,
+    ) -> bool:
+        if platform_filter == "all":
+            return True
+        item_plat = str(getattr(wl_item, "platform", "") or "").strip().lower()
+        if item_plat in ("douyin", "bilibili"):
+            return item_plat == platform_filter
+        target = str(getattr(wl_item, "target_ref", "") or "").strip()
+        if not target:
+            return True
+        if is_valid_bvid(target) or is_valid_avid(target):
+            return platform_filter == "bilibili"
+        if is_valid_aweme_id(target):
+            return platform_filter == "douyin"
+        refs = extract_media_refs_from_text(target)
+        if refs:
+            return any(getattr(r, "platform", "") == platform_filter for r in refs)
+        return True
+
+    def _is_platform_available(self, platform_filter: PlatformFilter) -> bool:
+        if platform_filter == "all":
+            return True
+        configured = set(self.proactive_config.browse_platforms or ("douyin", "bilibili"))
+        if platform_filter not in configured:
+            return False
+        if platform_filter == "bilibili":
+            return self.bili_http_client is not None
+        if platform_filter == "douyin":
+            has_http = self.http_transport is not None
+            has_browser = self.browser_transport is not None and bool(
+                self.watch_config.browser_enabled
+            )
+            return has_http or has_browser
+        return False
+
     async def _run_watchlist_item(
         self,
         wl_item: Any,
@@ -4787,6 +5838,8 @@ class ProactiveBrowseOrchestrator:
         is_expiring_nudge: bool = False,
         persona_taste_profile: str = "",
         is_background: bool = False,
+        platform_filter: PlatformFilter = "all",
+        silent_by_channel: bool = False,
     ) -> BrowseRunResult | None:
         """Watch and optionally share the highest-priority pending user-recommended WatchlistItem."""
         target = str(getattr(wl_item, "target_ref", "") or "").strip()
@@ -4822,6 +5875,7 @@ class ProactiveBrowseOrchestrator:
                         if is_unlimited_cap(self.proactive_config.max_candidates_per_run)
                         else max(3, self.proactive_config.max_candidates_per_run)
                     ),
+                    platform_filter=platform_filter,
                     is_background=is_background,
                 )
                 notes.extend(search_notes)
@@ -4899,22 +5953,25 @@ class ProactiveBrowseOrchestrator:
                 watched_count=1,
                 shared_count=0,
                 session_items=[
-                    {
-                        "media_key": digest.media_key,
-                        "platform": digest.platform,
-                        "action": "watched_dry_run",
-                        "source_tag": "watchlist",
-                    }
+                    self._build_session_item(
+                        digest,
+                        action="watched_dry_run",
+                        source_tag="watchlist",
+                    )
                 ],
                 notes=notes,
             )
 
-        if silent_by_gate or share_capped:
+        if silent_by_gate or silent_by_channel or share_capped:
             if self.proactive_config.allow_silent_browse:
                 await self._safe_record_watch_to_companion(
                     digest, silent=True, shared=False, source_tag="watchlist", owner_recommended=True
                 )
-            self._last_status = "watched_silent" if silent_by_gate else "watched_share_capped"
+            self._last_status = (
+                "watched_silent"
+                if (silent_by_gate or silent_by_channel)
+                else "watched_share_capped"
+            )
             notes.append(f"已看完待看备忘录视频 {digest.media_key}（当前静默记录）")
             return BrowseRunResult(
                 status=self._last_status,
@@ -4928,12 +5985,11 @@ class ProactiveBrowseOrchestrator:
                 watched_count=1,
                 shared_count=0,
                 session_items=[
-                    {
-                        "media_key": digest.media_key,
-                        "platform": digest.platform,
-                        "action": self._last_status,
-                        "source_tag": "watchlist",
-                    }
+                    self._build_session_item(
+                        digest,
+                        action=self._last_status,
+                        source_tag="watchlist",
+                    )
                 ],
                 notes=notes,
             )
@@ -4993,13 +6049,14 @@ class ProactiveBrowseOrchestrator:
             watched_count=1,
             shared_count=1 if share_out.accepted else 0,
             session_items=[
-                {
-                    "media_key": digest.media_key,
-                    "platform": digest.platform,
-                    "action": "shared" if share_out.accepted else f"share_{share_out.reason}",
-                    "source_tag": "watchlist",
-                    "channel": share_out.channel,
-                }
+                self._build_session_item(
+                    digest,
+                    action="shared" if share_out.accepted else f"share_{share_out.reason}",
+                    channel=share_out.channel,
+                    reason=share_out.reason,
+                    source_tag="watchlist",
+                    share_outcome=share_out,
+                )
             ],
             notes=notes,
         )
@@ -5059,27 +6116,66 @@ class ProactiveBrowseOrchestrator:
         self,
         *,
         keyword: str = "",
+        platform_filter: PlatformFilter = "all",
         dry_run: bool | None = None,
         respect_min_gap: bool = False,
         channel_override: ChannelOverride = "all",
+        fail_fast_if_busy: bool = False,
+        bypass_browse_gate: bool = False,
+        ignore_foreground_busy: bool = False,
         bypass_role_gate: bool = False,
         is_background: bool = False,
     ) -> BrowseRunResult:
         """Execute a Role-Gate -> Watchlist-first -> multi-source discovery -> triage -> watch -> share cycle."""
         eff_dry_run = self.proactive_config.dry_run if dry_run is None else bool(dry_run)
+        eff_channel: ChannelOverride = (
+            channel_override
+            if channel_override in ("all", "qq", "douyin", "bilibili", "none")
+            else "all"
+        )
+        eff_platform: PlatformFilter = (
+            platform_filter
+            if platform_filter in ("all", "douyin", "bilibili")
+            else "all"
+        )
+
+        if fail_fast_if_busy and self._run_lock.locked():
+            return BrowseRunResult(
+                status="already_running",
+                keyword=keyword,
+                dry_run=eff_dry_run,
+                notes=["已有刷视频任务正在运行中，请稍后再试"],
+            )
 
         async with self._run_lock:
             now_mono = self._clock()
             if respect_min_gap and self._last_run_mono > 0:
                 gap = now_mono - self._last_run_mono
                 if gap < self.proactive_config.min_gap_seconds:
+                    retry_after = max(
+                        1, int(math.ceil(self.proactive_config.min_gap_seconds - gap))
+                    )
                     self._last_status = "min_gap_throttled"
                     return BrowseRunResult(
                         status="min_gap_throttled",
                         keyword=keyword,
                         dry_run=eff_dry_run,
-                        notes=[f"距离上次刷片不足 {self.proactive_config.min_gap_seconds} 秒"],
+                        retry_after_seconds=retry_after,
+                        notes=[
+                            f"距离上次刷片不足 {self.proactive_config.min_gap_seconds} 秒，约 {retry_after} 秒后再试"
+                        ],
                     )
+
+            if eff_platform != "all" and not self._is_platform_available(eff_platform):
+                self._last_status = "platform_unavailable"
+                plat_cn = "B站" if eff_platform == "bilibili" else "抖音"
+                return BrowseRunResult(
+                    status="platform_unavailable",
+                    keyword=keyword,
+                    dry_run=eff_dry_run,
+                    notes=[f"请求的平台（{plat_cn} / {eff_platform}）未启用或传输客户端不可用"],
+                )
+
             self._last_run_mono = now_mono
 
             usage = await self.store.get_daily_usage()
@@ -5132,33 +6228,46 @@ class ProactiveBrowseOrchestrator:
             taste_summary_text = self._format_taste_summary_for_prompt(taste_summary_dict)
 
             # ---- Pre-Browse Role-State Gate (zero downloads / VLM calls when blocked!) ----
+            only_bili_comment_at = (
+                eff_channel == "bilibili"
+                and self.proactive_config.enable_bili_comment_at_share
+                and self.proactive_config.bilibili_share_mode == "off"
+            )
             role_decision: RoleBrowseDecision | None = None
             if self.role_gate is not None and not bypass_role_gate:
                 role_decision = await self._safe_evaluate_role_gate(
                     share_quota_remaining=None if share_unlimited else remaining_share_cap,
                     taste_summary=taste_summary_text,
                     pending_watchlist_count=len(pending_watchlist),
+                    ignore_foreground_busy=ignore_foreground_busy,
+                    ignore_companion_qq_budget=only_bili_comment_at,
                 )
                 if role_decision is not None:
                     self._last_role_decision = role_decision
                     self._next_recheck_minutes = role_decision.suggested_recheck_minutes
                     if not role_decision.allow_browse:
-                        self._last_status = "role_gate_blocked"
-                        notes.append(
-                            f"角色状态门禁暂缓刷片：{role_decision.reason}（建议 {role_decision.suggested_recheck_minutes} 分钟后复检）"
-                        )
-                        return BrowseRunResult(
-                            status="role_gate_blocked",
-                            keyword=keyword,
-                            dry_run=eff_dry_run,
-                            role_decision=role_decision,
-                            notes=notes,
-                        )
+                        if bypass_browse_gate:
+                            notes.append(
+                                f"主人主动要求刷视频，已跳过刷片意愿拦截（原判断：{role_decision.reason}；仍保留分享门禁与质量门槛）"
+                            )
+                        else:
+                            self._last_status = "role_gate_blocked"
+                            notes.append(
+                                f"角色状态门禁暂缓刷片：{role_decision.reason}（建议 {role_decision.suggested_recheck_minutes} 分钟后复检）"
+                            )
+                            return BrowseRunResult(
+                                status="role_gate_blocked",
+                                keyword=keyword,
+                                dry_run=eff_dry_run,
+                                role_decision=role_decision,
+                                notes=notes,
+                            )
 
             silent_by_gate = (
                 role_decision is not None
                 and (not role_decision.allow_share or role_decision.share_count_hint <= 0)
             )
+            silent_by_channel = eff_channel == "none"
             share_capped = (
                 not share_unlimited
                 and (self.proactive_config.daily_share_limit == 0 or remaining_share_cap <= 0)
@@ -5172,10 +6281,11 @@ class ProactiveBrowseOrchestrator:
                 and not eff_dry_run
                 and not keyword.strip()
                 and not silent_by_gate
+                and not silent_by_channel
                 and not share_capped
             ):
                 should_precheck, precheck_plat = self._resolve_precheck_share_platform_filter(
-                    channel_override
+                    eff_channel
                 )
                 if should_precheck:
                     in_cooldown, cooldown_reason = await self._safe_check_proactive_share_cooldown(
@@ -5211,25 +6321,41 @@ class ProactiveBrowseOrchestrator:
 
             # ---- Watchlist Priority (user-recommended videos watched FIRST!) ----
             if not keyword.strip() and pending_watchlist:
-                wl_item = await self._safe_pop_next_watchlist_item()
-                if wl_item is None and self._watchlist_soft_demote_expired():
-                    wl_item = pending_watchlist[0]
-                if wl_item is not None:
-                    nudged_ids = {int(getattr(n, "id", 0) or 0) for n in nudged_watchlist}
-                    wl_result = await self._run_watchlist_item(
-                        wl_item,
-                        eff_dry_run=eff_dry_run,
-                        silent_by_gate=silent_by_gate,
-                        share_capped=share_capped,
-                        channel_override=channel_override,
-                        role_decision=role_decision,
-                        notes=notes,
-                        is_expiring_nudge=int(getattr(wl_item, "id", 0) or 0) in nudged_ids,
-                        persona_taste_profile=persona_taste_profile,
-                        is_background=is_background,
+                now_wall = self._wall_now()
+                matching_wl = [
+                    item
+                    for item in pending_watchlist
+                    if self._watchlist_item_matches_platform(item, eff_platform)
+                    and float(getattr(item, "claimed_until", 0.0) or 0.0) <= now_wall
+                ]
+                if matching_wl:
+                    wl_item = (
+                        await self._safe_pop_next_watchlist_item()
+                        if eff_platform == "all"
+                        else matching_wl[0]
                     )
-                    if wl_result is not None:
-                        return wl_result
+                    if wl_item is None and self._watchlist_soft_demote_expired():
+                        wl_item = matching_wl[0]
+                    if wl_item is not None and self._watchlist_item_matches_platform(
+                        wl_item, eff_platform
+                    ):
+                        nudged_ids = {int(getattr(n, "id", 0) or 0) for n in nudged_watchlist}
+                        wl_result = await self._run_watchlist_item(
+                            wl_item,
+                            eff_dry_run=eff_dry_run,
+                            silent_by_gate=silent_by_gate,
+                            share_capped=share_capped,
+                            channel_override=eff_channel,
+                            role_decision=role_decision,
+                            notes=notes,
+                            is_expiring_nudge=int(getattr(wl_item, "id", 0) or 0) in nudged_ids,
+                            persona_taste_profile=persona_taste_profile,
+                            is_background=is_background,
+                            platform_filter=eff_platform,
+                            silent_by_channel=silent_by_channel,
+                        )
+                        if wl_result is not None:
+                            return wl_result
 
             if defer_watch_cap:
                 # Watchlist consumed (or nothing runnable) -> proactive discovery stays quota-capped
@@ -5244,7 +6370,9 @@ class ProactiveBrowseOrchestrator:
 
             mood_keywords = list(role_decision.mood_keywords) if role_decision is not None else []
             platform_pref = (
-                role_decision.platform_preference if role_decision is not None else "any"
+                eff_platform
+                if eff_platform != "all"
+                else (role_decision.platform_preference if role_decision is not None else "any")
             )
 
             raw_candidates, hot_topics, disc_notes = await self._discover_candidates(
@@ -5256,6 +6384,7 @@ class ProactiveBrowseOrchestrator:
                 ),
                 mood_keywords=mood_keywords,
                 platform_preference=platform_pref,
+                platform_filter=eff_platform,
                 is_background=is_background,
             )
             notes.extend(disc_notes)
@@ -5385,7 +6514,7 @@ class ProactiveBrowseOrchestrator:
                 )
 
             # ---- Silent / Dry-run / Share-capped Path ----
-            if eff_dry_run or silent_by_gate or share_capped:
+            if eff_dry_run or silent_by_gate or silent_by_channel or share_capped:
                 chosen_best: tuple[float, str, BrowseCandidate] | None = None
                 prescreened_silent = 0
                 for cand_score, cand_reason, cand_item in triaged:
@@ -5518,11 +6647,11 @@ class ProactiveBrowseOrchestrator:
                         watched_count=1,
                         shared_count=0,
                         session_items=[
-                            {
-                                "media_key": best.media_key,
-                                "platform": best.platform,
-                                "action": "watched_dry_run",
-                            }
+                            self._build_session_item(
+                                digest,
+                                action="watched_dry_run",
+                                score=best_score,
+                            )
                         ],
                         notes=notes,
                     )
@@ -5530,7 +6659,10 @@ class ProactiveBrowseOrchestrator:
                 if self.proactive_config.allow_silent_browse:
                     await self._safe_record_watch_to_companion(digest, silent=True, shared=False)
 
-                if silent_by_gate:
+                if silent_by_channel:
+                    self._last_status = "watched_silent"
+                    notes.append("本次按仅观看模式（channel=none）完成观看，未主动分享")
+                elif silent_by_gate:
                     self._last_status = "watched_silent"
                     notes.append(
                         f"静默刷片完成（已记入角色记忆，未打扰对方：{role_decision.reason if role_decision else ''}）"
@@ -5554,12 +6686,11 @@ class ProactiveBrowseOrchestrator:
                     watched_count=1,
                     shared_count=0,
                     session_items=[
-                        {
-                            "media_key": best.media_key,
-                            "platform": best.platform,
-                            "action": self._last_status,
-                            "score": best_score,
-                        }
+                        self._build_session_item(
+                            digest,
+                            action=self._last_status,
+                            score=best_score,
+                        )
                     ],
                     notes=notes,
                 )
@@ -5790,16 +6921,13 @@ class ProactiveBrowseOrchestrator:
                     if self.proactive_config.allow_silent_browse:
                         await self._safe_record_watch_to_companion(digest, silent=True, shared=False)
                     notes.append(silent_note)
-                    item_rec: dict[str, Any] = {
-                        "media_key": cand.media_key,
-                        "platform": cand.platform,
-                        "action": silent_action,
-                    }
-                    if self_score is not None:
-                        item_rec["self_score"] = float(self_score)
-                    if persona_affinity:
-                        item_rec["persona_affinity"] = persona_affinity
-                    session_items.append(item_rec)
+                    session_items.append(
+                        self._build_session_item(
+                            digest,
+                            action=silent_action,
+                            score=cand_score,
+                        )
+                    )
                     continue
 
                 share_reason = f"初筛评分 {cand_score}（{cand_reason}）"
@@ -5807,7 +6935,7 @@ class ProactiveBrowseOrchestrator:
                     digest,
                     media=media,
                     reason=share_reason,
-                    channel_override=channel_override,
+                    channel_override=eff_channel,
                 )
                 if first_share_out is None:
                     first_share_out = share_out
@@ -5829,25 +6957,27 @@ class ProactiveBrowseOrchestrator:
                     shared_count += 1
                     await self._safe_record_watch_to_companion(digest, silent=False, shared=True)
                     session_items.append(
-                        {
-                            "media_key": cand.media_key,
-                            "platform": cand.platform,
-                            "action": "shared",
-                            "channel": share_out.channel,
-                            "reason": share_out.reason,
-                        }
+                        self._build_session_item(
+                            digest,
+                            action="shared",
+                            channel=share_out.channel,
+                            reason=share_out.reason,
+                            score=cand_score,
+                            share_outcome=share_out,
+                        )
                     )
                 else:
                     if self.proactive_config.allow_silent_browse:
                         await self._safe_record_watch_to_companion(digest, silent=True, shared=False)
                     session_items.append(
-                        {
-                            "media_key": cand.media_key,
-                            "platform": cand.platform,
-                            "action": f"share_{share_out.reason}",
-                            "channel": share_out.channel,
-                            "reason": share_out.reason,
-                        }
+                        self._build_session_item(
+                            digest,
+                            action=f"share_{share_out.reason}",
+                            channel=share_out.channel,
+                            reason=share_out.reason,
+                            score=cand_score,
+                            share_outcome=share_out,
+                        )
                     )
                     if idx + 1 < session_target:
                         notes.append(

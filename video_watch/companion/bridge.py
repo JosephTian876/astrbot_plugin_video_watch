@@ -1373,6 +1373,118 @@ class CompanionBridge:
         """List discovered private_companion targets (rich superset of `{id, label, platform}`)."""
         return self.list_companion_targets_rich()
 
+    def verify_private_owner_access(
+        self,
+        *,
+        sender_id: str,
+        umo: str = "",
+        is_private: bool = False,
+        is_admin: bool = False,
+    ) -> tuple[bool, str]:
+        """Fail-closed owner authorization check for private chat proactive/social LLM tools.
+
+        Returns `(allowed, reason_code)`:
+        - Hard-rejects any non-private chat (`not is_private` or group/guild/channel UMO).
+        - When `private_companion` is connected:
+          * If `config.target_user_ids` is configured: allows `CORE` pairing owners OR an
+            explicitly configured `sender_id` that passes read-only private proactive authorization.
+          * Otherwise: requires `sender_id` to be in `CORE` pairing candidates (or, on legacy PC
+            versions lacking `mobile_core_pairing_candidates`, an authorized pairing target).
+        - When `private_companion` is absent (standalone mode):
+          * If `config.target_user_ids` or `config.standalone_fallback_umos` is configured: requires
+            exact match against configured owner ID / private UMO.
+          * Otherwise: allows only AstrBot admins (`is_admin=True`); rejects all others.
+        """
+        non_private_markers = (
+            ":groupmessage:",
+            ":guildmessage:",
+            ":channelmessage:",
+            ":group:",
+            ":guild:",
+            ":channel:",
+        )
+        norm_umo = str(umo or "").strip()
+        umo_lower = norm_umo.lower()
+        if not is_private or any(marker in umo_lower for marker in non_private_markers):
+            return False, "private_chat_required"
+
+        uid = str(sender_id or "").strip()
+        cfg_targets = [
+            str(x).strip()
+            for x in (self.config.target_user_ids or ())
+            if str(x).strip()
+        ]
+
+        api, _source, _version = self.discover_api()
+        if api is not None:
+            if not uid:
+                return False, "not_authorized_owner"
+            core_set = self._discover_core_pairing_targets(api)
+            auth_ids, _denied = self._discover_authorized_pairing_targets(api)
+
+            if cfg_targets:
+                if uid in core_set:
+                    return True, "companion_core_owner"
+                if uid in cfg_targets:
+                    resolve_ctx = getattr(api, "mobile_target_context", None)
+                    if callable(resolve_ctx):
+                        try:
+                            triple = resolve_ctx(uid)
+                        except Exception as exc:
+                            logger.debug(
+                                "verify_private_owner_access mobile_target_context(%s) raised: %s",
+                                redact_identifier(uid),
+                                exc,
+                            )
+                            return False, "not_authorized_owner"
+                        if isinstance(triple, tuple) and len(triple) == 3:
+                            _session, application, target_ctx = triple
+                            if application is not None and target_ctx is not None:
+                                at = self._resolve_timestamp(application, None)
+                                if self._is_target_proactive_authorized(application, target_ctx, at):
+                                    return True, "explicit_authorized_target"
+                                return False, "not_authorized_owner"
+                        return (
+                            (True, "explicit_authorized_target")
+                            if uid in auth_ids
+                            else (False, "not_authorized_owner")
+                        )
+                    return True, "explicit_authorized_target"
+                return False, "not_authorized_owner"
+
+            if core_set:
+                if uid in core_set:
+                    return True, "companion_core_owner"
+                return False, "not_authorized_owner"
+
+            if uid in auth_ids:
+                return True, "companion_authorized_target"
+            return False, "not_authorized_owner"
+
+        # Standalone mode (private_companion absent)
+        fallback_umos = [
+            str(x).strip()
+            for x in (self.config.standalone_fallback_umos or ())
+            if str(x).strip()
+        ]
+        private_fallback_umos = [
+            u for u in fallback_umos if not any(m in u.lower() for m in non_private_markers)
+        ]
+        if cfg_targets or fallback_umos:
+            if uid and uid in cfg_targets:
+                return True, "standalone_configured_owner"
+            if norm_umo and norm_umo in private_fallback_umos:
+                return True, "standalone_configured_owner"
+            if uid and any(
+                u.rsplit(":", 1)[-1].strip() == uid for u in private_fallback_umos
+            ):
+                return True, "standalone_configured_owner"
+            return False, "not_authorized_owner"
+
+        if is_admin:
+            return True, "standalone_admin"
+        return False, "owner_binding_required"
+
     def collect_companion_user_identity(
         self,
         *,

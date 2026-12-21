@@ -246,6 +246,8 @@ def test_video_selftest_removed_from_llm_tools_while_command_retained() -> None:
         "rewatch_video_segment",
         "save_to_watchlist",
         "search_watched",
+        "video_comment_at_owner",
+        "video_proactive_browse",
     }
 
 
@@ -868,7 +870,9 @@ def test_conf_schema_enum_labels_readme_and_dashboard_discoverability() -> None:
     readme = (repo_root / "README.md").read_text(encoding="utf-8")
     assert "`video_selftest()`" not in readme
     assert "7 个对话工具" not in readme
-    assert "6 个对话工具" in readme
+    assert "8 个对话工具" in readme
+    assert "`video_comment_at_owner(" in readme
+    assert "`video_proactive_browse(" in readme
     assert "/video selftest" in readme
 
     html = (repo_root / "views" / "dashboard" / "index.html").read_text(encoding="utf-8")

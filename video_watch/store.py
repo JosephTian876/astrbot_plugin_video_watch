@@ -134,7 +134,34 @@ _CJK_STOP_BIGRAMS = frozenset(
     }
 )
 _BVID_EXTRACT_RE = re.compile(r"\b(BV[0-9A-Za-z]{10})\b")
+_BVID_FLEX_RE = re.compile(
+    r"(?<![0-9A-Za-z])(BV[0-9A-Za-z]{10})(?![0-9A-Za-z])",
+    re.IGNORECASE,
+)
+_BILI_PAGE_SUFFIX_RE = re.compile(r":p\d+$", re.IGNORECASE)
 _AWEME_EXTRACT_RE = re.compile(r"\b(\d{15,22})\b")
+BILI_COMMENT_AT_PENDING_PREF_KEY: str = "bili_comment_at_pending_reconcile_v1"
+DEFAULT_BILI_COMMENT_AT_PENDING_TTL_S: float = 172_800.0
+
+
+def normalize_bili_base_bvid(raw: str) -> str:
+    """Strip `bilibili:` prefix and `:pN` page suffix, extracting canonical `BV...` when present."""
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    match = _BVID_FLEX_RE.search(text)
+    if match:
+        token = match.group(1)
+        return "BV" + token[2:]
+    cleaned = text
+    if cleaned.lower().startswith("bilibili:"):
+        cleaned = cleaned.split(":", 1)[1].strip()
+    cleaned = _BILI_PAGE_SUFFIX_RE.sub("", cleaned).strip()
+    return cleaned
+
+
+def _escape_like_pattern(text: str) -> str:
+    return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS videos (
@@ -326,6 +353,8 @@ CREATE TABLE IF NOT EXISTS comment_verifications (
 );
 CREATE INDEX IF NOT EXISTS idx_comment_verifications_created
     ON comment_verifications (created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_comment_verifications_bvid
+    ON comment_verifications (bvid, created_at DESC);
 
 CREATE TABLE IF NOT EXISTS douyin_replied_comments (
     cid TEXT PRIMARY KEY,
@@ -358,6 +387,8 @@ CREATE INDEX IF NOT EXISTS idx_videos_platform_hash
     ON videos (platform, content_hash);
 CREATE INDEX IF NOT EXISTS idx_videos_digest_checked
     ON videos (state, digest_checked_at);
+CREATE INDEX IF NOT EXISTS idx_comment_verifications_bvid
+    ON comment_verifications (bvid, created_at DESC);
 """
 
 _VIDEOS_MIGRATION_COLUMNS: tuple[tuple[str, str], ...] = (
@@ -4814,6 +4845,787 @@ class WatchStore:
             ) as cur:
                 row = await cur.fetchone()
         return int(row["cnt"]) if row is not None else 0
+
+    # ------------------------------------------------------------------
+    # Issue #46: Bilibili Comment-@ Candidate Selection, Dedup & Pending Reconcile
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _parse_digest_json(raw_json: Any) -> dict[str, Any]:
+        if not raw_json:
+            return {}
+        try:
+            parsed = json.loads(str(raw_json))
+        except (json.JSONDecodeError, TypeError, ValueError):
+            return {}
+        return dict(parsed) if isinstance(parsed, Mapping) else {}
+
+    @staticmethod
+    def _extract_float_score(val: Any) -> float | None:
+        if val is None or isinstance(val, bool):
+            return None
+        try:
+            num = float(val)
+        except (TypeError, ValueError):
+            return None
+        return num if math.isfinite(num) else None
+
+    @staticmethod
+    def _is_substantive_bili_digest(
+        digest_dict: Mapping[str, Any],
+        *,
+        mode_used: str = "",
+        include_metadata_only: bool = False,
+    ) -> bool:
+        if not digest_dict:
+            return False
+        eff_mode = str(mode_used or digest_dict.get("mode_used") or "").strip().lower()
+        confidence = str(digest_dict.get("confidence") or "").strip().lower()
+        if bool(digest_dict.get("is_pure_ad")) or eff_mode == "pure_ad_skipped":
+            return False
+        if digest_dict.get("cacheable") is False:
+            return False
+        if not include_metadata_only:
+            if eff_mode in ("", "metadata_only") or confidence == "metadata_only":
+                return False
+        summary = str(digest_dict.get("summary") or "").strip()
+        raw_visuals = digest_dict.get("visual_highlights")
+        has_visuals = isinstance(raw_visuals, list) and any(
+            str(item or "").strip() for item in raw_visuals
+        )
+        raw_spoken = digest_dict.get("spoken_points")
+        has_spoken = isinstance(raw_spoken, list) and any(
+            str(item or "").strip() for item in raw_spoken
+        )
+        return bool(summary or has_visuals or has_spoken)
+
+    @classmethod
+    def _build_bili_candidate_item(
+        cls,
+        row: Mapping[str, Any],
+        *,
+        digest_dict: Mapping[str, Any],
+        self_score: float | None,
+        include_state: bool = False,
+    ) -> dict[str, Any]:
+        media_key = str(row["media_key"] or "")
+        media_id = str(row["media_id"] or "")
+        base_bvid = normalize_bili_base_bvid(media_id or media_key)
+        out_digest = dict(digest_dict)
+        if self_score is not None and out_digest.get("self_score") is None:
+            out_digest["self_score"] = self_score
+        title = str(row["title"] or out_digest.get("title_or_desc") or "").strip()
+        author_name = str(
+            row["author_name"] or out_digest.get("author_name") or ""
+        ).strip()
+        share_url = str(row["share_url"] or out_digest.get("share_url") or "").strip()
+        if not share_url and base_bvid.startswith("BV"):
+            share_url = f"https://www.bilibili.com/video/{base_bvid}"
+        mode_used = str(row["mode_used"] or out_digest.get("mode_used") or "").strip()
+        updated_at = float(row["updated_at"] or 0.0)
+        watched_at = updated_at
+        share_count = int(row["share_count"] or 0)
+        shared_at = float(row["shared_at"]) if row["shared_at"] is not None else None
+        item: dict[str, Any] = {
+            "media_key": media_key,
+            "media_id": media_id,
+            "base_bvid": base_bvid,
+            "title": title,
+            "author_name": author_name,
+            "share_url": share_url,
+            "self_score": self_score,
+            "mode_used": mode_used,
+            "digest_dict": out_digest,
+            "watched_at": watched_at,
+            "updated_at": updated_at,
+            "share_count": share_count,
+            "shared_at": shared_at,
+        }
+        if include_state:
+            item["state"] = str(row["state"] or "")
+        return item
+
+    @staticmethod
+    async def _load_bili_comment_at_pending_locked(
+        conn: aiosqlite.Connection,
+        *,
+        now: float,
+        ttl_seconds: float = DEFAULT_BILI_COMMENT_AT_PENDING_TTL_S,
+    ) -> tuple[dict[str, dict[str, Any]], bool]:
+        async with conn.execute(
+            "SELECT value FROM ui_preferences WHERE key = ?",
+            (BILI_COMMENT_AT_PENDING_PREF_KEY,),
+        ) as cur:
+            row = await cur.fetchone()
+        if row is None:
+            return {}, False
+        raw = str(row["value"] or "").strip()
+        if not raw:
+            return {}, False
+        try:
+            parsed = json.loads(raw)
+        except (json.JSONDecodeError, TypeError, ValueError):
+            return {}, True
+        if not isinstance(parsed, Mapping):
+            return {}, True
+        active: dict[str, dict[str, Any]] = {}
+        changed = False
+        eff_ttl = float(ttl_seconds)
+        for raw_key, raw_entry in parsed.items():
+            if not isinstance(raw_entry, Mapping):
+                changed = True
+                continue
+            bvid_val = normalize_bili_base_bvid(
+                str(raw_entry.get("bvid") or raw_key or "")
+            )
+            norm_key = bvid_val.lower()
+            if not norm_key:
+                changed = True
+                continue
+            try:
+                created_at = float(raw_entry.get("created_at") or 0.0)
+            except (TypeError, ValueError):
+                created_at = 0.0
+            try:
+                updated_at = float(raw_entry.get("updated_at") or created_at or 0.0)
+            except (TypeError, ValueError):
+                updated_at = created_at
+            ref_ts = updated_at if updated_at > 0.0 else created_at
+            if eff_ttl > 0.0 and (ref_ts <= 0.0 or (now - ref_ts) > eff_ttl):
+                changed = True
+                continue
+            if norm_key != str(raw_key):
+                changed = True
+            active[norm_key] = {
+                "bvid": bvid_val,
+                "oid": int(raw_entry.get("oid") or 0),
+                "owner_mid": str(raw_entry.get("owner_mid") or "").strip()[:32],
+                "comment_prefix": str(raw_entry.get("comment_prefix") or "").strip()[:120],
+                "reason": str(
+                    raw_entry.get("reason") or "uncertain_post_outcome"
+                ).strip()[:120]
+                or "uncertain_post_outcome",
+                "status": str(raw_entry.get("status") or "pending_reconcile").strip()[:32]
+                or "pending_reconcile",
+                "created_at": created_at,
+                "updated_at": updated_at,
+            }
+        return active, changed
+
+    @staticmethod
+    async def _save_bili_comment_at_pending_locked(
+        conn: aiosqlite.Connection,
+        data: Mapping[str, Mapping[str, Any]],
+        *,
+        now: float,
+    ) -> None:
+        encoded = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+        async with conn.execute(
+            """
+            INSERT INTO ui_preferences (key, value, updated_at)
+            VALUES (?, ?, ?)
+            ON CONFLICT(key) DO UPDATE SET
+                value = excluded.value,
+                updated_at = excluded.updated_at
+            """,
+            (BILI_COMMENT_AT_PENDING_PREF_KEY, encoded, now),
+        ):
+            pass
+
+    @staticmethod
+    async def _fetch_taste_scores_locked(
+        conn: aiosqlite.Connection,
+        media_keys: Sequence[str],
+    ) -> dict[str, float]:
+        unique_keys = [k for k in dict.fromkeys(media_keys) if k]
+        if not unique_keys:
+            return {}
+        out: dict[str, float] = {}
+        chunk_size = 100
+        for idx in range(0, len(unique_keys), chunk_size):
+            chunk = unique_keys[idx : idx + chunk_size]
+            placeholders = ",".join("?" for _ in chunk)
+            async with conn.execute(
+                f"""
+                SELECT media_key, self_score
+                FROM watch_taste
+                WHERE media_key IN ({placeholders})
+                  AND self_score IS NOT NULL
+                ORDER BY watched_at DESC
+                """,
+                tuple(chunk),
+            ) as cur:
+                rows = await cur.fetchall()
+            for r in rows:
+                mk = str(r["media_key"] or "")
+                if mk and mk not in out:
+                    score = WatchStore._extract_float_score(r["self_score"])
+                    if score is not None:
+                        out[mk] = score
+        return out
+
+    async def record_bili_comment_at_pending_reconcile(
+        self,
+        *,
+        bvid: str,
+        oid: int = 0,
+        owner_mid: str = "",
+        comment_prefix: str = "",
+        reason: str = "uncertain_post_outcome",
+        ttl_seconds: float = DEFAULT_BILI_COMMENT_AT_PENDING_TTL_S,
+    ) -> dict[str, Any]:
+        """Atomically record an uncertain top-level Bilibili comment-@ attempt for dedup."""
+        base_bvid = normalize_bili_base_bvid(bvid)
+        norm_key = base_bvid.lower()
+        if not norm_key:
+            return {}
+        now = self._clock()
+        async with self._lock:
+            conn = self._require_conn()
+            active, _ = await self._load_bili_comment_at_pending_locked(
+                conn, now=now, ttl_seconds=ttl_seconds
+            )
+            existing = active.get(norm_key)
+            created_at = (
+                float(existing["created_at"])
+                if existing is not None and float(existing.get("created_at") or 0.0) > 0.0
+                else now
+            )
+            entry: dict[str, Any] = {
+                "bvid": base_bvid,
+                "oid": int(oid or (existing.get("oid", 0) if existing else 0) or 0),
+                "owner_mid": str(
+                    owner_mid or (existing.get("owner_mid", "") if existing else "")
+                ).strip()[:32],
+                "comment_prefix": str(
+                    comment_prefix
+                    or (existing.get("comment_prefix", "") if existing else "")
+                ).strip()[:120],
+                "reason": str(reason or "uncertain_post_outcome").strip()[:120]
+                or "uncertain_post_outcome",
+                "status": "pending_reconcile",
+                "created_at": created_at,
+                "updated_at": now,
+            }
+            active[norm_key] = entry
+            await self._save_bili_comment_at_pending_locked(conn, active, now=now)
+            await conn.commit()
+        return dict(entry)
+
+    async def get_bili_comment_at_pending_reconcile_map(
+        self,
+        *,
+        ttl_seconds: float = DEFAULT_BILI_COMMENT_AT_PENDING_TTL_S,
+    ) -> dict[str, dict[str, Any]]:
+        """Return active pending-reconcile Bilibili comment-@ entries keyed by lowercase base_bvid."""
+        now = self._clock()
+        async with self._lock:
+            conn = self._require_conn()
+            active, changed = await self._load_bili_comment_at_pending_locked(
+                conn, now=now, ttl_seconds=ttl_seconds
+            )
+            if changed:
+                await self._save_bili_comment_at_pending_locked(conn, active, now=now)
+                await conn.commit()
+        return {k: dict(v) for k, v in active.items()}
+
+    async def clear_bili_comment_at_pending_reconcile(self, bvid: str) -> bool:
+        """Remove a base_bvid entry from pending-reconcile tracking; returns True if removed."""
+        base_bvid = normalize_bili_base_bvid(bvid)
+        norm_key = base_bvid.lower()
+        if not norm_key:
+            return False
+        now = self._clock()
+        async with self._lock:
+            conn = self._require_conn()
+            active, changed = await self._load_bili_comment_at_pending_locked(
+                conn, now=now, ttl_seconds=DEFAULT_BILI_COMMENT_AT_PENDING_TTL_S
+            )
+            removed = norm_key in active
+            if removed:
+                active.pop(norm_key, None)
+            if removed or changed:
+                await self._save_bili_comment_at_pending_locked(conn, active, now=now)
+                await conn.commit()
+        return removed
+
+    async def count_bili_comment_at_today(
+        self,
+        *,
+        tz_name: str = "Asia/Shanghai",
+        include_pending_reconcile: bool = True,
+    ) -> int:
+        """Count today's Bilibili comment-@ attempts since local midnight (deduped by base_bvid)."""
+        now = self._clock()
+        tz = _local_tzinfo(tz_name)
+        day_start = (
+            datetime.fromtimestamp(now, tz)
+            .replace(hour=0, minute=0, second=0, microsecond=0)
+            .timestamp()
+        )
+        async with self._lock:
+            conn = self._require_conn()
+            async with conn.execute(
+                """
+                SELECT rpid, bvid
+                FROM comment_verifications
+                WHERE owner_mid != ''
+                  AND LOWER(COALESCE(status, '')) != 'failed'
+                  AND created_at >= ?
+                """,
+                (day_start,),
+            ) as cur:
+                cv_rows = await cur.fetchall()
+
+            seen_bvids: set[str] = set()
+            total = 0
+            for r in cv_rows:
+                norm_bvid = normalize_bili_base_bvid(str(r["bvid"] or "")).lower()
+                if norm_bvid:
+                    if norm_bvid not in seen_bvids:
+                        seen_bvids.add(norm_bvid)
+                        total += 1
+                else:
+                    total += 1
+
+            if include_pending_reconcile:
+                active, changed = await self._load_bili_comment_at_pending_locked(
+                    conn, now=now, ttl_seconds=DEFAULT_BILI_COMMENT_AT_PENDING_TTL_S
+                )
+                if changed:
+                    await self._save_bili_comment_at_pending_locked(
+                        conn, active, now=now
+                    )
+                    await conn.commit()
+                for norm_key, entry in active.items():
+                    created_at = float(entry.get("created_at") or 0.0)
+                    if created_at >= day_start and norm_key not in seen_bvids:
+                        seen_bvids.add(norm_key)
+                        total += 1
+        return total
+
+    async def get_bili_comment_at_status(
+        self,
+        bvid_or_media_key: str,
+        *,
+        owner_mid: str = "",
+    ) -> dict[str, Any]:
+        """Three-layer dedup check for a single Bilibili video across all `:pN` pages."""
+        base_bvid = normalize_bili_base_bvid(bvid_or_media_key)
+        result: dict[str, Any] = {
+            "base_bvid": base_bvid,
+            "already_commented": False,
+            "pending_reconcile": False,
+            "already_shared": False,
+            "rpid": 0,
+            "verification_status": "",
+            "shared_at": None,
+            "share_count": 0,
+        }
+        if not base_bvid:
+            return result
+
+        clean_owner = str(owner_mid or "").strip()
+        now = self._clock()
+        norm_key = base_bvid.lower()
+        base_mkey = f"bilibili:{base_bvid}"
+
+        async with self._lock:
+            conn = self._require_conn()
+
+            # Layer 1: comment_verifications (non-failed, matching base_bvid or :pN)
+            if clean_owner:
+                cv_sql = """
+                    SELECT rpid, status
+                    FROM comment_verifications
+                    WHERE (LOWER(bvid) = LOWER(?) OR LOWER(bvid) LIKE LOWER(?) || ':p%')
+                      AND owner_mid = ?
+                      AND LOWER(COALESCE(status, '')) != 'failed'
+                    ORDER BY created_at DESC
+                    LIMIT 1
+                """
+                cv_params: tuple[Any, ...] = (base_bvid, base_bvid, clean_owner)
+            else:
+                cv_sql = """
+                    SELECT rpid, status
+                    FROM comment_verifications
+                    WHERE (LOWER(bvid) = LOWER(?) OR LOWER(bvid) LIKE LOWER(?) || ':p%')
+                      AND owner_mid != ''
+                      AND LOWER(COALESCE(status, '')) != 'failed'
+                    ORDER BY created_at DESC
+                    LIMIT 1
+                """
+                cv_params = (base_bvid, base_bvid)
+            async with conn.execute(cv_sql, cv_params) as cur:
+                cv_row = await cur.fetchone()
+            if cv_row is not None:
+                result["already_commented"] = True
+                result["rpid"] = int(cv_row["rpid"] or 0)
+                result["verification_status"] = str(cv_row["status"] or "")
+
+            # Layer 2: ui_preferences active pending_reconcile
+            active, changed = await self._load_bili_comment_at_pending_locked(
+                conn, now=now, ttl_seconds=DEFAULT_BILI_COMMENT_AT_PENDING_TTL_S
+            )
+            if changed:
+                await self._save_bili_comment_at_pending_locked(conn, active, now=now)
+                await conn.commit()
+            pending_entry = active.get(norm_key)
+            if pending_entry is not None:
+                entry_owner = str(pending_entry.get("owner_mid") or "").strip()
+                if not clean_owner or not entry_owner or entry_owner == clean_owner:
+                    result["pending_reconcile"] = True
+                    if not result["verification_status"]:
+                        result["verification_status"] = str(
+                            pending_entry.get("status") or "pending_reconcile"
+                        )
+
+            # Layer 3: videos table across all :pN pages of base_bvid
+            async with conn.execute(
+                """
+                SELECT state, shared_at, share_count
+                FROM videos
+                WHERE platform = 'bilibili'
+                  AND (
+                      LOWER(media_key) = LOWER(?)
+                      OR LOWER(media_key) LIKE LOWER(?) || ':p%'
+                      OR LOWER(media_id) = LOWER(?)
+                      OR LOWER(media_id) LIKE LOWER(?) || ':p%'
+                  )
+                """,
+                (base_mkey, base_mkey, base_bvid, base_bvid),
+            ) as cur:
+                v_rows = await cur.fetchall()
+            if v_rows:
+                total_shares = sum(int(r["share_count"] or 0) for r in v_rows)
+                shared_times = [
+                    float(r["shared_at"])
+                    for r in v_rows
+                    if r["shared_at"] is not None
+                ]
+                max_shared_at = max(shared_times) if shared_times else None
+                any_shared_state = any(
+                    str(r["state"] or "") == "shared" for r in v_rows
+                )
+                result["share_count"] = total_shares
+                result["shared_at"] = max_shared_at
+                result["already_shared"] = bool(
+                    any_shared_state or total_shares > 0 or max_shared_at is not None
+                )
+        return result
+
+    async def list_bili_comment_at_candidates(
+        self,
+        *,
+        recent_days: int = 1,
+        min_score: float = 6.5,
+        limit: int = 10,
+        tz_name: str = "Asia/Shanghai",
+        exclude_shared: bool = True,
+        exclude_commented: bool = True,
+        include_metadata_only: bool = False,
+        owner_mid: str = "",
+    ) -> list[dict[str, Any]]:
+        """List recent watched Bilibili video candidates eligible for comment-@ sharing."""
+        days = max(1, min(30, int(recent_days or 1)))
+        max_items = max(1, min(100, int(limit or 10)))
+        score_floor = 0.0 if min_score is None else float(min_score)
+        clean_owner = str(owner_mid or "").strip()
+
+        now = self._clock()
+        tz = _local_tzinfo(tz_name)
+        local_midnight = datetime.fromtimestamp(now, tz).replace(
+            hour=0, minute=0, second=0, microsecond=0
+        )
+        cutoff_ts = (local_midnight - timedelta(days=days - 1)).timestamp()
+        prefetch_limit = max(max_items * 12, 120)
+
+        where_clauses = [
+            "platform = 'bilibili'",
+            "media_type = 'video'",
+            "digest_json IS NOT NULL AND digest_json != ''",
+            "updated_at >= ?",
+        ]
+        if exclude_shared:
+            where_clauses.append(
+                "state = 'watched' AND share_count = 0 AND shared_at IS NULL"
+            )
+        else:
+            where_clauses.append("state IN ('watched', 'shared')")
+        if not include_metadata_only:
+            where_clauses.append(
+                "LOWER(COALESCE(mode_used, '')) NOT IN ('metadata_only', 'pure_ad_skipped')"
+            )
+        sql = f"""
+            SELECT media_key, media_id, state, media_type, title, desc,
+                   author_id, author_name, share_url, mode_used, digest_json,
+                   shared_at, share_count, created_at, updated_at
+            FROM videos
+            WHERE {' AND '.join(where_clauses)}
+            ORDER BY updated_at DESC
+            LIMIT ?
+        """
+
+        async with self._lock:
+            conn = self._require_conn()
+            async with conn.execute(sql, (cutoff_ts, prefetch_limit)) as cur:
+                rows = await cur.fetchall()
+
+            if not rows:
+                return []
+
+            parsed_rows: list[tuple[Mapping[str, Any], dict[str, Any], float | None]] = []
+            missing_score_keys: list[str] = []
+            for r in rows:
+                digest_dict = self._parse_digest_json(r["digest_json"])
+                if not self._is_substantive_bili_digest(
+                    digest_dict,
+                    mode_used=str(r["mode_used"] or ""),
+                    include_metadata_only=include_metadata_only,
+                ):
+                    continue
+                score = self._extract_float_score(digest_dict.get("self_score"))
+                if score is None:
+                    missing_score_keys.append(str(r["media_key"] or ""))
+                parsed_rows.append((r, digest_dict, score))
+
+            if not parsed_rows:
+                return []
+
+            taste_scores = await self._fetch_taste_scores_locked(
+                conn, missing_score_keys
+            )
+
+            # Merge multi-page (:pN) rows per normalized base_bvid, keeping best score/newest.
+            best_by_bvid: dict[str, dict[str, Any]] = {}
+            for r, digest_dict, score in parsed_rows:
+                eff_score = (
+                    score
+                    if score is not None
+                    else taste_scores.get(str(r["media_key"] or ""))
+                )
+                if score_floor > 0.0:
+                    if eff_score is None or eff_score < score_floor:
+                        continue
+                item = self._build_bili_candidate_item(
+                    r, digest_dict=digest_dict, self_score=eff_score
+                )
+                norm_bvid = item["base_bvid"].lower()
+                if not norm_bvid:
+                    continue
+                prev = best_by_bvid.get(norm_bvid)
+                if prev is None:
+                    best_by_bvid[norm_bvid] = item
+                else:
+                    cur_rank = (
+                        item["self_score"] if item["self_score"] is not None else -1.0,
+                        item["watched_at"],
+                    )
+                    prev_rank = (
+                        prev["self_score"] if prev["self_score"] is not None else -1.0,
+                        prev["watched_at"],
+                    )
+                    if cur_rank > prev_rank:
+                        best_by_bvid[norm_bvid] = item
+
+            if not best_by_bvid:
+                return []
+
+            pending_map: dict[str, dict[str, Any]] = {}
+            if exclude_commented:
+                pending_map, changed = await self._load_bili_comment_at_pending_locked(
+                    conn, now=now, ttl_seconds=DEFAULT_BILI_COMMENT_AT_PENDING_TTL_S
+                )
+                if changed:
+                    await self._save_bili_comment_at_pending_locked(
+                        conn, pending_map, now=now
+                    )
+                    await conn.commit()
+
+            filtered: list[dict[str, Any]] = []
+            for norm_bvid, item in best_by_bvid.items():
+                base_bvid = item["base_bvid"]
+                base_mkey = f"bilibili:{base_bvid}"
+
+                if exclude_shared:
+                    if item["share_count"] > 0 or item["shared_at"] is not None:
+                        continue
+                    async with conn.execute(
+                        """
+                        SELECT 1
+                        FROM videos
+                        WHERE platform = 'bilibili'
+                          AND (state = 'shared' OR share_count > 0 OR shared_at IS NOT NULL)
+                          AND (
+                              LOWER(media_key) = LOWER(?)
+                              OR LOWER(media_key) LIKE LOWER(?) || ':p%'
+                              OR LOWER(media_id) = LOWER(?)
+                              OR LOWER(media_id) LIKE LOWER(?) || ':p%'
+                          )
+                        LIMIT 1
+                        """,
+                        (base_mkey, base_mkey, base_bvid, base_bvid),
+                    ) as cur:
+                        if await cur.fetchone() is not None:
+                            continue
+
+                if exclude_commented:
+                    pending_entry = pending_map.get(norm_bvid)
+                    if pending_entry is not None:
+                        entry_owner = str(pending_entry.get("owner_mid") or "").strip()
+                        if not clean_owner or not entry_owner or entry_owner == clean_owner:
+                            continue
+                    if clean_owner:
+                        cv_sql = """
+                            SELECT 1
+                            FROM comment_verifications
+                            WHERE (LOWER(bvid) = LOWER(?) OR LOWER(bvid) LIKE LOWER(?) || ':p%')
+                              AND owner_mid = ?
+                              AND LOWER(COALESCE(status, '')) != 'failed'
+                            LIMIT 1
+                        """
+                        cv_params: tuple[Any, ...] = (base_bvid, base_bvid, clean_owner)
+                    else:
+                        cv_sql = """
+                            SELECT 1
+                            FROM comment_verifications
+                            WHERE (LOWER(bvid) = LOWER(?) OR LOWER(bvid) LIKE LOWER(?) || ':p%')
+                              AND owner_mid != ''
+                              AND LOWER(COALESCE(status, '')) != 'failed'
+                            LIMIT 1
+                        """
+                        cv_params = (base_bvid, base_bvid)
+                    async with conn.execute(cv_sql, cv_params) as cur:
+                        if await cur.fetchone() is not None:
+                            continue
+
+                filtered.append(item)
+
+        filtered.sort(
+            key=lambda it: (
+                it["self_score"] if it["self_score"] is not None else -1.0,
+                it["watched_at"],
+            ),
+            reverse=True,
+        )
+        return filtered[:max_items]
+
+    async def find_watched_bili_video(self, query: str) -> dict[str, Any] | None:
+        """Find a watched/shared Bilibili video by exact media_key, base BVID (across :pN), or title substring."""
+        q = str(query or "").strip()
+        if not q:
+            return None
+
+        async with self._lock:
+            conn = self._require_conn()
+            matched_rows: list[Mapping[str, Any]] = []
+            exact_key_hit = False
+
+            # 1. Exact media_key match (preserves explicit :pN selection)
+            if q.lower().startswith("bilibili:"):
+                async with conn.execute(
+                    """
+                    SELECT media_key, media_id, state, media_type, title, desc,
+                           author_id, author_name, share_url, mode_used, digest_json,
+                           shared_at, share_count, created_at, updated_at
+                    FROM videos
+                    WHERE platform = 'bilibili'
+                      AND state IN ('watched', 'shared')
+                      AND LOWER(media_key) = LOWER(?)
+                    LIMIT 1
+                    """,
+                    (q,),
+                ) as cur:
+                    row = await cur.fetchone()
+                if row is not None:
+                    matched_rows = [row]
+                    exact_key_hit = True
+
+            # 2. Canonical base BVID match (covers URLs, bare BV, and all :pN pages)
+            bv_match = _BVID_FLEX_RE.search(q)
+            if not matched_rows and bv_match is not None:
+                base_bvid = "BV" + bv_match.group(1)[2:]
+                base_mkey = f"bilibili:{base_bvid}"
+                async with conn.execute(
+                    """
+                    SELECT media_key, media_id, state, media_type, title, desc,
+                           author_id, author_name, share_url, mode_used, digest_json,
+                           shared_at, share_count, created_at, updated_at
+                    FROM videos
+                    WHERE platform = 'bilibili'
+                      AND state IN ('watched', 'shared')
+                      AND (
+                          LOWER(media_key) = LOWER(?)
+                          OR LOWER(media_key) LIKE LOWER(?) || ':p%'
+                          OR LOWER(media_id) = LOWER(?)
+                          OR LOWER(media_id) LIKE LOWER(?) || ':p%'
+                      )
+                    ORDER BY updated_at DESC
+                    LIMIT 25
+                    """,
+                    (base_mkey, base_mkey, base_bvid, base_bvid),
+                ) as cur:
+                    matched_rows = list(await cur.fetchall())
+
+            # 3. Title / desc substring match (most recent title match first)
+            is_title_search = False
+            if not matched_rows:
+                is_title_search = True
+                like_pat = f"%{_escape_like_pattern(q)}%"
+                async with conn.execute(
+                    """
+                    SELECT media_key, media_id, state, media_type, title, desc,
+                           author_id, author_name, share_url, mode_used, digest_json,
+                           shared_at, share_count, created_at, updated_at
+                    FROM videos
+                    WHERE platform = 'bilibili'
+                      AND state IN ('watched', 'shared')
+                      AND (
+                          LOWER(title) LIKE LOWER(?) ESCAPE '\\'
+                          OR LOWER(desc) LIKE LOWER(?) ESCAPE '\\'
+                      )
+                    ORDER BY updated_at DESC
+                    LIMIT 20
+                    """,
+                    (like_pat, like_pat),
+                ) as cur:
+                    matched_rows = list(await cur.fetchall())
+
+            if not matched_rows:
+                return None
+
+            parsed: list[tuple[Mapping[str, Any], dict[str, Any], float | None]] = []
+            missing_keys: list[str] = []
+            for r in matched_rows:
+                d = self._parse_digest_json(r["digest_json"])
+                sc = self._extract_float_score(d.get("self_score"))
+                if sc is None:
+                    missing_keys.append(str(r["media_key"] or ""))
+                parsed.append((r, d, sc))
+            taste_scores = await self._fetch_taste_scores_locked(conn, missing_keys)
+
+        candidates: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+        q_low = q.lower()
+        for r, d, sc in parsed:
+            eff_score = sc if sc is not None else taste_scores.get(str(r["media_key"] or ""))
+            item = self._build_bili_candidate_item(
+                r, digest_dict=d, self_score=eff_score, include_state=True
+            )
+            substantive = 1 if self._is_substantive_bili_digest(
+                d, mode_used=item["mode_used"], include_metadata_only=False
+            ) else 0
+            score_rank = eff_score if eff_score is not None else -1.0
+            if exact_key_hit:
+                rank: tuple[Any, ...] = (1,)
+            elif is_title_search:
+                title_hit = 1 if q_low in item["title"].lower() else 0
+                rank = (title_hit, item["watched_at"], substantive, score_rank)
+            else:
+                rank = (substantive, score_rank, item["watched_at"])
+            candidates.append((rank, item))
+
+        candidates.sort(key=lambda pair: pair[0], reverse=True)
+        return candidates[0][1]
 
     async def reset_video_for_retry(self, media_key_or_id: str, *, platform: str | None = None) -> bool:
         """Clear retry backoff on a failed video row so manual WebUI retry runs immediately."""

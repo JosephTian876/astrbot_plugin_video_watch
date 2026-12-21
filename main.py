@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import inspect
+import json
 import math
 import re
 import time
@@ -591,6 +592,85 @@ def _is_event_private_chat(event: AstrMessageEvent) -> bool:
     if "friendmessage" in umo or "private" in umo:
         return True
     return callable(grp_fn)
+
+
+_NON_PRIVATE_UMO_MARKERS: tuple[str, ...] = (
+    "groupmessage",
+    "guildmessage",
+    "channelmessage",
+    ":group:",
+    ":guild:",
+    ":channel:",
+)
+_VALID_PROACTIVE_BROWSE_PLATFORMS: frozenset[str] = frozenset(
+    {"all", "douyin", "bilibili"}
+)
+_VALID_PROACTIVE_BROWSE_CHANNELS: frozenset[str] = frozenset(
+    {"all", "qq", "douyin", "bilibili", "none"}
+)
+_OWNER_TOOL_DENY_MESSAGES: dict[str, str] = {
+    "private_chat_required": "该操作仅限主人在私聊对话中触发，群聊或频道内不可执行。",
+    "not_authorized_owner": "该操作仅限已绑定的主人本人在私聊中触发。",
+    "owner_binding_required": "当前尚未配置或绑定主人私聊对象，仅管理员或已绑定主人可在私聊中触发。",
+}
+
+
+def _is_strict_private_chat(event: AstrMessageEvent) -> bool:
+    """Strict fail-closed private-chat check for owner-only LLM tools."""
+    grp_fn = getattr(event, "get_group_id", None)
+    if callable(grp_fn):
+        try:
+            if str(grp_fn() or "").strip():
+                return False
+        except Exception:
+            return False
+    msg_obj = getattr(event, "message_obj", None)
+    if msg_obj is not None and str(getattr(msg_obj, "group_id", "") or "").strip():
+        return False
+    umo = str(getattr(event, "unified_msg_origin", "") or "").strip().lower()
+    if any(marker in umo for marker in _NON_PRIVATE_UMO_MARKERS):
+        return False
+
+    priv_fn = getattr(event, "is_private_chat", None)
+    if callable(priv_fn):
+        try:
+            return bool(priv_fn())
+        except Exception:
+            return False
+    return (
+        ":friendmessage:" in umo
+        or ":privatemessage:" in umo
+        or ":private:" in umo
+    )
+
+
+def _extract_event_sender_id(event: AstrMessageEvent) -> str:
+    """Extract sender user_id defensively from an AstrMessageEvent."""
+    getter = getattr(event, "get_sender_id", None)
+    if callable(getter):
+        try:
+            val = str(getter() or "").strip()
+            if val:
+                return val
+        except Exception:
+            pass
+    msg_obj = getattr(event, "message_obj", None)
+    sender = getattr(msg_obj, "sender", None) if msg_obj is not None else None
+    if sender is not None:
+        val = str(getattr(sender, "user_id", "") or "").strip()
+        if val:
+            return val
+    return ""
+
+
+def _coerce_tool_bool(raw: Any) -> bool:
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, (int, float)):
+        return bool(raw)
+    if isinstance(raw, str):
+        return raw.strip().lower() in ("1", "true", "yes", "on", "y")
+    return False
 
 
 _TS_COLON_RE = re.compile(r"^(\d{1,2})[:：](\d{1,2})(?:[:：](\d{1,2}))?$")
@@ -2181,6 +2261,245 @@ class VideoWatchPlugin(Star):
             sections.append("\n".join(t_lines))
 
         return "\n\n".join(sections)
+
+    def _verify_owner_tool_event(self, event: AstrMessageEvent) -> tuple[bool, str]:
+        """Verify that an owner-only LLM tool is invoked from the bound owner's private chat."""
+        is_private = _is_strict_private_chat(event)
+        sender_id = _extract_event_sender_id(event)
+        umo = str(getattr(event, "unified_msg_origin", "") or "").strip()
+        is_admin = _is_event_admin(event)
+        if not is_private:
+            return False, "private_chat_required"
+        if self.bridge is None:
+            return False, "bridge_not_initialized"
+        verify_fn = getattr(self.bridge, "verify_private_owner_access", None)
+        if not callable(verify_fn):
+            return False, "owner_verification_unavailable"
+        try:
+            allowed, reason = verify_fn(
+                sender_id=sender_id,
+                umo=umo,
+                is_private=is_private,
+                is_admin=is_admin,
+            )
+            return bool(allowed), str(reason or ("authorized" if allowed else "not_authorized_owner"))
+        except Exception as exc:
+            logger.warning("[%s] owner tool verification failed: %s", PLUGIN_NAME, exc)
+            return False, "owner_verification_error"
+
+    @staticmethod
+    def _format_owner_denied_json(reason: str) -> str:
+        clean_reason = str(reason or "not_authorized_owner").strip() or "not_authorized_owner"
+        msg = _OWNER_TOOL_DENY_MESSAGES.get(
+            clean_reason,
+            "权限校验未通过，该操作仅限绑定主人在私聊中执行。",
+        )
+        return json.dumps(
+            {
+                "ok": False,
+                "status": "denied",
+                "reason": clean_reason,
+                "message": msg,
+            },
+            ensure_ascii=False,
+        )
+
+    @filter.llm_tool(name="video_comment_at_owner")
+    async def video_comment_at_owner(
+        self,
+        event: AstrMessageEvent,
+        video: str = "",
+        recent_days: int = 1,
+        min_score: float = 0.0,
+        comment: str = "",
+        dry_run: bool = False,
+    ) -> str:
+        """从最近看过且喜欢的未分享 B 站视频中挑一条（或主人指定的已看 B 站视频），直接去 B 站评论区发表你的真实看法并真 @ 主人。仅限绑定主人的私聊对话中调用。
+
+        Args:
+            video(string): 可选，指定某条已看 B 站视频的 BV 号、链接、media_key 或标题关键词；留空则自动从最近看过且未分享的高分 B 站视频中挑选
+            recent_days(number): 自动挑片时的时间范围天数（1 到 30，默认 1 表示本地今天）
+            min_score(number): 最低喜好评分门槛（0 表示沿用插件配置门槛）
+            comment(string): 可选，直接指定要发在 B 站评论区的真实短评正文；留空则根据真实看片摘要自然生成
+            dry_run(boolean): 为 true 时仅试算挑片与拟发评论内容，不真正调用 B 站发评接口
+        """
+        try:
+            await self._ensure_initialized()
+        except Exception as exc:
+            logger.warning("[%s] video_comment_at_owner init failed: %s", PLUGIN_NAME, exc)
+            return json.dumps(
+                {
+                    "ok": False,
+                    "status": "error",
+                    "reason": "init_failed",
+                    "message": f"插件初始化失败：{exc}",
+                },
+                ensure_ascii=False,
+            )
+
+        allowed, deny_reason = self._verify_owner_tool_event(event)
+        if not allowed:
+            return self._format_owner_denied_json(deny_reason)
+
+        if self.proactive is None:
+            return json.dumps(
+                {
+                    "ok": False,
+                    "status": "error",
+                    "reason": "proactive_not_initialized",
+                    "message": "主动刷片与分享模块尚未初始化。",
+                },
+                ensure_ascii=False,
+            )
+
+        cleaned_video = str(video or "").strip()
+        try:
+            days = max(1, min(30, int(float(recent_days))))
+        except (TypeError, ValueError):
+            days = 1
+        eff_min_score: float | None
+        try:
+            parsed_score = float(min_score)
+            eff_min_score = parsed_score if (math.isfinite(parsed_score) and parsed_score > 0.0) else None
+        except (TypeError, ValueError):
+            eff_min_score = None
+        cleaned_comment = str(comment or "").strip()
+        eff_dry_run = _coerce_tool_bool(dry_run)
+
+        try:
+            payload = await self.proactive.comment_at_owner_from_chat(
+                video=cleaned_video,
+                recent_days=days,
+                min_score=eff_min_score,
+                comment=cleaned_comment,
+                dry_run=eff_dry_run,
+                ignore_foreground_busy=True,
+            )
+            if isinstance(payload, Mapping):
+                return json.dumps(dict(payload), ensure_ascii=False)
+            return json.dumps(
+                {"ok": True, "status": "ok", "result": str(payload)},
+                ensure_ascii=False,
+            )
+        except Exception as exc:
+            logger.warning("[%s] video_comment_at_owner failed: %s", PLUGIN_NAME, exc)
+            return json.dumps(
+                {
+                    "ok": False,
+                    "status": "error",
+                    "reason": "tool_exception",
+                    "message": f"B 站评论区 @ 主人失败：{exc}",
+                },
+                ensure_ascii=False,
+            )
+
+    @filter.llm_tool(name="video_proactive_browse")
+    async def video_proactive_browse(
+        self,
+        event: AstrMessageEvent,
+        keyword: str = "",
+        platform: str = "all",
+        channel: str = "all",
+        dry_run: bool = False,
+    ) -> str:
+        """当主人在私聊里让你「去刷会儿视频 / 刷点喜欢的分享给我 / 去刷片并在 B 站评论区 @ 我」时立即调用，执行完整发现→看片→评分→按喜好门槛与角色门禁分享链路（支持 channel="none" 仅看片不分享，或 channel="bilibili" 仅走 B 站评论区 @）。仅限绑定主人的私聊对话中调用。
+
+        Args:
+            keyword(string): 可选，刷片主题或搜索关键词；留空则按角色兴趣与推荐流自然刷片
+            platform(string): 刷片平台范围，可选 all（双平台）、bilibili（仅 B 站）、douyin（仅抖音）
+            channel(string): 分享通道覆盖，可选 all（按配置）、qq（仅 QQ）、bilibili（仅 B 站/评论区 @）、douyin（仅抖音）、none（仅看片不外发分享）
+            dry_run(boolean): 为 true 时演练运行（完成候选筛选与看片评分，不真正外发分享到任何通道）
+        """
+        try:
+            await self._ensure_initialized()
+        except Exception as exc:
+            logger.warning("[%s] video_proactive_browse init failed: %s", PLUGIN_NAME, exc)
+            return json.dumps(
+                {
+                    "ok": False,
+                    "status": "error",
+                    "reason": "init_failed",
+                    "message": f"插件初始化失败：{exc}",
+                },
+                ensure_ascii=False,
+            )
+
+        allowed, deny_reason = self._verify_owner_tool_event(event)
+        if not allowed:
+            return self._format_owner_denied_json(deny_reason)
+
+        if self.proactive is None:
+            return json.dumps(
+                {
+                    "ok": False,
+                    "status": "error",
+                    "reason": "proactive_not_initialized",
+                    "message": "主动刷片模块尚未初始化。",
+                },
+                ensure_ascii=False,
+            )
+
+        cleaned_kw = str(keyword or "").strip()
+        cleaned_platform = str(platform or "all").strip().lower() or "all"
+        if cleaned_platform not in _VALID_PROACTIVE_BROWSE_PLATFORMS:
+            return json.dumps(
+                {
+                    "ok": False,
+                    "status": "invalid_argument",
+                    "reason": "invalid_platform",
+                    "message": f"不支持的平台参数：{platform}（可选 all、bilibili、douyin）",
+                },
+                ensure_ascii=False,
+            )
+        cleaned_channel = str(channel or "all").strip().lower() or "all"
+        if cleaned_channel not in _VALID_PROACTIVE_BROWSE_CHANNELS:
+            return json.dumps(
+                {
+                    "ok": False,
+                    "status": "invalid_argument",
+                    "reason": "invalid_channel",
+                    "message": f"不支持的分享通道参数：{channel}（可选 all、qq、bilibili、douyin、none）",
+                },
+                ensure_ascii=False,
+            )
+        eff_dry_run = _coerce_tool_bool(dry_run)
+
+        try:
+            result = await self.proactive.run_once(
+                keyword=cleaned_kw,
+                platform_filter=cleaned_platform,  # type: ignore[arg-type]
+                channel_override=cleaned_channel,  # type: ignore[arg-type]
+                dry_run=eff_dry_run,
+                respect_min_gap=True,
+                fail_fast_if_busy=True,
+                bypass_browse_gate=True,
+                ignore_foreground_busy=True,
+                bypass_role_gate=False,
+                is_background=False,
+            )
+            to_tool_dict = getattr(result, "to_tool_dict", None)
+            if callable(to_tool_dict):
+                payload = dict(to_tool_dict())
+            elif callable(getattr(result, "to_dict", None)):
+                payload = dict(result.to_dict())
+            else:
+                payload = {"ok": True, "status": "ok", "summary": str(result)}
+            payload.setdefault("platform", cleaned_platform)
+            payload.setdefault("keyword", cleaned_kw)
+            payload.setdefault("channel", cleaned_channel)
+            payload.setdefault("dry_run", eff_dry_run)
+            return json.dumps(payload, ensure_ascii=False)
+        except Exception as exc:
+            logger.warning("[%s] video_proactive_browse failed: %s", PLUGIN_NAME, exc)
+            return json.dumps(
+                {
+                    "ok": False,
+                    "status": "error",
+                    "reason": "tool_exception",
+                    "message": f"主动刷片执行失败：{exc}",
+                },
+                ensure_ascii=False,
+            )
 
     # ------------------------------------------------------------------
     # Shared Diagnostics, Hot & Browse Formatting

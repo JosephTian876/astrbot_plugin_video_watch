@@ -32,7 +32,7 @@
 3. **控制台深度对齐 `private_companion` 的 6 套同款主题与大白话体验**
    - 内置「我会陪你刷视频」可视化面板直接对齐 `private_companion` 的 **6 套同款主题**：日间 **庭院 / 晨雾 / 暮色 / 高对比** 与夜间 **夜读 / 深林**（支持顶栏一键切换、跟随系统，并在 AstrBot 沙箱内通过服务端持久化保存），保持一致的温暖排版与零技术术语的引导式大白话配置体验。
 4. **未安装 `private_companion` 亦可优雅独立运行**
-   - 如果你尚未安装 `private_companion`，插件的所有被动看片注入、6 个对话工具（含全文记忆检索与片段回看）、可视化控制台以及独立兜底主动分享模式均可完整流畅运行，零报错、零强制依赖。
+   - 如果你尚未安装 `private_companion`，插件的所有被动看片注入、8 个对话工具（含主动刷片、B 站评论区 `@` 主人、全文记忆检索与片段回看）、可视化控制台以及独立兜底主动分享模式均可完整流畅运行，零报错、零强制依赖。
 
 ### `v1.4.0` 重点更新
 
@@ -155,6 +155,8 @@
 | `rewatch_video_segment(target, start_s, end_s, question)` | 回看并精查视频指定时间片段（单次最多 180 秒） |
 | `save_to_watchlist(target, note="")` | 将对方安利的视频、BV 号、UP 主或主题存入待看备忘录（支持可配置 TTL / 永不过期） |
 | `search_watched(query, platform="all", top_k=5)` | 从本地长期观看记忆（FTS5 全文 + 可选向量 + 跨视频主题整理）中检索以前看过的视频 |
+| `video_comment_at_owner(video="", recent_days=1, min_score=0, comment="", dry_run=False)` | [主人私聊] 从最近看过且喜欢的未分享 B 站视频中自动挑片（或指定已看视频），直接去 B 站评论区发表真实感想并真 `@` 主人 |
+| `video_proactive_browse(keyword="", platform="all", channel="all", dry_run=False)` | [主人私聊] 执行完整自主刷片（发现 → 看片 → 评分 → 按喜好门槛与角色门禁分享；支持 `channel="none"` 仅看不发或 `channel="bilibili"` 仅走 B 站评论区 `@`） |
 
 > 注：双平台全链路自检可通过 `/video selftest` 指令或 WebUI 仪表盘「一键全链路自检」按钮随时运行，不占用常驻对话工具配额。
 
