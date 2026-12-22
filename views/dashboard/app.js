@@ -652,6 +652,7 @@
         channel: "msedge",
         headless: false,
         background_window: true,
+        cdp_url: "",
         idle_close_seconds: 180,
         max_runs_before_recycle: 15,
         page_timeout_s: 25,
@@ -1244,6 +1245,11 @@
             avatar: "",
             status_text: mockState.douyinLoggedIn ? "已在线核验（账号在线，可用于刷抖音与私信）" : "未登录（免登录也可直接看链接）",
             captcha_tripped: false,
+            effective_headless: Boolean(mockConfig.browser?.headless),
+            cdp_mode: Boolean(String(mockConfig.browser?.cdp_url || "").trim()),
+            cdp_connected: false,
+            captcha_remaining_s: 0,
+            http_watch_available: true,
           },
           bilibili: {
             logged_in: mockState.biliLoggedIn,
@@ -2079,6 +2085,9 @@
       loadingInFlight: false,
       pushInFlight: false,
       hasErrorOrCaptcha: false,
+      manualVerifyRequired: false,
+      headlessBlocked: false,
+      sessionStarted: false,
       autoRefreshCount: 0,
       runToken: 0,
     },
@@ -5259,14 +5268,39 @@
     const dyPill = $("dy-account-pill");
     dyPill.className = dyView.pillCls;
     dyPill.textContent = dyView.pillText;
+    const dyCdpBadge = $("dy-cdp-badge");
+    if (dyCdpBadge) {
+      dyCdpBadge.hidden = !(Boolean(dy.cdp_mode) && Boolean(dy.cdp_connected));
+    }
     renderAvatar($("dy-avatar"), dy.avatar, dyView.avatarFallback);
     $("dy-nickname").textContent = dyView.overviewName;
     $("dy-status-text").textContent = dyView.overviewStatus;
-    $("btn-dy-login").textContent = dyView.loggedIn ? "重新登录" : "扫码登录";
+    $("btn-dy-login").textContent = dyView.loggedIn
+      ? "重新登录"
+      : (dy.effective_headless ? "凭证导入" : "扫码登录");
     const dyLogoutBtn = $("btn-dy-logout");
     dyLogoutBtn.hidden = !dyView.loggedIn;
     dyLogoutBtn.disabled = Boolean(state.logoutInFlight.douyin);
     dyLogoutBtn.textContent = state.logoutInFlight.douyin ? "退出中…" : "退出登录";
+
+    const dyCooldownStrip = $("dy-cooldown-strip");
+    if (dyCooldownStrip) {
+      const inCooldown = Boolean(dy.captcha_tripped);
+      dyCooldownStrip.hidden = !inCooldown;
+      if (inCooldown) {
+        const titleEl = $("dy-cooldown-title");
+        const scopeEl = $("dy-cooldown-scope");
+        const remSec = Number(dy.captcha_remaining_s || 0);
+        if (titleEl) {
+          titleEl.textContent = remSec > 0
+            ? `抖音浏览器安全冷却中 · 约 ${formatCountdown(remSec)} 后自动恢复`
+            : "抖音浏览器安全冷却保护中";
+        }
+        if (scopeEl) {
+          scopeEl.textContent = "仅暂停抖音自动刷片与抖音私信；粘贴抖音链接看片、抖音热榜与 B 站全链路均 100% 正常可用。";
+        }
+      }
+    }
 
     const dyDmBadge = $("dy-dm-badge");
     const dyToggle = $("toggle-overview-dy-dm");
@@ -5626,12 +5660,16 @@
     const paint = () => {
       ul.innerHTML = list.map((b) => {
         const keyLower = String(b.key || "").toLowerCase();
+        const isDyBreaker = keyLower.includes("douyin") || keyLower.includes("browser");
         const keyLabel = keyLower.includes("bili")
           ? "哔哩哔哩"
-          : ((keyLower.includes("douyin") || keyLower.includes("browser")) ? "抖音" : "视频通道");
+          : (isDyBreaker ? "抖音" : "视频通道");
         const reason = b.reason || "触发临时频控保护";
         const rem = formatCountdown(b.remaining_s);
-        return `<li><strong>${escapeHtml(keyLabel)}</strong>：${escapeHtml(reason)}（约 ${escapeHtml(rem)} 后自动恢复）</li>`;
+        const scopeNote = isDyBreaker
+          ? " · 仅暂停抖音自动刷片与抖音私信，粘贴抖音链接看片、抖音热榜与 B 站不受影响"
+          : "";
+        return `<li><strong>${escapeHtml(keyLabel)}</strong>：${escapeHtml(reason)}（约 ${escapeHtml(rem)} 后自动恢复${escapeHtml(scopeNote)}）</li>`;
       }).join("");
     };
 
@@ -8013,6 +8051,14 @@
     }
   }
 
+  function isDouyinEffectiveHeadless() {
+    const dy = state.status?.accounts?.douyin;
+    if (dy && typeof dy.effective_headless === "boolean") {
+      return dy.effective_headless;
+    }
+    return Boolean(getNested(state.config, "browser.headless", false));
+  }
+
   function applyQrModeUi() {
     const mode = state.qr.mode || "link";
     const isDy = state.qr.platform === "douyin";
@@ -8023,6 +8069,8 @@
     const hasUrl = Boolean(state.qr.qrUrl);
     const loading = Boolean(state.qr.loadingInFlight);
     const hasErr = Boolean(state.qr.hasErrorOrCaptcha);
+    const manualVerify = Boolean(isDy && state.qr.manualVerifyRequired);
+    const headlessEnv = Boolean(isDy && (isDouyinEffectiveHeadless() || state.qr.headlessBlocked));
 
     const tabsWrap = $("qr-mode-tabs");
     if (tabsWrap) {
@@ -8035,7 +8083,9 @@
 
     const guideEl = $("qr-guide-text");
     if (guideEl) {
-      if (isLink) {
+      if (manualVerify && !isImport) {
+        guideEl.textContent = "已为你保持本机抖音浏览器窗口打开，请亲自完成官方安全验证，完成后本页将自动同步登录";
+      } else if (isLink) {
         guideEl.textContent = isDy
           ? "默认推荐：复制授权链接或点「发到我的 QQ」，单手机也能快速完成抖音登录"
           : "默认推荐：复制登录链接到手机浏览器打开即可确认登录（支持远程服务器与单手机）";
@@ -8045,19 +8095,36 @@
           : "打开手机哔哩哔哩 App 扫一扫下方二维码，或保存二维码图到相册识码";
       } else {
         guideEl.textContent = isDy
-          ? "免扫码免验证码：拖入抖音凭证文件（.txt / .json）或粘贴 F12 复制为 cURL 立即导入"
+          ? "免扫码免图形验证：在本机桌面浏览器登录抖音后，用 F12「复制为 cURL」或拖入完整凭证文件（.txt / .json）一键导入"
           : "免扫码登录：拖入 B 站凭证文件（.txt / .json）或粘贴 F12 复制为 cURL，导入前自动在线验活";
       }
     }
 
+    const headlessNotice = $("qr-headless-notice");
+    if (headlessNotice) {
+      headlessNotice.hidden = !headlessEnv;
+    }
+
+    const manualCard = $("qr-manual-verify-card");
+    if (manualCard) {
+      manualCard.hidden = !(manualVerify && !isImport);
+    }
+
+    const importTip = $("qr-import-httponly-tip");
+    if (importTip) {
+      importTip.innerHTML = isDy
+        ? "<strong>导入小贴士：</strong>请在本机桌面浏览器登录抖音网页版后，按 F12 打开「网络（Network）」面板，右键任意已登录请求选择「复制为 cURL」粘贴到下方，或拖入浏览器扩展导出的完整凭证文件（.txt / .json）。<strong>切勿</strong>在浏览器控制台运行脚本读取页面键值——核心登录字段受浏览器 HttpOnly 保护，控制台读不到完整会话。"
+        : "<strong>导入小贴士：</strong>请在桌面浏览器登录哔哩哔哩网页版后，按 F12 打开「网络（Network）」面板右键已登录请求「复制为 cURL」粘贴到下方，或拖入浏览器扩展导出的完整凭证文件（.txt / .json）。<strong>切勿</strong>从控制台脚本读取页面键值——核心登录字段受 HttpOnly 保护，控制台读不到完整会话。";
+    }
+
     const linkLoading = $("qr-link-loading");
-    if (linkLoading) linkLoading.hidden = !(isLink && loading);
+    if (linkLoading) linkLoading.hidden = !(isLink && loading && !manualVerify);
 
     const linkBox = $("qr-link-box");
     const deepBtn = $("btn-qr-copy-deeplink");
     const linkSteps = $("qr-link-steps");
     const linkHint = $("qr-link-hint");
-    if (linkBox) linkBox.hidden = !(isLink && !loading && hasUrl);
+    if (linkBox) linkBox.hidden = !(isLink && !loading && !manualVerify && hasUrl);
     if (deepBtn) deepBtn.hidden = !(!isDy && Boolean(state.qr.appDeepLink));
     if (linkSteps) {
       linkSteps.textContent = isDy
@@ -8073,16 +8140,16 @@
     const stage = $("qr-stage");
     const loadingBox = $("qr-loading");
     const imgFrame = $("qr-image-frame");
-    if (stage) stage.hidden = !(isQr && (loading || hasQrImg));
-    if (loadingBox) loadingBox.hidden = !(isQr && loading);
-    if (imgFrame) imgFrame.hidden = !(isQr && !loading && hasQrImg);
+    if (stage) stage.hidden = !(isQr && !manualVerify && (loading || hasQrImg));
+    if (loadingBox) loadingBox.hidden = !(isQr && !manualVerify && loading);
+    if (imgFrame) imgFrame.hidden = !(isQr && !manualVerify && !loading && hasQrImg);
 
     const statusBar = $("qr-status-bar");
-    if (statusBar) statusBar.hidden = isImport && !hasErr;
+    if (statusBar) statusBar.hidden = isImport && !hasErr && !manualVerify;
 
     const countdownWrap = $("qr-countdown-wrap");
     if (countdownWrap) {
-      countdownWrap.hidden = !((isLink || isQr) && !loading && (hasUrl || hasQrImg) && state.qr.expiresAt > 0 && !hasErr);
+      countdownWrap.hidden = !((isLink || isQr) && !loading && (hasUrl || hasQrImg || manualVerify) && state.qr.expiresAt > 0 && !hasErr);
     }
 
     const actions = $("qr-actions");
@@ -8094,10 +8161,10 @@
       refreshBtn.disabled = loading;
       refreshBtn.textContent = loading
         ? (isLink ? "获取中…" : "生成中…")
-        : (isLink ? "重新获取链接" : "重新获取二维码");
+        : (manualVerify ? "重新发起登录" : (isLink ? "重新获取链接" : "重新获取二维码"));
     }
-    if (dlBtn) dlBtn.hidden = !(isQr && !loading && hasQrImg);
-    if (qqBtn) qqBtn.hidden = !((isLink || isQr) && !loading && Boolean(state.qr.sessionId));
+    if (dlBtn) dlBtn.hidden = !(isQr && !loading && !manualVerify && hasQrImg);
+    if (qqBtn) qqBtn.hidden = !((isLink || isQr) && !loading && !manualVerify && Boolean(state.qr.sessionId));
 
     const emDetails = $("qr-emergency-details");
     if (emDetails) {
@@ -8112,6 +8179,17 @@
     const valid = mode === "qr" || mode === "import" ? mode : "link";
     state.qr.mode = valid;
     applyQrModeUi();
+    if (
+      state.qr.open
+      && (valid === "link" || valid === "qr")
+      && !state.qr.sessionStarted
+      && !state.qr.loadingInFlight
+      && !state.qr.sessionId
+      && !state.qr.hasErrorOrCaptcha
+    ) {
+      state.qr.sessionStarted = true;
+      startQrSession(false);
+    }
   }
 
   function resetQrActionExtras() {
@@ -8121,6 +8199,8 @@
     state.qr.sessionId = "";
     state.qr.expiresAt = 0;
     state.qr.hasErrorOrCaptcha = false;
+    state.qr.manualVerifyRequired = false;
+    state.qr.headlessBlocked = false;
     const qqBtn = $("btn-qr-push-qq");
     if (qqBtn) {
       qqBtn.disabled = false;
@@ -8132,11 +8212,13 @@
 
   function openQrModal(platform) {
     const isDy = platform === "douyin";
+    const dyHeadless = isDy && isDouyinEffectiveHeadless();
     clearQrTimers();
     resetQrActionExtras();
     state.qr.open = true;
     state.qr.platform = isDy ? "douyin" : "bilibili";
-    state.qr.mode = "link";
+    state.qr.mode = dyHeadless ? "import" : "link";
+    state.qr.sessionStarted = !dyHeadless;
     state.qr.autoRefreshCount = 0;
     state.qr.runToken += 1;
     setQrRefreshBusy(false);
@@ -8148,15 +8230,15 @@
 
     const emDetails = $("qr-emergency-details");
     if (emDetails) {
-      emDetails.open = false;
-      emDetails.hidden = true;
-      emDetails.classList.remove("is-standalone-pane");
+      emDetails.open = dyHeadless;
+      emDetails.hidden = !dyHeadless;
+      emDetails.classList.toggle("is-standalone-pane", dyHeadless);
     }
     const guideEl = $("qr-import-guide");
     if (guideEl) {
       guideEl.textContent = isDy
-        ? "支持拖入抖音网页版导出的凭证文件（.txt / .json）、粘贴 F12 复制为 cURL 或网页登录凭证，免扫码免验证码。"
-        : "支持拖入 B 站网页版导出的凭证文件（.txt / .json）、粘贴 F12 复制为 cURL 或网页登录凭证，导入前会自动在线验活。";
+        ? "支持拖入抖音网页版导出的完整凭证文件（.txt / .json）或粘贴 F12 复制为 cURL，免扫码免图形验证。"
+        : "支持拖入 B 站网页版导出的完整凭证文件（.txt / .json）或粘贴 F12 复制为 cURL，导入前会自动在线验活。";
     }
     const biliRefWrap = $("qr-bili-refresh-wrap");
     if (biliRefWrap) biliRefWrap.hidden = isDy;
@@ -8167,7 +8249,9 @@
 
     applyQrModeUi();
     $("qr-modal").hidden = false;
-    startQrSession(false);
+    if (!dyHeadless) {
+      startQrSession(false);
+    }
   }
 
   function closeQrModal() {
@@ -8241,8 +8325,40 @@
         return;
       }
 
+      if (res?.status === "manual_verify_required") {
+        state.qr.sessionId = String(res.session_id || "");
+        state.qr.qrDataUri = safeQrDataUri(res?.qr_data_uri) || "";
+        state.qr.qrUrl = String(res?.qr_url || "").trim();
+        state.qr.manualVerifyRequired = true;
+        state.qr.totalSeconds = Math.max(30, Number(res.expires_in_s || 180));
+        state.qr.expiresAt = Date.now() + state.qr.totalSeconds * 1000;
+        setQrRefreshBusy(false);
+        applyQrModeUi();
+        setQrStatus(
+          res.message || "抖音浏览器窗口已弹出官方安全验证，请在弹出的窗口中手动完成验证并扫码登录，本页正在持续检测…",
+          "warning"
+        );
+        startQrCountdown(token);
+        scheduleQrPoll(token);
+        return;
+      }
+
+      if (res?.status === "headless_captcha") {
+        setQrRefreshBusy(false);
+        state.qr.manualVerifyRequired = false;
+        state.qr.headlessBlocked = true;
+        state.qr.mode = "import";
+        setQrStatus(
+          res.message || "当前为无头/服务器环境，抖音触发了官方图形验证且无法弹窗操作，请使用下方凭证 / 文件导入。",
+          "warning"
+        );
+        openDouyinEmergencyImportIfAvailable(platform);
+        return;
+      }
+
       if (res?.status === "captcha") {
         setQrRefreshBusy(false);
+        state.qr.manualVerifyRequired = false;
         setQrStatus(res.message || "触发了安全验证，建议稍后重试或使用下方凭证导入", "warning");
         openDouyinEmergencyImportIfAvailable(platform);
         return;
@@ -8336,14 +8452,45 @@
       const st = String(res?.status || "waiting");
       if (st === "logged_in") {
         clearQrTimers();
+        state.qr.manualVerifyRequired = false;
+        state.qr.headlessBlocked = false;
         const nick = res?.account?.nickname ? `（${res.account.nickname}）` : "";
         setQrStatus(`登录成功${nick}！正在同步账号信息…`, "success");
         showToast(`${labelPlatform(platform)}登录成功${nick}`, "success");
+        if (String(res?.dm_warning || "").trim()) {
+          showToast(String(res.dm_warning).trim(), "warning", 6500);
+        }
         await refreshAll(true);
         loadFriends();
         window.setTimeout(() => {
           if (state.qr.runToken === token) closeQrModal();
         }, 1000);
+        return;
+      }
+
+      if (st === "manual_verify_required") {
+        state.qr.manualVerifyRequired = true;
+        applyQrModeUi();
+        setQrStatus(
+          res?.message || "抖音浏览器窗口已弹出官方安全验证，请在弹出的窗口中手动完成验证并扫码登录，本页正在持续检测…",
+          "warning"
+        );
+        scheduleQrPoll(token);
+        return;
+      }
+
+      if (st === "headless_captcha") {
+        clearQrTimers();
+        state.qr.manualVerifyRequired = false;
+        state.qr.headlessBlocked = true;
+        state.qr.mode = "import";
+        $("qr-overlay-text").textContent = "无头环境触发验证";
+        $("qr-overlay").hidden = false;
+        setQrStatus(
+          res?.message || "当前为无头/服务器环境，抖音触发了官方图形验证且无法弹窗操作，请使用下方凭证 / 文件导入。",
+          "warning"
+        );
+        openDouyinEmergencyImportIfAvailable(platform);
         return;
       }
 
@@ -8360,21 +8507,27 @@
 
       if (st === "captcha") {
         clearQrTimers();
+        state.qr.manualVerifyRequired = false;
         $("qr-overlay-text").textContent = "触发安全验证";
         $("qr-overlay").hidden = false;
-        setQrStatus(res?.message || "触发了平台安全验证，请稍后再试或使用下方应急导入", "warning");
+        setQrStatus(res?.message || "触发了平台安全验证，请稍后再试或使用下方凭证导入", "warning");
         openDouyinEmergencyImportIfAvailable(platform);
         return;
       }
 
       if (st === "error") {
         clearQrTimers();
+        state.qr.manualVerifyRequired = false;
         setQrStatus(res?.message || "扫码状态检查遇到错误，请刷新重试", "danger");
         openDouyinEmergencyImportIfAvailable(platform);
         return;
       }
 
       // still waiting
+      if (state.qr.manualVerifyRequired) {
+        state.qr.manualVerifyRequired = false;
+        applyQrModeUi();
+      }
       if (res?.message) setQrStatus(res.message, "waiting");
       scheduleQrPoll(token);
     } catch (_err) {
@@ -8412,9 +8565,16 @@
     const loggedName = nick
       ? (uid && !nick.includes(uid) ? `${nick}（UID ${uid}）` : nick)
       : "已导入抖音凭证（未获取到用户名）";
+    const cdpActive = Boolean(dy?.cdp_mode) && Boolean(dy?.cdp_connected);
+    const remSec = Number(dy?.captcha_remaining_s || 0);
+    const cooldownRem = remSec > 0 ? `（约 ${formatCountdown(remSec)} 后自动恢复）` : "";
+    const cooldownStatus = `安全冷却保护中${cooldownRem}：仅暂停抖音自动刷片与抖音私信；粘贴抖音链接看片、抖音热榜与 B 站均正常可用`;
     const defaultLoggedStatus = verified
-      ? "已在线核验（账号在线，可用于刷抖音与私信）"
+      ? (cdpActive ? "已接管本机浏览器并在线核验（账号在线，可用于刷抖音与私信）" : "已在线核验（账号在线，可用于刷抖音与私信）")
       : "已导入登录凭证（尚未在线核验用户名，可点「刷新状态」复核或点「退出登录」清除）";
+    const fallbackStatus = dy?.captcha_tripped
+      ? cooldownStatus
+      : (loggedIn ? defaultLoggedStatus : (cdpActive ? "已接管本机浏览器，请在本机浏览器登录抖音后刷新状态" : "建议使用专用小号扫码并与自己互关"));
     return {
       loggedIn,
       verified,
@@ -8423,8 +8583,10 @@
       pillText,
       overviewName: loggedIn ? loggedName : "尚未登录抖音账号",
       wizardName: loggedIn ? loggedName : "暂未登录抖音",
-      overviewStatus: dy?.status_text || (loggedIn ? defaultLoggedStatus : "建议使用专用小号扫码并与自己互关"),
-      wizardStatus: dy?.status_text || (loggedIn ? defaultLoggedStatus : "请用专用小号扫码并与自己互关，保护主号且私信更稳定"),
+      overviewStatus: dy?.status_text || fallbackStatus,
+      wizardStatus: dy?.status_text || (dy?.captcha_tripped
+        ? cooldownStatus
+        : (loggedIn ? defaultLoggedStatus : "请用专用小号扫码并与自己互关，保护主号且私信更稳定")),
     };
   }
 
@@ -8493,6 +8655,9 @@
         ? (importedNick ? `抖音登录已核验：${importedNick}` : (res.message || "已导入抖音登录凭证，请刷新状态核验用户名"))
         : (res.message || (importedNick ? `B 站账号导入成功：${importedNick}` : "B 站账号导入成功"));
       showToast(successMsg, "success", 3800);
+      if (String(res?.dm_warning || "").trim()) {
+        showToast(String(res.dm_warning).trim(), "warning", 6500);
+      }
       if (state.qr.open) closeQrModal();
       await refreshAll(true);
       if (state.activeTab === "wizard" && !res?.cached_offline) {
@@ -8821,10 +8986,12 @@
     }
   }
 
-  async function handleResetBreakers() {
+  async function handleResetBreakers(key = "") {
+    const breakerKey = typeof key === "string" ? key.trim() : "";
     try {
-      await apiPost("breaker/reset", {});
-      showToast("已解除冷却保护状态", "success");
+      const payload = breakerKey ? { key: breakerKey } : {};
+      await apiPost("breaker/reset", payload);
+      showToast(breakerKey === "browser_captcha" ? "已解除抖音安全冷却保护" : "已解除冷却保护状态", "success");
       await refreshAll(true);
     } catch (err) {
       showToast(err.message || "解除冷却失败", "error");
@@ -8938,8 +9105,12 @@
     $("btn-close-selftest").addEventListener("click", () => {
       $("selftest-panel").hidden = true;
     });
-    $("btn-reset-all-breakers").addEventListener("click", handleResetBreakers);
-    $("btn-clear-breakers-quick").addEventListener("click", handleResetBreakers);
+    $("btn-reset-all-breakers").addEventListener("click", () => handleResetBreakers(""));
+    const dyResetCooldownBtn = $("btn-dy-reset-cooldown");
+    if (dyResetCooldownBtn) {
+      dyResetCooldownBtn.addEventListener("click", () => handleResetBreakers("browser_captcha"));
+    }
+    $("btn-clear-breakers-quick").addEventListener("click", () => handleResetBreakers(""));
     $("btn-open-sandbox-quick").addEventListener("click", () => switchTab("sandbox"));
 
     // Wizard stepper & nav buttons (4 steps)

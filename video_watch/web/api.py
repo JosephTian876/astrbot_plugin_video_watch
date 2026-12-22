@@ -36,7 +36,7 @@ from ..models import (
     VALID_DECISION_SCENES,
     is_unlimited_cap,
 )
-from ..network import validate_proxy_url
+from ..network import validate_cdp_url, validate_proxy_url
 from ..provider_guard import host_chat_providers_ready, host_stt_providers_ready
 from .cover_helper import CoverBackfillManager, CoverProxyFetcher
 
@@ -823,6 +823,8 @@ def _validate_config_value(
             raise ValueError(f"配置项 {full_key} 仅支持以下选项：{options}")
         if full_key == "network.proxy_url" and sval:
             sval = validate_proxy_url(sval)
+        elif full_key == "browser.cdp_url":
+            sval = validate_cdp_url(sval)
         return sval
 
     return copy.deepcopy(value)
@@ -1749,6 +1751,25 @@ class VideoWatchWebAPI:
         dy_snap = shared_browser.status_snapshot() if shared_browser is not None else {}
         dy_logged = bool(dy_snap.get("is_logged_in", False))
         dy_captcha = bool(dy_snap.get("captcha_tripped", False))
+        dy_effective_headless = self._effective_douyin_headless(shared_browser, dy_snap)
+        watch_cfg_obj = getattr(self.plugin, "watch_config", None)
+        browser_cfg = cfg.get("browser", {}) if isinstance(cfg.get("browser"), Mapping) else {}
+        dy_cdp_mode = (
+            bool(dy_snap.get("cdp_mode"))
+            if "cdp_mode" in dy_snap
+            else bool(
+                str(
+                    browser_cfg.get("cdp_url")
+                    or getattr(watch_cfg_obj, "browser_cdp_url", "")
+                    or ""
+                ).strip()
+            )
+        )
+        dy_cdp_connected = bool(dy_snap.get("cdp_connected", False))
+        dy_snap_captcha_rem = max(
+            0,
+            int(math.ceil(_safe_float(dy_snap.get("captcha_remaining_s", 0), 0.0, lo=0.0))),
+        )
         dy_uid = str(
             (getattr(dm_client, "self_uid", "") if dm_client is not None else "")
             or dy_snap.get("self_uid", "")
@@ -1774,14 +1795,6 @@ class VideoWatchWebAPI:
             )
         )
         dy_nick = dy_nick_real if dy_logged else ""
-        if dy_captcha:
-            dy_status_text = "遇到安全验证，已暂停保护"
-        elif dy_logged and dy_verified:
-            dy_status_text = "已在线核验（账号在线，可用于刷抖音与私信）"
-        elif dy_logged:
-            dy_status_text = "已导入登录凭证（尚未在线核验用户名，可点「刷新状态」复核或点「退出登录」清除）"
-        else:
-            dy_status_text = "未登录（免登录也可直接看链接）"
 
         # Bilibili account snapshot (never exposes SESSDATA/bili_jct!)
         bili_auth = getattr(self.plugin, "bili_auth", None)
@@ -1906,6 +1919,30 @@ class VideoWatchWebAPI:
             }
             for item in raw_breakers
         ]
+        dy_store_captcha_rem = max(
+            (
+                int(item.get("remaining_s", 0))
+                for item in breakers
+                if item.get("key") == "browser_captcha"
+            ),
+            default=0,
+        )
+        dy_captcha_remaining_s = max(dy_snap_captcha_rem, dy_store_captcha_rem)
+        dy_captcha = bool(dy_captcha or dy_captcha_remaining_s > 0)
+        if dy_captcha:
+            dy_status_text = (
+                "安全冷却保护中（仅暂停抖音自动刷片与抖音私信；粘贴抖音链接看片、抖音热榜与 B 站均正常可用）"
+            )
+        elif dy_cdp_mode and dy_cdp_connected and dy_logged and dy_verified:
+            dy_status_text = "已接管本机浏览器并在线核验（账号在线，可用于刷抖音与私信）"
+        elif dy_logged and dy_verified:
+            dy_status_text = "已在线核验（账号在线，可用于刷抖音与私信）"
+        elif dy_logged:
+            dy_status_text = "已导入登录凭证（尚未在线核验用户名，可点「刷新状态」复核或点「退出登录」清除）"
+        elif dy_cdp_mode and dy_cdp_connected:
+            dy_status_text = "已接管本机浏览器（尚未检测到抖音登录，请在本机浏览器登录抖音后刷新状态）"
+        else:
+            dy_status_text = "未登录（免登录也可直接看链接）"
         watchlist_pending_count = 0
         if store is not None and callable(getattr(store, "list_watchlist", None)):
             try:
@@ -2090,6 +2127,11 @@ class VideoWatchWebAPI:
                         "avatar": dy_avatar if dy_logged else "",
                         "status_text": dy_status_text,
                         "captcha_tripped": dy_captcha,
+                        "effective_headless": dy_effective_headless,
+                        "cdp_mode": dy_cdp_mode,
+                        "cdp_connected": dy_cdp_connected,
+                        "captcha_remaining_s": dy_captcha_remaining_s,
+                        "http_watch_available": True,
                     },
                     "bilibili": {
                         "logged_in": bili_logged,
@@ -2786,6 +2828,116 @@ class VideoWatchWebAPI:
     # 9, 10, 11, 12. Douyin QR Auth, Logout & Emergency Cookie Import
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _callable_accepts_kwarg(fn: Callable[..., Any], kwarg: str) -> bool:
+        """Return True iff `fn` accepts `kwarg` directly or via **kwargs."""
+        try:
+            sig = inspect.signature(fn)
+        except (TypeError, ValueError):
+            return False
+        if kwarg in sig.parameters:
+            return True
+        return any(
+            param.kind == inspect.Parameter.VAR_KEYWORD
+            for param in sig.parameters.values()
+        )
+
+    def _effective_douyin_headless(
+        self,
+        shared_browser: Any,
+        dy_snap: Mapping[str, Any] | None = None,
+    ) -> bool:
+        if isinstance(dy_snap, Mapping) and dy_snap.get("effective_headless") is not None:
+            return bool(dy_snap.get("effective_headless"))
+        if shared_browser is not None:
+            snap_fn = getattr(shared_browser, "status_snapshot", None)
+            if callable(snap_fn):
+                try:
+                    snap = snap_fn()
+                    if isinstance(snap, Mapping) and snap.get("effective_headless") is not None:
+                        return bool(snap.get("effective_headless"))
+                except Exception:
+                    pass
+            eff = getattr(shared_browser, "_effective_headless", None)
+            if eff is not None:
+                return bool(eff)
+        watch_cfg = getattr(self.plugin, "watch_config", None)
+        return bool(getattr(watch_cfg, "browser_headless", False))
+
+    def _is_douyin_dm_enabled(self) -> bool:
+        try:
+            info = self._inspect_platform_status("douyin", "douyin_main", "抖音私信")
+            return bool(info.get("enabled", False))
+        except Exception:
+            return False
+
+    async def _reset_douyin_auth_breakers(self, *, clear_memory_captcha: bool = True) -> None:
+        store = getattr(self.plugin, "store", None)
+        if store is not None and callable(getattr(store, "reset_circuit", None)):
+            for key in ("browser_captcha", "browser_login_wall"):
+                try:
+                    await store.reset_circuit(key)
+                except Exception as exc:
+                    logger.debug(
+                        "[%s] Failed resetting Douyin circuit %s: %s",
+                        PLUGIN_NAME,
+                        key,
+                        exc,
+                    )
+        if clear_memory_captcha:
+            shared_browser = getattr(self.plugin, "shared_browser", None)
+            clear_fn = getattr(shared_browser, "clear_captcha", None) if shared_browser is not None else None
+            if callable(clear_fn):
+                try:
+                    clear_fn()
+                except Exception as exc:
+                    logger.debug(
+                        "[%s] shared_browser.clear_captcha failed: %s",
+                        PLUGIN_NAME,
+                        exc,
+                    )
+
+    async def _safe_hydrate_douyin_dm(self, shared_browser: Any) -> tuple[str, bool]:
+        """Hydrate Douyin DM chat page ONLY when Douyin DM adapter is enabled; never swallow errors."""
+        if not self._is_douyin_dm_enabled():
+            return "", False
+        dm_client = getattr(self.plugin, "dm_client", None)
+        if dm_client is None:
+            return "", False
+        ensure_chat = getattr(dm_client, "ensure_chat_ready", None)
+        if not callable(ensure_chat):
+            return "", False
+        try:
+            await asyncio.wait_for(ensure_chat(), timeout=6.0)
+        except Exception as exc:
+            err_name = type(exc).__name__
+            is_captcha = (
+                "captcha" in err_name.lower()
+                or "captcha" in str(exc).lower()
+                or bool(getattr(shared_browser, "captcha_tripped", False))
+            )
+            logger.warning(
+                "[%s] Douyin DM ensure_chat_ready after login failed (%s, captcha=%s)",
+                PLUGIN_NAME,
+                err_name,
+                is_captcha,
+            )
+            if is_captcha:
+                return (
+                    "抖音登录已生效，但初始化抖音私信页时触发了平台安全验证，私信功能已暂停保护（不影响粘贴链接看片与热榜）。",
+                    True,
+                )
+            return (
+                f"抖音登录已生效，但抖音私信通道暂未就绪（{err_name}），不影响粘贴抖音链接看片与热榜。",
+                False,
+            )
+        if bool(getattr(shared_browser, "captcha_tripped", False)):
+            return (
+                "抖音登录已生效，但私信页触发了平台安全验证，私信功能已暂时保护暂停（不影响粘贴链接看片与热榜）。",
+                True,
+            )
+        return "", False
+
     async def api_douyin_qr_start(self) -> dict[str, Any]:
         self._require_operator()
         ensure = getattr(self.plugin, "_ensure_initialized", None)
@@ -2801,8 +2953,13 @@ class VideoWatchWebAPI:
         try:
             cap_bytes = getattr(shared_browser, "capture_login_qr_bytes", None)
             if callable(cap_bytes):
+                cap_coro = (
+                    cap_bytes(allow_manual_verify=True)
+                    if self._callable_accepts_kwarg(cap_bytes, "allow_manual_verify")
+                    else cap_bytes()
+                )
                 qr_bytes, login_res = await asyncio.wait_for(
-                    cap_bytes(),
+                    cap_coro,
                     timeout=DOUYIN_QR_START_TIMEOUT_S,
                 )
             else:
@@ -2813,8 +2970,14 @@ class VideoWatchWebAPI:
                 qr_base.mkdir(parents=True, exist_ok=True)
                 tmp_path = qr_base / f"vw_dy_qr_{uuid4().hex[:10]}.png"
                 try:
+                    cap_file = shared_browser.capture_login_qr
+                    cap_coro = (
+                        cap_file(tmp_path, allow_manual_verify=True)
+                        if self._callable_accepts_kwarg(cap_file, "allow_manual_verify")
+                        else cap_file(tmp_path)
+                    )
                     login_res = await asyncio.wait_for(
-                        shared_browser.capture_login_qr(tmp_path),
+                        cap_coro,
                         timeout=DOUYIN_QR_START_TIMEOUT_S,
                     )
                     if tmp_path.is_file():
@@ -2854,24 +3017,86 @@ class VideoWatchWebAPI:
                         "qr_data_uri": "",
                         "expires_in_s": 0,
                         "status": "captcha",
-                        "message": "抖音登录页触发安全验证，已中止保护（绝不绕过验证码）。请稍后重试或使用应急方式。",
+                        "effective_headless": self._effective_douyin_headless(shared_browser),
+                        "message": "抖音登录页触发安全验证，已中止保护（绝不绕过验证码）。请稍后重试或使用凭证导入。",
                     }
                 )
             return _err(f"获取抖音登录二维码失败：{exc}", code="douyin_qr_failed")
 
+        login_reason = str(getattr(login_res, "reason", "") or "").strip() if login_res is not None else ""
+        res_headless = getattr(login_res, "effective_headless", None) if login_res is not None else None
+        eff_headless = (
+            bool(res_headless)
+            if res_headless is not None
+            else self._effective_douyin_headless(shared_browser)
+        )
+
+        if login_reason == "manual_verify_required":
+            session_id = f"dy_{uuid4().hex[:16]}"
+            self._prune_qr_sessions(self._douyin_qr_sessions)
+            expires_at = time.time() + QR_SESSION_TTL_S
+            qr_url = str(getattr(login_res, "qr_url", "") or "").strip()
+            self._douyin_qr_sessions[session_id] = {
+                "qr_png_bytes": bytes(qr_bytes) if qr_bytes else b"",
+                "qr_url": qr_url,
+                "created_at": time.time(),
+                "expires_at": expires_at,
+                "manual_verify": True,
+            }
+            qr_uri = (
+                f"data:image/png;base64,{base64.b64encode(bytes(qr_bytes)).decode('ascii')}"
+                if qr_bytes
+                else ""
+            )
+            return _ok(
+                {
+                    "session_id": session_id,
+                    "qr_data_uri": qr_uri,
+                    "qr_url": qr_url,
+                    "expires_in_s": int(QR_SESSION_TTL_S),
+                    "status": "manual_verify_required",
+                    "effective_headless": False,
+                    "captcha_triggered": True,
+                    "message": "抖音浏览器窗口已弹出官方安全验证，请切到弹出的本机窗口手动完成验证并扫码登录，本页将自动检测登录状态（绝不自动绕过验证码）。",
+                }
+            )
+
+        if login_reason == "headless_captcha":
+            store = getattr(self.plugin, "store", None)
+            if store is not None:
+                await store.open_circuit(
+                    "browser_captcha",
+                    "headless_captcha",
+                    cooldown_seconds=self._captcha_cooldown_seconds(),
+                )
+            return _ok(
+                {
+                    "session_id": "",
+                    "qr_data_uri": "",
+                    "qr_url": "",
+                    "expires_in_s": 0,
+                    "status": "headless_captcha",
+                    "effective_headless": True,
+                    "captcha_triggered": True,
+                    "message": "当前运行在无头/服务器环境，抖音触发了官方图形验证且无法弹窗操作。请切换「凭证 / 文件导入」：在本机桌面浏览器登录抖音后复制 cURL 或导出完整凭证文件导入（或在桌面环境配置本机浏览器接管）。",
+                }
+            )
+
         if login_res is not None and getattr(login_res, "ok", False) and not qr_bytes:
+            await self._reset_douyin_auth_breakers()
             return _ok(
                 {
                     "session_id": "",
                     "qr_data_uri": "",
                     "expires_in_s": 0,
                     "status": "logged_in",
+                    "effective_headless": eff_headless,
                     "message": "抖音账号已处于登录状态，无需重复扫码",
                 }
             )
 
         if not qr_bytes:
-            reason = str(getattr(login_res, "reason", "") or "未能截取二维码画面")
+            reason = login_reason or "未能截取二维码画面"
             return _err(f"获取抖音登录二维码失败：{reason}", code="douyin_qr_empty")
 
         session_id = f"dy_{uuid4().hex[:16]}"
@@ -2883,6 +3108,7 @@ class VideoWatchWebAPI:
             "qr_url": qr_url,
             "created_at": time.time(),
             "expires_at": expires_at,
+            "manual_verify": False,
         }
         b64_png = base64.b64encode(bytes(qr_bytes)).decode("ascii")
         return _ok(
@@ -2892,6 +3118,7 @@ class VideoWatchWebAPI:
                 "qr_url": qr_url,
                 "expires_in_s": int(QR_SESSION_TTL_S),
                 "status": "waiting",
+                "effective_headless": eff_headless,
                 "message": "请使用抖音专用小号 App 扫描二维码",
             }
         )
@@ -2907,7 +3134,7 @@ class VideoWatchWebAPI:
         if shared_browser is None:
             return _err("抖音共享浏览器未初始化", code="browser_unavailable")
 
-        if getattr(shared_browser, "captcha_tripped", False):
+        if getattr(shared_browser, "captcha_tripped", False) and not sess.get("manual_verify"):
             self._douyin_qr_sessions.pop(session_id, None)
             return _ok({"status": "captcha", "message": "登录过程触发安全验证，已暂停保护"})
 
@@ -2920,11 +3147,44 @@ class VideoWatchWebAPI:
         try:
             poll_once = getattr(shared_browser, "poll_login_once", None)
             if callable(poll_once):
-                poll_res = await poll_once()
+                poll_res = (
+                    await poll_once(allow_manual_verify=True)
+                    if self._callable_accepts_kwarg(poll_once, "allow_manual_verify")
+                    else await poll_once()
+                )
                 logged = bool(getattr(poll_res, "ok", False))
-                if not logged and str(getattr(poll_res, "reason", "")) == "browser_closed":
+                poll_reason = str(getattr(poll_res, "reason", "") or "").strip()
+                if not logged and poll_reason == "browser_closed":
                     self._douyin_qr_sessions.pop(session_id, None)
                     return _ok({"status": "expired", "message": "登录窗口已关闭，请重新获取二维码"})
+                if not logged and poll_reason == "manual_verify_required":
+                    sess["manual_verify"] = True
+                    return _ok(
+                        {
+                            "status": "manual_verify_required",
+                            "session_id": session_id,
+                            "effective_headless": False,
+                            "captcha_triggered": True,
+                            "message": "抖音浏览器窗口已弹出官方安全验证，请在弹出的本机窗口手动完成验证并扫码登录，完成后本页会自动检测同步。",
+                        }
+                    )
+                if not logged and poll_reason == "headless_captcha":
+                    self._douyin_qr_sessions.pop(session_id, None)
+                    store = getattr(self.plugin, "store", None)
+                    if store is not None:
+                        await store.open_circuit(
+                            "browser_captcha",
+                            "headless_captcha",
+                            cooldown_seconds=self._captcha_cooldown_seconds(),
+                        )
+                    return _ok(
+                        {
+                            "status": "headless_captcha",
+                            "effective_headless": True,
+                            "captcha_triggered": True,
+                            "message": "当前运行在无头/服务器环境，抖音触发了官方图形验证且无法弹窗操作。请切换「凭证 / 文件导入」粘贴本机已登录浏览器的 cURL 或凭证文件。",
+                        }
+                    )
             else:
                 try:
                     logged = await shared_browser.check_login_session(launch_if_needed=False)
@@ -2951,12 +3211,13 @@ class VideoWatchWebAPI:
 
         if logged:
             self._douyin_qr_sessions.pop(session_id, None)
+            res_dm_warning = str(getattr(poll_res, "dm_warning", "") or "").strip()
+            res_captcha_triggered = bool(getattr(poll_res, "captcha_triggered", False))
+            await self._reset_douyin_auth_breakers(clear_memory_captcha=not res_captcha_triggered)
+            dm_warn_extra, dm_cap_extra = await self._safe_hydrate_douyin_dm(shared_browser)
+            dm_warning = res_dm_warning or dm_warn_extra
+            dm_captcha_triggered = bool(res_captcha_triggered or dm_cap_extra)
             dm_client = getattr(self.plugin, "dm_client", None)
-            if dm_client is not None:
-                try:
-                    await dm_client.ensure_chat_ready()
-                except Exception:
-                    pass
             dy_snap = (
                 shared_browser.status_snapshot()
                 if callable(getattr(shared_browser, "status_snapshot", None))
@@ -2984,10 +3245,14 @@ class VideoWatchWebAPI:
                 {
                     "status": "logged_in",
                     "message": "抖音扫码登录成功",
+                    "dm_warning": dm_warning,
+                    "captcha_triggered": dm_captcha_triggered,
                     "account": {"uid": uid, "nickname": nick, "avatar": avatar},
                 }
             )
 
+        if sess.get("manual_verify"):
+            sess["manual_verify"] = False
         return _ok({"status": "waiting", "message": "等待手机扫码并确认登录..."})
 
     async def api_douyin_logout(self) -> dict[str, Any]:
@@ -3041,14 +3306,22 @@ class VideoWatchWebAPI:
         if shared_browser is None:
             return _err("抖音共享浏览器未初始化", code="browser_unavailable")
 
+        dy_dm_enabled = self._is_douyin_dm_enabled()
+        import_fn = shared_browser.import_cookies
         try:
-            res = await shared_browser.import_cookies(raw_cookie)
+            if self._callable_accepts_kwarg(import_fn, "hydrate_chat"):
+                res = await import_fn(raw_cookie, hydrate_chat=dy_dm_enabled)
+            else:
+                res = await import_fn(raw_cookie)
         except Exception as exc:
             return _err(f"导入失败：{type(exc).__name__}", code="cookie_import_failed")
 
         ok = bool(getattr(res, "ok", False))
         reason = str(getattr(res, "reason", "") or "")
         if ok:
+            res_dm_warning = str(getattr(res, "dm_warning", "") or "").strip()
+            res_captcha_triggered = bool(getattr(res, "captcha_triggered", False))
+            await self._reset_douyin_auth_breakers(clear_memory_captcha=not res_captcha_triggered)
             dy_snap = (
                 shared_browser.status_snapshot()
                 if callable(getattr(shared_browser, "status_snapshot", None))
@@ -3079,6 +3352,8 @@ class VideoWatchWebAPI:
                         "ok": True,
                         "cached_offline": True,
                         "message": msg,
+                        "dm_warning": res_dm_warning,
+                        "captcha_triggered": res_captcha_triggered,
                         "account": {
                             "uid": uid,
                             "nickname": nick,
@@ -3088,13 +3363,13 @@ class VideoWatchWebAPI:
                     }
                 )
             dm_client = getattr(self.plugin, "dm_client", None)
-            if dm_client is not None:
-                ensure_chat = getattr(dm_client, "ensure_chat_ready", None)
-                if callable(ensure_chat):
-                    try:
-                        await asyncio.wait_for(ensure_chat(), timeout=6.0)
-                    except Exception:
-                        pass
+            dm_warn_extra, dm_cap_extra = (
+                await self._safe_hydrate_douyin_dm(shared_browser)
+                if dy_dm_enabled
+                else ("", False)
+            )
+            dm_warning = res_dm_warning or dm_warn_extra
+            captcha_triggered = bool(res_captcha_triggered or dm_cap_extra)
             dy_snap = (
                 shared_browser.status_snapshot()
                 if callable(getattr(shared_browser, "status_snapshot", None))
@@ -3134,6 +3409,8 @@ class VideoWatchWebAPI:
                 {
                     "ok": True,
                     "message": msg,
+                    "dm_warning": dm_warning,
+                    "captcha_triggered": captcha_triggered,
                     "account": {
                         "uid": uid,
                         "nickname": nick,

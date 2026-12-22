@@ -32,7 +32,11 @@ from typing import Any
 from urllib.parse import urlparse
 
 from ...models import DmLoginResult, HealthStatus, WatchConfig
-from ...network import resolve_httpx_proxy_kwargs, resolve_playwright_proxy
+from ...network import (
+    resolve_httpx_proxy_kwargs,
+    resolve_playwright_proxy,
+    validate_cdp_url,
+)
 from ..base import BrowserUnavailableError, CaptchaError
 
 import httpx
@@ -40,6 +44,13 @@ from astrbot.api import logger
 
 DOUYIN_HOME_URL = "https://www.douyin.com/"
 DOUYIN_CHAT_URL = "https://www.douyin.com/chat"
+_DOUYIN_COOKIE_EXPORT_URLS: tuple[str, ...] = (
+    "https://www.douyin.com/",
+    "https://sso.douyin.com/",
+    "https://creator.douyin.com/",
+    "https://www.iesdouyin.com/",
+    "https://www.bytedance.com/",
+)
 DOUYIN_SELF_PROFILE_API_URL = (
     "https://www.douyin.com/aweme/v1/web/user/profile/self/"
     "?device_platform=webapp&aid=6383&channel=channel_pc_web"
@@ -1567,25 +1578,10 @@ def _is_same_process_alive(pid: int, expected_create_time: float | None = None) 
 
 def _validate_loopback_cdp_url(raw: str) -> str:
     """Validate that a CDP URL strictly targets local loopback (`127.0.0.1` / `localhost` / `::1`)."""
-    text = str(raw or "").strip()
-    if not text:
-        return ""
     try:
-        parsed = urlparse(text)
+        return validate_cdp_url(raw)
     except ValueError:
         return ""
-    if parsed.scheme.lower() not in ("http", "ws"):
-        return ""
-    host = (parsed.hostname or "").strip().lower()
-    if host not in ("127.0.0.1", "localhost", "::1"):
-        return ""
-    try:
-        port = parsed.port
-    except ValueError:
-        return ""
-    if port is None or port < 1 or port > 65535:
-        return ""
-    return text
 
 
 def _read_loopback_cdp_endpoint(profile_dir: Path | str) -> str:
@@ -1648,7 +1644,7 @@ class SharedBrowserManager:
         self.is_shutting_down: bool = False
         self.is_logged_in: bool = False
         self.account_verified: bool = False
-        self.captcha_tripped: bool = False
+        self._captcha_tripped_until: float = 0.0
         self.captcha_reason: str = ""
         self.self_uid: str = ""
         self.self_nickname: str = ""
@@ -1660,6 +1656,8 @@ class SharedBrowserManager:
         self._browser_pid: int | None = None
         self._browser_create_time: float | None = None
         self._cdp_endpoint: str = ""
+        self._external_cdp_attached: bool = False
+        self._external_cdp_browser: Any = None
         self.context_generation: int = 0
         self.last_cookie_inject_at: float = 0.0
         self.disconnect_recycle_count: int = 0
@@ -1749,8 +1747,49 @@ class SharedBrowserManager:
 
         self._idle_task = loop.create_task(_teardown_on_captcha())
 
-    def mark_captcha(self, reason: str) -> None:
-        self.captcha_tripped = True
+    def _default_captcha_cooldown_s(self) -> float:
+        raw = getattr(self.config, "circuit_breaker_cooldown_s", 7200)
+        try:
+            val = float(raw)
+        except (TypeError, ValueError):
+            val = 7200.0
+        return max(60.0, val) if val > 0.0 else 7200.0
+
+    def captcha_remaining_s(self) -> float:
+        """Seconds remaining until in-memory `captcha_tripped` auto-expires (`0.0` if clear/expired)."""
+        if self._captcha_tripped_until <= 0.0:
+            return 0.0
+        rem = float(self._captcha_tripped_until) - float(self._clock())
+        if rem <= 0.0:
+            self._captcha_tripped_until = 0.0
+            self.captcha_reason = ""
+            return 0.0
+        return rem
+
+    @property
+    def captcha_tripped(self) -> bool:
+        return self.captcha_remaining_s() > 0.0
+
+    @captcha_tripped.setter
+    def captcha_tripped(self, value: bool) -> None:
+        if bool(value):
+            self._captcha_tripped_until = float(self._clock()) + self._default_captcha_cooldown_s()
+        else:
+            self._captcha_tripped_until = 0.0
+            self.captcha_reason = ""
+
+    def mark_captcha(
+        self,
+        reason: str,
+        *,
+        cooldown_seconds: float | None = None,
+    ) -> None:
+        eff_cd = (
+            max(1.0, float(cooldown_seconds))
+            if cooldown_seconds is not None and float(cooldown_seconds) > 0.0
+            else self._default_captcha_cooldown_s()
+        )
+        self._captcha_tripped_until = float(self._clock()) + eff_cd
         self.captcha_reason = reason[:300]
         if (
             self._context is not None
@@ -1760,8 +1799,55 @@ class SharedBrowserManager:
             self._schedule_immediate_captcha_teardown()
 
     def clear_captcha(self) -> None:
-        self.captcha_tripped = False
+        self._captcha_tripped_until = 0.0
         self.captcha_reason = ""
+
+    def _is_effective_headless(self) -> bool:
+        if self._external_cdp_attached:
+            return False
+        if self._effective_headless is not None:
+            return bool(self._effective_headless)
+        return _should_force_headless(bool(self.config.browser_headless))
+
+    def _configured_cdp_url(self) -> str:
+        """Return validated loopback `browser.cdp_url` if configured, or `""`."""
+        raw = str(getattr(self.config, "browser_cdp_url", "") or "").strip()
+        if not raw:
+            return ""
+        try:
+            return validate_cdp_url(raw)
+        except ValueError as exc:
+            raise BrowserUnavailableError(f"本机浏览器调试地址配置无效：{exc}") from exc
+
+    async def _read_context_cookies_locked(self, ctx: Any) -> list[dict[str, Any]]:
+        """Read multi-subdomain Douyin/ByteDance cookies from a context (mock-safe fallback)."""
+        cookies_fn = getattr(ctx, "cookies", None)
+        if not callable(cookies_fn):
+            return []
+        try:
+            res = await asyncio.wait_for(
+                cookies_fn(list(_DOUYIN_COOKIE_EXPORT_URLS)), timeout=3.0
+            )
+        except TypeError:
+            res = await asyncio.wait_for(cookies_fn(DOUYIN_HOME_URL), timeout=3.0)
+        if not isinstance(res, list):
+            return []
+        out: list[dict[str, Any]] = []
+        seen: set[tuple[str, str, str]] = set()
+        for entry in res:
+            if not isinstance(entry, Mapping):
+                continue
+            name = str(entry.get("name") or "").strip()
+            if not name:
+                continue
+            dom = str(entry.get("domain") or ".douyin.com").strip().lower()
+            path = str(entry.get("path") or "/").strip() or "/"
+            key = (name.lower(), dom, path)
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append(dict(entry))
+        return out
 
     def set_dm_pinned(self, pinned: bool) -> None:
         self._dm_pinned = bool(pinned)
@@ -2201,15 +2287,12 @@ class SharedBrowserManager:
     async def _teardown_locked(self) -> None:
         self._cancel_idle_timer()
         ctx = self._context
+        was_external = bool(self._external_cdp_attached)
         if ctx is not None and self.is_logged_in:
             try:
-                cookies_fn = getattr(ctx, "cookies", None)
-                if callable(cookies_fn):
-                    cookies = await asyncio.wait_for(
-                        cookies_fn(DOUYIN_HOME_URL), timeout=3.0
-                    )
-                    if _has_valid_sessionid(cookies) and isinstance(cookies, list):
-                        self._save_cookie_cache(cookies)
+                cookies = await self._read_context_cookies_locked(ctx)
+                if _has_valid_sessionid(cookies) and cookies:
+                    self._save_cookie_cache(cookies)
             except Exception as exc:
                 logger.debug("Pre-teardown Douyin cookie cache flush skipped: %s", exc)
         login_page = self._login_page
@@ -2217,6 +2300,8 @@ class SharedBrowserManager:
         chat_page = self._chat_page
         self._chat_page = None
         self._context = None
+        self._external_cdp_attached = False
+        self._external_cdp_browser = None
         pw_mgr = self._pw_manager
         self._pw_manager = None
         self._playwright = None
@@ -2226,12 +2311,25 @@ class SharedBrowserManager:
         self._effective_headless = None
         self._window_minimized = False
 
+        # Close ONLY plugin-owned pages (never close pre-existing user tabs in external CDP mode).
         for page in (login_page, chat_page):
             if page is not None:
                 try:
                     await page.close()
                 except Exception:
                     pass
+
+        if was_external:
+            # External CDP hard redlines: NEVER call ctx.close() and NEVER reap/kill user's browser PID!
+            self._browser_pid = None
+            self._browser_create_time = None
+            if pw_mgr is not None:
+                try:
+                    await pw_mgr.__aexit__(None, None, None)
+                except Exception as exc:
+                    logger.debug("Error detaching external CDP Patchright manager: %s", exc)
+            return
+
         if ctx is not None:
             try:
                 await ctx.close()
@@ -2249,7 +2347,7 @@ class SharedBrowserManager:
     def _should_recycle_locked(self, *, rss_mb: float | None = None) -> str:
         if self._context is None:
             return ""
-        browser = getattr(self._context, "browser", None)
+        browser = getattr(self._context, "browser", None) or self._external_cdp_browser
         if browser is not None:
             is_conn = getattr(browser, "is_connected", None)
             if callable(is_conn):
@@ -2258,6 +2356,10 @@ class SharedBrowserManager:
                         return "browser_disconnected"
                 except Exception:
                     return "browser_disconnected"
+
+        # External CDP browser is owned by the user; never force-recycle on RSS/hour/run count.
+        if self._external_cdp_attached:
+            return ""
 
         now_dt = self._now_dt_fn()
         today_str = now_dt.strftime("%Y-%m-%d")
@@ -2380,6 +2482,76 @@ class SharedBrowserManager:
         )
         return reattached_ctx
 
+    async def _connect_external_cdp_locked(self, cdp_url: str) -> Any:
+        """Attach to a user-owned local Chrome/Edge browser via loopback CDP.
+
+        Hard safety invariants:
+        - Strictly loopback-only (`validate_cdp_url` already enforced).
+        - Never launches managed Edge silently on failure.
+        - Never tracks or kills external browser PID, never closes user context/tabs,
+          never minimizes user window, and never clears user's browser cookies.
+        """
+        factory = self._playwright_factory or _import_patchright_async()
+        pw_mgr = factory()
+        try:
+            pw = await pw_mgr.__aenter__()
+            connect_fn = getattr(getattr(pw, "chromium", None), "connect_over_cdp", None)
+            if not callable(connect_fn):
+                raise BrowserUnavailableError(
+                    "当前浏览器驱动不支持 connect_over_cdp，无法接管本机浏览器。"
+                )
+            try:
+                browser = await connect_fn(cdp_url, timeout=8000)
+            except TypeError:
+                browser = await connect_fn(cdp_url)
+            contexts = list(getattr(browser, "contexts", ()) or ())
+            if not contexts:
+                new_ctx_fn = getattr(browser, "new_context", None)
+                if callable(new_ctx_fn):
+                    contexts = [await new_ctx_fn()]
+            if not contexts:
+                raise BrowserUnavailableError(
+                    f"已连接本机调试地址（{cdp_url}），但未发现可用浏览器上下文。"
+                )
+            ctx = contexts[0]
+        except BrowserUnavailableError:
+            try:
+                await pw_mgr.__aexit__(None, None, None)
+            except Exception:
+                pass
+            raise
+        except Exception as exc:
+            try:
+                await pw_mgr.__aexit__(None, None, None)
+            except Exception:
+                pass
+            concise = " ".join(str(exc).split())[:140]
+            raise BrowserUnavailableError(
+                f"无法连接本机浏览器调试地址（{cdp_url}）：{concise}。"
+                "请确认已使用 --remote-debugging-port 启动 Chrome/Edge，或清空「接管本机浏览器」配置以恢复内置浏览器。"
+            ) from exc
+
+        self._pw_manager = pw_mgr
+        self._playwright = pw
+        self._external_cdp_browser = browser
+        self._external_cdp_attached = True
+        self._context = ctx
+        self._browser_pid = None
+        self._browser_create_time = None
+        self._cdp_endpoint = cdp_url
+        self.active_browser_channel = "cdp-external"
+        self._effective_headless = False
+        self._window_minimized = False
+        self.context_generation += 1
+        self.runs_since_start = 0
+        self.last_recycle_at = self._clock()
+        self._last_daily_recycle_date = self._now_dt_fn().strftime("%Y-%m-%d")
+        logger.info(
+            "Attached SharedBrowserManager to external local browser via CDP (%s).",
+            cdp_url,
+        )
+        return ctx
+
     async def _ensure_context_locked(
         self,
         *,
@@ -2391,13 +2563,31 @@ class SharedBrowserManager:
         if not self.config.browser_enabled:
             raise BrowserUnavailableError("Browser backend is disabled in config.")
 
+        configured_cdp = self._configured_cdp_url()
+        if self._context is not None:
+            mode_mismatch = (
+                (bool(configured_cdp) and (not self._external_cdp_attached or self._cdp_endpoint != configured_cdp))
+                or (not configured_cdp and self._external_cdp_attached)
+            )
+            if mode_mismatch:
+                logger.info(
+                    "Browser CDP mode changed (configured=%s, attached=%s); detaching previous context.",
+                    bool(configured_cdp),
+                    self._external_cdp_attached,
+                )
+                await self._teardown_locked()
+
         rss_mb: float | None = None
-        if self._context is not None and self._rss_provider is None:
+        if self._context is not None and not self._external_cdp_attached and self._rss_provider is None:
             rss_mb = await asyncio.to_thread(self._estimate_rss_mb)
         recycle_reason = self._should_recycle_locked(rss_mb=rss_mb)
         allow_rebuild_now = bool(bypass_disconnect_cooldown)
 
-        if recycle_reason == "browser_disconnected":
+        if recycle_reason == "browser_disconnected" and self._external_cdp_attached:
+            logger.info("External CDP browser disconnected; detaching cleanly before reconnect.")
+            await self._teardown_locked()
+            allow_rebuild_now = True
+        elif recycle_reason == "browser_disconnected":
             reattached = await self._try_reconnect_over_cdp_locked()
             if reattached is None:
                 rem = 0.0 if bypass_disconnect_cooldown else self.disconnect_cooldown_remaining_s()
@@ -2440,20 +2630,40 @@ class SharedBrowserManager:
 
         if self._context is not None:
             if self._pending_cookie_wipe:
-                clear_fn = getattr(self._context, "clear_cookies", None)
-                if callable(clear_fn):
-                    try:
-                        await asyncio.wait_for(clear_fn(), timeout=3.0)
-                    except Exception:
-                        pass
+                if not self._external_cdp_attached:
+                    clear_fn = getattr(self._context, "clear_cookies", None)
+                    if callable(clear_fn):
+                        try:
+                            await asyncio.wait_for(clear_fn(), timeout=3.0)
+                        except Exception:
+                            pass
                 self._clear_cookie_cache()
                 self._pending_cookie_wipe = False
                 self.is_logged_in = False
                 self.account_verified = False
-            if interactive and self._window_minimized and not self._effective_headless:
+            if (
+                interactive
+                and self._window_minimized
+                and not self._effective_headless
+                and not self._external_cdp_attached
+            ):
                 await _set_browser_window_state(self._context, None, "normal")
                 self._window_minimized = False
             return self._context
+
+        if configured_cdp:
+            ctx = await self._connect_external_cdp_locked(configured_cdp)
+            if self._pending_cookie_wipe:
+                self._clear_cookie_cache()
+                self._pending_cookie_wipe = False
+                self.is_logged_in = False
+                self.account_verified = False
+            else:
+                try:
+                    await self._check_login_cookies_locked()
+                except Exception:
+                    pass
+            return ctx
 
         if not allow_rebuild_now:
             rem = self.disconnect_cooldown_remaining_s()
@@ -2567,6 +2777,10 @@ class SharedBrowserManager:
         temp_page: Any,
     ) -> None:
         """Close extra popup/stray tabs created during temp_tab and cap idle non-user tabs."""
+        # External CDP hard redline: never close tabs created while temp_tab runs,
+        # since the user may open new tabs in their own Chrome/Edge concurrently.
+        if self._external_cdp_attached:
+            return
         raw_pages = list(getattr(ctx, "pages", ()) or ())
         if not raw_pages:
             return
@@ -2596,7 +2810,7 @@ class SharedBrowserManager:
             except Exception:
                 pass
 
-        if not protected_ids:
+        if not protected_ids and not self._external_cdp_attached:
             remaining = [
                 p
                 for p in (getattr(ctx, "pages", ()) or ())
@@ -2628,9 +2842,13 @@ class SharedBrowserManager:
                     if self._effective_headless is not None
                     else bool(self.config.browser_headless)
                 )
-                if not self._is_login_active_locked() and _should_launch_minimized(
-                    effective_headless=eff_hl,
-                    background=bool(self.config.browser_background_window),
+                if (
+                    not self._external_cdp_attached
+                    and not self._is_login_active_locked()
+                    and _should_launch_minimized(
+                        effective_headless=eff_hl,
+                        background=bool(self.config.browser_background_window),
+                    )
                 ):
                     await _set_browser_window_state(ctx, page, "minimized")
                     self._window_minimized = True
@@ -2673,15 +2891,16 @@ class SharedBrowserManager:
                 except Exception:
                     page_closed = True
         if page is None or page_closed:
-            existing_pages = list(getattr(ctx, "pages", ()) or ())
             reuse = None
-            for p in existing_pages:
-                if p is self._login_page:
-                    continue
-                url = str(getattr(p, "url", "") or "")
-                if "/chat" in url or url in ("", "about:blank"):
-                    reuse = p
-                    break
+            if not self._external_cdp_attached:
+                existing_pages = list(getattr(ctx, "pages", ()) or ())
+                for p in existing_pages:
+                    if p is self._login_page:
+                        continue
+                    url = str(getattr(p, "url", "") or "")
+                    if "/chat" in url or url in ("", "about:blank"):
+                        reuse = p
+                        break
             page = reuse if reuse is not None else await ctx.new_page()
             if hasattr(page, "set_viewport_size"):
                 try:
@@ -2721,7 +2940,7 @@ class SharedBrowserManager:
 
     async def _check_login_cookies_locked(self) -> bool:
         if self._pending_cookie_wipe:
-            if self._context is not None:
+            if self._context is not None and not self._external_cdp_attached:
                 clear_fn = getattr(self._context, "clear_cookies", None)
                 if callable(clear_fn):
                     try:
@@ -2737,12 +2956,12 @@ class SharedBrowserManager:
             self.is_logged_in = False
             return False
         try:
-            cookies = await self._context.cookies(DOUYIN_HOME_URL)
+            cookies = await self._read_context_cookies_locked(self._context)
         except Exception:
             cookies = []
         logged_in = _has_valid_sessionid(cookies)
         self.is_logged_in = logged_in
-        if logged_in and isinstance(cookies, list) and cookies:
+        if logged_in and cookies:
             self._save_cookie_cache(cookies)
         return logged_in
 
@@ -2774,12 +2993,17 @@ class SharedBrowserManager:
                                 self.self_avatar = str(meta["avatar"])
                             if meta.get("verified"):
                                 self.account_verified = True
+                    has_cdp_cfg = False
+                    try:
+                        has_cdp_cfg = bool(self._configured_cdp_url())
+                    except BrowserUnavailableError:
+                        has_cdp_cfg = False
                     if (
                         not launch_if_needed
                         or not self.config.browser_enabled
                         or self.is_shutting_down
                         or self.captcha_tripped
-                        or not (self._has_persisted_profile() or cached_logged_in)
+                        or not (self._has_persisted_profile() or cached_logged_in or has_cdp_cfg)
                     ):
                         self.is_logged_in = bool(
                             cached_logged_in
@@ -2811,11 +3035,26 @@ class SharedBrowserManager:
             for sel in CAPTCHA_DOM_SELECTORS:
                 try:
                     loc = locator_fn(sel)
-                    if await loc.count() > 0:
-                        first = loc.first if hasattr(loc, "first") else loc
-                        is_vis = getattr(first, "is_visible", None)
-                        if not callable(is_vis) or await is_vis():
-                            return f"Captcha/verification element visible ({sel})"
+                    if await loc.count() <= 0:
+                        continue
+                    first = loc.first if hasattr(loc, "first") else loc
+                    is_vis = getattr(first, "is_visible", None)
+                    if callable(is_vis) and not await is_vis():
+                        continue
+                    bbox_fn = getattr(first, "bounding_box", None)
+                    if callable(bbox_fn):
+                        try:
+                            box = await bbox_fn()
+                        except Exception:
+                            box = None
+                        if box is None:
+                            continue
+                        if isinstance(box, Mapping):
+                            w = float(box.get("width") or 0.0)
+                            h = float(box.get("height") or 0.0)
+                            if w <= 0.0 or h <= 0.0:
+                                continue
+                    return f"Captcha/verification element visible ({sel})"
                 except Exception:
                     continue
         return None
@@ -2917,10 +3156,13 @@ class SharedBrowserManager:
         self,
         *,
         out_png_path: Path | None = None,
+        allow_manual_verify: bool = False,
     ) -> tuple[bytes | None, DmLoginResult]:
-        # Manual interactive QR login should never be blocked by a historical disconnect backoff.
+        # Manual interactive QR login should never be blocked by a stale captcha or disconnect backoff.
         self._disconnect_cooldown_until = 0.0
+        self.clear_captcha()
         ctx = await self._ensure_context_locked(bypass_disconnect_cooldown=True, interactive=True)
+        eff_headless = self._is_effective_headless()
 
         if await self._check_login_cookies_locked():
             page = await self._ensure_chat_page_locked(ensure_url=True)
@@ -2935,6 +3177,7 @@ class SharedBrowserManager:
                 self_nickname=nick,
                 avatar=self.self_avatar,
                 reason="already_logged_in",
+                effective_headless=eff_headless,
             )
 
         if self._login_page is not None:
@@ -3048,6 +3291,34 @@ class SharedBrowserManager:
             while time.monotonic() < deadline:
                 captcha_hit = await self._page_has_captcha(page)
                 if captcha_hit:
+                    if allow_manual_verify:
+                        if not eff_headless:
+                            # Headed desktop: keep the official login page visible for human verification.
+                            if not self._external_cdp_attached:
+                                await _set_browser_window_state(ctx, page, "normal")
+                                self._window_minimized = False
+                            return None, DmLoginResult(
+                                ok=False,
+                                platform="douyin",
+                                reason="manual_verify_required",
+                                effective_headless=False,
+                                captcha_triggered=True,
+                            )
+                        lp = self._login_page
+                        self._login_page = None
+                        if lp is not None:
+                            try:
+                                await lp.close()
+                            except Exception:
+                                pass
+                        self.mark_captcha(captcha_hit)
+                        return None, DmLoginResult(
+                            ok=False,
+                            platform="douyin",
+                            reason="headless_captcha",
+                            effective_headless=True,
+                            captcha_triggered=True,
+                        )
                     self.mark_captcha(captcha_hit)
                     raise CaptchaError(captcha_hit)
 
@@ -3232,6 +3503,7 @@ class SharedBrowserManager:
                 reason="qr_captured",
                 qr_path=str(out_png_path) if out_png_path is not None else "",
                 qr_url=captured_qr_url,
+                effective_headless=eff_headless,
             )
         except BaseException:
             lp = self._login_page
@@ -3259,6 +3531,7 @@ class SharedBrowserManager:
         self,
         *,
         out_png_path: Path | None,
+        allow_manual_verify: bool = False,
     ) -> tuple[bytes | None, DmLoginResult]:
         await self.cancel_active_qr_capture(wait_s=2.5)
         try:
@@ -3277,25 +3550,47 @@ class SharedBrowserManager:
         self._active_qr_task = current
         try:
             self._cancel_idle_timer()
-            return await self._capture_qr_core_locked(out_png_path=out_png_path)
+            return await self._capture_qr_core_locked(
+                out_png_path=out_png_path,
+                allow_manual_verify=allow_manual_verify,
+            )
         finally:
             if self._active_qr_task is current:
                 self._active_qr_task = None
             self._lock_holder = prev_holder
             self.lock.release()
 
-    async def capture_login_qr_bytes(self) -> tuple[bytes | None, DmLoginResult]:
+    async def capture_login_qr_bytes(
+        self,
+        *,
+        allow_manual_verify: bool = False,
+    ) -> tuple[bytes | None, DmLoginResult]:
         """Capture Douyin login QR as in-memory PNG bytes for WebUI base64 rendering."""
-        return await self._run_qr_capture_serialized(out_png_path=None)
+        return await self._run_qr_capture_serialized(
+            out_png_path=None,
+            allow_manual_verify=allow_manual_verify,
+        )
 
-    async def capture_login_qr(self, out_png_path: str | Path) -> DmLoginResult:
+    async def capture_login_qr(
+        self,
+        out_png_path: str | Path,
+        *,
+        allow_manual_verify: bool = False,
+    ) -> DmLoginResult:
         """Capture Douyin login QR screenshot to `out_png_path`."""
         target_png = Path(out_png_path)
         target_png.parent.mkdir(parents=True, exist_ok=True)
-        _bytes, res = await self._run_qr_capture_serialized(out_png_path=target_png)
+        _bytes, res = await self._run_qr_capture_serialized(
+            out_png_path=target_png,
+            allow_manual_verify=allow_manual_verify,
+        )
         return res
 
-    async def poll_login_once(self) -> DmLoginResult:
+    async def poll_login_once(
+        self,
+        *,
+        allow_manual_verify: bool = False,
+    ) -> DmLoginResult:
         """Single non-blocking login poll step (ideal for WebUI `GET auth/douyin/qr/poll`)."""
         async with self.lock:
             prev_holder = self._lock_holder
@@ -3303,12 +3598,10 @@ class SharedBrowserManager:
             try:
                 if self._context is None:
                     return DmLoginResult(ok=False, platform="douyin", reason="browser_closed")
-                if self._login_page is not None:
-                    captcha_hit = await self._page_has_captcha(self._login_page)
-                    if captcha_hit:
-                        self.mark_captcha(captcha_hit)
-                        raise CaptchaError(captcha_hit)
 
+                eff_headless = self._is_effective_headless()
+
+                # Check login cookies FIRST so completing manual verification + login succeeds immediately.
                 if await self._check_login_cookies_locked():
                     if self._login_page is not None:
                         try:
@@ -3324,8 +3617,12 @@ class SharedBrowserManager:
                             pass
                         self._login_page = None
 
-                    chat_page = await self._ensure_chat_page_locked(ensure_url=True)
-                    uid, nick = await self._read_self_user_info(chat_page)
+                    uid, nick = self.self_uid, self.self_nickname
+                    try:
+                        chat_page = await self._ensure_chat_page_locked(ensure_url=True)
+                        uid, nick = await self._read_self_user_info(chat_page)
+                    except Exception as exc:
+                        logger.debug("Douyin post-login chat profile read skipped: %s", exc)
                     if uid or nick:
                         await self._check_login_cookies_locked()
                     self.clear_captcha()
@@ -3337,8 +3634,45 @@ class SharedBrowserManager:
                         self_nickname=nick,
                         avatar=self.self_avatar,
                         reason="logged_in",
+                        effective_headless=eff_headless,
                     )
-                return DmLoginResult(ok=False, platform="douyin", reason="waiting")
+
+                if self._login_page is not None:
+                    captcha_hit = await self._page_has_captcha(self._login_page)
+                    if captcha_hit:
+                        if allow_manual_verify:
+                            if not eff_headless:
+                                return DmLoginResult(
+                                    ok=False,
+                                    platform="douyin",
+                                    reason="manual_verify_required",
+                                    effective_headless=False,
+                                    captcha_triggered=True,
+                                )
+                            lp = self._login_page
+                            self._login_page = None
+                            if lp is not None:
+                                try:
+                                    await lp.close()
+                                except Exception:
+                                    pass
+                            self.mark_captcha(captcha_hit)
+                            return DmLoginResult(
+                                ok=False,
+                                platform="douyin",
+                                reason="headless_captcha",
+                                effective_headless=True,
+                                captcha_triggered=True,
+                            )
+                        self.mark_captcha(captcha_hit)
+                        raise CaptchaError(captcha_hit)
+
+                return DmLoginResult(
+                    ok=False,
+                    platform="douyin",
+                    reason="waiting",
+                    effective_headless=eff_headless,
+                )
             finally:
                 self._lock_holder = prev_holder
 
@@ -3368,7 +3702,12 @@ class SharedBrowserManager:
                 self._login_page = None
         return DmLoginResult(ok=False, platform="douyin", reason="login_timeout")
 
-    async def import_cookies(self, raw_cookie_str: str) -> DmLoginResult:
+    async def import_cookies(
+        self,
+        raw_cookie_str: str,
+        *,
+        hydrate_chat: bool = False,
+    ) -> DmLoginResult:
         cookies = parse_cookies(raw_cookie_str)
         if not cookies:
             return DmLoginResult(
@@ -3426,6 +3765,7 @@ class SharedBrowserManager:
                 self_nickname=self.self_nickname,
                 avatar=self.self_avatar,
                 reason="cookies_cached_browser_unavailable",
+                effective_headless=self._is_effective_headless(),
             )
 
         prev_holder = self._lock_holder
@@ -3442,6 +3782,41 @@ class SharedBrowserManager:
             self.self_avatar = http_avatar
             self.account_verified = http_verified
             self._save_cookie_cache(cookies, account=account_meta)
+
+            if not self.config.browser_enabled:
+                self.is_logged_in = True
+                self.clear_captcha()
+                return DmLoginResult(
+                    ok=True,
+                    platform="douyin",
+                    self_uid=self.self_uid,
+                    self_nickname=self.self_nickname,
+                    avatar=self.self_avatar,
+                    reason="cookies_cached_browser_unavailable",
+                    effective_headless=self._is_effective_headless(),
+                )
+
+            # Avoid cold-launching headless Chromium & hitting /chat when DM hydration isn't requested.
+            has_cdp_cfg = False
+            try:
+                has_cdp_cfg = bool(self._configured_cdp_url())
+            except BrowserUnavailableError:
+                has_cdp_cfg = False
+
+            if self._context is None and not hydrate_chat and not has_cdp_cfg:
+                self._wipe_persisted_profile_cookies()
+                self.is_logged_in = True
+                self.clear_captcha()
+                return DmLoginResult(
+                    ok=True,
+                    platform="douyin",
+                    self_uid=self.self_uid,
+                    self_nickname=self.self_nickname,
+                    avatar=self.self_avatar,
+                    reason="cookies_imported",
+                    effective_headless=self._is_effective_headless(),
+                )
+
             try:
                 ctx = await self._ensure_context_locked()
             except BrowserUnavailableError as exc:
@@ -3458,34 +3833,63 @@ class SharedBrowserManager:
                     self_nickname=self.self_nickname,
                     avatar=self.self_avatar,
                     reason="cookies_cached_browser_unavailable",
+                    effective_headless=self._is_effective_headless(),
                 )
 
+            # Managed isolated profile: clear dirty/stale cookies BEFORE injecting fresh credentials.
+            # External CDP hard redline: NEVER clear cookies of user's real Chrome/Edge!
+            if not self._external_cdp_attached:
+                clear_fn = getattr(ctx, "clear_cookies", None)
+                if callable(clear_fn):
+                    try:
+                        await asyncio.wait_for(clear_fn(), timeout=3.0)
+                    except Exception:
+                        pass
+
             await ctx.add_cookies(cookies)
+            self.last_cookie_inject_at = float(self._clock())
             if not await self._check_login_cookies_locked():
                 return DmLoginResult(
                     ok=False,
                     platform="douyin",
                     reason="missing_non_empty_sessionid_cookie",
+                    effective_headless=self._is_effective_headless(),
                 )
 
             page_reported_invalid = False
-            try:
-                chat_page = await asyncio.wait_for(
-                    self._ensure_chat_page_locked(ensure_url=True), timeout=12.0
-                )
-                poll_deadline = time.monotonic() + max(0.0, float(self._import_hydrate_wait_s))
-                while True:
-                    uid, nick = await self._read_self_user_info(chat_page)
-                    if uid or nick:
-                        break
-                    if self._last_page_profile_status_code == 8 and not http_verified:
-                        page_reported_invalid = True
-                        break
-                    if time.monotonic() >= poll_deadline:
-                        break
-                    await asyncio.sleep(0.25)
-            except Exception as exc:
-                logger.debug("Douyin post-import chat hydration skipped: %s", exc)
+            dm_warning = ""
+            captcha_triggered = False
+            should_check_chat = bool(hydrate_chat or self._chat_page is not None)
+            if should_check_chat:
+                try:
+                    chat_page = await asyncio.wait_for(
+                        self._ensure_chat_page_locked(ensure_url=True), timeout=12.0
+                    )
+                    captcha_hit = await self._page_has_captcha(chat_page)
+                    if captcha_hit:
+                        captcha_triggered = True
+                        dm_warning = "凭证已导入，但抖音私信页面触发安全验证，私信通道暂不可用"
+                        self.mark_captcha(captcha_hit)
+                    else:
+                        poll_deadline = time.monotonic() + max(0.0, float(self._import_hydrate_wait_s))
+                        while True:
+                            uid, nick = await self._read_self_user_info(chat_page)
+                            if uid or nick:
+                                break
+                            if self._last_page_profile_status_code == 8 and not http_verified:
+                                page_reported_invalid = True
+                                break
+                            if time.monotonic() >= poll_deadline:
+                                break
+                            await asyncio.sleep(0.25)
+                except CaptchaError as exc:
+                    captcha_triggered = True
+                    dm_warning = "凭证已导入，但抖音私信页面触发安全验证，私信通道暂不可用"
+                    self.mark_captcha(str(exc))
+                except Exception as exc:
+                    logger.debug("Douyin post-import chat hydration failed: %s", exc)
+                    if hydrate_chat:
+                        dm_warning = f"凭证已导入，但抖音私信通道预热受阻（{type(exc).__name__}）"
 
             if page_reported_invalid:
                 self._dm_pinned = False
@@ -3495,16 +3899,18 @@ class SharedBrowserManager:
                 self.self_avatar = ""
                 self.account_verified = False
                 self._clear_cookie_cache()
-                clear_fn = getattr(ctx, "clear_cookies", None)
-                if callable(clear_fn):
-                    try:
-                        await asyncio.wait_for(clear_fn(), timeout=3.0)
-                    except Exception:
-                        pass
+                if not self._external_cdp_attached:
+                    clear_fn = getattr(ctx, "clear_cookies", None)
+                    if callable(clear_fn):
+                        try:
+                            await asyncio.wait_for(clear_fn(), timeout=3.0)
+                        except Exception:
+                            pass
                 return DmLoginResult(
                     ok=False,
                     platform="douyin",
                     reason="cookie_expired_or_invalid",
+                    effective_headless=self._is_effective_headless(),
                 )
 
             if self.self_uid or self.self_nickname:
@@ -3517,8 +3923,12 @@ class SharedBrowserManager:
                 "verified_at": round(time.time(), 3) if self.account_verified else 0.0,
             }
             self._save_cookie_cache(cookies, account=updated_meta)
-            self.clear_captcha()
-            self._dm_pinned = True
+            if not captcha_triggered:
+                self.clear_captcha()
+            if hydrate_chat:
+                self._dm_pinned = True
+            elif not self._dm_pinned:
+                self._schedule_idle_close()
             return DmLoginResult(
                 ok=True,
                 platform="douyin",
@@ -3526,6 +3936,9 @@ class SharedBrowserManager:
                 self_nickname=self.self_nickname,
                 avatar=self.self_avatar,
                 reason="cookies_imported",
+                effective_headless=self._is_effective_headless(),
+                dm_warning=dm_warning,
+                captcha_triggered=captcha_triggered,
             )
         finally:
             self._lock_holder = prev_holder
@@ -3570,12 +3983,13 @@ class SharedBrowserManager:
             self._pending_cookie_wipe = False
             self._clear_cookie_cache()
             if self._context is not None:
-                clear_fn = getattr(self._context, "clear_cookies", None)
-                if callable(clear_fn):
-                    try:
-                        await asyncio.wait_for(clear_fn(), timeout=3.0)
-                    except Exception as exc:
-                        logger.debug("clear_cookies error during Douyin logout: %s", exc)
+                if not self._external_cdp_attached:
+                    clear_fn = getattr(self._context, "clear_cookies", None)
+                    if callable(clear_fn):
+                        try:
+                            await asyncio.wait_for(clear_fn(), timeout=3.0)
+                        except Exception as exc:
+                            logger.debug("clear_cookies error during Douyin logout: %s", exc)
             else:
                 self._wipe_persisted_profile_cookies()
             if self._login_page is not None:
@@ -3650,17 +4064,21 @@ class SharedBrowserManager:
             )
 
     def status_snapshot(self) -> dict[str, Any]:
+        cdp_mode = False
+        try:
+            cdp_mode = bool(self._configured_cdp_url())
+        except BrowserUnavailableError:
+            cdp_mode = bool(str(getattr(self.config, "browser_cdp_url", "") or "").strip())
+        captcha_rem = round(self.captcha_remaining_s(), 1)
         return {
             "channel": self.config.browser_channel,
             "active_browser_channel": self.active_browser_channel,
             "headless": self.config.browser_headless,
             "background_window": bool(self.config.browser_background_window),
             "window_minimized": bool(self._window_minimized),
-            "effective_headless": (
-                self._effective_headless
-                if self._effective_headless is not None
-                else self.config.browser_headless
-            ),
+            "effective_headless": self._is_effective_headless(),
+            "cdp_mode": cdp_mode,
+            "cdp_connected": bool(self._external_cdp_attached and self._context is not None),
             "context_open": self._context is not None,
             "chat_tab_open": self._chat_page is not None,
             "dm_pinned": self._dm_pinned,
@@ -3670,7 +4088,8 @@ class SharedBrowserManager:
             "self_uid": self.self_uid,
             "self_nickname": self.self_nickname,
             "self_avatar": self.self_avatar,
-            "captcha_tripped": self.captcha_tripped,
+            "captcha_tripped": captcha_rem > 0.0,
+            "captcha_remaining_s": captcha_rem,
             "captcha_reason": self.captcha_reason,
             "is_shutting_down": self.is_shutting_down,
             "runs_since_start": self.runs_since_start,

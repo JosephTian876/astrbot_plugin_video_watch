@@ -1018,6 +1018,9 @@ class DmLoginResult:
     reason: str = ""
     qr_path: str = ""
     qr_url: str = ""
+    effective_headless: bool | None = None
+    dm_warning: str = ""
+    captcha_triggered: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -1095,6 +1098,7 @@ class WatchConfig:
     browser_headless: bool = False
     browser_background_window: bool = True
     browser_channel: str = "msedge"
+    browser_cdp_url: str = ""
     browser_user_data_dir: str = ""
     browser_idle_close_s: float = 180.0
     browser_max_runs_before_restart: int = 20
@@ -1298,6 +1302,7 @@ class WatchConfig:
         for src_k, dst_k in (
             ("enable_browser_fallback", "browser_enabled"),
             ("channel", "browser_channel"),
+            ("cdp_url", "browser_cdp_url"),
             ("headless", "browser_headless"),
             ("background_window", "browser_background_window"),
             ("idle_close_seconds", "browser_idle_close_s"),
@@ -1563,6 +1568,9 @@ class WatchConfig:
             ),
             browser_channel=str(
                 cfg.get("browser_channel", defaults.browser_channel) or "msedge"
+            ),
+            browser_cdp_url=_safe_cdp_url(
+                cfg.get("browser_cdp_url", defaults.browser_cdp_url)
             ),
             browser_user_data_dir=str(
                 cfg.get("browser_user_data_dir", defaults.browser_user_data_dir) or ""
@@ -1935,6 +1943,25 @@ def _safe_int(value: Any, default: int = 0) -> int:
         return int(value)
     except (TypeError, ValueError):
         return default
+
+
+def _safe_cdp_url(value: Any) -> str:
+    """Validate optional local-loopback CDP URL fail-safely so invalid config never crashes boot."""
+    raw = str(value or "").strip()
+    if not raw:
+        return ""
+    try:
+        from .network import validate_cdp_url
+
+        return validate_cdp_url(raw)
+    except Exception as exc:
+        try:
+            from astrbot.api import logger
+
+            logger.warning("Ignoring invalid browser.cdp_url (%s): %s", type(exc).__name__, exc)
+        except Exception:
+            pass
+        return ""
 
 
 def _safe_float(value: Any, default: float = 0.0) -> float:

@@ -441,6 +441,7 @@ def build_watch_config(
         "browser_headless": _bool(brw, "headless", False),
         "browser_background_window": _bool(brw, "background_window", True),
         "browser_channel": str(brw.get("channel") or "msedge").strip() or "msedge",
+        "browser_cdp_url": str(brw.get("cdp_url") or "").strip(),
         "browser_user_data_dir": str(data_dir / "browser_profile"),
         "browser_idle_close_s": float(_int(brw, "idle_close_seconds", 180, lo=15)),
         "browser_max_runs_before_restart": parse_cap_int(
@@ -1134,6 +1135,11 @@ class VideoWatchPlugin(Star):
             if self.watch_config is not None
             else None
         )
+        prev_cdp_url = (
+            str(self.watch_config.browser_cdp_url or "")
+            if self.watch_config is not None
+            else None
+        )
         prev_bili_pool = (
             (
                 self.watch_config.download_concurrency,
@@ -1148,6 +1154,10 @@ class VideoWatchPlugin(Star):
             self.watch_config.proxy_url,
             self.watch_config.respect_env_proxy,
         )
+        cdp_changed = prev_cdp_url is not None and prev_cdp_url != str(
+            self.watch_config.browser_cdp_url or ""
+        )
+        browser_endpoint_changed = proxy_changed or cdp_changed
         bili_pool_changed = prev_bili_pool is not None and prev_bili_pool != (
             self.watch_config.download_concurrency,
             self.watch_config.http_timeout_s,
@@ -1191,12 +1201,12 @@ class VideoWatchPlugin(Star):
                 await self.http_transport.close()
         if self.browser_transport is not None:
             self.browser_transport.config = self.watch_config
-            if proxy_changed:
+            if browser_endpoint_changed:
                 try:
                     await self.browser_transport.close()
                 except Exception as exc:
                     logger.debug(
-                        "[%s] Error closing browser_transport after proxy change: %s",
+                        "[%s] Error closing browser_transport after proxy/CDP change: %s",
                         PLUGIN_NAME,
                         exc,
                     )
@@ -1214,7 +1224,7 @@ class VideoWatchPlugin(Star):
                 await self.bili_comment_client.close()
         if self.shared_browser is not None:
             self.shared_browser.config = self.watch_config
-            if proxy_changed:
+            if browser_endpoint_changed:
                 recycle_fn = getattr(self.shared_browser, "recycle", None)
                 close_fn = getattr(self.shared_browser, "close", None)
                 try:
@@ -1224,13 +1234,13 @@ class VideoWatchPlugin(Star):
                         await close_fn()
                 except Exception as exc:
                     logger.debug(
-                        "[%s] Error recycling shared_browser after proxy change: %s",
+                        "[%s] Error recycling shared_browser after proxy/CDP change: %s",
                         PLUGIN_NAME,
                         exc,
                     )
             if self.dm_client is not None:
                 self.dm_client.config = self.watch_config
-                if proxy_changed:
+                if browser_endpoint_changed:
                     await self.dm_client.close()
                 bind_shared_runtime(
                     self.shared_browser,

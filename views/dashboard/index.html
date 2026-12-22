@@ -301,6 +301,7 @@
                   <div class="platform-name-row">
                     <h4>抖音</h4>
                     <span id="dy-account-pill" class="status-pill pill-neutral">检查中</span>
+                    <span id="dy-cdp-badge" class="mini-badge is-running" hidden>已接管本机浏览器</span>
                   </div>
                   <p class="platform-sub">支持视频/图文看懂、热榜推荐与可选站内私信卡片</p>
                 </div>
@@ -317,6 +318,14 @@
                 <div class="account-name" id="dy-nickname">尚未登录抖音账号</div>
                 <div class="account-status-text" id="dy-status-text">建议使用专用小号扫码并与自己互关</div>
               </div>
+            </div>
+
+            <div id="dy-cooldown-strip" class="dy-cooldown-strip" hidden>
+              <div class="dy-cooldown-copy">
+                <strong id="dy-cooldown-title">抖音浏览器安全冷却中</strong>
+                <p id="dy-cooldown-scope" class="muted-text text-xs">仅暂停抖音自动刷片与抖音私信；粘贴抖音链接看片、抖音热榜与 B 站全链路均 100% 正常可用。</p>
+              </div>
+              <button id="btn-dy-reset-cooldown" type="button" class="btn btn-warning btn-xs">解除冷却</button>
             </div>
 
             <div class="dm-strip">
@@ -3431,6 +3440,18 @@
                   </div>
                 </label>
               </div>
+
+              <div class="settings-fields-row">
+                <label class="field">
+                  <span class="field-label">接管本机已打开的浏览器（可选）</span>
+                  <input id="cfg-browser-cdp-url" type="text" class="input" data-cfg="browser.cdp_url" placeholder="http://127.0.0.1:9222" autocomplete="off">
+                  <small class="field-hint">
+                    <span class="hint-line hint-def"><em>留空（默认）：</em>使用插件独立内置浏览器。</span>
+                    <span class="hint-line hint-on"><em>填入本机调试地址后：</em>直接接管你手动开启调试端口的本机 Edge / Chrome（复用真实浏览器环境与抖音登录态），插件绝不关闭你的浏览器进程或原有标签页。</span>
+                    <span class="hint-line hint-role"><em>安全限制：</em>仅允许本机环回地址（<code>127.0.0.1</code> / <code>localhost</code> / <code>[::1]</code>）。示例启动命令：<code>msedge --remote-debugging-port=9222</code> 或 <code>chrome --remote-debugging-port=9222</code>。</span>
+                  </small>
+                </label>
+              </div>
             </article>
 
             <!-- 02. 抖音私信轮询节奏与进程维护 -->
@@ -3616,6 +3637,18 @@
 
           <p id="qr-guide-text" class="qr-guide-text">默认推荐：复制登录链接到手机浏览器打开即可确认登录（支持远程服务器与单手机）</p>
 
+          <div id="qr-headless-notice" class="qr-env-banner is-headless" hidden>
+            <strong>无头 / 服务器环境提示：</strong>当前环境无法弹出交互窗口完成抖音官方图形验证，已默认切至「凭证 / 文件导入」。你也可以在桌面端使用本机浏览器接管，或点击上方页签手动尝试。
+          </div>
+
+          <div id="qr-manual-verify-card" class="qr-manual-verify-card" hidden>
+            <div class="qr-manual-verify-head">
+              <span class="spinner" aria-hidden="true"></span>
+              <strong id="qr-manual-verify-title">请在弹出的本机抖音浏览器窗口手动完成官方安全验证</strong>
+            </div>
+            <p id="qr-manual-verify-desc" class="qr-manual-verify-steps">① 切到桌面弹出的浏览器窗口，按官方提示亲自完成图形验证并扫码登录；② 完成后无需刷新或重开，本弹窗正在持续检测并会自动同步登录状态（绝不自动绕过验证码）。</p>
+          </div>
+
           <div id="qr-link-loading" class="qr-link-loading" hidden>
             <span class="spinner" aria-hidden="true"></span>
             <span id="qr-link-loading-text">正在获取登录链接…</span>
@@ -3667,6 +3700,9 @@
             <summary id="qr-import-summary">不想扫码？凭证 / 文件一键导入（cURL / .txt / .json）</summary>
             <div class="accordion-body">
               <p id="qr-import-guide" class="muted-text text-xs">支持直接拖入浏览器凭证文件（.txt / .json）、粘贴 F12 复制为 cURL，或粘贴网页登录凭证，导入前会自动在线验活。</p>
+              <div id="qr-import-httponly-tip" class="qr-import-tip">
+                <strong>导入小贴士：</strong>请在本机桌面浏览器登录网页版后，按 F12 打开「网络（Network）」面板，右键任意已登录请求选择「复制为 cURL」粘贴到下方，或拖入浏览器扩展导出的完整凭证文件（.txt / .json）。<strong>切勿</strong>在浏览器控制台运行脚本读取页面键值——核心登录字段受浏览器 HttpOnly 保护，控制台读不到完整会话。
+              </div>
               <div id="qr-import-dropzone" class="qr-import-dropzone">
                 <input id="qr-import-file" type="file" accept=".txt,.json,.curl,text/plain,application/json" hidden>
                 <button id="btn-qr-pick-file" type="button" class="btn btn-secondary btn-xs">选择凭证文件（.txt / .json）</button>

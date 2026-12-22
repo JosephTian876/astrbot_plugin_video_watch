@@ -4092,6 +4092,108 @@ button.kpi-card:hover {
   pointer-events: none;
 }
 
+.dy-cooldown-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: var(--r-md);
+  border: 1px solid var(--warn-border);
+  background: var(--warn-soft);
+  color: var(--warn-ink);
+  margin-bottom: 10px;
+}
+.dy-cooldown-copy {
+  min-width: 0;
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.dy-cooldown-copy strong {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--warn-ink);
+  line-height: 1.4;
+}
+.dy-cooldown-copy p {
+  margin: 0;
+  font-size: 12px;
+  color: var(--ink);
+  line-height: 1.5;
+}
+.dy-cooldown-strip > button {
+  flex-shrink: 0;
+}
+
+.qr-env-banner {
+  width: 100%;
+  padding: 10px 12px;
+  border-radius: var(--r-md);
+  border: 1px solid var(--info-border);
+  background: var(--info-soft);
+  color: var(--ink);
+  font-size: 12.5px;
+  line-height: 1.55;
+  text-align: left;
+  box-sizing: border-box;
+}
+.qr-env-banner.is-headless {
+  border-color: var(--warn-border);
+  background: var(--warn-soft);
+  color: var(--warn-ink);
+}
+.qr-manual-verify-card {
+  width: 100%;
+  padding: 13px 14px;
+  border-radius: var(--r-md);
+  border: 1px solid var(--warn-border);
+  background: var(--warn-soft);
+  color: var(--warn-ink);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  box-sizing: border-box;
+  text-align: left;
+}
+.qr-manual-verify-head {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  font-size: 13px;
+  line-height: 1.45;
+}
+.qr-manual-verify-head .spinner {
+  width: 17px;
+  height: 17px;
+  border-width: 2px;
+  flex-shrink: 0;
+}
+.qr-manual-verify-steps {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: var(--r-sm);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  color: var(--ink);
+  font-size: 12.5px;
+  line-height: 1.6;
+}
+.qr-import-tip {
+  padding: 9px 11px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--warn-border);
+  background: var(--warn-soft);
+  color: var(--ink);
+  font-size: 12px;
+  line-height: 1.58;
+  margin-bottom: 4px;
+}
+.qr-import-tip strong {
+  color: var(--warn-ink);
+}
+
 /* Skeletons & Toasts */
 .skeleton-card {
   height: 86px;

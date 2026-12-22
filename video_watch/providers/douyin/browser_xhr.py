@@ -8,7 +8,7 @@ import time
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 from ...models import (
     BrowseCandidate,
@@ -58,15 +58,44 @@ _CAPTCHA_URL_MARKERS: tuple[str, ...] = (
     "rmc.bytedance.com/verify",
 )
 
+_STATIC_ASSET_EXTS: tuple[str, ...] = (
+    ".js",
+    ".mjs",
+    ".css",
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".webp",
+    ".gif",
+    ".svg",
+    ".ico",
+    ".woff",
+    ".woff2",
+    ".ttf",
+    ".otf",
+    ".map",
+)
+
 _CAPTCHA_TEXT_MARKERS: tuple[str, ...] = (
     "请完成安全验证",
     "拖动滑块",
     "滑动拼图",
     "安全验证",
-    "验证码",
+    "图形验证码",
+    "行为验证",
+    "拼图验证",
+    "滑块验证",
+    "点选验证",
     "verifycenter",
     "secsdk-captcha",
     "captcha_verify",
+)
+
+_BENIGN_LOGIN_PHRASES: tuple[str, ...] = (
+    "手机验证码登录",
+    "短信验证码",
+    "获取验证码",
+    "验证码登录",
 )
 
 _LOGIN_WALL_TEXT_MARKERS: tuple[str, ...] = (
@@ -76,6 +105,18 @@ _LOGIN_WALL_TEXT_MARKERS: tuple[str, ...] = (
     "手机验证码登录",
     "请先登录",
 )
+
+
+def _is_static_asset_url(url: str) -> bool:
+    """Return True when a URL points to a static preloaded asset (JS/CSS/image/font/sourcemap)."""
+    text = str(url or "").strip()
+    if not text:
+        return False
+    try:
+        path = (urlsplit(text).path or "").lower()
+    except ValueError:
+        path = text.split("?", 1)[0].split("#", 1)[0].lower()
+    return path.endswith(_STATIC_ASSET_EXTS)
 
 
 def detect_block_signal(
@@ -88,13 +129,18 @@ def detect_block_signal(
 ) -> tuple[str | None, str]:
     urls_to_check = [url.lower()] + [u.lower() for u in (response_urls or ())]
     for candidate in urls_to_check:
+        if _is_static_asset_url(candidate):
+            continue
         for marker in _CAPTCHA_URL_MARKERS:
             if marker in candidate:
                 return "captcha", f"Captcha/verification URL detected ({marker})"
 
     combined_text = f"{title}\n{text_snippet}".lower()
+    captcha_text = combined_text
+    for benign in _BENIGN_LOGIN_PHRASES:
+        captcha_text = captcha_text.replace(benign.lower(), " ")
     for marker in _CAPTCHA_TEXT_MARKERS:
-        if marker.lower() in combined_text:
+        if marker.lower() in captcha_text:
             return "captcha", f"Captcha/verification prompt detected ({marker})"
 
     if not has_valid_payload:
@@ -441,12 +487,13 @@ class BrowserXhrTransport:
             resp_url = str(getattr(response, "url", "") or "")
             if resp_url:
                 seen_response_urls.append(resp_url)
-                lower_u = resp_url.lower()
-                for marker in _CAPTCHA_URL_MARKERS:
-                    if marker in lower_u:
-                        captcha_reason.append(f"XHR captcha URL ({marker})")
-                        done_event.set()
-                        return
+                if not _is_static_asset_url(resp_url):
+                    lower_u = resp_url.lower()
+                    for marker in _CAPTCHA_URL_MARKERS:
+                        if marker in lower_u:
+                            captcha_reason.append(f"XHR captcha URL ({marker})")
+                            done_event.set()
+                            return
 
             matched_path = next((p for p in all_paths if p in resp_url), None)
             if matched_path is None:

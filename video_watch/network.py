@@ -17,6 +17,8 @@ from astrbot.api import logger
 SUPPORTED_PROXY_SCHEMES: frozenset[str] = frozenset(
     ("http", "https", "socks5", "socks5h")
 )
+SUPPORTED_CDP_SCHEMES: frozenset[str] = frozenset(("http", "ws"))
+LOOPBACK_CDP_HOSTS: frozenset[str] = frozenset(("127.0.0.1", "localhost", "::1"))
 
 
 def redact_proxy_url(proxy_url: str) -> str:
@@ -175,3 +177,69 @@ def resolve_playwright_proxy(
     if parsed.password is not None:
         proxy_cfg["password"] = unquote(parsed.password)
     return proxy_cfg, []
+
+
+def validate_cdp_url(raw: str) -> str:
+    """Validate and normalize an optional local-loopback CDP endpoint URL (anti-SSRF).
+
+    - Empty / whitespace-only returns ``""``.
+    - Non-empty input must strictly use ``http`` or ``ws`` on a loopback host
+      (``127.0.0.1``, ``localhost``, or ``::1``) with an explicit port ``1..65535``,
+      no credentials, no control characters, no fragment, and no query string.
+    - ``http`` endpoints allow only an empty path or ``/`` and normalize without trailing ``/``.
+    - ``ws`` endpoints additionally allow ``/devtools/...`` paths.
+    """
+    raw_s = str(raw or "")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_s):
+        raise ValueError("本机浏览器调试地址不能包含控制字符或换行")
+    cleaned = raw_s.strip()
+    if not cleaned:
+        return ""
+    if any(ch.isspace() for ch in cleaned):
+        raise ValueError("本机浏览器调试地址不能包含空白字符")
+    try:
+        parsed = urlsplit(cleaned)
+    except ValueError as exc:
+        raise ValueError("本机浏览器调试地址格式无效，请填写如 http://127.0.0.1:9222") from exc
+
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in SUPPORTED_CDP_SCHEMES:
+        raise ValueError("本机浏览器调试地址仅支持 http:// 或 ws:// 协议（如 http://127.0.0.1:9222）")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("本机浏览器调试地址不允许包含用户名或密码")
+    if parsed.fragment:
+        raise ValueError("本机浏览器调试地址不允许包含 # 片段")
+    if parsed.query:
+        raise ValueError("本机浏览器调试地址不允许包含查询参数")
+
+    host = (parsed.hostname or "").strip().lower()
+    if host not in LOOPBACK_CDP_HOSTS:
+        raise ValueError("为防止 SSRF 风险，调试地址仅允许本机回环（127.0.0.1、localhost 或 [::1]）")
+
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError("本机浏览器调试地址端口无效（需为 1–65535 整数）") from exc
+    if port is None or port < 1 or port > 65535:
+        raise ValueError("本机浏览器调试地址必须指定有效端口（1–65535），例如 http://127.0.0.1:9222")
+
+    path = parsed.path or ""
+    host_fmt = f"[{host}]" if ":" in host else host
+    if scheme == "http":
+        if path not in ("", "/"):
+            raise ValueError("http 调试地址仅允许根路径，例如 http://127.0.0.1:9222")
+        return f"http://{host_fmt}:{port}"
+
+    if path not in ("", "/") and not path.startswith("/devtools/"):
+        raise ValueError("ws 调试地址路径仅允许 /devtools/... 或根路径")
+    decoded_once = unquote(path)
+    decoded_twice = unquote(decoded_once)
+    for cand_path in (path, decoded_once, decoded_twice):
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in cand_path):
+            raise ValueError("ws 调试地址路径包含非法控制字符")
+        if "\\" in cand_path:
+            raise ValueError("ws 调试地址路径不允许包含反斜杠")
+        if ".." in cand_path.split("/"):
+            raise ValueError("ws 调试地址路径不合法")
+    norm_path = "" if path in ("", "/") else path
+    return f"ws://{host_fmt}:{port}{norm_path}"

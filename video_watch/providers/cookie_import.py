@@ -418,19 +418,24 @@ def parse_universal_cookies(
             if _domain_matches(str(item.get("domain") or ""), domain_suffixes)
         ]
 
-    # Deduplicate by cookie name (latest wins) and strip internal marker
-    dedup_order: list[str] = []
-    dedup_map: dict[str, dict[str, Any]] = {}
+    # Deduplicate by (name.lower(), normalized_domain, path) so cross-subdomain
+    # cookies (e.g. `.douyin.com` vs `creator.douyin.com` / `sso.douyin.com`)
+    # stay intact instead of overwriting each other; same-scope duplicates keep latest.
+    dedup_order: list[tuple[str, str, str]] = []
+    dedup_map: dict[tuple[str, str, str], dict[str, Any]] = {}
     for item in parsed:
         clean = {k: v for k, v in item.items() if k != "_explicit_domain"}
         name = str(clean.get("name") or "").strip()
         if not name:
             continue
-        if name not in dedup_map:
-            dedup_order.append(name)
-        dedup_map[name] = clean
+        norm_dom = _normalize_domain(str(clean.get("domain") or default_domain))
+        path = str(clean.get("path") or "/").strip() or "/"
+        key = (name.lower(), norm_dom, path)
+        if key not in dedup_map:
+            dedup_order.append(key)
+        dedup_map[key] = clean
 
-    return [dedup_map[name] for name in dedup_order]
+    return [dedup_map[key] for key in dedup_order]
 
 
 def extract_cookie_map(
@@ -439,13 +444,33 @@ def extract_cookie_map(
     default_domain: str = ".douyin.com",
     domain_suffixes: tuple[str, ...] = (),
 ) -> dict[str, str]:
-    """Return `{name: value}` mapping from any supported browser credential format."""
+    """Return `{name: value}` mapping from any supported browser credential format.
+
+    When the same cookie name exists on both the root domain (matching `default_domain`)
+    and a narrower subdomain (e.g. `creator.douyin.com`), prefer the root-domain value.
+    """
     cookies = parse_universal_cookies(
         raw_text,
         default_domain=default_domain,
         domain_suffixes=domain_suffixes,
     )
-    return {str(c["name"]): str(c.get("value") or "") for c in cookies if c.get("name")}
+    root_norm = _normalize_domain(default_domain)
+    out: dict[str, str] = {}
+    is_root_choice: dict[str, bool] = {}
+    for c in cookies:
+        name = str(c.get("name") or "").strip()
+        if not name:
+            continue
+        val = str(c.get("value") or "")
+        dom_norm = _normalize_domain(str(c.get("domain") or default_domain))
+        matches_root = bool(root_norm) and (dom_norm == root_norm)
+        if name not in out:
+            out[name] = val
+            is_root_choice[name] = matches_root
+        elif matches_root or not is_root_choice.get(name, False):
+            out[name] = val
+            is_root_choice[name] = matches_root
+    return out
 
 
 def extract_refresh_token(raw_text: str) -> str:
