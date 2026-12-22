@@ -1894,6 +1894,22 @@ class ProactiveBrowseOrchestrator:
         await self._save_persisted_next_browse_at(now_ts + initial_wait)
         return initial_wait
 
+    def _apply_post_run_recheck_floor(self, result: Any) -> None:
+        """Respect configured `interval_minutes` after a round actually watches video(s).
+
+        `role_decision.suggested_recheck_minutes` (typically 30-60m) is meant for re-checking
+        soon when a round was deferred/blocked (`watched_count == 0`). Once a round completes
+        watching (`watched_count > 0`, whether shared or `watched_silent`), clear any shorter
+        recheck override so scheduling returns to `interval_minutes ± jitter_minutes` instead
+        of repeatedly waking every 30-60 minutes.
+        """
+        watched = int(getattr(result, "watched_count", 0) or 0)
+        if watched <= 0:
+            return
+        cfg_interval = max(1, int(self.proactive_config.interval_minutes))
+        if self._next_recheck_minutes is not None and self._next_recheck_minutes <= cfg_interval:
+            self._next_recheck_minutes = None
+
     async def _background_loop(self) -> None:
         try:
             delay = await self._compute_initial_browse_delay()
@@ -1916,6 +1932,7 @@ class ProactiveBrowseOrchestrator:
                         bypass_role_gate=False,
                         is_background=True,
                     )
+                    self._apply_post_run_recheck_floor(result)
                     logger.info(
                         "Scheduled video browse finished: status=%s discovered=%d triaged=%d watched=%d shared=%d next_recheck=%sm",
                         result.status,
@@ -5973,7 +5990,7 @@ class ProactiveBrowseOrchestrator:
                 else "watched_share_capped"
             )
             notes.append(f"已看完待看备忘录视频 {digest.media_key}（当前静默记录）")
-            return BrowseRunResult(
+            result = BrowseRunResult(
                 status=self._last_status,
                 keyword=target,
                 dry_run=False,
@@ -5993,6 +6010,8 @@ class ProactiveBrowseOrchestrator:
                 ],
                 notes=notes,
             )
+            self._apply_post_run_recheck_floor(result)
+            return result
 
         watchlist_context = "这是对方之前推荐给你、你刚有空看完的视频"
         if is_expiring_nudge:
@@ -6036,7 +6055,7 @@ class ProactiveBrowseOrchestrator:
                 )
             self._last_status = f"share_{share_out.reason}"
 
-        return BrowseRunResult(
+        result = BrowseRunResult(
             status=self._last_status,
             keyword=target,
             dry_run=False,
@@ -6060,6 +6079,8 @@ class ProactiveBrowseOrchestrator:
             ],
             notes=notes,
         )
+        self._apply_post_run_recheck_floor(result)
+        return result
 
     def _resolve_precheck_share_platform_filter(
         self,
@@ -6673,7 +6694,7 @@ class ProactiveBrowseOrchestrator:
                         f"今日分享次数已达上限（{usage['shares']}/{self.proactive_config.daily_share_limit}），仅完成观看"
                     )
 
-                return BrowseRunResult(
+                result = BrowseRunResult(
                     status=self._last_status,
                     keyword=keyword,
                     dry_run=False,
@@ -6694,6 +6715,8 @@ class ProactiveBrowseOrchestrator:
                     ],
                     notes=notes,
                 )
+                self._apply_post_run_recheck_floor(result)
+                return result
 
             # ---- Dynamic Organic Multi-Video Session Target ("一条一条") ----
             if role_decision is not None and not bypass_role_gate:
@@ -7000,7 +7023,7 @@ class ProactiveBrowseOrchestrator:
             else:
                 self._last_status = "watched"
 
-            return BrowseRunResult(
+            result = BrowseRunResult(
                 status=self._last_status,
                 keyword=keyword,
                 dry_run=False,
@@ -7016,6 +7039,8 @@ class ProactiveBrowseOrchestrator:
                 session_items=session_items,
                 notes=notes,
             )
+            self._apply_post_run_recheck_floor(result)
+            return result
 
     async def _invoke_watch_service_media(
         self,

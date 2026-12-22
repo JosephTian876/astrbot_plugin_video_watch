@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from astrbot.api import logger
 
 from ..decision_client import BooleanQuestionSpec, ChoiceQuestionSpec
+from ..models import is_unlimited_cap
 
 if TYPE_CHECKING:
     from .bridge import CompanionBridge
@@ -46,6 +47,7 @@ VALID_PLATFORM_PREFERENCES: frozenset[str] = frozenset({"douyin", "bilibili", "a
 _SHARE_BLOCK_REASON_LABELS: dict[str, str] = {
     "companion_daily_budget_reached": "陪伴插件 24h 主动联系预算已满（非视频插件分享上限）",
     "video_watch_daily_share_cap_reached": "视频插件今日分享次数已达上限",
+    "max_shares_per_session_zero": "视频插件单次最多分享条数已设为 0",
     "proactive_quiet_hours": "当前处于陪伴插件勿扰时段",
     "unanswered_paused": "对方尚未回复上次主动消息，暂缓再次打扰",
     "proactive_denied": "陪伴插件当前未授权主动联系",
@@ -64,7 +66,7 @@ def classify_share_block_source(reason: str) -> str:
         return ""
     if clean == "companion_daily_budget_reached":
         return "companion_proactive_budget"
-    if clean == "video_watch_daily_share_cap_reached":
+    if clean in ("video_watch_daily_share_cap_reached", "max_shares_per_session_zero"):
         return "video_watch_share_cap"
     return "companion_policy"
 
@@ -184,6 +186,16 @@ def _as_int(value: Any, default: int, *, lo: int | None = None, hi: int | None =
     if hi is not None:
         parsed = min(hi, parsed)
     return parsed
+
+
+def _resolve_max_share_count_hint(
+    value: Any,
+    default: int = DEFAULT_MAX_SHARE_COUNT_HINT,
+) -> int:
+    """Resolve per-session share hint ceiling; treat `-1` (unlimited) as natural ceiling `3`."""
+    if is_unlimited_cap(value):
+        return DEFAULT_MAX_SHARE_COUNT_HINT
+    return _as_int(value, default, lo=0, hi=3)
 
 
 def _as_float(value: Any, default: float, *, lo: float | None = None, hi: float | None = None) -> float:
@@ -389,11 +401,9 @@ class RoleGateConfig:
                 lo=30,
                 hi=2880,
             ),
-            max_share_count_hint=_as_int(
+            max_share_count_hint=_resolve_max_share_count_hint(
                 _pick("max_share_count_hint", "max_shares_per_session", default=DEFAULT_MAX_SHARE_COUNT_HINT),
                 DEFAULT_MAX_SHARE_COUNT_HINT,
-                lo=0,
-                hi=3,
             ),
             min_promote_score=_as_float(
                 _pick("min_promote_score", default=DEFAULT_MIN_PROMOTE_SCORE),
@@ -778,13 +788,21 @@ def build_role_gate_prompts(
             "绝不要因为“古代/异世界没有手机或抖音/B站”而拒绝。"
         )
     )
+    effective_max_hint = _resolve_max_share_count_hint(config.max_share_count_hint)
     silent_rule = (
-        "4. 允许静默自刷：当角色本人有空且想放松，但当前处于勿扰时段、用户刚说过自己在忙/考试/开会、"
-        "或 `share_channel_available=false` 时，应返回 `allow_browse: true, allow_share: false, share_count_hint: 0`。"
+        "4. 区分刷片与分享：当角色本人有空放松、`share_channel_available=true` 且对方近期未明确表示正在忙/考试/开会/休息时，"
+        "应返回 `allow_browse: true, allow_share: true, share_count_hint >= 1`；"
+        "仅当处于勿扰时段、对方刚说过自己在忙/不宜打扰、或 `share_channel_available=false` 时，"
+        "才返回 `allow_browse: true, allow_share: false, share_count_hint: 0`。"
+        "`allow_share` 布尔值必须与 `reason` 语义严格一致（`reason` 写适合分享时 `allow_share` 必须为 `true`；"
+        "`allow_share=false` 时 `reason` 必须明确写出暂不分享的具体原因）。"
         if config.silent_browse_permitted
         else (
-            "4. 当前未开启静默自刷：如果此刻不适合向对方分享（或 `share_channel_available=false`），"
+            "4. 当前未开启静默自刷：当角色本人有空放松、`share_channel_available=true` 且对方近期不忙时，"
+            "应返回 `allow_browse: true, allow_share: true, share_count_hint >= 1`；"
+            "如果此刻不适合向对方分享（或 `share_channel_available=false`），"
             "请直接返回 `allow_browse: false, allow_share: false, share_count_hint: 0`。"
+            "`allow_share` 布尔值必须与 `reason` 语义严格一致。"
         )
     )
     extra_context_note = ""
@@ -809,7 +827,7 @@ def build_role_gate_prompts(
         "3. 如果 `role_state.stale` 为 true 或状态为 unknown/disabled，不要把过期的“忙碌/困倦”当成此刻状态，"
         "主要参考 local_time、calendar、active_activities 和近期对话。\n"
         f"{silent_rule}\n"
-        f"5. 动态自然分享条数 `share_count_hint`（0~{config.max_share_count_hint} 的整数）："
+        f"5. 动态自然分享条数 `share_count_hint`（0~{effective_max_hint} 的整数）："
         "`allow_share=false` 时必须为 0；普通随手分享给 1；只有在角色当下非常清闲、兴致高且对方近期聊天氛围轻松不忙时，"
         "才自然给到 2（极少数特别闲聊兴致高时给 3），避免机械刷屏。"
         "注意区分预算来源：若 `share_block_reason` 为 `companion_daily_budget_reached`，reason 中必须说明是“陪伴插件 24h 主动联系预算已满”，"
@@ -866,7 +884,9 @@ def parse_role_gate_response(
         raise ValueError("judge response missing boolean allow_share")
 
     allow_browse = bool(data["allow_browse"])
-    allow_share = bool(data["allow_share"])
+    raw_allow_share = bool(data["allow_share"])
+    allow_share = raw_allow_share
+    eff_block_reason = str(share_block_reason or "").strip()
 
     if not allow_browse:
         allow_share = False
@@ -875,11 +895,17 @@ def parse_role_gate_response(
     if not allow_share and not config.silent_browse_permitted:
         allow_browse = False
 
-    max_hint = max(0, min(3, int(config.max_share_count_hint)))
+    max_hint = _resolve_max_share_count_hint(config.max_share_count_hint)
     if share_quota_remaining is not None:
         max_hint = min(max_hint, max(0, int(share_quota_remaining)))
 
     if not allow_share or max_hint <= 0:
+        if max_hint <= 0 and not eff_block_reason:
+            eff_block_reason = (
+                "video_watch_daily_share_cap_reached"
+                if (share_quota_remaining is not None and share_quota_remaining <= 0)
+                else "max_shares_per_session_zero"
+            )
         allow_share = False
         share_count_hint = 0
         if not config.silent_browse_permitted:
@@ -898,7 +924,7 @@ def parse_role_gate_response(
     reason = " ".join(str(data.get("reason") or "").split())[:120]
     if not reason:
         reason = "状态评估完成" if allow_browse else "当前状态暂不适合刷视频"
-    eff_block_reason = str(share_block_reason or "").strip() if not allow_share else ""
+    eff_block_reason = eff_block_reason if not allow_share else ""
     if eff_block_reason == "companion_daily_budget_reached" and _MISLEADING_SHARE_QUOTA_RE.search(
         reason
     ):
@@ -906,6 +932,10 @@ def parse_role_gate_response(
             _SHARE_BLOCK_REASON_LABELS["companion_daily_budget_reached"],
             reason,
         )[:120]
+    elif raw_allow_share and not allow_share and eff_block_reason:
+        block_label = format_share_block_reason(eff_block_reason)
+        if block_label and block_label not in reason:
+            reason = f"{reason}（暂不分享：{block_label}）"[:120]
 
     raw_keywords = data.get("mood_keywords")
     mood_keywords: list[str] = []
@@ -1179,7 +1209,7 @@ class RoleBrowseGate:
             if p in ("douyin", "bilibili")
         ] or ["douyin", "bilibili"]
 
-        max_hint = max(0, min(3, int(self.config.max_share_count_hint)))
+        max_hint = _resolve_max_share_count_hint(self.config.max_share_count_hint)
         if share_quota_remaining is not None:
             max_hint = min(max_hint, max(0, int(share_quota_remaining)))
 
@@ -1290,7 +1320,14 @@ class RoleBrowseGate:
         if not allow_share and not self.config.silent_browse_permitted:
             allow_browse = False
 
+        eff_block_reason = str(share_block_reason or "").strip()
         if not allow_share or max_hint <= 0:
+            if max_hint <= 0 and not eff_block_reason:
+                eff_block_reason = (
+                    "video_watch_daily_share_cap_reached"
+                    if (share_quota_remaining is not None and share_quota_remaining <= 0)
+                    else "max_shares_per_session_zero"
+                )
             allow_share = False
             share_count_hint = 0
             if not self.config.silent_browse_permitted:
@@ -1329,8 +1366,8 @@ class RoleBrowseGate:
                 f"预计分享 {share_count_hint} 条{extra_str}）"
             )
         elif allow_browse:
-            block_label = format_share_block_reason(share_block_reason)
-            block_note = f"（{block_label}）" if (not share_ok and block_label) else ""
+            block_label = format_share_block_reason(eff_block_reason)
+            block_note = f"（{block_label}）" if block_label else ""
             extra_str = f"，{plat_cn}" if plat_cn else ""
             reason = f"决策静默自刷（刷片 {browse_prob:.2f} / 暂不分享 {share_p_str}{block_note}{extra_str}）"
         else:
@@ -1350,7 +1387,7 @@ class RoleBrowseGate:
             evaluated_at=now_mono,
             snapshot_fingerprint=fp,
             snapshot_summary=pub_summary,
-            share_block_reason=(share_block_reason if not allow_share else ""),
+            share_block_reason=(eff_block_reason if not allow_share else ""),
         )
 
     async def _evaluate_comment_via_decision(
