@@ -1124,6 +1124,7 @@ class ProactiveBrowseOrchestrator:
         self._rng = rng
 
         self._run_lock = asyncio.Lock()
+        self._comment_at_lock = asyncio.Lock()
         self._task: asyncio.Task[None] | None = None
         self._stop_event = asyncio.Event()
         self._last_run_mono: float = 0.0
@@ -2342,6 +2343,14 @@ class ProactiveBrowseOrchestrator:
             logger.debug("LLM comment-at copy composition skipped (using grounded fallback): %s", exc)
         return fallback_body
 
+    def _get_comment_at_lock(self) -> asyncio.Lock:
+        """Return the dedicated lock serializing Bilibili comment-@ checks and posts."""
+        lock = getattr(self, "_comment_at_lock", None)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._comment_at_lock = lock
+        return lock
+
     async def _execute_bili_comment_at(
         self,
         digest: VideoDigest,
@@ -2351,8 +2360,20 @@ class ProactiveBrowseOrchestrator:
         comment_text: str = "",
         bypass_score_floor: bool = False,
         skip_duplicate_check: bool = False,
+        _lock_held: bool = False,
     ) -> dict[str, Any]:
         """Core single-attempt Bilibili comment `@` posting with dedup & pending_reconcile protection."""
+        if not _lock_held:
+            async with self._get_comment_at_lock():
+                return await self._execute_bili_comment_at(
+                    digest,
+                    media=media,
+                    reason=reason,
+                    comment_text=comment_text,
+                    bypass_score_floor=bypass_score_floor,
+                    skip_duplicate_check=skip_duplicate_check,
+                    _lock_held=True,
+                )
         pcfg = self.proactive_config
         base_bvid = _strip_page_suffix(digest.media_id or _digest_media_id(digest))
 
@@ -2606,6 +2627,25 @@ class ProactiveBrowseOrchestrator:
 
         verification_status = "posted"
         if rpid > 0:
+            # Persist the posted rpid synchronously BEFORE releasing `_comment_at_lock` so
+            # back-to-back callers never race ahead of a scheduled background verifier task.
+            upsert_fn = getattr(self.store, "upsert_comment_verification", None)
+            if callable(upsert_fn):
+                try:
+                    await upsert_fn(
+                        {
+                            "rpid": rpid,
+                            "oid": oid,
+                            "reply_type": 1,
+                            "bvid": base_bvid or digest.media_id,
+                            "owner_mid": owner_mid,
+                            "at_verified": at_verified,
+                            "status": "pending" if pcfg.bili_comment_verify_enabled else "posted",
+                            "note": "scheduled_verify" if pcfg.bili_comment_verify_enabled else "verify_disabled",
+                        }
+                    )
+                except Exception:
+                    pass
             if pcfg.bili_comment_verify_enabled:
                 verifier = self.comment_verifier
                 if verifier is None:
@@ -2623,22 +2663,6 @@ class ProactiveBrowseOrchestrator:
                     at_verified=at_verified,
                 )
                 verification_status = "scheduled"
-            elif callable(getattr(self.store, "upsert_comment_verification", None)):
-                try:
-                    await self.store.upsert_comment_verification(
-                        {
-                            "rpid": rpid,
-                            "oid": oid,
-                            "reply_type": 1,
-                            "bvid": base_bvid or digest.media_id,
-                            "owner_mid": owner_mid,
-                            "at_verified": at_verified,
-                            "status": "posted",
-                            "note": "verify_disabled",
-                        }
-                    )
-                except Exception:
-                    pass
 
         return _wrap(
             ShareTargetOutcome(
@@ -2695,6 +2719,27 @@ class ProactiveBrowseOrchestrator:
         ignore_foreground_busy: bool = True,
     ) -> dict[str, Any]:
         """Select a recently watched Bilibili video and `@` mention the owner in its comment section."""
+        async with self._get_comment_at_lock():
+            return await self._comment_at_owner_from_chat_locked(
+                video=video,
+                recent_days=recent_days,
+                min_score=min_score,
+                comment=comment,
+                dry_run=dry_run,
+                ignore_foreground_busy=ignore_foreground_busy,
+            )
+
+    async def _comment_at_owner_from_chat_locked(
+        self,
+        *,
+        video: str = "",
+        recent_days: int = 1,
+        min_score: float | None = None,
+        comment: str = "",
+        dry_run: bool = False,
+        ignore_foreground_busy: bool = True,
+    ) -> dict[str, Any]:
+        """Serialized implementation of `comment_at_owner_from_chat` (caller holds `_comment_at_lock`)."""
         pcfg = self.proactive_config
 
         def _result(
@@ -3116,6 +3161,7 @@ class ProactiveBrowseOrchestrator:
             comment_text=body_text,
             bypass_score_floor=True,
             skip_duplicate_check=True,
+            _lock_held=True,
         )
         outcome: ShareTargetOutcome = detail["outcome"]
         final_text = str(detail.get("comment_text") or preview_msg)
@@ -5418,14 +5464,71 @@ class ProactiveBrowseOrchestrator:
         pending_watchlist = await self._safe_list_pending_watchlist()
         return pending_watchlist, nudged_items
 
-    async def _safe_pop_next_watchlist_item(self) -> Any | None:
+    async def _safe_pop_next_watchlist_item(
+        self,
+        *,
+        platform_filter: PlatformFilter = "all",
+        include_demoted_expired: bool = False,
+    ) -> Any | None:
         fn = getattr(self.store, "pop_next_watchlist_item", None)
         if not callable(fn):
             return None
+        kwargs: dict[str, Any] = {}
         try:
-            return await fn()
+            sig = inspect.signature(fn)
+            params = sig.parameters
+            has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+            if include_demoted_expired and (has_varkw or "include_demoted_expired" in params):
+                kwargs["include_demoted_expired"] = True
+            if platform_filter != "all":
+                if has_varkw or "platform_filter" in params:
+                    kwargs["platform_filter"] = platform_filter
+                if has_varkw or "item_matcher" in params:
+                    kwargs["item_matcher"] = lambda it: self._watchlist_item_matches_platform(
+                        it, platform_filter
+                    )
+        except (TypeError, ValueError):
+            pass
+        try:
+            return await fn(**kwargs)
         except Exception:
             return None
+
+    async def _claim_matching_watchlist_item(
+        self,
+        *,
+        platform_filter: PlatformFilter,
+        matching_wl: Sequence[Any],
+    ) -> Any | None:
+        """Atomically claim the next matching watchlist item via `pop_next_watchlist_item` when available."""
+        if not matching_wl:
+            return None
+        include_demoted = self._watchlist_soft_demote_expired()
+        fn = getattr(self.store, "pop_next_watchlist_item", None)
+        if not callable(fn):
+            return matching_wl[0]
+        supports_platform_claim = platform_filter == "all"
+        supports_demoted_claim = False
+        try:
+            sig = inspect.signature(fn)
+            params = sig.parameters
+            has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+            if platform_filter != "all":
+                supports_platform_claim = has_varkw or (
+                    "platform_filter" in params or "item_matcher" in params
+                )
+            supports_demoted_claim = has_varkw or "include_demoted_expired" in params
+        except (TypeError, ValueError):
+            pass
+        if not supports_platform_claim:
+            return matching_wl[0]
+        wl_item = await self._safe_pop_next_watchlist_item(
+            platform_filter=platform_filter,
+            include_demoted_expired=include_demoted,
+        )
+        if wl_item is None and include_demoted and not supports_demoted_claim:
+            return matching_wl[0]
+        return wl_item
 
     async def _safe_mark_watchlist_state(self, item_id: int, state: str, reason: str = "") -> None:
         fn = getattr(self.store, "mark_watchlist_state", None)
@@ -6176,7 +6279,24 @@ class ProactiveBrowseOrchestrator:
                     notes=[f"请求的平台（{plat_cn} / {eff_platform}）未启用或传输客户端不可用"],
                 )
 
-            self._last_run_mono = now_mono
+            if (
+                eff_channel == "bilibili"
+                and not eff_dry_run
+                and not self.proactive_config.enable_bili_comment_at_share
+                and self.proactive_config.bilibili_share_mode == "off"
+            ):
+                self._last_status = "all_channels_disabled"
+                return BrowseRunResult(
+                    status="all_channels_disabled",
+                    keyword=keyword,
+                    dry_run=eff_dry_run,
+                    notes=[
+                        "未启用任何 B 站分享通道（enable_bili_comment_at_share=false 且 bilibili_share_mode=off），已跳过下载与看片"
+                    ],
+                )
+
+            if not is_background:
+                self._last_run_mono = now_mono
 
             usage = await self.store.get_daily_usage()
             watch_unlimited = is_unlimited_cap(self.proactive_config.daily_watch_limit)
@@ -6309,6 +6429,11 @@ class ProactiveBrowseOrchestrator:
                             notes=notes,
                         )
 
+            # Background ticks only advance `_last_run_mono` once they pass early role-gate
+            # and pre-watch cooldown skips so user-initiated calls are not falsely throttled.
+            if is_background:
+                self._last_run_mono = now_mono
+
             interest_profile = await self._safe_load_interest_profile()
             persona_taste_profile = await self._safe_build_persona_taste_profile()
             profile_prompt_sup = interest_profile.to_prompt_summary()
@@ -6329,13 +6454,10 @@ class ProactiveBrowseOrchestrator:
                     and float(getattr(item, "claimed_until", 0.0) or 0.0) <= now_wall
                 ]
                 if matching_wl:
-                    wl_item = (
-                        await self._safe_pop_next_watchlist_item()
-                        if eff_platform == "all"
-                        else matching_wl[0]
+                    wl_item = await self._claim_matching_watchlist_item(
+                        platform_filter=eff_platform,
+                        matching_wl=matching_wl,
                     )
-                    if wl_item is None and self._watchlist_soft_demote_expired():
-                        wl_item = matching_wl[0]
                     if wl_item is not None and self._watchlist_item_matches_platform(
                         wl_item, eff_platform
                     ):
