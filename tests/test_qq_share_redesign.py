@@ -672,7 +672,11 @@ async def test_role_gate_block_and_silent_browse_with_20min_bilibili_and_writeba
         monkeypatch, tmp_path / "blk", bili_medias=[bili_15min], role_gate=blocked_gate
     )
     try:
-        res_blk = await orch_blk.run_once(respect_min_gap=False, bypass_role_gate=False)
+        res_blk = await orch_blk.run_once(
+            respect_min_gap=False,
+            bypass_role_gate=False,
+            is_background=True,
+        )
         assert res_blk.status == "role_gate_blocked"
         assert bh_blk.popular_calls == 0
         assert api_blk.proactive.contact_calls == []

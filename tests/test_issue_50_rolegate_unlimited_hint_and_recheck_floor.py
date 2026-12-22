@@ -303,3 +303,401 @@ async def test_background_loop_respects_interval_after_watched_silent_but_keeps_
         assert orch_blocked._next_recheck_minutes == 45
     finally:
         await store.close()
+
+
+def test_to_prompt_dict_omits_zero_companion_daily_limit_and_public_dict_exposes_diagnostics() -> None:
+    snap_zero = RoleContextSnapshot(
+        companion_connected=True,
+        local_time={"iso": "2026-12-22T20:00:00+08:00", "period": "evening"},
+        role_state={"state": "active", "energy": 80},
+        chat_context={
+            "share_channel_available": True,
+            "companion_daily_used": 0,
+            "companion_daily_limit": 0,
+            "unanswered_paused": False,
+        },
+    )
+    prompt_zero = snap_zero.to_prompt_dict(share_channel_available=True, share_quota_remaining=None)
+    assert "companion_daily_limit" not in prompt_zero["chat_context"]
+    assert "companion_daily_used" not in prompt_zero["chat_context"]
+
+    pub = snap_zero.to_public_dict()
+    assert pub["share_channel_available"] is True
+    assert pub["companion_daily_used"] == 0
+    assert pub["companion_daily_limit"] == 0
+    assert pub["unanswered_paused"] is False
+
+    snap_pos = RoleContextSnapshot(
+        companion_connected=True,
+        local_time={"iso": "2026-12-22T20:00:00+08:00", "period": "evening"},
+        role_state={"state": "active", "energy": 80},
+        chat_context={
+            "share_channel_available": True,
+            "companion_daily_used": 2,
+            "companion_daily_limit": 10,
+            "unanswered_paused": True,
+        },
+    )
+    prompt_pos = snap_pos.to_prompt_dict(share_channel_available=True, share_quota_remaining=3)
+    assert prompt_pos["chat_context"]["companion_daily_used"] == 2
+    assert prompt_pos["chat_context"]["companion_daily_limit"] == 10
+    assert snap_pos.to_public_dict()["unanswered_paused"] is True
+
+
+def test_prompt_omits_negative_budget_noise_when_shareable_and_clamps_schema_range() -> None:
+    cfg = RoleGateConfig(max_share_count_hint=2, allow_silent_browse=True)
+    sys_ok, _ = build_role_gate_prompts(
+        _make_relaxed_snapshot(),
+        cfg,
+        share_channel_available=True,
+        share_block_reason="",
+        share_quota_remaining=None,
+    )
+    assert "companion_daily_budget_reached" not in sys_ok
+    assert "int(0..2)" in sys_ok
+
+    sys_blocked, _ = build_role_gate_prompts(
+        _make_relaxed_snapshot(),
+        cfg,
+        share_channel_available=False,
+        share_block_reason="companion_daily_budget_reached",
+        share_quota_remaining=None,
+    )
+    assert "companion_daily_budget_reached" in sys_blocked
+
+
+def test_parse_role_gate_response_preserves_appended_suffix_and_logs_override(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import video_watch.companion.role_gate as rg_mod
+
+    info_logs: list[str] = []
+    debug_logs: list[str] = []
+
+    class _SpyLogger:
+        def info(self, msg: str, *args: Any) -> None:
+            info_logs.append(msg % args if args else msg)
+
+        def debug(self, msg: str, *args: Any) -> None:
+            debug_logs.append(msg % args if args else msg)
+
+        def warning(self, msg: str, *args: Any) -> None:
+            pass
+
+    monkeypatch.setattr(rg_mod, "logger", _SpyLogger())
+
+    long_reason = "晚上刚忙完手头的事情心情非常放松而且聊天氛围很轻松完全适合打开视频刷一会儿顺便把有趣的片段分享给对方看看" * 2
+    raw = json.dumps(
+        {
+            "allow_browse": True,
+            "allow_share": True,
+            "share_count_hint": 2,
+            "reason": long_reason,
+            "suggested_recheck_minutes": 45,
+            "mood_keywords": ["搞笑"],
+            "platform_preference": "bilibili",
+        },
+        ensure_ascii=False,
+    )
+    cfg = RoleGateConfig(max_share_count_hint=3, allow_silent_browse=True)
+
+    # Case 1: share_channel_available=False with empty share_block_reason -> fallback code + intact suffix <= 120 chars
+    dec_fb = parse_role_gate_response(
+        raw,
+        cfg,
+        share_channel_available=False,
+        share_block_reason="",
+        provider_used="test-llm",
+    )
+    assert dec_fb.allow_share is False
+    assert dec_fb.share_block_reason == "share_channel_unavailable"
+    expected_suffix = f"（暂不分享：{format_share_block_reason('share_channel_unavailable')}）"
+    assert dec_fb.reason.endswith(expected_suffix)
+    assert len(dec_fb.reason) <= 120
+    assert any("overridden" in line and "raw_allow_share=True" in line and "final_allow_share=False" in line for line in info_logs)
+
+    # Case 2: companion_daily_budget_reached with long positive reason -> full 32-char label preserved!
+    dec_pc = parse_role_gate_response(
+        raw,
+        cfg,
+        share_channel_available=False,
+        share_block_reason="companion_daily_budget_reached",
+        provider_used="test-llm",
+    )
+    pc_suffix = f"（暂不分享：{format_share_block_reason('companion_daily_budget_reached')}）"
+    assert dec_pc.reason.endswith(pc_suffix)
+    assert len(dec_pc.reason) <= 120
+
+    # Case 3: No override -> debug log only
+    info_logs.clear()
+    debug_logs.clear()
+    dec_ok = parse_role_gate_response(
+        raw,
+        cfg,
+        share_channel_available=True,
+        share_block_reason="",
+        provider_used="test-llm",
+    )
+    assert dec_ok.allow_share is True
+    assert info_logs == []
+    assert any("raw_allow_share=True" in line and "final_allow_share=True" in line for line in debug_logs)
+
+
+@pytest.mark.asyncio
+async def test_role_gate_cache_fingerprint_tracks_share_ok_and_clamps_cached_hint() -> None:
+    snap_box = {"snap": _make_relaxed_snapshot()}
+    snap_box["snap"].chat_context["companion_daily_used"] = 12
+    snap_box["snap"].chat_context["companion_daily_limit"] = 12
+    snap_box["snap"].chat_context["share_channel_available"] = False
+
+    llm_replies = [
+        json.dumps(
+            {
+                "allow_browse": True,
+                "allow_share": False,
+                "share_count_hint": 0,
+                "reason": "陪伴预算暂满，先静默刷片",
+                "suggested_recheck_minutes": 45,
+                "mood_keywords": [],
+                "platform_preference": "any",
+            },
+            ensure_ascii=False,
+        ),
+        json.dumps(
+            {
+                "allow_browse": True,
+                "allow_share": True,
+                "share_count_hint": 3,
+                "reason": "预算恢复，可以分享",
+                "suggested_recheck_minutes": 45,
+                "mood_keywords": [],
+                "platform_preference": "any",
+            },
+            ensure_ascii=False,
+        ),
+        json.dumps(
+            {
+                "allow_browse": True,
+                "allow_share": False,
+                "share_count_hint": 0,
+                "reason": "视频插件今日分享次数已达上限，改为静默观看",
+                "suggested_recheck_minutes": 45,
+                "mood_keywords": [],
+                "platform_preference": "any",
+            },
+            ensure_ascii=False,
+        ),
+    ]
+    llm_calls = 0
+
+    class _FakeCtx:
+        async def llm_generate(self, **_kwargs: Any) -> Any:
+            nonlocal llm_calls
+            llm_calls += 1
+            return SimpleNamespace(completion_text=llm_replies.pop(0))
+
+    class _FakeBridge:
+        context = _FakeCtx()
+
+        async def collect_role_context_snapshot(self, **_kwargs: Any) -> RoleContextSnapshot:
+            return snap_box["snap"]
+
+        async def resolve_judge_provider_id_async(self, **_kwargs: Any) -> str:
+            return "mock-llm"
+
+        def discover_api(self) -> tuple[Any, str, str]:
+            return object(), "test", "7.6.0"
+
+    now_mono = [1000.0]
+    gate = RoleBrowseGate(
+        bridge=_FakeBridge(),  # type: ignore[arg-type]
+        context=_FakeBridge.context,
+        config=RoleGateConfig(gate_mode="auto", allow_silent_browse=True, max_share_count_hint=-1),
+        clock=lambda: now_mono[0],
+    )
+    st = gate.status()
+    assert st["max_share_count_hint"] == 3
+    assert st["browse_only_when_shareable"] is False
+
+    # 1. PC budget full -> cached silent decision
+    d1 = await gate.evaluate(share_quota_remaining=3)
+    assert d1.allow_share is False
+    assert d1.share_block_reason == "companion_daily_budget_reached"
+    assert llm_calls == 1
+
+    # 2. PC budget freed within cache TTL -> fingerprint changes -> cache MISS -> fresh allow_share=True!
+    now_mono[0] += 60.0
+    snap_box["snap"].chat_context["companion_daily_used"] = 0
+    snap_box["snap"].chat_context["share_channel_available"] = True
+    d2 = await gate.evaluate(share_quota_remaining=3)
+    assert d2.tier == "tier1_llm"
+    assert d2.allow_share is True
+    assert d2.share_count_hint == 3
+    assert llm_calls == 2
+
+    # 3. Quota shrinks from 3 -> 1 (still share_ok=True) -> cache HIT with share_count_hint clamped to 1!
+    now_mono[0] += 30.0
+    d3 = await gate.evaluate(share_quota_remaining=1)
+    assert d3.tier == "cache"
+    assert d3.allow_share is True
+    assert d3.share_count_hint == 1
+    assert llm_calls == 2
+
+    # 4. Quota hits 0 (share_ok flips False) -> fingerprint changes -> cache MISS (no stale positive reason)!
+    now_mono[0] += 30.0
+    d4 = await gate.evaluate(share_quota_remaining=0)
+    assert d4.tier == "tier1_llm"
+    assert d4.allow_share is False
+    assert d4.share_block_reason == "video_watch_daily_share_cap_reached"
+    assert llm_calls == 3
+
+
+@pytest.mark.asyncio
+async def test_role_gate_aligns_zero_max_share_hint_across_off_standalone_fallback_and_tier0() -> None:
+    class _NoCompanionBridge:
+        context = SimpleNamespace()
+
+        async def collect_role_context_snapshot(self, **_kwargs: Any) -> None:
+            return None
+
+        def discover_api(self) -> tuple[Any, str, str]:
+            return None, "", ""
+
+    gate_off = RoleBrowseGate(
+        bridge=_NoCompanionBridge(),  # type: ignore[arg-type]
+        config=RoleGateConfig(gate_mode="off", max_share_count_hint=0),
+    )
+    d_off = await gate_off.evaluate(share_quota_remaining=None)
+    assert d_off.tier == "disabled"
+    assert d_off.allow_share is False
+    assert d_off.share_block_reason == "max_shares_per_session_zero"
+
+    gate_solo = RoleBrowseGate(
+        bridge=_NoCompanionBridge(),  # type: ignore[arg-type]
+        config=RoleGateConfig(gate_mode="auto", max_share_count_hint=0),
+    )
+    d_solo = await gate_solo.evaluate(share_quota_remaining=None)
+    assert d_solo.tier == "standalone"
+    assert d_solo.allow_share is False
+    assert d_solo.share_block_reason == "max_shares_per_session_zero"
+
+    class _ConnectedZeroBridge:
+        context = SimpleNamespace()
+
+        async def collect_role_context_snapshot(self, **_kwargs: Any) -> RoleContextSnapshot:
+            return _make_relaxed_snapshot()
+
+        async def resolve_judge_provider_id_async(self, **_kwargs: Any) -> str:
+            return ""
+
+        def discover_api(self) -> tuple[Any, str, str]:
+            return object(), "test", "7.6.0"
+
+    # Tier 0 blocks immediately when max_share_count_hint=0 and browse_only_when_shareable=True
+    gate_t0 = RoleBrowseGate(
+        bridge=_ConnectedZeroBridge(),  # type: ignore[arg-type]
+        config=RoleGateConfig(
+            gate_mode="auto",
+            max_share_count_hint=0,
+            allow_silent_browse=True,
+            browse_only_when_shareable=True,
+        ),
+    )
+    d_t0 = await gate_t0.evaluate(share_quota_remaining=None)
+    assert d_t0.tier == "tier0"
+    assert d_t0.allow_browse is False
+    assert d_t0.allow_share is False
+    assert d_t0.share_block_reason == "max_shares_per_session_zero"
+
+    # fallback_open respects max_share_count_hint=0
+    gate_fb = RoleBrowseGate(
+        bridge=_ConnectedZeroBridge(),  # type: ignore[arg-type]
+        config=RoleGateConfig(
+            gate_mode="auto",
+            max_share_count_hint=0,
+            allow_silent_browse=True,
+            fail_closed_when_companion_connected=False,
+        ),
+    )
+    d_fb = await gate_fb.evaluate(share_quota_remaining=None)
+    assert d_fb.tier == "fallback_open"
+    assert d_fb.allow_share is False
+    assert d_fb.share_block_reason == "max_shares_per_session_zero"
+
+
+@pytest.mark.asyncio
+async def test_proactive_non_background_and_dry_run_do_not_pollute_recheck_and_non_retry_exits_reset_floor(
+    tmp_path: Path,
+) -> None:
+    store = WatchStore(tmp_path / "issue50_recheck.sqlite3")
+    await store.initialize()
+    try:
+        class _StaticGate:
+            async def evaluate(self, **_kwargs: Any) -> Any:
+                return SimpleNamespace(
+                    allow_browse=True,
+                    allow_share=False,
+                    share_count_hint=0,
+                    reason="先静默逛逛",
+                    suggested_recheck_minutes=30,
+                    mood_keywords=[],
+                    platform_preference="any",
+                    tier="tier1_llm",
+                )
+
+        class _EmptyHttp:
+            async def fetch_hot_search(self, *, limit: int = 10) -> list[Any]:
+                return []
+
+        orch = ProactiveBrowseOrchestrator(
+            http_transport=_EmptyHttp(),  # type: ignore[arg-type]
+            browser_transport=None,
+            watch_service=SimpleNamespace(),  # type: ignore[arg-type]
+            bridge=SimpleNamespace(context=SimpleNamespace()),  # type: ignore[arg-type]
+            store=store,
+            watch_config=WatchConfig(browser_enabled=False),
+            proactive_config=ProactiveConfig(
+                browse_platforms=("douyin",),
+                browse_sources=("hot_search",),
+                interval_minutes=180,
+                jitter_minutes=0,
+                daily_watch_limit=2,
+            ),
+            role_gate=_StaticGate(),  # type: ignore[arg-type]
+        )
+
+        # 1. Manual run_once (is_background=False) MUST NOT touch background `_next_recheck_minutes`
+        orch._next_recheck_minutes = 45
+        res_manual = await orch.run_once(is_background=False, dry_run=False)
+        assert res_manual.status == "no_new_candidates"
+        assert orch._next_recheck_minutes == 45
+
+        # 2. Background dry_run=True MUST NOT touch background `_next_recheck_minutes`
+        orch._next_recheck_minutes = 45
+        res_dry = await orch.run_once(is_background=True, dry_run=True)
+        assert res_dry.status == "no_new_candidates"
+        assert orch._next_recheck_minutes == 45
+
+        # 3. Background no_new_candidates (non-dry-run) resets short recheck to None (interval_minutes)
+        res_bg_empty = await orch.run_once(is_background=True, dry_run=False)
+        assert res_bg_empty.status == "no_new_candidates"
+        assert orch._next_recheck_minutes is None
+
+        # 4. Background watch_cap_reached clears stale short recheck even before role_gate runs!
+        await store.increment_usage(watches=2)
+        orch._next_recheck_minutes = 30
+        res_cap = await orch.run_once(is_background=True, dry_run=False)
+        assert res_cap.status == "watch_cap_reached"
+        assert orch._next_recheck_minutes is None
+
+        # 5. Direct floor semantics: skipped_pure_ad clears; role_gate_blocked / watch_failed / cooldown keep short recheck
+        orch._next_recheck_minutes = 40
+        orch._apply_post_run_recheck_floor(SimpleNamespace(status="skipped_pure_ad", watched_count=0))
+        assert orch._next_recheck_minutes is None
+
+        for keep_status in ("role_gate_blocked", "watch_failed", "share_contact_recent_cooldown"):
+            orch._next_recheck_minutes = 30
+            orch._apply_post_run_recheck_floor(SimpleNamespace(status=keep_status, watched_count=0))
+            assert orch._next_recheck_minutes == 30
+    finally:
+        await store.close()

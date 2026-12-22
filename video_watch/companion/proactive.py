@@ -1896,16 +1896,23 @@ class ProactiveBrowseOrchestrator:
         return initial_wait
 
     def _apply_post_run_recheck_floor(self, result: Any) -> None:
-        """Respect configured `interval_minutes` after a round actually watches video(s).
+        """Respect configured `interval_minutes` unless the round genuinely needs a short recheck.
 
-        `role_decision.suggested_recheck_minutes` (typically 30-60m) is meant for re-checking
-        soon when a round was deferred/blocked (`watched_count == 0`). Once a round completes
-        watching (`watched_count > 0`, whether shared or `watched_silent`), clear any shorter
-        recheck override so scheduling returns to `interval_minutes ± jitter_minutes` instead
-        of repeatedly waking every 30-60 minutes.
+        Short `role_decision.suggested_recheck_minutes` (typically 30-60m) is reserved for
+        deferred/failed background rounds (`role_gate_blocked`, `watch_failed`, or
+        `share_*cooldown*`). Once a round completes watching (`watched_count > 0`, whether shared
+        or `watched_silent`) or exits with `watch_cap_reached` / `skipped_pure_ad` /
+        `no_new_candidates`, clear any shorter recheck override so scheduling returns to
+        `interval_minutes ± jitter_minutes`.
         """
         watched = int(getattr(result, "watched_count", 0) or 0)
-        if watched <= 0:
+        status = str(getattr(result, "status", "") or "").strip().lower()
+        should_apply_floor = watched > 0 or status in (
+            "watch_cap_reached",
+            "skipped_pure_ad",
+            "no_new_candidates",
+        )
+        if not should_apply_floor:
             return
         cfg_interval = max(1, int(self.proactive_config.interval_minutes))
         if self._next_recheck_minutes is not None and self._next_recheck_minutes <= cfg_interval:
@@ -1933,7 +1940,8 @@ class ProactiveBrowseOrchestrator:
                         bypass_role_gate=False,
                         is_background=True,
                     )
-                    self._apply_post_run_recheck_floor(result)
+                    if not bool(getattr(result, "dry_run", False)):
+                        self._apply_post_run_recheck_floor(result)
                     logger.info(
                         "Scheduled video browse finished: status=%s discovered=%d triaged=%d watched=%d shared=%d next_recheck=%sm",
                         result.status,
@@ -6039,7 +6047,7 @@ class ProactiveBrowseOrchestrator:
             await self._safe_mark_watchlist_state(item_id, "skipped", reason="pure_ad")
             notes.append(f"待看备忘录作品 {digest.media_key} 判定为纯商业广告，已跳过（未计入今日观看配额）")
             self._last_status = "skipped_pure_ad"
-            return BrowseRunResult(
+            result = BrowseRunResult(
                 status="skipped_pure_ad",
                 keyword=target,
                 dry_run=eff_dry_run,
@@ -6052,6 +6060,9 @@ class ProactiveBrowseOrchestrator:
                 shared_count=0,
                 notes=notes,
             )
+            if is_background and not eff_dry_run:
+                self._apply_post_run_recheck_floor(result)
+            return result
 
         await self._safe_mark_watchlist_state(item_id, "done")
         await self._safe_record_watch_taste(digest, source_tag="watchlist")
@@ -6113,7 +6124,8 @@ class ProactiveBrowseOrchestrator:
                 ],
                 notes=notes,
             )
-            self._apply_post_run_recheck_floor(result)
+            if is_background and not eff_dry_run:
+                self._apply_post_run_recheck_floor(result)
             return result
 
         watchlist_context = "这是对方之前推荐给你、你刚有空看完的视频"
@@ -6182,7 +6194,8 @@ class ProactiveBrowseOrchestrator:
             ],
             notes=notes,
         )
-        self._apply_post_run_recheck_floor(result)
+        if is_background and not eff_dry_run:
+            self._apply_post_run_recheck_floor(result)
         return result
 
     def _resolve_precheck_share_platform_filter(
@@ -6336,12 +6349,15 @@ class ProactiveBrowseOrchestrator:
             ]
             if watch_cap_hit and not defer_watch_cap:
                 self._last_status = "watch_cap_reached"
-                return BrowseRunResult(
+                result = BrowseRunResult(
                     status="watch_cap_reached",
                     keyword=keyword,
                     dry_run=eff_dry_run,
                     notes=list(watch_cap_notes),
                 )
+                if is_background and not eff_dry_run:
+                    self._apply_post_run_recheck_floor(result)
+                return result
 
             share_unlimited = is_unlimited_cap(self.proactive_config.daily_share_limit)
             remaining_share_cap = (
@@ -6356,12 +6372,15 @@ class ProactiveBrowseOrchestrator:
             pending_watchlist, nudged_watchlist = await self._maintain_watchlist_before_run(notes)
             if defer_watch_cap and not pending_watchlist:
                 self._last_status = "watch_cap_reached"
-                return BrowseRunResult(
+                result = BrowseRunResult(
                     status="watch_cap_reached",
                     keyword=keyword,
                     dry_run=eff_dry_run,
                     notes=notes + watch_cap_notes,
                 )
+                if is_background and not eff_dry_run:
+                    self._apply_post_run_recheck_floor(result)
+                return result
             taste_summary_dict = await self._safe_get_recent_taste_summary(days=7)
             owner_signals = await self._safe_get_owner_recommended_signals()
             if owner_signals:
@@ -6385,7 +6404,8 @@ class ProactiveBrowseOrchestrator:
                 )
                 if role_decision is not None:
                     self._last_role_decision = role_decision
-                    self._next_recheck_minutes = role_decision.suggested_recheck_minutes
+                    if is_background and not eff_dry_run:
+                        self._next_recheck_minutes = role_decision.suggested_recheck_minutes
                     if not role_decision.allow_browse:
                         if bypass_browse_gate:
                             notes.append(
@@ -6503,13 +6523,16 @@ class ProactiveBrowseOrchestrator:
             if defer_watch_cap:
                 # Watchlist consumed (or nothing runnable) -> proactive discovery stays quota-capped
                 self._last_status = "watch_cap_reached"
-                return BrowseRunResult(
+                result = BrowseRunResult(
                     status="watch_cap_reached",
                     keyword=keyword,
                     dry_run=eff_dry_run,
                     role_decision=role_decision,
                     notes=notes + watch_cap_notes,
                 )
+                if is_background and not eff_dry_run:
+                    self._apply_post_run_recheck_floor(result)
+                return result
 
             mood_keywords = list(role_decision.mood_keywords) if role_decision is not None else []
             platform_pref = (
@@ -6645,7 +6668,7 @@ class ProactiveBrowseOrchestrator:
 
             if not triaged:
                 self._last_status = "no_new_candidates"
-                return BrowseRunResult(
+                result = BrowseRunResult(
                     status="no_new_candidates",
                     keyword=keyword,
                     dry_run=eff_dry_run,
@@ -6655,6 +6678,9 @@ class ProactiveBrowseOrchestrator:
                     role_decision=role_decision,
                     notes=notes or ["暂无新的未看过候选作品"],
                 )
+                if is_background and not eff_dry_run:
+                    self._apply_post_run_recheck_floor(result)
+                return result
 
             # ---- Silent / Dry-run / Share-capped Path ----
             if eff_dry_run or silent_by_gate or silent_by_channel or share_capped:
@@ -6702,7 +6728,7 @@ class ProactiveBrowseOrchestrator:
 
                 if chosen_best is None:
                     self._last_status = "no_new_candidates"
-                    return BrowseRunResult(
+                    result = BrowseRunResult(
                         status="no_new_candidates",
                         keyword=keyword,
                         dry_run=eff_dry_run,
@@ -6712,6 +6738,9 @@ class ProactiveBrowseOrchestrator:
                         role_decision=role_decision,
                         notes=notes or ["候选均未通过封面预审"],
                     )
+                    if is_background and not eff_dry_run:
+                        self._apply_post_run_recheck_floor(result)
+                    return result
 
                 best_score, _best_reason, best = chosen_best
                 watch_res = await self._watch_candidate(
@@ -6755,7 +6784,7 @@ class ProactiveBrowseOrchestrator:
                     )
                     self._last_status = "skipped_pure_ad"
                     notes.append(f"候选 {best.media_key} 判定为纯商业广告，已跳过（未计入今日观看配额）")
-                    return BrowseRunResult(
+                    result = BrowseRunResult(
                         status="skipped_pure_ad",
                         keyword=keyword,
                         dry_run=eff_dry_run,
@@ -6769,6 +6798,9 @@ class ProactiveBrowseOrchestrator:
                         shared_count=0,
                         notes=notes,
                     )
+                    if is_background and not eff_dry_run:
+                        self._apply_post_run_recheck_floor(result)
+                    return result
 
                 await self._safe_record_watch_taste(digest, source_tag=src_tag)
                 await self._safe_report_watch_heartbeat(media)
@@ -6837,7 +6869,8 @@ class ProactiveBrowseOrchestrator:
                     ],
                     notes=notes,
                 )
-                self._apply_post_run_recheck_floor(result)
+                if is_background and not eff_dry_run:
+                    self._apply_post_run_recheck_floor(result)
                 return result
 
             # ---- Dynamic Organic Multi-Video Session Target ("一条一条") ----
@@ -7161,7 +7194,8 @@ class ProactiveBrowseOrchestrator:
                 session_items=session_items,
                 notes=notes,
             )
-            self._apply_post_run_recheck_floor(result)
+            if is_background and not eff_dry_run:
+                self._apply_post_run_recheck_floor(result)
             return result
 
     async def _invoke_watch_service_media(

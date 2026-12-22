@@ -607,12 +607,16 @@ class RoleContextSnapshot:
             "minutes_since_last_user_msg",
             "unanswered_proactive_count",
             "unanswered_paused",
-            "companion_daily_used",
-            "companion_daily_limit",
         ):
             val = self.chat_context.get(key)
             if val is not None and val != "":
                 compact_chat[key] = val
+        comp_limit = _as_int(self.chat_context.get("companion_daily_limit"), 0, lo=0)
+        if comp_limit > 0:
+            compact_chat["companion_daily_used"] = _as_int(
+                self.chat_context.get("companion_daily_used"), 0, lo=0
+            )
+            compact_chat["companion_daily_limit"] = comp_limit
         recent_turns = self.chat_context.get("recent_turns") or []
         if recent_turns:
             compact_chat["recent_turns"] = recent_turns[-4:]
@@ -722,6 +726,10 @@ class RoleContextSnapshot:
             "proactive_policy_reason": str(chat.get("proactive_policy_reason") or ""),
             "minutes_since_last_user_msg": chat.get("minutes_since_last_user_msg"),
             "unanswered_proactive_count": chat.get("unanswered_proactive_count"),
+            "unanswered_paused": bool(chat.get("unanswered_paused", False)),
+            "share_channel_available": bool(chat.get("share_channel_available", True)),
+            "companion_daily_used": _as_int(chat.get("companion_daily_used"), 0, lo=0),
+            "companion_daily_limit": _as_int(chat.get("companion_daily_limit"), 0, lo=0),
         }
 
 
@@ -816,6 +824,13 @@ def build_role_gate_prompts(
             "8. 可参考 `recent_watch_taste`（近期自刷口味偏好）生成更贴合角色近期兴趣的 `mood_keywords`。\n"
         )
 
+    budget_distinction_note = (
+        "注意区分预算来源：若 `share_block_reason` 为 `companion_daily_budget_reached`，reason 中必须说明是“陪伴插件 24h 主动联系预算已满”，"
+        "严禁误写成“今日分享额度已用完”；仅当 `share_block_reason` 为 `video_watch_daily_share_cap_reached` 时才说明视频插件今日分享次数已达上限。"
+        if (not share_channel_available or bool(share_block_reason))
+        else ""
+    )
+
     system_prompt = (
         "你是角色生活节奏门禁裁判。根据下方已核实的实时状态快照，从角色本人的生活作息与社交分寸出发，"
         "判断她【此刻】是否适合打开短视频/视频平台（抖音或B站）刷一会儿，以及是否适合把刷到的视频顺手分享给对方。\n"
@@ -830,13 +845,12 @@ def build_role_gate_prompts(
         f"5. 动态自然分享条数 `share_count_hint`（0~{effective_max_hint} 的整数）："
         "`allow_share=false` 时必须为 0；普通随手分享给 1；只有在角色当下非常清闲、兴致高且对方近期聊天氛围轻松不忙时，"
         "才自然给到 2（极少数特别闲聊兴致高时给 3），避免机械刷屏。"
-        "注意区分预算来源：若 `share_block_reason` 为 `companion_daily_budget_reached`，reason 中必须说明是“陪伴插件 24h 主动联系预算已满”，"
-        "严禁误写成“今日分享额度已用完”；仅当 `share_block_reason` 为 `video_watch_daily_share_cap_reached` 时才说明视频插件今日分享次数已达上限。\n"
+        f"{budget_distinction_note}\n"
         f"{worldview_rule}\n"
         "7. 仅输出一个严格合法的 JSON 对象，不要包含 Markdown 代码块、解释文字或多余字段。\n"
         f"{extra_context_note}"
         "输出 JSON 结构：\n"
-        '{"allow_browse": boolean, "allow_share": boolean, "share_count_hint": int(0..3), '
+        f'{{"allow_browse": boolean, "allow_share": boolean, "share_count_hint": int(0..{effective_max_hint}), '
         '"reason": "简短中文理由(<=80字)", "suggested_recheck_minutes": int(15..360), '
         '"mood_keywords": ["最多3个符合当下心境与爱好的搜索/兴趣词"], '
         '"platform_preference": "douyin" | "bilibili" | "any"}'
@@ -883,7 +897,8 @@ def parse_role_gate_response(
     if "allow_share" not in data or not isinstance(data.get("allow_share"), bool):
         raise ValueError("judge response missing boolean allow_share")
 
-    allow_browse = bool(data["allow_browse"])
+    raw_allow_browse = bool(data["allow_browse"])
+    allow_browse = raw_allow_browse
     raw_allow_share = bool(data["allow_share"])
     allow_share = raw_allow_share
     eff_block_reason = str(share_block_reason or "").strip()
@@ -892,6 +907,8 @@ def parse_role_gate_response(
         allow_share = False
     if not share_channel_available:
         allow_share = False
+        if not eff_block_reason:
+            eff_block_reason = "share_channel_unavailable"
     if not allow_share and not config.silent_browse_permitted:
         allow_browse = False
 
@@ -935,7 +952,36 @@ def parse_role_gate_response(
     elif raw_allow_share and not allow_share and eff_block_reason:
         block_label = format_share_block_reason(eff_block_reason)
         if block_label and block_label not in reason:
-            reason = f"{reason}（暂不分享：{block_label}）"[:120]
+            suffix = f"（暂不分享：{block_label}）"
+            keep = max(0, 120 - len(suffix))
+            reason = f"{reason[:keep]}{suffix}" if keep > 0 else suffix[:120]
+
+    if raw_allow_share != allow_share or raw_allow_browse != allow_browse:
+        logger.info(
+            "RoleBrowseGate Tier-1 LLM verdict overridden: provider=%s raw_allow_browse=%s raw_allow_share=%s "
+            "final_allow_browse=%s final_allow_share=%s share_ok=%s max_hint=%d block_reason=%s",
+            provider_used or "-",
+            raw_allow_browse,
+            raw_allow_share,
+            allow_browse,
+            allow_share,
+            bool(share_channel_available),
+            max_hint,
+            eff_block_reason or "-",
+        )
+    else:
+        logger.debug(
+            "RoleBrowseGate Tier-1 LLM verdict: provider=%s raw_allow_browse=%s raw_allow_share=%s "
+            "final_allow_browse=%s final_allow_share=%s share_ok=%s max_hint=%d block_reason=%s",
+            provider_used or "-",
+            raw_allow_browse,
+            raw_allow_share,
+            allow_browse,
+            allow_share,
+            bool(share_channel_available),
+            max_hint,
+            eff_block_reason or "-",
+        )
 
     raw_keywords = data.get("mood_keywords")
     mood_keywords: list[str] = []
@@ -1515,9 +1561,26 @@ class RoleBrowseGate:
             else (now.replace(tzinfo=timezone.utc) if isinstance(now, datetime) else datetime.now(timezone.utc))
         )
 
+        effective_max_hint = _resolve_max_share_count_hint(self.config.max_share_count_hint)
+        eff_max_hint = (
+            min(effective_max_hint, max(0, int(share_quota_remaining)))
+            if share_quota_remaining is not None
+            else effective_max_hint
+        )
+
         # 1. Gate disabled explicitly -> fail-open immediately
         if self.config.gate_mode == "off":
-            share_ok = share_quota_remaining is None or share_quota_remaining > 0
+            quota_ok = share_quota_remaining is None or share_quota_remaining > 0
+            share_ok = quota_ok and effective_max_hint > 0
+            off_block = (
+                ""
+                if share_ok
+                else (
+                    "video_watch_daily_share_cap_reached"
+                    if not quota_ok
+                    else "max_shares_per_session_zero"
+                )
+            )
             decision = RoleBrowseDecision(
                 allow_browse=True,
                 allow_share=share_ok,
@@ -1526,7 +1589,7 @@ class RoleBrowseGate:
                 suggested_recheck_minutes=max(self.config.min_recheck_minutes, 90),
                 tier="disabled",
                 evaluated_at=now_mono,
-                share_block_reason="" if share_ok else "video_watch_daily_share_cap_reached",
+                share_block_reason=off_block,
             )
             self._last_decision = decision
             return decision
@@ -1550,7 +1613,17 @@ class RoleBrowseGate:
 
         # When private_companion IS installed/loaded, a failed/empty snapshot MUST follow fail-closed/open policy
         if snapshot is None or not snapshot.companion_connected:
-            share_ok = share_quota_remaining is None or share_quota_remaining > 0
+            quota_ok = share_quota_remaining is None or share_quota_remaining > 0
+            share_ok = quota_ok and effective_max_hint > 0
+            solo_block = (
+                ""
+                if share_ok
+                else (
+                    "video_watch_daily_share_cap_reached"
+                    if not quota_ok
+                    else "max_shares_per_session_zero"
+                )
+            )
             if self._is_companion_installed():
                 reason = (
                     f"陪伴插件状态快照读取失败（{snapshot_err}）"
@@ -1563,6 +1636,7 @@ class RoleBrowseGate:
                     fp="",
                     pub_summary={},
                     share_ok=share_ok,
+                    share_block_reason=solo_block,
                 )
             decision = RoleBrowseDecision(
                 allow_browse=True,
@@ -1572,21 +1646,12 @@ class RoleBrowseGate:
                 suggested_recheck_minutes=max(self.config.min_recheck_minutes, 90),
                 tier="standalone",
                 evaluated_at=now_mono,
-                share_block_reason="" if share_ok else "video_watch_daily_share_cap_reached",
+                share_block_reason=solo_block,
             )
             self._last_decision = decision
             return decision
 
         wl_count = max(0, int(pending_watchlist_count or 0))
-        base_fp = snapshot.fingerprint()
-        fp_parts = [base_fp]
-        if wl_count > 0:
-            fp_parts.append(f"wl{wl_count}")
-        if ignore_foreground_busy:
-            fp_parts.append("ifb")
-        if ignore_companion_qq_budget:
-            fp_parts.append("icb")
-        fp = ":".join(fp_parts)
         pub_summary = snapshot.to_public_dict(
             stale_state_minutes=self.config.stale_state_minutes,
         )
@@ -1598,6 +1663,20 @@ class RoleBrowseGate:
             share_quota_remaining=share_quota_remaining,
             ignore_companion_qq_budget=ignore_companion_qq_budget,
         )
+        if share_ok and effective_max_hint <= 0:
+            share_ok = False
+            share_block_reason = "max_shares_per_session_zero"
+
+        base_fp = snapshot.fingerprint()
+        fp_parts = [base_fp]
+        if wl_count > 0:
+            fp_parts.append(f"wl{wl_count}")
+        if ignore_foreground_busy:
+            fp_parts.append("ifb")
+        if ignore_companion_qq_budget:
+            fp_parts.append("icb")
+        fp_parts.append("sh1" if share_ok else f"sh0:{share_block_reason or 'blocked'}")
+        fp = ":".join(fp_parts)
 
         # 3. Tier 0 — Zero-token deterministic hard guardrails
         sleep_exec = snapshot.sleep_execution
@@ -1670,14 +1749,17 @@ class RoleBrowseGate:
             and self._cached_decision.snapshot_fingerprint == fp
             and now_mono < self._cache_expires_mono
         ):
-            cached_allow_share = self._cached_decision.allow_share and share_ok
+            cached_allow_share = self._cached_decision.allow_share and share_ok and eff_max_hint > 0
             cached_block = "" if cached_allow_share else (share_block_reason or self._cached_decision.share_block_reason)
+            cached_hint = (
+                max(1, min(int(self._cached_decision.share_count_hint or 1), eff_max_hint))
+                if cached_allow_share
+                else 0
+            )
             cached = RoleBrowseDecision(
                 allow_browse=self._cached_decision.allow_browse,
                 allow_share=cached_allow_share,
-                share_count_hint=(
-                    self._cached_decision.share_count_hint if share_ok else 0
-                ),
+                share_count_hint=cached_hint,
                 reason=self._cached_decision.reason,
                 suggested_recheck_minutes=self._cached_decision.suggested_recheck_minutes,
                 mood_keywords=list(self._cached_decision.mood_keywords),
@@ -1829,10 +1911,20 @@ class RoleBrowseGate:
                 share_block_reason=share_block_reason,
             )
         else:
+            effective_max_hint = _resolve_max_share_count_hint(self.config.max_share_count_hint)
+            eff_share_ok = bool(share_ok) and effective_max_hint > 0
+            eff_block = (
+                ""
+                if eff_share_ok
+                else (
+                    share_block_reason
+                    or ("max_shares_per_session_zero" if effective_max_hint <= 0 else "")
+                )
+            )
             decision = RoleBrowseDecision(
                 allow_browse=True,
-                allow_share=share_ok,
-                share_count_hint=1 if share_ok else 0,
+                allow_share=eff_share_ok,
+                share_count_hint=1 if eff_share_ok else 0,
                 reason=f"{reason}，按配置降级放行",
                 suggested_recheck_minutes=backoff_m,
                 tier="fallback_open",
@@ -1840,7 +1932,7 @@ class RoleBrowseGate:
                 evaluated_at=now_mono,
                 snapshot_fingerprint=fp,
                 snapshot_summary=pub_summary,
-                share_block_reason="" if share_ok else share_block_reason,
+                share_block_reason=eff_block,
             )
         self._last_decision = decision
         return decision
@@ -2155,6 +2247,8 @@ class RoleBrowseGate:
             "gate_mode": self.config.gate_mode,
             "judge_provider_id": self.config.judge_provider_id,
             "allow_silent_browse": self.config.silent_browse_permitted,
+            "browse_only_when_shareable": bool(self.config.browse_only_when_shareable),
+            "max_share_count_hint": _resolve_max_share_count_hint(self.config.max_share_count_hint),
             "fail_closed": self.config.fail_closed_when_companion_connected,
             "min_promote_score": self.config.min_promote_score,
             "consecutive_errors": self._consecutive_errors,
