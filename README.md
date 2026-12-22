@@ -9,7 +9,7 @@
   <p>
     <a href="https://github.com/AstrBotDevs/AstrBot"><img src="https://img.shields.io/badge/AstrBot-%3E%3D4.27.2-blue" alt="AstrBot"></a>
     <a href="https://www.python.org/"><img src="https://img.shields.io/badge/Python-3.10%2B-3776AB" alt="Python"></a>
-    <a href="./metadata.yaml"><img src="https://img.shields.io/badge/Version-1.4.0-f472b6" alt="Version"></a>
+    <a href="./metadata.yaml"><img src="https://img.shields.io/badge/Version-1.5.0-f472b6" alt="Version"></a>
     <a href="https://github.com/menglimi/astrbot_plugin_private_companion"><img src="https://img.shields.io/badge/Tailored%20for-private__companion-4a7c50" alt="Tailored for private_companion"></a>
     <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-green.svg" alt="License: MIT"></a>
   </p>
@@ -33,6 +33,15 @@
    - 内置「我会陪你刷视频」可视化面板直接对齐 `private_companion` 的 **6 套同款主题**：日间 **庭院 / 晨雾 / 暮色 / 高对比** 与夜间 **夜读 / 深林**（支持顶栏一键切换、跟随系统，并在 AstrBot 沙箱内通过服务端持久化保存），保持一致的温暖排版与零技术术语的引导式大白话配置体验。
 4. **未安装 `private_companion` 亦可优雅独立运行**
    - 如果你尚未安装 `private_companion`，插件的所有被动看片注入、8 个对话工具（含主动刷片、B 站评论区 `@` 主人、全文记忆检索与片段回看）、可视化控制台以及独立兜底主动分享模式均可完整流畅运行，零报错、零强制依赖。
+
+### `v1.5.0` 重点更新
+
+- **直连 AstrBot 决策模型（6 场景 + 自动分片与分场景熔断）**：将角色状态门禁、自主挑片、品味评估与评论互动等 6 大判断场景接入宿主决策模型通道，支持 SystemOne `<=16` 题自动分片、单题兜底恢复、分场景独立熔断与看前只读冷却预检。
+- **对话触发主动刷片与 B 站评论区 `@` 主人（仅主人私聊安全工具）**：新增 `video_proactive_browse`（私聊内直接驱动发现 → 看片 → 评分 → 按门禁与喜好门槛分享，支持 `channel="none"` 仅看不发）与 `video_comment_at_owner`（从近期已看高分未分享 B 站视频择优或指定已看视频在评论区真 `@` 主人），内置 fail-closed 私聊主人鉴权；`RoleBrowseGate` 明确区分陪伴插件 24h 主动联系预算与视频插件今日分享上限。
+- **纯 QQ 小程序/视频卡片自动识别与小程序优先三级分享**：无需附带纯文本链接即可自动解析 QQ 聊天中的 B 站/抖音小程序、JSON 与 XML 转发卡片并触发观看理解；新增 B 站 → QQ 小程序优先三级降级策略，按「小程序卡片 → 短小 H.264 MP4 → 纯净链接」智能发送。
+- **CEP v1「一起看」协议适配与控制台分享目标可视化多选**：接入 CEP v1 扩展协议，并在控制台提供分享目标可视化多选、严格非私聊/群聊隔离与权限守卫，杜绝误发群聊或越权推送。
+- **B 站 0-RTT Range 并发下载与 Tier-3.5 字幕弹幕兜底**：B 站媒体下载升级 0-RTT Range 分段并发拉取，在无画面或下载受限时通过 Tier-3.5 官方字幕 + 提纯弹幕兜底理解；多模态理解新增 Tier-1 预算护栏与 `24 MiB` Base64 内联体量上限防网关超限。
+- **全链路边界与稳定性加固**：补齐多 P 视频 `:pN` 键隔离与跨分 P 去重、B 站评论超时待对账防重复发评、SQLite 0 行写事务无条件提交释锁、异步 `_inflight` 任务回收，以及抖音评论区真实点击交互与 CDP 回环自动重连。
 
 ### `v1.4.0` 重点更新
 
