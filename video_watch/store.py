@@ -2644,6 +2644,8 @@ class WatchStore:
         *,
         claim_ttl_seconds: float = 300.0,
         include_demoted_expired: bool = False,
+        platform_filter: str = "all",
+        item_matcher: Callable[[WatchlistItem], bool] | None = None,
     ) -> WatchlistItem | None:
         """Atomically claim and return the oldest unclaimed pending watchlist item.
 
@@ -2651,9 +2653,14 @@ class WatchStore:
         callers never dequeue the same item twice, while crashed/abandoned runs recover
         automatically once the lease expires. When ``include_demoted_expired`` is True,
         falls back to unclaimed expired rows sorted strictly after active pending items.
+        When ``platform_filter`` (`"douyin"` / `"bilibili"`) or ``item_matcher`` is
+        supplied, selects the oldest unclaimed matching item atomically under the same lock.
         """
         now = self._clock()
         lease_s = max(0.0, float(claim_ttl_seconds))
+        eff_plat = str(platform_filter or "all").strip().lower()
+        if eff_plat not in ("all", "douyin", "bilibili"):
+            eff_plat = "all"
         state_clause = (
             "state IN ('pending', 'expired')" if include_demoted_expired else "state = 'pending'"
         )
@@ -2665,20 +2672,54 @@ class WatchStore:
         async with self._lock:
             conn = self._require_conn()
             await self._expire_stale_watchlist_locked(conn, now)
-            async with conn.execute(
-                f"""
-                SELECT * FROM watchlist
-                WHERE {state_clause}
-                  AND (claimed_until IS NULL OR claimed_until <= ?)
-                ORDER BY {order_clause}
-                LIMIT 1
-                """,
-                (now,),
-            ) as cur:
-                row = await cur.fetchone()
+            row: Any = None
+            if eff_plat == "all" and item_matcher is None:
+                async with conn.execute(
+                    f"""
+                    SELECT * FROM watchlist
+                    WHERE {state_clause}
+                      AND (claimed_until IS NULL OR claimed_until <= ?)
+                    ORDER BY {order_clause}
+                    LIMIT 1
+                    """,
+                    (now,),
+                ) as cur:
+                    row = await cur.fetchone()
+            else:
+                async with conn.execute(
+                    f"""
+                    SELECT * FROM watchlist
+                    WHERE {state_clause}
+                      AND (claimed_until IS NULL OR claimed_until <= ?)
+                    ORDER BY {order_clause}
+                    LIMIT 100
+                    """,
+                    (now,),
+                ) as cur:
+                    rows = await cur.fetchall()
+                for cand_row in rows:
+                    cand_item = self._row_to_watchlist_item(cand_row)
+                    if item_matcher is not None:
+                        if not item_matcher(cand_item):
+                            continue
+                    elif eff_plat in ("douyin", "bilibili"):
+                        item_plat = str(cand_item.platform or "").strip().lower()
+                        if item_plat in ("douyin", "bilibili") and item_plat != eff_plat:
+                            continue
+                        if not item_plat and cand_item.target_ref:
+                            ref = cand_item.target_ref.strip()
+                            if _BVID_FLEX_RE.search(ref):
+                                if eff_plat != "bilibili":
+                                    continue
+                            elif _AWEME_EXTRACT_RE.search(ref):
+                                if eff_plat != "douyin":
+                                    continue
+                    row = cand_row
+                    break
             if row is None:
                 await conn.commit()
                 return None
+            claimed_item = self._row_to_watchlist_item(row)
             if lease_s > 0.0:
                 claimed_until = now + lease_s
                 async with conn.execute(
@@ -2697,7 +2738,7 @@ class WatchStore:
                     return None
             else:
                 await conn.commit()
-            return self._row_to_watchlist_item(row)
+            return claimed_item
 
     async def mark_watchlist_state(
         self,
