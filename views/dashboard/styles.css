@@ -1455,6 +1455,21 @@ button.kpi-card:hover {
   line-height: 1.65;
   overflow-wrap: anywhere;
 }
+.room-access-duration-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 10px;
+  margin-top: 10px;
+}
+.room-access-select {
+  width: auto;
+  min-width: 170px;
+  max-width: 100%;
+  min-height: 36px;
+  padding-block: 6px;
+  font-size: 12.5px;
+}
 .room-access-state { color: var(--accent-ink); margin-block: 9px 4px; }
 .room-access-entry {
   display: flex;

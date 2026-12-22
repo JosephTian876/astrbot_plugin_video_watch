@@ -666,6 +666,7 @@ class BilibiliAuthManager:
             if self.login_generation is not generation:
                 return {"status": "expired", "code": 86038, "message": "登录状态已变更，请重新扫码"}
             self.login_generation = generation = object()
+            self._clear_persisted_room_grants()
             self._mid = 0
             self._uname = ""
             self._face = ""
@@ -856,6 +857,7 @@ class BilibiliAuthManager:
             final_refresh = ""
 
         self.login_generation = object()
+        self._clear_persisted_room_grants()
         self._sessdata = sessdata
         self._bili_jct = bili_jct
         self._dede_user_id = dede_uid or (str(new_mid) if new_mid > 0 else "")
@@ -1361,9 +1363,19 @@ class BilibiliAuthManager:
             }
         return {**res, "skipped": False}
 
+    def _clear_persisted_room_grants(self) -> None:
+        """Remove persisted Watch Together room grants when auth identity changes or logs out."""
+        if self.data_dir is None:
+            return
+        try:
+            (self.data_dir / "room_media_grants.json").unlink(missing_ok=True)
+        except OSError:
+            pass
+
     def _clear_auth_only(self) -> None:
         """Clear auth tokens and profile while preserving `buvid3`/`buvid4` anti-412 cookies."""
         self.login_generation = object()
+        self._clear_persisted_room_grants()
         self._sessdata = ""
         self._bili_jct = ""
         self._dede_user_id = ""

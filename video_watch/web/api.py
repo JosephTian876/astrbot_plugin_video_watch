@@ -2713,7 +2713,11 @@ class VideoWatchWebAPI:
     async def api_room_media(self) -> dict[str, Any]:
         self._require_operator()
         body = await self._read_json_body()
-        result = self.plugin.room_media.dashboard(body.get("action"), body.get("selector"))
+        result = self.plugin.room_media.dashboard(
+            body.get("action"),
+            body.get("selector"),
+            body.get("duration"),
+        )
         if result is None:
             return _err("登录账号或窗口已变更，请刷新后再选择。", code="room_access_changed")
         return _ok(result)

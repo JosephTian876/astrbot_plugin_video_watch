@@ -207,3 +207,133 @@ async def test_previous_account_response_cannot_write_after_switch(operation, tm
         else:
             await auth.poll_qr_login("synthetic")
         assert (auth.self_mid, auth._sessdata, auth._uname) == (22, "account-B", "B")
+
+
+@pytest.mark.asyncio
+async def test_room_media_duration_options_and_persistent_never_expire_lifecycle(tmp_path, monkeypatch):
+    now = [100.0]
+    monkeypatch.setattr(room_media, "time", NS(monotonic=lambda: now[0]))
+    plugin, ctx, live = setup_room(tmp_path, "P")
+    service = plugin.room_media
+
+    # Reject unknown / non-string durations fail-closed
+    sel = service.dashboard("list")["targets"][0]["selector"]
+    for bad in ("1h", "forever", "999h", 3600, True):
+        assert service.dashboard("grant", sel, bad) is None
+
+    # 24h grant works and expires after 86400s
+    g24 = service.dashboard("grant", sel, "24h")
+    assert g24["targets"][0]["active"] is True
+    assert g24["targets"][0]["duration_mode"] == "24h"
+    assert g24["targets"][0]["never_expire"] is False
+    assert service.binding(ctx) is not None
+    now[0] = 100.0 + 86_300.0
+    assert service.binding(ctx) is not None
+    now[0] = 100.0 + 86_401.0
+    assert service.binding(ctx) is None
+
+    # Grant "never" via authenticated Web API
+    sel2 = service.dashboard("list")["targets"][0]["selector"]
+    api = VideoWatchWebAPI(
+        plugin,
+        request_getter=lambda: NS(
+            username="operator",
+            json=lambda default: {"action": "grant", "selector": sel2, "duration": "never"},
+        ),
+    )
+    panel = await api.api_room_media()
+    assert panel["status"] == "ok"
+    target_row = panel["data"]["targets"][0]
+    assert target_row["active"] is True
+    assert target_row["duration_mode"] == "never"
+    assert target_row["never_expire"] is True
+    assert target_row["seconds_left"] == 0
+
+    # Persisted file contains no Cookie / secret material
+    grants_file = plugin.bili_auth.data_dir / room_media.PERSISTED_GRANTS_FILENAME
+    assert grants_file.is_file()
+    raw_store = grants_file.read_text(encoding="utf-8")
+    for secret in ("placeholder-P", "Cookie", "SESSDATA", "bili_jct"):
+        assert secret not in raw_store
+
+    # Survives long monotonic time without auto-expiring (offer tokens still rotate every 120s)
+    offer1 = service.binding(ctx)
+    assert offer1 is not None
+    now[0] = 100.0 + 10 * 365 * 86_400.0
+    offer2 = service.binding(ctx)
+    assert offer2 is not None and offer2["binding_id"] != offer1["binding_id"]
+
+    # Survives plugin restart (close + new RoomMediaAccess with same logged-in self_mid)
+    service.close()
+    assert grants_file.is_file()
+    reloaded = room_media.RoomMediaAccess(plugin)
+    plugin.room_media = reloaded
+    reloaded_list = reloaded.dashboard("list")
+    assert reloaded_list["targets"][0]["active"] is True
+    assert reloaded_list["targets"][0]["never_expire"] is True
+    reloaded_offer = reloaded.binding(ctx)
+    assert reloaded_offer is not None
+
+    # Strict scope/user/group isolation still enforced after reload
+    assert reloaded.binding({**ctx, "user_id": "99999999"}) is None
+    live.scope.kind.value = "group"
+    assert reloaded.binding(ctx) is None
+    live.scope.kind.value = "private"
+    assert reloaded.binding(ctx) is not None
+
+    # Manual revoke clears both memory and disk immediately
+    rev_sel = reloaded.dashboard("list")["targets"][0]["selector"]
+    rev = reloaded.dashboard("revoke", rev_sel)
+    assert rev["targets"][0]["active"] is False
+    assert not grants_file.exists()
+    assert reloaded.binding(ctx) is None
+
+
+@pytest.mark.asyncio
+async def test_persistent_room_grant_invalidates_on_logout_account_switch_and_tamper(tmp_path):
+    plugin, ctx, _ = setup_room(tmp_path, "Q")
+    service = plugin.room_media
+    grants_file = plugin.bili_auth.data_dir / room_media.PERSISTED_GRANTS_FILENAME
+
+    # 1. Logout immediately wipes persisted grants (even before reloading)
+    sel = service.dashboard("list")["targets"][0]["selector"]
+    assert service.dashboard("grant", sel, "never")["targets"][0]["never_expire"] is True
+    assert grants_file.is_file()
+    await plugin.bili_auth.logout()
+    assert not grants_file.exists()
+    assert service.binding(ctx) is None
+
+    # 2. Account switch (different self_mid on reload) discards & deletes persisted grants fail-closed
+    plugin.bili_auth._sessdata = "placeholder-Q2"
+    plugin.bili_auth._bili_jct = "placeholder"
+    plugin.bili_auth._mid = 500
+    plugin.bili_auth.login_generation = object()
+    service2 = room_media.RoomMediaAccess(plugin)
+    plugin.room_media = service2
+    sel2 = service2.dashboard("list")["targets"][0]["selector"]
+    assert service2.dashboard("grant", sel2, "never")["targets"][0]["never_expire"] is True
+    assert grants_file.is_file()
+
+    # Simulate cold boot logged in as a DIFFERENT Bilibili account (mid=501)
+    plugin.bili_auth._mid = 501
+    plugin.bili_auth.login_generation = object()
+    switched = room_media.RoomMediaAccess(plugin)
+    plugin.room_media = switched
+    assert switched.binding(ctx) is None
+    assert switched.dashboard("list")["targets"][0]["active"] is False
+    assert not grants_file.exists()
+
+    # 3. In-process login_generation rotation immediately wipes both memory & persisted file
+    sel3 = switched.dashboard("list")["targets"][0]["selector"]
+    assert switched.dashboard("grant", sel3, "never")["targets"][0]["never_expire"] is True
+    assert grants_file.is_file()
+    plugin.bili_auth.login_generation = object()
+    assert switched.binding(ctx) is None
+    assert not grants_file.exists()
+
+    # 4. Corrupt / tampered persisted file fails closed and self-cleans
+    grants_file.write_text("{not-valid-json", encoding="utf-8")
+    fresh = room_media.RoomMediaAccess(plugin)
+    plugin.room_media = fresh
+    assert fresh.binding(ctx) is None
+    assert not grants_file.exists()
