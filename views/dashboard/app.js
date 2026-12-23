@@ -4783,10 +4783,10 @@
 
     if (btn) btn.disabled = true;
     try {
-      const res = await apiPost("config", { comment_interact: { whitelist_bindings: nextList } });
+      const patch = { comment_interact: { whitelist_bindings: nextList } };
+      const res = await apiPost("config", patch);
       if (res?.config) {
-        state.config = normalizeConfigShape(res.config);
-        if (!state.settingsDirty) state.configSnapshot = deepClone(state.config);
+        applyQuickConfigResponse(patch, res.config, { refreshForm: false });
       }
       if (midInput) midInput.value = "";
       if (labelInput) labelInput.value = "";
@@ -4815,10 +4815,10 @@
       }));
 
     try {
-      const res = await apiPost("config", { comment_interact: { whitelist_bindings: nextList } });
+      const patch = { comment_interact: { whitelist_bindings: nextList } };
+      const res = await apiPost("config", patch);
       if (res?.config) {
-        state.config = normalizeConfigShape(res.config);
-        if (!state.settingsDirty) state.configSnapshot = deepClone(state.config);
+        applyQuickConfigResponse(patch, res.config, { refreshForm: false });
       }
       showToast(`已解除 B 站 UID ${mid} 的绑定`, "info", 2200);
       await loadCommentInteract(true);
@@ -5026,10 +5026,10 @@
   async function handleToggleCommentInteract(enable, checkboxEl) {
     if (checkboxEl) checkboxEl.disabled = true;
     try {
-      const res = await apiPost("config", { comment_interact: { enabled: Boolean(enable) } });
+      const patch = { comment_interact: { enabled: Boolean(enable) } };
+      const res = await apiPost("config", patch);
       if (res?.config) {
-        state.config = normalizeConfigShape(res.config);
-        if (!state.settingsDirty) state.configSnapshot = deepClone(state.config);
+        applyQuickConfigResponse(patch, res.config, { refreshForm: false });
       } else {
         setNested(state.config || (state.config = {}), "comment_interact.enabled", Boolean(enable));
       }
@@ -5070,8 +5070,7 @@
     try {
       const res = await apiPost("config", patch);
       if (res?.config) {
-        state.config = normalizeConfigShape(res.config);
-        if (!state.settingsDirty) state.configSnapshot = deepClone(state.config);
+        applyQuickConfigResponse(patch, res.config, { refreshForm: false });
       }
       const replySel = $("ci-reply-provider");
       if (replySel) delete replySel.dataset.userEdited;
@@ -5412,7 +5411,10 @@
     }, 2200);
   }
 
+  let historyRequestSeq = 0;
+
   async function loadHistory(silent = false) {
+    const reqSeq = ++historyRequestSeq;
     const container = $("history-list");
     if (!silent) {
       state.coverBackfillRetries = 0;
@@ -5438,6 +5440,7 @@
       if (scoreRange.max_score !== undefined) queryParams.max_score = scoreRange.max_score;
 
       const data = await apiGet("history", queryParams);
+      if (reqSeq !== historyRequestSeq) return;
       state.history = Array.isArray(data?.items) ? data.items : [];
       state.historyTotal = Number(data?.total ?? state.history.length);
       state.historyAllTotal = Number(data?.all_total ?? state.historyTotal);
@@ -5452,6 +5455,7 @@
       renderHistory();
       scheduleCoverBackfillRefresh(data?.cover_backfill_pending, false);
     } catch (err) {
+      if (reqSeq !== historyRequestSeq) return;
       if (container) {
         container.innerHTML = `<div class="empty-state">${escapeHtml(err.message || "暂时无法读取记录")}</div>`;
       }
@@ -5465,6 +5469,7 @@
       clearHistorySearch();
       return;
     }
+    const reqSeq = ++historyRequestSeq;
     const reqTopK = Math.max(10, Math.min(200, Number(customTopK || 50)));
     const container = $("history-list");
     const metaBar = $("history-search-meta");
@@ -5486,6 +5491,7 @@
         platform: state.historyPlatform,
         top_k: reqTopK,
       });
+      if (reqSeq !== historyRequestSeq) return;
       state.history = Array.isArray(data?.items) ? data.items : [];
       state.historySearchActive = true;
       const libTotal = Number(data?.library_total ?? state.historyTotal ?? state.history.length);
@@ -5516,6 +5522,7 @@
       renderHistory();
       scheduleCoverBackfillRefresh(data?.cover_backfill_pending, true);
     } catch (err) {
+      if (reqSeq !== historyRequestSeq) return;
       showToast(err.message || "检索观看记忆失败", "error");
       if (container) {
         container.innerHTML = `<div class="empty-state">${escapeHtml(err.message || "检索失败")}</div>`;
@@ -6775,11 +6782,7 @@
     try {
       const res = await apiPost("config", patch);
       if (res?.config) {
-        state.config = normalizeConfigShape(res.config);
-        if (!state.settingsDirty) {
-          state.configSnapshot = deepClone(state.config);
-          populateSettingsForm(state.config);
-        }
+        applyQuickConfigResponse(patch, res.config, { refreshForm: true });
       } else {
         setNested(state.config || (state.config = {}), cfgPath, String(value || "").trim());
       }
@@ -6944,10 +6947,10 @@
 
   async function handleWizardCiScopeChange(nextScope) {
     try {
-      const res = await apiPost("config", { comment_interact: { reply_scope: nextScope } });
+      const patch = { comment_interact: { reply_scope: nextScope } };
+      const res = await apiPost("config", patch);
       if (res?.config) {
-        state.config = normalizeConfigShape(res.config);
-        if (!state.settingsDirty) state.configSnapshot = deepClone(state.config);
+        applyQuickConfigResponse(patch, res.config, { refreshForm: false });
       }
       const scopeName = nextScope === "whitelist" ? "仅白名单熟人" : (nextScope === "owner_only" ? "仅主人 UID" : "所有人");
       showWizardNotice(`已将 B 站评论区 @ 互动范围调整为「${scopeName}」。`, "ok");
@@ -7020,10 +7023,10 @@
 
     if (btn) btn.disabled = true;
     try {
-      const res = await apiPost("config", { comment_interact: { whitelist_bindings: nextList } });
+      const patch = { comment_interact: { whitelist_bindings: nextList } };
+      const res = await apiPost("config", patch);
       if (res?.config) {
-        state.config = normalizeConfigShape(res.config);
-        if (!state.settingsDirty) state.configSnapshot = deepClone(state.config);
+        applyQuickConfigResponse(patch, res.config, { refreshForm: false });
       }
       if (midInput) midInput.value = "";
       const who = matched?.call_name || matched?.display_name || "陪伴好友";
@@ -7324,11 +7327,7 @@
     try {
       const res = await apiPost("config", patch);
       if (res?.config) {
-        state.config = normalizeConfigShape(res.config);
-        if (!state.settingsDirty) {
-          state.configSnapshot = deepClone(state.config);
-          populateSettingsForm(state.config);
-        }
+        applyQuickConfigResponse(patch, res.config, { refreshForm: true });
       } else {
         state.config = state.config || {};
         for (const [sec, fields] of Object.entries(patch || {})) {
@@ -8740,6 +8739,138 @@
     return payload;
   }
 
+  const _UNORDERED_SETTINGS_LIST_PATHS = new Set([
+    "proactive.browse_platforms",
+    "proactive.bili_zone_names",
+  ]);
+
+  function settingsValuesEqual(path, leftVal, rightVal) {
+    if (Array.isArray(leftVal) || Array.isArray(rightVal)) {
+      const norm = (arr) => (Array.isArray(arr) ? arr.map((x) => String(x ?? "").trim()).filter(Boolean) : []);
+      let a = norm(leftVal);
+      let b = norm(rightVal);
+      if (_UNORDERED_SETTINGS_LIST_PATHS.has(path)) {
+        a = [...new Set(a)].sort();
+        b = [...new Set(b)].sort();
+      }
+      if (a.length !== b.length) return false;
+      for (let i = 0; i < a.length; i += 1) {
+        if (a[i] !== b[i]) return false;
+      }
+      return true;
+    }
+    if (typeof leftVal === "boolean" || typeof rightVal === "boolean") {
+      return Boolean(leftVal) === Boolean(rightVal);
+    }
+    if (typeof leftVal === "number" || typeof rightVal === "number") {
+      const a = Number(leftVal);
+      const b = Number(rightVal);
+      if (Number.isFinite(a) && Number.isFinite(b)) {
+        return Math.abs(a - b) <= 1e-6;
+      }
+    }
+    return String(leftVal ?? "").trim() === String(rightVal ?? "").trim();
+  }
+
+  function collectChangedSettingsPatch(fullPayload, snapshot) {
+    if (!snapshot || typeof snapshot !== "object") {
+      return deepClone(fullPayload || {});
+    }
+    const diff = {};
+    for (const [sec, fields] of Object.entries(fullPayload || {})) {
+      if (!fields || typeof fields !== "object") continue;
+      for (const [key, val] of Object.entries(fields)) {
+        const path = `${sec}.${key}`;
+        const snapVal = getNested(snapshot, path, undefined);
+        if (!settingsValuesEqual(path, val, snapVal)) {
+          if (!diff[sec]) diff[sec] = {};
+          diff[sec][key] = deepClone(val);
+        }
+      }
+    }
+    return diff;
+  }
+
+  function syncTab05ControlFromConfig(path, value) {
+    const form = $("settings-form");
+    if (!form) return;
+    const el = form.querySelector(`[data-cfg="${path}"]`);
+    if (el) {
+      if (el.type === "checkbox") {
+        el.checked = Boolean(value);
+      } else if (el.dataset.type === "list") {
+        el.value = Array.isArray(value) ? value.join("\n") : String(value ?? "");
+      } else {
+        el.value = value ?? "";
+      }
+      syncSettingsToggleRows();
+      return;
+    }
+    if (path === "comment_interact.reply_provider_id") {
+      const sel = $("cfg-bili-reply-provider");
+      if (sel) sel.value = String(value || "").trim();
+    } else if (path === "proactive.browse_platforms" && Array.isArray(value)) {
+      const plats = new Set(value.map((x) => String(x || "").trim()));
+      const dy = $("cfg-browse-douyin");
+      const bl = $("cfg-browse-bilibili");
+      if (dy) dy.checked = plats.size === 0 || plats.has("douyin");
+      if (bl) bl.checked = plats.size === 0 || plats.has("bilibili");
+      syncSettingsToggleRows();
+    } else if (path === "understanding.fallback_provider_ids" && Array.isArray(value)) {
+      state.settingsFallbackProviders = [...value];
+      renderFallbackProvidersPicker();
+    } else if (path === "companion.target_user_ids" && Array.isArray(value)) {
+      state.settingsCompanionTargets = normalizeCompanionTargetIdList(value);
+      renderCompanionTargetsPicker();
+    } else if (path === "decision.enabled_scenes" && Array.isArray(value)) {
+      state.settingsDecisionScenes = normalizeDecisionScenes(value);
+      renderDecisionScenesPicker();
+    }
+  }
+
+  function applyQuickConfigResponse(patch, serverConfig, { refreshForm = true } = {}) {
+    const nextCfg = normalizeConfigShape(serverConfig);
+    state.config = nextCfg;
+    if (!state.settingsDirty || !state.configSnapshot) {
+      state.configSnapshot = deepClone(nextCfg);
+      if (refreshForm) {
+        populateSettingsForm(nextCfg);
+      }
+      return;
+    }
+    const currentFormPayload = collectSettingsPayload();
+    const touchedPaths = [];
+    if (patch && typeof patch === "object") {
+      for (const [sec, fields] of Object.entries(patch)) {
+        if (!fields || typeof fields !== "object") continue;
+        for (const key of Object.keys(fields)) {
+          touchedPaths.push(`${sec}.${key}`);
+        }
+      }
+    } else {
+      for (const [sec, fields] of Object.entries(nextCfg || {})) {
+        if (!fields || typeof fields !== "object") continue;
+        for (const [key, val] of Object.entries(fields)) {
+          const path = `${sec}.${key}`;
+          if (!settingsValuesEqual(path, val, getNested(state.configSnapshot, path, undefined))) {
+            touchedPaths.push(path);
+          }
+        }
+      }
+    }
+    for (const path of touchedPaths) {
+      const oldSnapVal = getNested(state.configSnapshot, path, undefined);
+      const newServerVal = getNested(nextCfg, path, undefined);
+      const curFormVal = getNested(currentFormPayload, path, undefined);
+      const formWasCleanForKey = curFormVal === undefined || settingsValuesEqual(path, curFormVal, oldSnapVal);
+      if (formWasCleanForKey) {
+        setNested(state.configSnapshot, path, deepClone(newServerVal));
+        syncTab05ControlFromConfig(path, newServerVal);
+      }
+    }
+    recomputeSettingsDirty();
+  }
+
   /* ========================================================================
      12. QR Login Modal (Douyin + Bilibili Unified Lifecycle)
      ======================================================================== */
@@ -9670,15 +9801,12 @@
     const sel = $("wiz-vision-provider-select");
     if (sel) sel.disabled = true;
     try {
-      const res = await apiPost("config", {
+      const patch = {
         understanding: { vision_provider_id: providerId },
-      });
+      };
+      const res = await apiPost("config", patch);
       if (res?.config) {
-        state.config = normalizeConfigShape(res.config);
-        if (!state.settingsDirty) {
-          state.configSnapshot = deepClone(state.config);
-          populateSettingsForm(state.config);
-        }
+        applyQuickConfigResponse(patch, res.config, { refreshForm: true });
       } else {
         setNested(state.config, "understanding.vision_provider_id", providerId);
       }
@@ -9711,11 +9839,7 @@
 
       const res = await apiPost("config", patch);
       if (res?.config) {
-        state.config = normalizeConfigShape(res.config);
-        if (!state.settingsDirty) {
-          state.configSnapshot = deepClone(state.config);
-          populateSettingsForm(state.config);
-        }
+        applyQuickConfigResponse(patch, res.config, { refreshForm: true });
       }
       renderFriendPanels();
       await refreshAll(true);
@@ -9737,11 +9861,7 @@
       const wizRgProv = $("wiz-rg-provider");
       if (wizRgProv) wizRgProv.dataset.userEdited = "";
       if (res?.config) {
-        state.config = normalizeConfigShape(res.config);
-        if (!state.settingsDirty) {
-          state.configSnapshot = deepClone(state.config);
-          populateSettingsForm(state.config);
-        }
+        applyQuickConfigResponse(patch, res.config, { refreshForm: true });
       }
       await refreshAll(true);
       showWizardNotice("角色状态门禁裁判设置已保存并生效。", "ok");
@@ -9811,11 +9931,7 @@
       const res = await apiPost("preset", { preset: presetId });
       state.selectedPreset = presetId;
       if (res?.config) {
-        state.config = normalizeConfigShape(res.config);
-        if (!state.settingsDirty) {
-          state.configSnapshot = deepClone(state.config);
-          populateSettingsForm(state.config);
-        }
+        applyQuickConfigResponse(null, res.config, { refreshForm: true });
       }
       syncWizardStep3FromConfig();
       const fb = $("preset-feedback");
@@ -9841,11 +9957,7 @@
       const res = await apiPost("config", patch);
       state.selectedPreset = "";
       if (res?.config) {
-        state.config = normalizeConfigShape(res.config);
-        if (!state.settingsDirty) {
-          state.configSnapshot = deepClone(state.config);
-          populateSettingsForm(state.config);
-        }
+        applyQuickConfigResponse(patch, res.config, { refreshForm: true });
       }
       syncWizardStep3FromConfig();
       await refreshAll(true);
@@ -9964,16 +10076,31 @@
   async function handleSaveSettings(ev) {
     ev.preventDefault();
     const saveBtn = $("btn-settings-save");
+    const fullPayload = collectSettingsPayload();
+    const diffPayload = state.configSnapshot
+      ? collectChangedSettingsPatch(fullPayload, state.configSnapshot)
+      : fullPayload;
+    if (Object.keys(diffPayload).length === 0) {
+      setSettingsDirty(false);
+      showToast("当前没有未保存的设置改动", "info", 2000);
+      return;
+    }
     saveBtn.disabled = true;
     const orig = saveBtn.textContent;
     saveBtn.textContent = "正在保存…";
     try {
-      const payload = collectSettingsPayload();
-      const res = await apiPost("config", payload);
+      const res = await apiPost("config", diffPayload);
       if (res?.config) {
         state.config = normalizeConfigShape(res.config);
       } else {
-        state.config = normalizeConfigShape(Object.assign({}, state.config || {}, payload));
+        const merged = deepClone(state.config || {});
+        for (const [sec, fields] of Object.entries(diffPayload)) {
+          if (!fields || typeof fields !== "object") continue;
+          for (const [k, v] of Object.entries(fields)) {
+            setNested(merged, `${sec}.${k}`, v);
+          }
+        }
+        state.config = normalizeConfigShape(merged);
       }
       state.configSnapshot = deepClone(state.config);
       const ciReplySel = $("ci-reply-provider");
@@ -10991,6 +11118,12 @@
   }
 
   function bindEvents() {
+    window.addEventListener("beforeunload", (ev) => {
+      if (!state.settingsDirty) return;
+      ev.preventDefault();
+      ev.returnValue = "";
+    });
+
     // Always-visible topbar Theme Switcher popover + 6 private_companion themes
     $("btn-theme-menu").addEventListener("click", (ev) => {
       ev.stopPropagation();

@@ -42,6 +42,8 @@ _LAUGH_RE = re.compile(
 )
 
 # Low-signal chatter patterns dropped when high-volume (> 200 items).
+# Genuine fan appreciation / rewatch signals ("二刷", "三刷", "回来重温", "完结撒花") are
+# intentionally preserved so frequency clustering compresses them (e.g. `回来重温×38`).
 _LOW_SIGNAL_PATTERNS: tuple[re.Pattern[str], ...] = (
     # Check-in / front-row / arrival spam
     re.compile(
@@ -49,11 +51,11 @@ _LOW_SIGNAL_PATTERNS: tuple[re.Pattern[str], ...] = (
     ),
     # Archaeology / year-check spam
     re.compile(
-        r"(?:考古|几年了|还有人吗|还有人看吗|还有人在吗|还在看吗|20\d{2}年?还有人|20\d{2}打卡|20\d{2}签到|回来重温|\d+刷|二刷|三刷|n刷)"
+        r"(?:考古|几年了|还有人吗|还有人看吗|还有人在吗|还在看吗|20\d{2}年?还有人|20\d{2}打卡|20\d{2}签到)"
     ),
-    # Timestamp-jump / cheer / group-photo / generic sign-off spam
+    # Timestamp-jump / generic sign-off spam
     re.compile(
-        r"^(?:(?:感谢)?(?:空降|指路)(?:成功|失败|[\d:：分秒\.]{0,8})|乾杯|干杯|合影(?:留念)?|留念|完结撒花|撒花|下次一定|白嫖|已?三连|一键三连|催更|投币|点赞|收藏)$"
+        r"^(?:(?:感谢)?(?:空降|指路)(?:成功|失败|[\d:：分秒\.]{0,8})|乾杯|干杯|合影(?:留念)?|留念|下次一定|白嫖|已?三连|一键三连|催更|投币|点赞|收藏)$"
     ),
     # Pure number chatter like 666, 2333, 999, 111
     re.compile(r"^(?:6+|233+|1+|9+|8+|7+|5+|0+)$"),

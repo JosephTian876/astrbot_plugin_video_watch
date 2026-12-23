@@ -1526,7 +1526,9 @@ class VideoWatchService:
 
         mkey = _scoped_media_key_for_media(media)
         if media.media_type == "note" and note_image_paths:
-            return self.thumb_cache.save_images(mkey, note_image_paths, limit=max_thumbs)
+            return await asyncio.to_thread(
+                self.thumb_cache.save_images, mkey, note_image_paths, limit=max_thumbs
+            )
 
         if video_path is not None and video_path.is_file():
             try:
@@ -1540,7 +1542,9 @@ class VideoWatchService:
                     ffprobe_bin=self.watch_config.ffprobe_path,
                 )
                 if kf_paths:
-                    return self.thumb_cache.save_images(mkey, kf_paths, limit=max_thumbs)
+                    return await asyncio.to_thread(
+                        self.thumb_cache.save_images, mkey, kf_paths, limit=max_thumbs
+                    )
             except Exception as exc:
                 logger.debug("Chat keyframe thumbnail extraction skipped for %s: %s", mkey, exc)
 
@@ -1552,7 +1556,9 @@ class VideoWatchService:
                     await self.bili_http_client._stream_cdn_file(
                         [media.cover_url], cover_dst, max_bytes=4_000_000
                     )
-                    return self.thumb_cache.save_images(mkey, [cover_dst], limit=1)
+                    return await asyncio.to_thread(
+                        self.thumb_cache.save_images, mkey, [cover_dst], limit=1
+                    )
                 if hasattr(self.http_transport, "_stream_download_file"):
                     await self.http_transport._stream_download_file(
                         media.cover_url,
@@ -1560,7 +1566,9 @@ class VideoWatchService:
                         max_bytes=4_000_000,
                         min_bytes=256,
                     )
-                    return self.thumb_cache.save_images(mkey, [cover_dst], limit=1)
+                    return await asyncio.to_thread(
+                        self.thumb_cache.save_images, mkey, [cover_dst], limit=1
+                    )
             except Exception as exc:
                 logger.debug("Cover thumbnail download skipped for %s: %s", mkey, exc)
 
@@ -1753,8 +1761,10 @@ class VideoWatchService:
                 if cached.duration_s <= 0 and media.duration_s > 0:
                     cached.duration_s = media.duration_s
                 thumbs = (
-                    self.thumb_cache.get_for_key(
-                        mkey, limit=self.reactive_config.max_chat_keyframes
+                    await asyncio.to_thread(
+                        self.thumb_cache.get_for_key,
+                        mkey,
+                        limit=self.reactive_config.max_chat_keyframes,
                     )
                     if collect_thumbs
                     else []
@@ -2145,8 +2155,10 @@ class VideoWatchService:
             cached = await self.store.get_cached_digest(mkey, ttl_seconds=ttl_s)
             if cached is not None:
                 thumbs = (
-                    self.thumb_cache.get_for_key(
-                        mkey, limit=self.reactive_config.max_chat_keyframes
+                    await asyncio.to_thread(
+                        self.thumb_cache.get_for_key,
+                        mkey,
+                        limit=self.reactive_config.max_chat_keyframes,
                     )
                     if collect_thumbs
                     else []
@@ -2280,8 +2292,10 @@ class VideoWatchService:
                                 if resolved_key in seen_resolved_keys:
                                     continue
                                 seen_resolved_keys.add(resolved_key)
-                                thumbs = self.thumb_cache.get_for_key(
-                                    mkey, limit=self.reactive_config.max_chat_keyframes
+                                thumbs = await asyncio.to_thread(
+                                    self.thumb_cache.get_for_key,
+                                    mkey,
+                                    limit=self.reactive_config.max_chat_keyframes,
                                 )
                                 results.append(
                                     WatchResult(
@@ -2345,7 +2359,23 @@ class VideoWatchService:
                     ]
 
                 if results:
-                    self._inject_into_request(event, req, results)
+                    preloaded_images: list[str] | None = None
+                    if (
+                        self.reactive_config.inject_keyframes_to_chat
+                        and self.reactive_config.max_chat_keyframes > 0
+                        and self._active_chat_supports_images(event)
+                    ):
+                        preloaded_images = await asyncio.to_thread(
+                            self._encode_thumb_data_uris,
+                            results,
+                            self.reactive_config.max_chat_keyframes,
+                        )
+                    self._inject_into_request(
+                        event,
+                        req,
+                        results,
+                        preloaded_image_urls=preloaded_images,
+                    )
                     for item_res in results:
                         self._record_session_share_success(scope_key, item_res, now_ts=now_ts)
                 if failures:
@@ -2659,11 +2689,33 @@ class VideoWatchService:
                 return
         parts.append(_make_text_part(failure_text))
 
+    @staticmethod
+    def _encode_thumb_data_uris(results: list[WatchResult], max_imgs: int) -> list[str]:
+        """Read and Base64-encode cached JPEG thumbnails (intended for `asyncio.to_thread`)."""
+        urls: list[str] = []
+        if max_imgs <= 0:
+            return urls
+        for item in results:
+            for thumb_path in item.thumb_paths:
+                if len(urls) >= max_imgs:
+                    return urls
+                try:
+                    raw_bytes = thumb_path.read_bytes()
+                    if not raw_bytes:
+                        continue
+                    b64 = base64.b64encode(raw_bytes).decode("ascii")
+                    urls.append(f"data:image/jpeg;base64,{b64}")
+                except OSError:
+                    continue
+        return urls
+
     def _inject_into_request(
         self,
         event: Any,
         req: Any,
         results: list[WatchResult],
+        *,
+        preloaded_image_urls: list[str] | None = None,
     ) -> None:
         parts = getattr(req, "extra_user_content_parts", None)
         if not isinstance(parts, list):
@@ -2686,23 +2738,13 @@ class VideoWatchService:
             and self.reactive_config.max_chat_keyframes > 0
             and self._active_chat_supports_images(event)
         ):
-            attached = 0
-            max_imgs = self.reactive_config.max_chat_keyframes
-            for item in results:
-                for thumb_path in item.thumb_paths:
-                    if attached >= max_imgs:
-                        break
-                    try:
-                        raw_bytes = thumb_path.read_bytes()
-                        if not raw_bytes:
-                            continue
-                        b64 = base64.b64encode(raw_bytes).decode("ascii")
-                        parts.append(_make_image_url_part(f"data:image/jpeg;base64,{b64}"))
-                        attached += 1
-                    except OSError:
-                        continue
-                if attached >= max_imgs:
-                    break
+            data_urls = (
+                preloaded_image_urls
+                if preloaded_image_urls is not None
+                else self._encode_thumb_data_uris(results, self.reactive_config.max_chat_keyframes)
+            )
+            for data_url in data_urls[: self.reactive_config.max_chat_keyframes]:
+                parts.append(_make_image_url_part(data_url))
 
 
 # Backward-compatible alias

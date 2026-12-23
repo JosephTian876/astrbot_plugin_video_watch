@@ -667,26 +667,18 @@ class CommentInteractConfig:
         return cls.from_plugin_config({"comment_interact": dict(data)})
 
 
-_WEB_SEARCH_TRIGGERS: tuple[str, ...] = (
-    "是什么",
-    "啥意思",
-    "什么梗",
-    "最新",
-    "新闻",
-    "怎么回事",
-    "发生了什么",
-    "科普",
-    "出处",
-    "谁啊",
-    "为什么",
-    "真的吗",
-    "真假",
-    "热搜",
-    "官宣",
-    "辟谣",
-    "攻略",
-    "价格",
-    "参数",
+_WEB_SEARCH_LOOKUP_RE = re.compile(
+    r"(?:是什么|啥意思|什么梗|什么来历|出处|科普|辟谣|官宣|热搜|攻略|价格|参数|真假|怎么回事|发生了什么|最新(?:消息|进展|价格|版本|发布))"
+)
+# Structured factual/verification query cues used ONLY alongside an explicit `?`/`？`
+# so rhetorical or social questions ("这也太离谱了吧？", "今天心情怎么样？") do NOT fire Bing RSS.
+_WEB_SEARCH_FACTUAL_QUESTION_RE = re.compile(
+    r"(?:"
+    r"(?:是不是|是否|有没有).{0,24}(?:对应|原作|原型|伏笔|官方|真的|出自|改编|同一|续作|彩蛋|关联)"
+    r"|(?:请问|求问|查一下|谁知道).{0,24}(?:多少|哪[里个部集年首]|什么|谁|怎么)"
+    r"|(?:原作|原型|伏笔|作者|声优|cv|bgm|曲名|型号|配置|版本|发售|上映|百科|历史|事件)"
+    r")",
+    re.IGNORECASE,
 )
 _AT_MENTION_RE = re.compile(r"@[^\s:：,，。!！?？]{1,40}")
 _URL_STRIP_RE = re.compile(r"https?://\S+", re.IGNORECASE)
@@ -705,19 +697,22 @@ _WEB_SEARCH_UA = (
 
 
 def _needs_web_search(incoming_text: str, video_title: str = "") -> bool:
-    """Heuristic deciding whether a comment asks about facts/memes/news warranting web search."""
+    """Fallback factual-lookup detector used only when `comment_gate` decision model is unavailable.
+
+    Avoids firing Bing RSS on bare `?`/`？` social or rhetorical comments (e.g. "今天心情怎么样？",
+    "这也太离谱了吧？") by requiring explicit factual/lookup intent structure.
+    """
     _ = video_title
     cleaned = _URL_STRIP_RE.sub(" ", str(incoming_text or ""))
     cleaned = _AT_MENTION_RE.sub(" ", cleaned)
     cleaned = " ".join(cleaned.split()).strip()
     if not cleaned:
         return False
-    for marker in _WEB_SEARCH_TRIGGERS:
-        if marker in cleaned:
-            return True
+    if _WEB_SEARCH_LOOKUP_RE.search(cleaned):
+        return True
     if "?" in cleaned or "？" in cleaned:
         non_trivial = _PUNCT_SPACE_RE.sub("", cleaned)
-        if len(non_trivial) >= 6:
+        if len(non_trivial) >= 6 and _WEB_SEARCH_FACTUAL_QUESTION_RE.search(cleaned):
             return True
     return False
 
