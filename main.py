@@ -102,6 +102,11 @@ if __package__:
         unbind_shared_runtime,
     )
     from .video_watch.store import WatchStore, migrate_legacy_douyin_data
+    from .video_watch.usage_tracker import (
+        TokenUsageRecorder,
+        get_active_usage_recorder,
+        set_active_usage_recorder,
+    )
     from .video_watch.url_parser import (
         extract_card_title_from_event,
         extract_media_refs_from_event,
@@ -191,6 +196,11 @@ else:
         unbind_shared_runtime,
     )
     from video_watch.store import WatchStore, migrate_legacy_douyin_data
+    from video_watch.usage_tracker import (
+        TokenUsageRecorder,
+        get_active_usage_recorder,
+        set_active_usage_recorder,
+    )
     from video_watch.url_parser import (
         extract_card_title_from_event,
         extract_media_refs_from_event,
@@ -748,6 +758,7 @@ class VideoWatchPlugin(Star):
         )
 
         self.store: WatchStore | None = None
+        self.usage_recorder: TokenUsageRecorder | None = None
         # Douyin stack
         self.http_transport: HttpFastTransport | None = None
         self.shared_browser: SharedBrowserManager | None = None
@@ -977,6 +988,17 @@ class VideoWatchPlugin(Star):
         db_path = self.data_dir / "video_watch.sqlite3"
         self.store = WatchStore(db_path)
         await self.store.initialize()
+        self.usage_recorder = TokenUsageRecorder(self.store)
+        set_active_usage_recorder(self.usage_recorder)
+        try:
+            await self.store.prune_and_rollup_token_usage()
+            await self.usage_recorder.refresh_companion_summary()
+        except Exception as exc:
+            logger.debug(
+                "[%s] Startup token usage rollup/summary warm skipped: %s",
+                PLUGIN_NAME,
+                exc,
+            )
 
         # 1. Douyin stack (HTTP fast-path + ONE shared Patchright/Edge manager)
         self.http_transport = HttpFastTransport(self.watch_config)
@@ -1312,6 +1334,11 @@ class VideoWatchPlugin(Star):
 
         await self._stop_bili_cookie_refresh_loop()
 
+        if self.usage_recorder is not None:
+            if get_active_usage_recorder() is self.usage_recorder:
+                set_active_usage_recorder(None)
+            self.usage_recorder = None
+
         for label, obj in (
             ("Douyin comment client", getattr(self, "douyin_comment_client", None)),
             ("Douyin DM client", self.dm_client),
@@ -1331,6 +1358,24 @@ class VideoWatchPlugin(Star):
                     logger.warning("[%s] Error closing %s: %s", PLUGIN_NAME, label, exc)
 
         logger.info("[%s] terminated cleanly", PLUGIN_NAME)
+
+    def get_token_usage_summary(self) -> dict[str, Any]:
+        """Read-only cross-plugin token usage snapshot (compatible with companion token_sources)."""
+        rec = getattr(self, "usage_recorder", None)
+        if rec is not None and callable(getattr(rec, "get_cached_companion_summary", None)):
+            return rec.get_cached_companion_summary()
+        return {
+            "available": False,
+            "display_name": "我会陪你刷视频",
+            "totals": {},
+            "by_provider": [],
+            "by_task": [],
+            "by_day": [],
+            "by_day_provider": {},
+            "by_day_task": {},
+            "by_hour": [],
+            "recent": [],
+        }
 
     async def _ensure_initialized(self) -> None:
         if self.reactive is None or self.store is None:

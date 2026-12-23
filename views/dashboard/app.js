@@ -1557,6 +1557,331 @@
         if (clean === "topics") {
           return { items: deepClone(mockState.topics), count: mockState.topics.length };
         }
+        if (clean === "token-usage") {
+          const period = String(params?.period || "7d");
+          const selDate = String(params?.date || "").trim();
+          const selHour = String(params?.hour || "").trim();
+          const selScene = String(params?.scene || "").trim();
+          const selModel = String(params?.model || "").trim();
+          const selStatus = String(params?.status || "all").trim();
+          const q = String(params?.q || "").trim().toLowerCase();
+          const lim = Math.max(10, Math.min(200, Number(params?.limit || 80)));
+
+          const now = new Date();
+          const fmtDay = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+          const todayDay = fmtDay(now);
+          const days = [];
+          const span = period === "today" ? 1 : (period === "date" ? 1 : (period === "30d" ? 14 : 7));
+          for (let i = span - 1; i >= 0; i -= 1) {
+            const dt = new Date(now.getTime() - i * 86400000);
+            const dayStr = period === "date" && selDate ? selDate : fmtDay(dt);
+            const factor = 0.72 + ((i * 37) % 55) / 100;
+            const cachedIn = Math.round(8200 * factor);
+            const uncachedIn = Math.round(13400 * factor);
+            const inTok = cachedIn + uncachedIn;
+            const reasonTok = Math.round(1650 * factor);
+            const outTok = Math.round(4200 * factor) + reasonTok;
+            const totTok = inTok + outTok;
+            days.push({
+              day: dayStr,
+              label: dayStr.slice(5),
+              total_tokens: totTok,
+              input_tokens: inTok,
+              uncached_input_tokens: uncachedIn,
+              cached_input_tokens: cachedIn,
+              output_tokens: outTok,
+              reasoning_tokens: reasonTok,
+              total_calls: Math.round(14 * factor),
+              reported_calls: Math.round(11 * factor),
+              unconfirmed_calls: i === 0 ? 1 : 0,
+              error_calls: i === 2 ? 1 : 0,
+              avg_latency_ms: Math.round(1650 + (i * 180) % 700),
+            });
+          }
+
+          const targetDay = selDate || todayDay;
+          const hourly = [];
+          for (let h = 8; h <= 23; h += 1) {
+            const hh = String(h).padStart(2, "0");
+            const active = (h === 9 || h === 12 || h === 14 || h === 18 || h === 20 || h === 21 || h === 22);
+            const cachedIn = active ? (1100 + (h * 190) % 1600) : 0;
+            const inTok = active ? (cachedIn + 1800 + (h * 270) % 2400) : 0;
+            const outTok = active ? (780 + (h * 130) % 950) : 0;
+            hourly.push({
+              hour_key: `${targetDay} ${hh}`,
+              label: `${hh}:00`,
+              day: targetDay,
+              total_tokens: inTok + outTok,
+              input_tokens: inTok,
+              cached_input_tokens: cachedIn,
+              output_tokens: outTok,
+              total_calls: active ? (1 + (h % 3)) : 0,
+              error_calls: h === 18 ? 1 : 0,
+            });
+          }
+
+          const allRecent = [
+            {
+              id: 101,
+              created_at: Math.floor(Date.now() / 1000) - 900,
+              day_local: targetDay,
+              hour_local: `${targetDay} 21`,
+              scene: "video_understand_native",
+              scene_label: "原生视频理解",
+              call_kind: "vlm",
+              model_key: "google/gemini-2.5-flash",
+              provider_name: "google",
+              model_name: "gemini-2.5-flash",
+              status: "ok",
+              error_type: "",
+              usage_source: "reported",
+              input_tokens: 14280,
+              cached_input_tokens: 6120,
+              cache_write_tokens: 0,
+              output_tokens: 2860,
+              reasoning_tokens: 940,
+              total_tokens: 17140,
+              cache_reported: true,
+              cache_hit_rate: 42.9,
+              latency_ms: 3420,
+              platform: "bilibili",
+              media_key: "bilibili:BV1demo001",
+              meta: { tier: "tier1_native" },
+            },
+            {
+              id: 102,
+              created_at: Math.floor(Date.now() / 1000) - 2400,
+              day_local: targetDay,
+              hour_local: `${targetDay} 20`,
+              scene: "video_understand_long",
+              scene_label: "长视频独立理解",
+              call_kind: "vlm",
+              model_key: "google/gemini-2.5-flash",
+              provider_name: "google",
+              model_name: "gemini-2.5-flash",
+              status: "ok",
+              error_type: "",
+              usage_source: "reported",
+              input_tokens: 22400,
+              cached_input_tokens: 9800,
+              cache_write_tokens: 0,
+              output_tokens: 3650,
+              reasoning_tokens: 1120,
+              total_tokens: 26050,
+              cache_reported: true,
+              cache_hit_rate: 43.8,
+              latency_ms: 5180,
+              platform: "bilibili",
+              media_key: "bilibili:BV1demo002",
+              meta: { duration_s: 420 },
+            },
+            {
+              id: 103,
+              created_at: Math.floor(Date.now() / 1000) - 4100,
+              day_local: targetDay,
+              hour_local: `${targetDay} 20`,
+              scene: "role_gate_llm",
+              scene_label: "角色状态门禁",
+              call_kind: "llm",
+              model_key: "openai/gpt-4o-mini",
+              provider_name: "openai",
+              model_name: "gpt-4o-mini",
+              status: "ok",
+              error_type: "",
+              usage_source: "reported",
+              input_tokens: 1850,
+              cached_input_tokens: 920,
+              cache_write_tokens: 0,
+              output_tokens: 340,
+              reasoning_tokens: 0,
+              total_tokens: 2190,
+              cache_reported: true,
+              cache_hit_rate: 49.7,
+              latency_ms: 820,
+              platform: "bilibili",
+              media_key: "",
+              meta: { mode: "browse" },
+            },
+            {
+              id: 104,
+              created_at: Math.floor(Date.now() / 1000) - 7200,
+              day_local: targetDay,
+              hour_local: `${targetDay} 18`,
+              scene: "bili_comment_reply",
+              scene_label: "B站评论区回复",
+              call_kind: "llm",
+              model_key: "openai/gpt-4o-mini",
+              provider_name: "openai",
+              model_name: "gpt-4o-mini",
+              status: "error",
+              error_type: "TimeoutError",
+              usage_source: "unconfirmed",
+              input_tokens: 0,
+              cached_input_tokens: 0,
+              cache_write_tokens: 0,
+              output_tokens: 0,
+              reasoning_tokens: 0,
+              total_tokens: 0,
+              cache_reported: false,
+              cache_hit_rate: null,
+              latency_ms: 15020,
+              platform: "bilibili",
+              media_key: "bilibili:BV1demo001",
+              meta: {},
+            },
+            {
+              id: 105,
+              created_at: Math.floor(Date.now() / 1000) - 10800,
+              day_local: targetDay,
+              hour_local: `${targetDay} 14`,
+              scene: "decision_triage",
+              scene_label: "决策模型·初筛",
+              call_kind: "decision",
+              model_key: "gemini_decision/gemini-decision-2",
+              provider_name: "gemini_decision",
+              model_name: "gemini-decision-2",
+              status: "ok",
+              error_type: "",
+              usage_source: "non_token",
+              input_tokens: 0,
+              cached_input_tokens: 0,
+              cache_write_tokens: 0,
+              output_tokens: 0,
+              reasoning_tokens: 0,
+              total_tokens: 0,
+              cache_reported: false,
+              cache_hit_rate: null,
+              latency_ms: 290,
+              platform: "bilibili",
+              media_key: "",
+              meta: { batches: 1, fast: true },
+            },
+            {
+              id: 106,
+              created_at: Math.floor(Date.now() / 1000) - 14400,
+              day_local: targetDay,
+              hour_local: `${targetDay} 12`,
+              scene: "stt_transcribe",
+              scene_label: "语音转写",
+              call_kind: "stt",
+              model_key: "openai_stt/whisper-1",
+              provider_name: "openai_stt",
+              model_name: "whisper-1",
+              status: "ok",
+              error_type: "",
+              usage_source: "non_token",
+              input_tokens: 0,
+              cached_input_tokens: 0,
+              cache_write_tokens: 0,
+              output_tokens: 0,
+              reasoning_tokens: 0,
+              total_tokens: 0,
+              cache_reported: false,
+              cache_hit_rate: null,
+              latency_ms: 2140,
+              platform: "douyin",
+              media_key: "douyin:7399001122",
+              meta: { chars: 486 },
+            },
+          ];
+
+          const filteredRecent = allRecent.filter((r) => {
+            if (selHour && r.hour_local !== selHour && !r.hour_local.endsWith(` ${selHour}`)) return false;
+            if (selScene && r.scene !== selScene) return false;
+            if (selModel && r.model_key !== selModel) return false;
+            if (selStatus === "ok" && r.status !== "ok") return false;
+            if (selStatus === "error" && r.status !== "error") return false;
+            if (selStatus === "unconfirmed" && r.usage_source !== "unconfirmed") return false;
+            if (selStatus === "low_cache" && !(r.cache_reported && Number(r.cache_hit_rate ?? 100) < 20)) return false;
+            if (q && !`${r.scene_label} ${r.scene} ${r.model_key} ${r.media_key} ${r.platform} ${r.error_type}`.toLowerCase().includes(q)) return false;
+            return true;
+          }).slice(0, lim);
+
+          const bySceneRaw = [
+            { scene: "video_understand_native", label: "原生视频理解", call_kind: "vlm", total_tokens: 68400, input_tokens: 55200, cached_input_tokens: 24100, output_tokens: 13200, reasoning_tokens: 3820, total_calls: 22, reported_calls: 22, unconfirmed_calls: 0, non_token_calls: 0, error_calls: 0, avg_tokens_per_call: 3109, avg_latency_ms: 3320, cache_hit_rate: 43.7 },
+            { scene: "video_understand_long", label: "长视频独立理解", call_kind: "vlm", total_tokens: 52100, input_tokens: 44800, cached_input_tokens: 19600, output_tokens: 7300, reasoning_tokens: 2240, total_calls: 4, reported_calls: 4, unconfirmed_calls: 0, non_token_calls: 0, error_calls: 0, avg_tokens_per_call: 13025, avg_latency_ms: 5210, cache_hit_rate: 43.8 },
+            { scene: "taste_refine", label: "看片口味精评", call_kind: "llm", total_tokens: 24800, input_tokens: 19600, cached_input_tokens: 7400, output_tokens: 5200, reasoning_tokens: 0, total_calls: 18, reported_calls: 18, unconfirmed_calls: 0, non_token_calls: 0, error_calls: 0, avg_tokens_per_call: 1378, avg_latency_ms: 1180, cache_hit_rate: 37.8 },
+            { scene: "role_gate_llm", label: "角色状态门禁", call_kind: "llm", total_tokens: 19600, input_tokens: 16200, cached_input_tokens: 8100, output_tokens: 3400, reasoning_tokens: 0, total_calls: 14, reported_calls: 14, unconfirmed_calls: 0, non_token_calls: 0, error_calls: 0, avg_tokens_per_call: 1400, avg_latency_ms: 860, cache_hit_rate: 50.0 },
+            { scene: "bili_comment_reply", label: "B站评论区回复", call_kind: "llm", total_tokens: 9400, input_tokens: 7600, cached_input_tokens: 0, output_tokens: 1800, reasoning_tokens: 0, total_calls: 8, reported_calls: 7, unconfirmed_calls: 1, non_token_calls: 0, error_calls: 1, avg_tokens_per_call: 1343, avg_latency_ms: 1420, cache_hit_rate: null },
+            { scene: "decision_triage", label: "决策模型·初筛", call_kind: "decision", total_tokens: 0, input_tokens: 0, cached_input_tokens: 0, output_tokens: 0, reasoning_tokens: 0, total_calls: 16, reported_calls: 0, unconfirmed_calls: 0, non_token_calls: 16, error_calls: 0, avg_tokens_per_call: 0, avg_latency_ms: 310, cache_hit_rate: null },
+            { scene: "stt_transcribe", label: "语音转写", call_kind: "stt", total_tokens: 0, input_tokens: 0, cached_input_tokens: 0, output_tokens: 0, reasoning_tokens: 0, total_calls: 5, reported_calls: 0, unconfirmed_calls: 0, non_token_calls: 5, error_calls: 0, avg_tokens_per_call: 0, avg_latency_ms: 2150, cache_hit_rate: null },
+          ];
+          const sceneTotalTok = bySceneRaw.reduce((a, b) => a + b.total_tokens, 0) || 1;
+          const byScene = bySceneRaw.map((s) => Object.assign({}, s, { share_pct: Number(((s.total_tokens / sceneTotalTok) * 100).toFixed(1)) }));
+
+          const byModelRaw = [
+            { model_key: "google/gemini-2.5-flash", provider_name: "google", model_name: "gemini-2.5-flash", total_tokens: 120500, input_tokens: 100000, cached_input_tokens: 43700, output_tokens: 20500, reasoning_tokens: 6060, total_calls: 26, reported_calls: 26, unconfirmed_calls: 0, non_token_calls: 0, error_calls: 0, avg_tokens_per_call: 4635, avg_latency_ms: 3610, cache_hit_rate: 43.7 },
+            { model_key: "openai/gpt-4o-mini", provider_name: "openai", model_name: "gpt-4o-mini", total_tokens: 53800, input_tokens: 43400, cached_input_tokens: 15500, output_tokens: 10400, reasoning_tokens: 0, total_calls: 40, reported_calls: 39, unconfirmed_calls: 1, non_token_calls: 0, error_calls: 1, avg_tokens_per_call: 1379, avg_latency_ms: 1120, cache_hit_rate: 43.3 },
+            { model_key: "gemini_decision/gemini-decision-2", provider_name: "gemini_decision", model_name: "gemini-decision-2", total_tokens: 0, input_tokens: 0, cached_input_tokens: 0, output_tokens: 0, reasoning_tokens: 0, total_calls: 16, reported_calls: 0, unconfirmed_calls: 0, non_token_calls: 16, error_calls: 0, avg_tokens_per_call: 0, avg_latency_ms: 310, cache_hit_rate: null },
+            { model_key: "openai_stt/whisper-1", provider_name: "openai_stt", model_name: "whisper-1", total_tokens: 0, input_tokens: 0, cached_input_tokens: 0, output_tokens: 0, reasoning_tokens: 0, total_calls: 5, reported_calls: 0, unconfirmed_calls: 0, non_token_calls: 5, error_calls: 0, avg_tokens_per_call: 0, avg_latency_ms: 2150, cache_hit_rate: null },
+          ];
+          const modelTotalTok = byModelRaw.reduce((a, b) => a + b.total_tokens, 0) || 1;
+          const byModel = byModelRaw.map((m) => Object.assign({}, m, { share_pct: Number(((m.total_tokens / modelTotalTok) * 100).toFixed(1)) }));
+
+          const sumTok = bySceneRaw.reduce((a, b) => a + b.total_tokens, 0);
+          const sumIn = bySceneRaw.reduce((a, b) => a + b.input_tokens, 0);
+          const sumCache = bySceneRaw.reduce((a, b) => a + b.cached_input_tokens, 0);
+          const sumOut = bySceneRaw.reduce((a, b) => a + b.output_tokens, 0);
+          const sumReason = bySceneRaw.reduce((a, b) => a + b.reasoning_tokens, 0);
+          const totalCalls = bySceneRaw.reduce((a, b) => a + b.total_calls, 0);
+          const repCalls = bySceneRaw.reduce((a, b) => a + b.reported_calls, 0);
+          const unconfCalls = bySceneRaw.reduce((a, b) => a + b.unconfirmed_calls, 0);
+          const nonTokCalls = bySceneRaw.reduce((a, b) => a + b.non_token_calls, 0);
+          const errCalls = bySceneRaw.reduce((a, b) => a + b.error_calls, 0);
+          const cacheInDenom = 135800;
+
+          return {
+            ok: true,
+            generated_at: new Date().toISOString(),
+            period,
+            selected_date: period === "date" ? targetDay : (selDate || ""),
+            selected_hour: selHour,
+            timezone: "Asia/Shanghai",
+            budget: {
+              today_tokens: days[days.length - 1]?.total_tokens || 25800,
+              soft_cap: Number(mockConfig.policy?.daily_token_soft_cap ?? 150000),
+              hard_cap: Number(mockConfig.policy?.daily_token_hard_cap ?? 300000),
+            },
+            summary: {
+              total_tokens: sumTok,
+              input_tokens: sumIn,
+              uncached_input_tokens: Math.max(0, sumIn - sumCache),
+              cached_input_tokens: sumCache,
+              cache_write_tokens: 1850,
+              output_tokens: sumOut,
+              reasoning_tokens: sumReason,
+              total_calls: totalCalls,
+              ok_calls: totalCalls - errCalls,
+              error_calls: errCalls,
+              reported_calls: repCalls,
+              unconfirmed_calls: unconfCalls,
+              non_token_calls: nonTokCalls,
+              avg_tokens_per_call: repCalls > 0 ? Math.round(sumTok / repCalls) : 0,
+              avg_latency_ms: 1840,
+              cache_reported_calls: 58,
+              cache_input_tokens: cacheInDenom,
+              cache_hit_rate: Number(((sumCache / cacheInDenom) * 100).toFixed(1)),
+              confirmed_rate: (repCalls + unconfCalls) > 0 ? Number(((repCalls / (repCalls + unconfCalls)) * 100).toFixed(1)) : null,
+            },
+            comparison: {
+              label: period === "today" ? "较前一日" : (period === "30d" ? "较前 30 日" : "较前 7 日"),
+              prev_total_tokens: 155100,
+              delta_tokens: sumTok - 155100,
+              delta_pct: Number((((sumTok - 155100) / 155100) * 100).toFixed(1)),
+              prev_total_calls: 79,
+              delta_calls: totalCalls - 79,
+            },
+            daily: days,
+            hourly,
+            by_scene: byScene,
+            by_model: byModel,
+            recent: filteredRecent,
+            filters: {
+              scenes: bySceneRaw.map((s) => ({ key: s.scene, label: s.label })),
+              models: byModelRaw.map((m) => m.model_key),
+            },
+          };
+        }
         if (clean === "auth/bilibili/qr/poll" || clean === "auth/douyin/qr/poll") {
           mockState.pollCount += 1;
           if (mockState.pollCount === 2) {
@@ -2095,6 +2420,23 @@
       douyin: false,
       bilibili: false,
     },
+    usage: {
+      loaded: false,
+      loading: false,
+      requestSeq: 0,
+      period: "7d",
+      date: "",
+      hour: "",
+      scene: "",
+      model: "",
+      status: "all",
+      q: "",
+      trendMode: "daily",
+      compMode: "scene",
+      detailTab: "recent",
+      searchTimer: null,
+      data: null,
+    },
     confirmResolver: null,
   };
 
@@ -2404,7 +2746,7 @@
      ======================================================================== */
 
   function switchTab(tabName) {
-    if (!["overview", "wizard", "taste", "sandbox", "settings"].includes(tabName)) return;
+    if (!["overview", "wizard", "taste", "sandbox", "settings", "usage"].includes(tabName)) return;
     state.activeTab = tabName;
 
     document.querySelectorAll(".tab-btn").forEach((btn) => {
@@ -2450,6 +2792,8 @@
       } else {
         renderCompanionTargetsPicker();
       }
+    } else if (tabName === "usage") {
+      loadTokenUsage(!state.usage.loaded);
     }
   }
 
@@ -2595,6 +2939,8 @@
           loadHistory(true);
         }
         loadActiveMemoryTab(true);
+      } else if (state.activeTab === "usage") {
+        loadTokenUsage(true);
       }
       if (!silent) showToast("状态已刷新", "success", 2000);
     } catch (err) {
@@ -9033,6 +9379,1000 @@
      14. Event Binding & Boot
      ======================================================================== */
 
+  /* ========================================================================
+     15. Token Usage Analytics Dashboard (TAB 06)
+     ======================================================================== */
+
+  const USAGE_PALETTE = [
+    "var(--usage-c1)",
+    "var(--usage-c2)",
+    "var(--usage-c3)",
+    "var(--usage-c4)",
+    "var(--usage-c5)",
+    "var(--usage-c6)",
+    "var(--usage-c7)",
+    "var(--usage-c8)",
+  ];
+
+  const USAGE_PERIOD_LABELS = {
+    today: "今日",
+    "7d": "近 7 日",
+    "30d": "近 30 日",
+    all: "全部时间",
+    date: "按指定日期",
+  };
+
+  const USAGE_CALL_KIND_LABELS = {
+    vlm: "视觉理解",
+    llm: "文本模型",
+    decision: "决策模型",
+    stt: "语音转写",
+    embedding: "语义向量",
+  };
+
+  function formatUsageInt(val) {
+    const n = Number(val);
+    if (!Number.isFinite(n)) return "0";
+    return Math.round(n).toLocaleString("zh-CN");
+  }
+
+  function formatUsageCompact(val) {
+    const n = Number(val);
+    if (!Number.isFinite(n) || n <= 0) return "0";
+    if (n >= 100000000) return `${(n / 100000000).toFixed(2)}亿`;
+    if (n >= 10000) return `${(n / 10000).toFixed(n >= 100000 ? 1 : 2)}万`;
+    if (n >= 1000) return `${(n / 1000).toFixed(1)}k`;
+    return String(Math.round(n));
+  }
+
+  function formatUsageRate(rate, fallback = "暂无回执") {
+    if (rate === null || rate === undefined || rate === "") return fallback;
+    const num = Number(rate);
+    if (!Number.isFinite(num) || num < 0) return fallback;
+    return `${num.toFixed(1)}%`;
+  }
+
+  function formatUsageLatency(ms) {
+    const num = Number(ms);
+    if (!Number.isFinite(num) || num <= 0) return "—";
+    if (num >= 1000) return `${(num / 1000).toFixed(2)} 秒`;
+    return `${Math.round(num)} ms`;
+  }
+
+  function formatUsageCallTime(ts) {
+    if (ts === null || ts === undefined || ts === "") return "—";
+    let d;
+    if (typeof ts === "string" && Number.isNaN(Number(ts))) {
+      d = new Date(ts);
+    } else {
+      const num = Number(ts);
+      if (!Number.isFinite(num) || num <= 0) return "—";
+      d = new Date(num > 1e12 ? num : num * 1000);
+    }
+    if (Number.isNaN(d.getTime())) return "—";
+    const mm = String(d.getMonth() + 1).padStart(2, "0");
+    const dd = String(d.getDate()).padStart(2, "0");
+    const hh = String(d.getHours()).padStart(2, "0");
+    const mi = String(d.getMinutes()).padStart(2, "0");
+    const ss = String(d.getSeconds()).padStart(2, "0");
+    return `${mm}-${dd} ${hh}:${mi}:${ss}`;
+  }
+
+  function labelUsageSource(src) {
+    const key = String(src || "").toLowerCase();
+    if (key === "reported") return { text: "已确认", cls: "pill-success" };
+    if (key === "non_token") return { text: "辅助调用", cls: "pill-info" };
+    if (key === "unconfirmed") return { text: "未确认", cls: "pill-warning" };
+    return { text: "已记录", cls: "pill-neutral" };
+  }
+
+  function labelUsageKind(kind) {
+    return USAGE_CALL_KIND_LABELS[String(kind || "").toLowerCase()] || "模型调用";
+  }
+
+  function usageSceneFriendlyLabel(sceneKey, explicitLabel) {
+    if (explicitLabel && String(explicitLabel).trim()) return String(explicitLabel).trim();
+    const map = {
+      video_understand_native: "原生视频理解",
+      video_understand_long: "长视频独立理解",
+      video_understand_keyframes: "关键帧与字幕理解",
+      video_understand_fallback: "封面与简介兜底",
+      note_understand: "图文笔记理解",
+      video_rewatch: "视频片段复看",
+      taste_refine: "看片口味精评",
+      role_gate_llm: "角色状态门禁",
+      proactive_rerank: "自主刷片重排",
+      proactive_share: "主动分享文案",
+      comment_at_owner: "评论区 @ 主人",
+      bili_comment_reply: "B站评论区回复",
+      douyin_comment_reply: "抖音评论区回复",
+      interest_profile_draft: "兴趣画像草稿",
+      topic_digest: "跨视频主题汇总",
+      decision_role_gate: "决策模型·角色门禁",
+      decision_triage: "决策模型·候选初筛",
+      decision_taste: "决策模型·口味评分",
+      decision_comment_gate: "决策模型·评论门禁",
+      decision_memory_recall: "决策模型·记忆召回",
+      decision_digest_refresh: "决策模型·摘要复新",
+      stt_transcribe: "语音转写",
+      embedding_search: "语义向量检索",
+    };
+    return map[String(sceneKey || "")] || String(sceneKey || "未知场景");
+  }
+
+  function sanitizeUsageMetaPreview(meta) {
+    if (!meta || typeof meta !== "object") return "";
+    const parts = [];
+    for (const [k, v] of Object.entries(meta)) {
+      const kl = String(k || "").toLowerCase();
+      if (!kl || kl.includes("cookie") || kl.includes("secret") || kl.includes("token") || kl.includes("prompt") || kl.includes("key")) {
+        continue;
+      }
+      if (v === null || v === undefined || v === "") continue;
+      if (typeof v === "object") continue;
+      parts.push(`${k}: ${String(v)}`);
+      if (parts.length >= 4) break;
+    }
+    return parts.join(" · ");
+  }
+
+  function todayLocalIsoDate() {
+    const d = new Date();
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+  }
+
+  async function loadTokenUsage(silent = false) {
+    const seq = ++state.usage.requestSeq;
+    state.usage.loading = true;
+    const loadBox = $("usage-loading-box");
+    const refreshBtn = $("btn-usage-refresh");
+    if (loadBox && !state.usage.loaded) loadBox.hidden = false;
+    if (refreshBtn) {
+      refreshBtn.disabled = true;
+      refreshBtn.textContent = "刷新中…";
+    }
+
+    const params = {
+      period: state.usage.period || "7d",
+      limit: 80,
+    };
+    if (state.usage.date) params.date = state.usage.date;
+    if (state.usage.hour) params.hour = state.usage.hour;
+    if (state.usage.scene) params.scene = state.usage.scene;
+    if (state.usage.model) params.model = state.usage.model;
+    if (state.usage.status && state.usage.status !== "all") params.status = state.usage.status;
+    if (state.usage.q && state.usage.q.trim()) params.q = state.usage.q.trim();
+
+    try {
+      const data = await apiGet("token-usage", params, 20000);
+      if (seq !== state.usage.requestSeq) return;
+      state.usage.data = data && typeof data === "object" ? data : {};
+      state.usage.loaded = true;
+      renderTokenUsage();
+      if (!silent) showToast("用量统计已刷新", "success", 1800);
+    } catch (err) {
+      if (seq !== state.usage.requestSeq) return;
+      showToast(extractErrorMessage(err, "加载 Token 用量统计失败，请稍后重试"), "error");
+    } finally {
+      if (seq === state.usage.requestSeq) {
+        state.usage.loading = false;
+        if (loadBox) loadBox.hidden = true;
+        if (refreshBtn) {
+          refreshBtn.disabled = false;
+          refreshBtn.textContent = "刷新";
+        }
+      }
+    }
+  }
+
+  function syncUsageControlsUi(data) {
+    const period = state.usage.period || "7d";
+    const tabs = $("usage-period-tabs");
+    if (tabs) {
+      tabs.querySelectorAll("[data-usage-period]").forEach((btn) => {
+        const active = btn.dataset.usagePeriod === period;
+        btn.classList.toggle("is-active", active);
+        btn.setAttribute("aria-selected", active ? "true" : "false");
+      });
+    }
+    const dateWrap = $("usage-date-wrap");
+    const datePicker = $("usage-date-picker");
+    if (dateWrap) dateWrap.hidden = period !== "date";
+    if (datePicker && period === "date") {
+      datePicker.value = state.usage.date || String(data?.selected_date || todayLocalIsoDate());
+    }
+    const periodBadge = $("usage-period-badge");
+    if (periodBadge) {
+      periodBadge.textContent = period === "date"
+        ? `指定日期 ${state.usage.date || data?.selected_date || ""}`.trim()
+        : (USAGE_PERIOD_LABELS[period] || "近 7 日");
+    }
+    const tzPill = $("usage-tz-pill");
+    if (tzPill) {
+      tzPill.textContent = String(data?.timezone || "本地时区");
+    }
+    const updatedEl = $("usage-updated-hint");
+    if (updatedEl) {
+      updatedEl.textContent = data?.generated_at
+        ? `更新于 ${formatUsageCallTime(data.generated_at)}`
+        : "已同步";
+    }
+  }
+
+  function renderUsageDrillBar(data) {
+    const bar = $("usage-drill-bar");
+    const chipsEl = $("usage-drill-chips");
+    if (!bar || !chipsEl) return;
+    const chips = [];
+    if (state.usage.period === "date" && state.usage.date) {
+      chips.push({ field: "date", label: `日期：${state.usage.date}` });
+    }
+    if (state.usage.hour) {
+      chips.push({ field: "hour", label: `时段：${state.usage.hour}` });
+    }
+    if (state.usage.scene) {
+      const found = (data?.filters?.scenes || []).find((s) => s.key === state.usage.scene);
+      chips.push({ field: "scene", label: `场景：${usageSceneFriendlyLabel(state.usage.scene, found?.label)}` });
+    }
+    if (state.usage.model) {
+      chips.push({ field: "model", label: `模型：${state.usage.model}` });
+    }
+    if (state.usage.status && state.usage.status !== "all") {
+      const stLabels = { ok: "仅成功", error: "仅失败", unconfirmed: "用量未确认", low_cache: "低缓存命中" };
+      chips.push({ field: "status", label: `状态：${stLabels[state.usage.status] || state.usage.status}` });
+    }
+    if (state.usage.q && state.usage.q.trim()) {
+      chips.push({ field: "q", label: `搜索：${state.usage.q.trim()}` });
+    }
+    if (chips.length === 0) {
+      bar.hidden = true;
+      chipsEl.innerHTML = "";
+      return;
+    }
+    bar.hidden = false;
+    chipsEl.innerHTML = chips.map((c) => (
+      `<button type="button" class="usage-drill-chip" data-usage-clear-field="${escapeHtml(c.field)}" title="点击移除该筛选项">${escapeHtml(c.label)} <span aria-hidden="true">×</span></button>`
+    )).join("");
+  }
+
+  function renderUsageHeroAndKpis(data) {
+    const s = data?.summary || {};
+    const comp = data?.comparison || {};
+    const budget = data?.budget || {};
+
+    const totalTokens = Number(s.total_tokens || 0);
+    const inputTokens = Number(s.input_tokens || 0);
+    const cachedInput = Number(s.cached_input_tokens || 0);
+    const uncachedInput = s.uncached_input_tokens !== undefined
+      ? Number(s.uncached_input_tokens || 0)
+      : Math.max(0, inputTokens - cachedInput);
+    const cacheWrite = Number(s.cache_write_tokens || 0);
+    const outputTokens = Number(s.output_tokens || 0);
+    const reasoningTokens = Number(s.reasoning_tokens || 0);
+    const normalOutput = Math.max(0, outputTokens - reasoningTokens);
+
+    const totalCalls = Number(s.total_calls || 0);
+    const okCalls = Number(s.ok_calls || 0);
+    const errorCalls = Number(s.error_calls || 0);
+    const reportedCalls = Number(s.reported_calls || 0);
+    const unconfirmedCalls = Number(s.unconfirmed_calls || 0);
+    const nonTokenCalls = Number(s.non_token_calls || 0);
+
+    const heroTotalEl = $("usage-hero-total");
+    if (heroTotalEl) heroTotalEl.textContent = formatUsageInt(totalTokens);
+
+    const deltaEl = $("usage-hero-delta");
+    if (deltaEl) {
+      const compLabel = String(comp.label || "").trim();
+      const hasPct = comp.delta_pct !== null && comp.delta_pct !== undefined && Number.isFinite(Number(comp.delta_pct));
+      if (compLabel && hasPct) {
+        const pct = Number(comp.delta_pct);
+        const sign = pct > 0 ? "+" : "";
+        deltaEl.textContent = `${compLabel} ${sign}${pct.toFixed(1)}%`;
+        deltaEl.className = `usage-delta-badge ${pct > 0.5 ? "is-up" : (pct < -0.5 ? "is-down" : "is-flat")}`;
+        deltaEl.hidden = false;
+      } else if (compLabel && Number(comp.prev_total_tokens || 0) === 0 && totalTokens > 0) {
+        deltaEl.textContent = `${compLabel} 新增消耗`;
+        deltaEl.className = "usage-delta-badge is-up";
+        deltaEl.hidden = false;
+      } else {
+        deltaEl.hidden = true;
+      }
+    }
+
+    const pillsEl = $("usage-hero-pills");
+    if (pillsEl) {
+      const pills = [
+        `<span class="mini-badge">总调用 ${formatUsageInt(totalCalls)} 次</span>`,
+        `<span class="mini-badge is-running">已确认 ${formatUsageInt(reportedCalls)} 次</span>`,
+      ];
+      if (unconfirmedCalls > 0) {
+        pills.push(`<span class="mini-badge is-warn">未确认 ${formatUsageInt(unconfirmedCalls)} 次</span>`);
+      }
+      if (nonTokenCalls > 0) {
+        pills.push(`<span class="mini-badge">辅助调用 ${formatUsageInt(nonTokenCalls)} 次</span>`);
+      }
+      if (errorCalls > 0) {
+        pills.push(`<span class="mini-badge is-danger">失败 ${formatUsageInt(errorCalls)} 次</span>`);
+      }
+      pillsEl.innerHTML = pills.join("");
+    }
+
+    // Proportional Token Split Ribbon
+    const ribbonEl = $("usage-split-ribbon");
+    const splitCap = $("usage-split-caption");
+    const splitSum = cachedInput + uncachedInput + normalOutput + reasoningTokens;
+    if (ribbonEl) {
+      if (splitSum <= 0) {
+        ribbonEl.innerHTML = "";
+      } else {
+        const segs = [
+          { cls: "is-cache", label: "缓存命中", val: cachedInput },
+          { cls: "is-input", label: "其余输入", val: uncachedInput },
+          { cls: "is-output", label: "常规输出", val: normalOutput },
+          { cls: "is-reason", label: "思考 Token", val: reasoningTokens },
+        ].filter((seg) => seg.val > 0);
+        ribbonEl.innerHTML = segs.map((seg) => {
+          const pct = (seg.val / splitSum) * 100;
+          return `<div class="usage-split-seg ${seg.cls}" style="width:${pct.toFixed(2)}%" title="${escapeHtml(seg.label)}：${escapeHtml(formatUsageInt(seg.val))}（${pct.toFixed(1)}%）"></div>`;
+        }).join("");
+      }
+    }
+    if (splitCap) {
+      splitCap.textContent = splitSum > 0
+        ? `输入 ${((inputTokens / splitSum) * 100).toFixed(1)}% · 输出 ${((outputTokens / splitSum) * 100).toFixed(1)}%`
+        : "暂无已确认 Token 构成";
+    }
+    const setText = (id, val) => { const el = $(id); if (el) el.textContent = val; };
+    setText("usage-leg-cache", formatUsageInt(cachedInput));
+    setText("usage-leg-input", formatUsageInt(uncachedInput));
+    setText("usage-leg-output", formatUsageInt(normalOutput));
+    setText("usage-leg-reason", formatUsageInt(reasoningTokens));
+
+    // Today's Budget Watermark Bar
+    const todayTok = Number(budget.today_tokens || 0);
+    const softCap = Number(budget.soft_cap ?? -1);
+    const hardCap = Number(budget.hard_cap ?? -1);
+    const budgetTextEl = $("usage-budget-text");
+    const budgetBar = $("usage-budget-bar");
+    const softMark = $("usage-budget-soft-mark");
+    const hasSoft = Number.isFinite(softCap) && softCap > 0;
+    const hasHard = Number.isFinite(hardCap) && hardCap > 0;
+    if (budgetTextEl && budgetBar) {
+      if (!hasSoft && !hasHard) {
+        budgetTextEl.textContent = `今日已用 ${formatUsageInt(todayTok)} · 未设上限`;
+        budgetBar.style.width = todayTok > 0 ? "18%" : "0%";
+        budgetBar.className = "usage-budget-bar";
+        if (softMark) softMark.hidden = true;
+      } else {
+        const denom = hasHard ? hardCap : softCap;
+        const pct = Math.max(0, Math.min(100, (todayTok / Math.max(1, denom)) * 100));
+        const capParts = [];
+        if (hasSoft) capParts.push(`软上限 ${formatUsageInt(softCap)}`);
+        if (hasHard) capParts.push(`硬上限 ${formatUsageInt(hardCap)}`);
+        budgetTextEl.textContent = `今日已用 ${formatUsageInt(todayTok)} / ${capParts.join(" · ")}（${pct.toFixed(0)}%）`;
+        budgetBar.style.width = `${pct.toFixed(1)}%`;
+        const tone = (hasHard && todayTok >= hardCap)
+          ? "is-danger"
+          : ((hasSoft && todayTok >= softCap) ? "is-warn" : "");
+        budgetBar.className = `usage-budget-bar ${tone}`.trim();
+        if (softMark) {
+          if (hasSoft && hasHard && softCap < hardCap) {
+            softMark.style.left = `${((softCap / hardCap) * 100).toFixed(1)}%`;
+            softMark.hidden = false;
+          } else {
+            softMark.hidden = true;
+          }
+        }
+      }
+    }
+
+    // 4 Core KPI cards
+    setText("usage-kpi-input", formatUsageInt(inputTokens));
+    const cacheRateStr = formatUsageRate(s.cache_hit_rate, "暂无回执");
+    setText(
+      "usage-kpi-cache",
+      s.cache_hit_rate !== null && s.cache_hit_rate !== undefined
+        ? `缓存命中率：${cacheRateStr}（命中 ${formatUsageInt(cachedInput)}）`
+        : "缓存命中率：暂无回执"
+    );
+
+    setText("usage-kpi-output", formatUsageInt(outputTokens));
+    setText(
+      "usage-kpi-reasoning",
+      reasoningTokens > 0
+        ? `含思考 Token：${formatUsageInt(reasoningTokens)}（占输出 ${outputTokens > 0 ? ((reasoningTokens / outputTokens) * 100).toFixed(1) : "0.0"}%）`
+        : "含思考 Token：0"
+    );
+
+    const succRate = totalCalls > 0 ? `${((okCalls / totalCalls) * 100).toFixed(1)}%` : "—";
+    setText("usage-kpi-success", succRate);
+    const confRateStr = formatUsageRate(s.confirmed_rate, "—");
+    setText("usage-kpi-confirmed", `回执确认率：${confRateStr} · 失败 ${formatUsageInt(errorCalls)} 次`);
+
+    setText("usage-kpi-avg-tokens", reportedCalls > 0 ? `${formatUsageInt(s.avg_tokens_per_call || 0)} / 次` : "—");
+    setText("usage-kpi-latency", `平均耗时：${formatUsageLatency(s.avg_latency_ms)}`);
+
+    // Collapsible 8-cell more metrics
+    const moreGrid = $("usage-more-grid");
+    if (moreGrid) {
+      const cells = [
+        { label: "缓存命中 Token", val: formatUsageInt(cachedInput) },
+        { label: "缓存写入 Token", val: formatUsageInt(cacheWrite) },
+        { label: "未缓存输入", val: formatUsageInt(uncachedInput) },
+        { label: "缓存分母输入", val: Number(s.cache_input_tokens || 0) > 0 ? formatUsageInt(s.cache_input_tokens) : "暂无回执" },
+        { label: "已确认调用", val: `${formatUsageInt(reportedCalls)} 次` },
+        { label: "未确认调用", val: `${formatUsageInt(unconfirmedCalls)} 次` },
+        { label: "辅助调用（非计费）", val: `${formatUsageInt(nonTokenCalls)} 次` },
+        {
+          label: comp.label ? `${comp.label}基准` : "上周期总量",
+          val: comp.prev_total_tokens !== undefined ? formatUsageInt(comp.prev_total_tokens) : "—",
+        },
+      ];
+      moreGrid.innerHTML = cells.map((c) => (
+        `<div class="usage-more-cell"><span class="usage-more-label">${escapeHtml(c.label)}</span><span class="usage-more-val tabular">${escapeHtml(c.val)}</span></div>`
+      )).join("");
+    }
+  }
+
+  function renderUsageEmptyState(title, desc) {
+    const show7d = state.usage.period !== "7d";
+    const showAll = state.usage.period !== "all";
+    return `
+      <div class="usage-empty-box">
+        <strong>${escapeHtml(title)}</strong>
+        <p>${escapeHtml(desc)}</p>
+        <div class="usage-empty-actions">
+          ${show7d ? '<button type="button" class="btn btn-secondary btn-xs" data-usage-quick-period="7d">查看近 7 日</button>' : ""}
+          ${showAll ? '<button type="button" class="btn btn-ghost btn-xs" data-usage-quick-period="all">查看全部记录</button>' : ""}
+        </div>
+      </div>
+    `;
+  }
+
+  function renderUsageTrend(data) {
+    const mode = state.usage.trendMode === "hourly" ? "hourly" : "daily";
+    const modeTabs = $("usage-trend-mode-tabs");
+    if (modeTabs) {
+      modeTabs.querySelectorAll("[data-usage-trend]").forEach((btn) => {
+        const active = btn.dataset.usageTrend === mode;
+        btn.classList.toggle("is-active", active);
+        btn.setAttribute("aria-selected", active ? "true" : "false");
+      });
+    }
+    const subEl = $("usage-trend-sub");
+    const lineLeg = $("usage-trend-line-leg");
+    if (subEl) {
+      subEl.textContent = mode === "hourly"
+        ? "按小时展示消耗分布，点击任意柱条可下钻查看该时段明细"
+        : "堆叠柱展示缓存 / 输入 / 输出构成，折线标示总量走势，点击柱条可按日下钻";
+    }
+    if (lineLeg) lineLeg.hidden = mode === "hourly";
+
+    const mount = $("usage-trend-chart");
+    if (!mount) return;
+    const rows = mode === "hourly"
+      ? (Array.isArray(data?.hourly) ? data.hourly : [])
+      : (Array.isArray(data?.daily) ? data.daily : []);
+
+    const hasAnyValue = rows.some((r) => Number(r.total_tokens || 0) > 0 || Number(r.total_calls || 0) > 0);
+    if (rows.length === 0 || !hasAnyValue) {
+      mount.innerHTML = renderUsageEmptyState(
+        mode === "hourly" ? "当前时间窗暂无小时分布记录" : "当前时间窗暂无模型消耗记录",
+        "发送视频链接看片、启用角色状态门禁或评论互动后，真实模型消耗会自动记录在这里。"
+      );
+      return;
+    }
+
+    const maxTok = Math.max(1, ...rows.map((r) => Number(r.total_tokens || 0)));
+    const BAR_MAX_PCT = 88;
+    const SVG_H = 158;
+    let svgMarkup = "";
+    if (mode === "daily" && rows.length >= 1) {
+      const n = rows.length;
+      const pts = rows.map((r, idx) => {
+        const x = n === 1 ? 500 : ((idx + 0.5) / n) * 1000;
+        const totPct = (Number(r.total_tokens || 0) / maxTok) * BAR_MAX_PCT;
+        const y = SVG_H * (1 - totPct / 100);
+        return { x: Number(x.toFixed(1)), y: Number(Math.max(4, Math.min(SVG_H, y)).toFixed(1)) };
+      });
+      const polyPoints = pts.map((p) => `${p.x},${p.y}`).join(" ");
+      const topGridY = Number((SVG_H * (1 - BAR_MAX_PCT / 100)).toFixed(1));
+      const midGridY = Number((SVG_H * (1 - BAR_MAX_PCT / 200)).toFixed(1));
+      svgMarkup = `
+        <svg class="usage-trend-svg" viewBox="0 0 1000 ${SVG_H}" preserveAspectRatio="none" aria-hidden="true">
+          <line class="usage-svg-grid" vector-effect="non-scaling-stroke" x1="0" y1="${topGridY}" x2="1000" y2="${topGridY}"></line>
+          <line class="usage-svg-grid" vector-effect="non-scaling-stroke" x1="0" y1="${midGridY}" x2="1000" y2="${midGridY}"></line>
+          <line class="usage-svg-grid" vector-effect="non-scaling-stroke" x1="0" y1="${SVG_H}" x2="1000" y2="${SVG_H}"></line>
+          ${pts.length > 1 ? `<polyline class="usage-svg-line" vector-effect="non-scaling-stroke" points="${polyPoints}"></polyline>` : ""}
+        </svg>
+      `;
+    }
+
+    const barsHtml = rows.map((r) => {
+      const tot = Number(r.total_tokens || 0);
+      const cached = Number(r.cached_input_tokens || 0);
+      const inp = Number(r.input_tokens || 0);
+      const uncached = r.uncached_input_tokens !== undefined
+        ? Number(r.uncached_input_tokens || 0)
+        : Math.max(0, inp - cached);
+      const out = Number(r.output_tokens || 0);
+      const hOut = Math.max(0, (out / maxTok) * BAR_MAX_PCT);
+      const hIn = Math.max(0, (uncached / maxTok) * BAR_MAX_PCT);
+      const hCache = Math.max(0, (cached / maxTok) * BAR_MAX_PCT);
+      const totPct = Math.max(0, Math.min(BAR_MAX_PCT, (tot / maxTok) * BAR_MAX_PCT));
+
+      const isHour = mode === "hourly";
+      const keyAttr = isHour
+        ? `data-usage-hour="${escapeHtml(r.hour_key || r.label || "")}"`
+        : `data-usage-day="${escapeHtml(r.day || "")}"`;
+      const selected = isHour
+        ? (Boolean(state.usage.hour) && state.usage.hour === String(r.hour_key || ""))
+        : (state.usage.period === "date" && state.usage.date === String(r.day || ""));
+      const lbl = String(r.label || (isHour ? r.hour_key : r.day) || "");
+      const tip = `${lbl}｜总量 ${formatUsageInt(tot)} Token（缓存 ${formatUsageInt(cached)} / 输入 ${formatUsageInt(uncached)} / 输出 ${formatUsageInt(out)}）｜共 ${formatUsageInt(r.total_calls || 0)} 次调用`;
+      return `
+        <button type="button" class="usage-bar-col${selected ? " is-selected" : ""}" ${keyAttr} title="${escapeHtml(tip)}">
+          <span class="usage-bar-stack-wrap">
+            <span class="usage-bar-stack-box">
+              ${hOut > 0 ? `<span class="usage-bar-seg is-output" style="height:${hOut.toFixed(1)}%"></span>` : ""}
+              ${hIn > 0 ? `<span class="usage-bar-seg is-input" style="height:${hIn.toFixed(1)}%"></span>` : ""}
+              ${hCache > 0 ? `<span class="usage-bar-seg is-cache" style="height:${hCache.toFixed(1)}%"></span>` : ""}
+            </span>
+            ${!isHour ? `<span class="usage-bar-dot" style="bottom:${totPct.toFixed(2)}%" aria-hidden="true"></span>` : ""}
+          </span>
+          <span class="usage-bar-label tabular">${escapeHtml(lbl)}</span>
+        </button>
+      `;
+    }).join("");
+
+    mount.innerHTML = `
+      <div class="usage-bars-wrap">
+        ${svgMarkup}
+        <div class="usage-bars-grid">${barsHtml}</div>
+      </div>
+    `;
+  }
+
+  function renderUsageComposition(data) {
+    const mode = state.usage.compMode === "model" ? "model" : "scene";
+    const modeTabs = $("usage-comp-mode-tabs");
+    if (modeTabs) {
+      modeTabs.querySelectorAll("[data-usage-comp]").forEach((btn) => {
+        const active = btn.dataset.usageComp === mode;
+        btn.classList.toggle("is-active", active);
+        btn.setAttribute("aria-selected", active ? "true" : "false");
+      });
+    }
+    const mount = $("usage-comp-chart");
+    if (!mount) return;
+
+    const rawList = mode === "model"
+      ? (Array.isArray(data?.by_model) ? data.by_model : [])
+      : (Array.isArray(data?.by_scene) ? data.by_scene : []);
+
+    if (rawList.length === 0) {
+      mount.innerHTML = renderUsageEmptyState(
+        mode === "model" ? "暂无按模型渠道的消耗排行" : "暂无按功能场景的消耗排行",
+        "产生模型调用后将在此自动汇总 Top 8 占比排行。"
+      );
+      return;
+    }
+
+    const sorted = [...rawList].sort((a, b) => (
+      Number(b.total_tokens || 0) - Number(a.total_tokens || 0)
+      || Number(b.total_calls || 0) - Number(a.total_calls || 0)
+    ));
+    const topItems = sorted.slice(0, 8);
+    const sumTokens = sorted.reduce((acc, it) => acc + Number(it.total_tokens || 0), 0);
+    const sumCalls = sorted.reduce((acc, it) => acc + Number(it.total_calls || 0), 0);
+    const useCallsMetric = sumTokens <= 0;
+    const denom = Math.max(1, useCallsMetric ? sumCalls : sumTokens);
+
+    const gradStops = [];
+    let accPct = 0;
+    topItems.forEach((it, idx) => {
+      const val = useCallsMetric ? Number(it.total_calls || 0) : Number(it.total_tokens || 0);
+      const pct = (val / denom) * 100;
+      if (pct <= 0) return;
+      const color = USAGE_PALETTE[idx % USAGE_PALETTE.length];
+      gradStops.push(`${color} ${accPct.toFixed(2)}% ${(accPct + pct).toFixed(2)}%`);
+      accPct += pct;
+    });
+    if (accPct < 100) {
+      gradStops.push(`var(--surface-sunken) ${accPct.toFixed(2)}% 100%`);
+    }
+    const donutStyle = gradStops.length > 0
+      ? `background: conic-gradient(${gradStops.join(", ")});`
+      : "background: var(--surface-sunken);";
+
+    const maxItemVal = Math.max(1, ...topItems.map((it) => (useCallsMetric ? Number(it.total_calls || 0) : Number(it.total_tokens || 0))));
+    const rankRows = topItems.map((it, idx) => {
+      const color = USAGE_PALETTE[idx % USAGE_PALETTE.length];
+      const keyVal = mode === "model" ? String(it.model_key || "未命名模型") : String(it.scene || "");
+      const displayName = mode === "model"
+        ? keyVal
+        : usageSceneFriendlyLabel(it.scene, it.label);
+      const tok = Number(it.total_tokens || 0);
+      const calls = Number(it.total_calls || 0);
+      const share = it.share_pct !== undefined && !useCallsMetric
+        ? Number(it.share_pct)
+        : ((useCallsMetric ? calls : tok) / denom) * 100;
+      const fillPct = Math.max(4, ((useCallsMetric ? calls : tok) / maxItemVal) * 100);
+      const selected = mode === "model"
+        ? (state.usage.model === keyVal)
+        : (state.usage.scene === keyVal);
+      const dataAttr = mode === "model"
+        ? `data-usage-model="${escapeHtml(keyVal)}"`
+        : `data-usage-scene="${escapeHtml(keyVal)}"`;
+      const metricText = tok > 0
+        ? `${formatUsageInt(tok)} (${share.toFixed(1)}%) · ${formatUsageInt(calls)} 次`
+        : `辅助 ${formatUsageInt(calls)} 次`;
+      return `
+        <button type="button" class="usage-rank-row${selected ? " is-selected" : ""}" ${dataAttr} title="点击筛选「${escapeHtml(displayName)}」的调用明细">
+          <div class="usage-rank-top">
+            <span class="usage-rank-name"><i class="usage-dot" style="background:${color}"></i><span>${escapeHtml(displayName)}</span></span>
+            <span class="usage-rank-val tabular">${escapeHtml(metricText)}</span>
+          </div>
+          <div class="usage-rank-track"><div class="usage-rank-fill" style="width:${fillPct.toFixed(1)}%;background:${color}"></div></div>
+        </button>
+      `;
+    }).join("");
+
+    mount.innerHTML = `
+      <div class="usage-comp-layout">
+        <div class="usage-donut-wrap">
+          <div class="usage-donut" style="${donutStyle}">
+            <div class="usage-donut-hole">
+              <span class="usage-donut-total tabular">${escapeHtml(useCallsMetric ? `${formatUsageInt(sumCalls)} 次` : formatUsageCompact(sumTokens))}</span>
+              <span class="usage-donut-sub">${escapeHtml(useCallsMetric ? "辅助调用" : "总 Token")}</span>
+            </div>
+          </div>
+        </div>
+        <div class="usage-rank-list">${rankRows}</div>
+      </div>
+    `;
+  }
+
+  function syncUsageFilterDropdowns(data) {
+    const sceneSel = $("usage-filter-scene");
+    if (sceneSel) {
+      const scenes = Array.isArray(data?.filters?.scenes) ? data.filters.scenes : [];
+      const cur = state.usage.scene || "";
+      const opts = ['<option value="">全部功能场景</option>'];
+      const seen = new Set();
+      for (const s of scenes) {
+        const k = String(s?.key || "").trim();
+        if (!k || seen.has(k)) continue;
+        seen.add(k);
+        opts.push(`<option value="${escapeHtml(k)}">${escapeHtml(usageSceneFriendlyLabel(k, s.label))}</option>`);
+      }
+      if (cur && !seen.has(cur)) {
+        opts.push(`<option value="${escapeHtml(cur)}">${escapeHtml(usageSceneFriendlyLabel(cur, ""))}</option>`);
+      }
+      sceneSel.innerHTML = opts.join("");
+      sceneSel.value = cur;
+    }
+
+    const modelSel = $("usage-filter-model");
+    if (modelSel) {
+      const models = Array.isArray(data?.filters?.models) ? data.filters.models : [];
+      const cur = state.usage.model || "";
+      const opts = ['<option value="">全部模型渠道</option>'];
+      const seen = new Set();
+      for (const m of models) {
+        const k = String(m || "").trim();
+        if (!k || seen.has(k)) continue;
+        seen.add(k);
+        opts.push(`<option value="${escapeHtml(k)}">${escapeHtml(k)}</option>`);
+      }
+      if (cur && !seen.has(cur)) {
+        opts.push(`<option value="${escapeHtml(cur)}">${escapeHtml(cur)}</option>`);
+      }
+      modelSel.innerHTML = opts.join("");
+      modelSel.value = cur;
+    }
+
+    const statusSel = $("usage-filter-status");
+    if (statusSel) statusSel.value = state.usage.status || "all";
+    const searchEl = $("usage-search-input");
+    if (searchEl && searchEl.value !== state.usage.q) searchEl.value = state.usage.q || "";
+  }
+
+  function renderUsageDetails(data) {
+    const activeTab = state.usage.detailTab || "recent";
+    const tabsWrap = $("usage-detail-tabs");
+    if (tabsWrap) {
+      tabsWrap.querySelectorAll("[data-usage-detail]").forEach((btn) => {
+        const active = btn.dataset.usageDetail === activeTab;
+        btn.classList.toggle("is-active", active);
+        btn.setAttribute("aria-selected", active ? "true" : "false");
+      });
+    }
+    const filtersBar = $("usage-recent-filters");
+    if (filtersBar) filtersBar.hidden = activeTab !== "recent";
+
+    const panes = ["recent", "scene", "model", "daily"];
+    for (const p of panes) {
+      const el = $(`usage-detail-${p}`);
+      if (el) el.hidden = p !== activeTab;
+    }
+
+    const recent = Array.isArray(data?.recent) ? data.recent : [];
+    const byScene = Array.isArray(data?.by_scene) ? data.by_scene : [];
+    const byModel = Array.isArray(data?.by_model) ? data.by_model : [];
+    const daily = Array.isArray(data?.daily) ? data.daily : [];
+
+    const countEl = $("usage-detail-count");
+    if (countEl) {
+      const cnt = activeTab === "recent" ? recent.length
+        : (activeTab === "scene" ? byScene.length
+          : (activeTab === "model" ? byModel.length : daily.length));
+      countEl.textContent = `共 ${formatUsageInt(cnt)} 条记录`;
+    }
+
+    // 1. Recent calls expandable list
+    const recentPane = $("usage-detail-recent");
+    if (recentPane) {
+      if (recent.length === 0) {
+        recentPane.innerHTML = renderUsageEmptyState(
+          "当前筛选条件下暂无调用明细",
+          "可以尝试清除上方钻取条件，或切换到近 7 日 / 全部时间查看历史调用。"
+        );
+      } else {
+        recentPane.innerHTML = `<div class="usage-call-list">${recent.map((r) => {
+          const isErr = String(r.status || "ok").toLowerCase() !== "ok";
+          const srcBadge = isErr
+            ? { text: "失败", cls: "pill-danger" }
+            : labelUsageSource(r.usage_source);
+          const sceneName = usageSceneFriendlyLabel(r.scene, r.scene_label);
+          const modelStr = String(r.model_key || r.model_name || "默认模型");
+          const totVal = Number(r.total_tokens || 0);
+          const tokBadge = r.usage_source === "non_token"
+            ? labelUsageKind(r.call_kind)
+            : (r.usage_source === "unconfirmed" ? "用量未确认" : `${formatUsageInt(totVal)} Token`);
+          const cacheStr = r.cache_reported
+            ? `${formatUsageInt(r.cached_input_tokens || 0)}（${formatUsageRate(r.cache_hit_rate, "—")}）`
+            : "暂无回执";
+          const platStr = r.platform ? labelPlatform(r.platform) : "通用";
+          const metaNote = sanitizeUsageMetaPreview(r.meta);
+          return `
+            <details class="usage-call-row">
+              <summary class="usage-call-summary">
+                <div class="usage-call-main">
+                  <span class="usage-call-time tabular">${escapeHtml(formatUsageCallTime(r.created_at))}</span>
+                  <span class="usage-call-scene">${escapeHtml(sceneName)}</span>
+                  <span class="mini-badge">${escapeHtml(labelUsageKind(r.call_kind))}</span>
+                  <span class="usage-call-model" title="${escapeHtml(modelStr)}">${escapeHtml(modelStr)}</span>
+                </div>
+                <div class="usage-call-stats">
+                  <span class="status-pill ${srcBadge.cls}">${escapeHtml(srcBadge.text)}</span>
+                  <span class="usage-call-tokens tabular">${escapeHtml(tokBadge)}</span>
+                  <span class="muted-text text-xs tabular">${escapeHtml(formatUsageLatency(r.latency_ms))}</span>
+                </div>
+              </summary>
+              <div class="usage-call-body">
+                <div class="usage-call-kv"><span>输入 Token</span><strong class="tabular">${escapeHtml(r.usage_source === "reported" ? formatUsageInt(r.input_tokens || 0) : "—")}</strong></div>
+                <div class="usage-call-kv"><span>缓存命中</span><strong class="tabular">${escapeHtml(cacheStr)}</strong></div>
+                <div class="usage-call-kv"><span>输出 / 思考</span><strong class="tabular">${escapeHtml(r.usage_source === "reported" ? `${formatUsageInt(r.output_tokens || 0)}（思考 ${formatUsageInt(r.reasoning_tokens || 0)}）` : "—")}</strong></div>
+                <div class="usage-call-kv"><span>缓存写入</span><strong class="tabular">${escapeHtml(Number(r.cache_write_tokens || 0) > 0 ? formatUsageInt(r.cache_write_tokens) : "0")}</strong></div>
+                <div class="usage-call-kv"><span>所属平台</span><strong>${escapeHtml(platStr)}</strong></div>
+                <div class="usage-call-kv"><span>耗时与状态</span><strong>${escapeHtml(formatUsageLatency(r.latency_ms))} · ${escapeHtml(isErr ? `异常(${r.error_type || "未知错误"})` : "正常")}</strong></div>
+                <div class="usage-call-kv"><span>关联条目</span><strong>${escapeHtml(r.media_key || "—")}</strong></div>
+                <div class="usage-call-kv"><span>附注信息</span><strong>${escapeHtml(metaNote || (r.hour_local || r.day_local || "—"))}</strong></div>
+              </div>
+            </details>
+          `;
+        }).join("")}</div>`;
+      }
+    }
+
+    // 2. Scene table
+    const scenePane = $("usage-detail-scene");
+    if (scenePane) {
+      if (byScene.length === 0) {
+        scenePane.innerHTML = renderUsageEmptyState("暂无场景明细数据", "切换时间窗口或触发模型调用后将在此展示分场景统计。");
+      } else {
+        scenePane.innerHTML = `
+          <div class="usage-table-wrap">
+            <table class="usage-table">
+              <thead><tr><th>功能场景</th><th>类型</th><th class="num">调用次数</th><th class="num">总 Token</th><th class="num">输入 / 缓存命中</th><th class="num">输出 / 思考</th><th class="num">平均耗时</th><th class="num">占比</th></tr></thead>
+              <tbody>${byScene.map((s) => `
+                <tr class="is-clickable" data-usage-scene="${escapeHtml(s.scene || "")}">
+                  <td><strong>${escapeHtml(usageSceneFriendlyLabel(s.scene, s.label))}</strong></td>
+                  <td><span class="mini-badge">${escapeHtml(labelUsageKind(s.call_kind))}</span></td>
+                  <td class="num">${escapeHtml(formatUsageInt(s.total_calls || 0))}</td>
+                  <td class="num"><strong>${escapeHtml(formatUsageInt(s.total_tokens || 0))}</strong></td>
+                  <td class="num">${escapeHtml(formatUsageInt(s.input_tokens || 0))} / ${escapeHtml(formatUsageRate(s.cache_hit_rate, "暂无"))}</td>
+                  <td class="num">${escapeHtml(formatUsageInt(s.output_tokens || 0))} / ${escapeHtml(formatUsageInt(s.reasoning_tokens || 0))}</td>
+                  <td class="num">${escapeHtml(formatUsageLatency(s.avg_latency_ms))}</td>
+                  <td class="num">${escapeHtml(Number(s.share_pct || 0).toFixed(1))}%</td>
+                </tr>
+              `).join("")}</tbody>
+            </table>
+          </div>
+        `;
+      }
+    }
+
+    // 3. Model table
+    const modelPane = $("usage-detail-model");
+    if (modelPane) {
+      if (byModel.length === 0) {
+        modelPane.innerHTML = renderUsageEmptyState("暂无模型明细数据", "切换时间窗口或触发模型调用后将在此展示各模型消耗统计。");
+      } else {
+        modelPane.innerHTML = `
+          <div class="usage-table-wrap">
+            <table class="usage-table">
+              <thead><tr><th>模型渠道</th><th class="num">调用次数</th><th class="num">总 Token</th><th class="num">输入 / 缓存命中</th><th class="num">输出 / 思考</th><th class="num">平均耗时</th><th class="num">占比</th></tr></thead>
+              <tbody>${byModel.map((m) => `
+                <tr class="is-clickable" data-usage-model="${escapeHtml(m.model_key || "")}">
+                  <td><strong>${escapeHtml(m.model_key || m.model_name || "默认模型")}</strong></td>
+                  <td class="num">${escapeHtml(formatUsageInt(m.total_calls || 0))}</td>
+                  <td class="num"><strong>${escapeHtml(formatUsageInt(m.total_tokens || 0))}</strong></td>
+                  <td class="num">${escapeHtml(formatUsageInt(m.input_tokens || 0))} / ${escapeHtml(formatUsageRate(m.cache_hit_rate, "暂无"))}</td>
+                  <td class="num">${escapeHtml(formatUsageInt(m.output_tokens || 0))} / ${escapeHtml(formatUsageInt(m.reasoning_tokens || 0))}</td>
+                  <td class="num">${escapeHtml(formatUsageLatency(m.avg_latency_ms))}</td>
+                  <td class="num">${escapeHtml(Number(m.share_pct || 0).toFixed(1))}%</td>
+                </tr>
+              `).join("")}</tbody>
+            </table>
+          </div>
+        `;
+      }
+    }
+
+    // 4. Daily table
+    const dailyPane = $("usage-detail-daily");
+    if (dailyPane) {
+      if (daily.length === 0) {
+        dailyPane.innerHTML = renderUsageEmptyState("暂无每日明细数据", "切换时间窗口或产生调用后将在此展示每日汇总。");
+      } else {
+        dailyPane.innerHTML = `
+          <div class="usage-table-wrap">
+            <table class="usage-table">
+              <thead><tr><th>日期</th><th class="num">总调用</th><th class="num">已确认 / 未确认</th><th class="num">失败</th><th class="num">总 Token</th><th class="num">缓存输入</th><th class="num">输出 Token</th><th class="num">平均耗时</th></tr></thead>
+              <tbody>${[...daily].reverse().map((d) => `
+                <tr class="is-clickable" data-usage-day="${escapeHtml(d.day || "")}">
+                  <td><strong class="tabular">${escapeHtml(d.day || d.label || "")}</strong></td>
+                  <td class="num">${escapeHtml(formatUsageInt(d.total_calls || 0))}</td>
+                  <td class="num">${escapeHtml(formatUsageInt(d.reported_calls || 0))} / ${escapeHtml(formatUsageInt(d.unconfirmed_calls || 0))}</td>
+                  <td class="num">${escapeHtml(formatUsageInt(d.error_calls || 0))}</td>
+                  <td class="num"><strong>${escapeHtml(formatUsageInt(d.total_tokens || 0))}</strong></td>
+                  <td class="num">${escapeHtml(formatUsageInt(d.cached_input_tokens || 0))}</td>
+                  <td class="num">${escapeHtml(formatUsageInt(d.output_tokens || 0))}</td>
+                  <td class="num">${escapeHtml(formatUsageLatency(d.avg_latency_ms))}</td>
+                </tr>
+              `).join("")}</tbody>
+            </table>
+          </div>
+        `;
+      }
+    }
+  }
+
+  function renderTokenUsage() {
+    const data = state.usage.data || {};
+    syncUsageControlsUi(data);
+    renderUsageDrillBar(data);
+    renderUsageHeroAndKpis(data);
+    renderUsageTrend(data);
+    renderUsageComposition(data);
+    syncUsageFilterDropdowns(data);
+    renderUsageDetails(data);
+  }
+
+  function csvEscapeCell(val) {
+    let s = val === null || val === undefined ? "" : String(val);
+    if (/^[=+\-@\t\r]/.test(s)) s = `'${s}`;
+    if (/[",\r\n]/.test(s)) return `"${s.replace(/"/g, '""')}"`;
+    return s;
+  }
+
+  function exportTokenUsageCsv() {
+    const data = state.usage.data;
+    if (!data) {
+      showToast("请先加载用量统计数据", "warning");
+      return;
+    }
+    const tab = state.usage.detailTab || "recent";
+    let headers = [];
+    let rows = [];
+    if (tab === "scene") {
+      headers = ["功能场景", "类型", "调用次数", "总Token", "输入Token", "缓存命中Token", "输出Token", "思考Token", "平均耗时ms", "占比%"];
+      rows = (data.by_scene || []).map((s) => [
+        usageSceneFriendlyLabel(s.scene, s.label),
+        labelUsageKind(s.call_kind),
+        s.total_calls || 0,
+        s.total_tokens || 0,
+        s.input_tokens || 0,
+        s.cached_input_tokens || 0,
+        s.output_tokens || 0,
+        s.reasoning_tokens || 0,
+        s.avg_latency_ms || 0,
+        Number(s.share_pct || 0).toFixed(1),
+      ]);
+    } else if (tab === "model") {
+      headers = ["模型渠道", "调用次数", "总Token", "输入Token", "缓存命中Token", "输出Token", "思考Token", "平均耗时ms", "占比%"];
+      rows = (data.by_model || []).map((m) => [
+        m.model_key || m.model_name || "",
+        m.total_calls || 0,
+        m.total_tokens || 0,
+        m.input_tokens || 0,
+        m.cached_input_tokens || 0,
+        m.output_tokens || 0,
+        m.reasoning_tokens || 0,
+        m.avg_latency_ms || 0,
+        Number(m.share_pct || 0).toFixed(1),
+      ]);
+    } else if (tab === "daily") {
+      headers = ["日期", "总调用", "已确认", "未确认", "失败", "总Token", "输入Token", "缓存命中Token", "输出Token", "平均耗时ms"];
+      rows = (data.daily || []).map((d) => [
+        d.day || "",
+        d.total_calls || 0,
+        d.reported_calls || 0,
+        d.unconfirmed_calls || 0,
+        d.error_calls || 0,
+        d.total_tokens || 0,
+        d.input_tokens || 0,
+        d.cached_input_tokens || 0,
+        d.output_tokens || 0,
+        d.avg_latency_ms || 0,
+      ]);
+    } else {
+      headers = ["时间", "功能场景", "类型", "模型渠道", "状态", "口径", "总Token", "输入Token", "缓存命中Token", "缓存写入Token", "输出Token", "思考Token", "耗时ms", "平台", "错误类型"];
+      rows = (data.recent || []).map((r) => [
+        formatUsageCallTime(r.created_at),
+        usageSceneFriendlyLabel(r.scene, r.scene_label),
+        labelUsageKind(r.call_kind),
+        r.model_key || r.model_name || "",
+        r.status || "ok",
+        r.usage_source || "",
+        r.total_tokens || 0,
+        r.input_tokens || 0,
+        r.cached_input_tokens || 0,
+        r.cache_write_tokens || 0,
+        r.output_tokens || 0,
+        r.reasoning_tokens || 0,
+        r.latency_ms || 0,
+        r.platform || "",
+        r.error_type || "",
+      ]);
+    }
+
+    if (rows.length === 0) {
+      showToast("当前视图没有可导出的统计记录", "info");
+      return;
+    }
+    const csvLines = [
+      headers.map(csvEscapeCell).join(","),
+      ...rows.map((row) => row.map(csvEscapeCell).join(",")),
+    ];
+    const csvContent = `\uFEFF${csvLines.join("\r\n")}\r\n`;
+    const blob = new Blob([csvContent], { type: "text/csv;charset=utf-8;" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    const stamp = state.usage.date || todayLocalIsoDate();
+    a.href = url;
+    a.download = `video-watch-token-usage-${state.usage.period || "7d"}-${tab}-${stamp}.csv`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    showToast(`已导出 ${rows.length} 条记录到 CSV（UTF-8）`, "success", 2400);
+  }
+
+  function clearUsageDrilldown() {
+    if (state.usage.period === "date") state.usage.period = "7d";
+    state.usage.date = "";
+    state.usage.hour = "";
+    state.usage.scene = "";
+    state.usage.model = "";
+    state.usage.status = "all";
+    state.usage.q = "";
+    loadTokenUsage(true);
+  }
+
   function bindEvents() {
     // Always-visible topbar Theme Switcher popover + 6 private_companion themes
     $("btn-theme-menu").addEventListener("click", (ev) => {
@@ -10055,6 +11395,189 @@
     $("confirm-modal").addEventListener("click", (ev) => {
       if (ev.target === $("confirm-modal")) closeConfirm(false);
     });
+
+    // TAB 06: Token Usage Analytics controls
+    const usagePeriodTabs = $("usage-period-tabs");
+    if (usagePeriodTabs) {
+      usagePeriodTabs.addEventListener("click", (ev) => {
+        const btn = ev.target.closest("[data-usage-period]");
+        if (!btn) return;
+        const nextPeriod = btn.dataset.usagePeriod || "7d";
+        state.usage.period = nextPeriod;
+        state.usage.hour = "";
+        if (nextPeriod === "date") {
+          state.usage.date = state.usage.date || todayLocalIsoDate();
+        } else {
+          state.usage.date = "";
+        }
+        loadTokenUsage(true);
+      });
+    }
+    const usageDatePicker = $("usage-date-picker");
+    if (usageDatePicker) {
+      usageDatePicker.addEventListener("change", (ev) => {
+        const val = String(ev.currentTarget.value || "").trim();
+        if (!val) return;
+        state.usage.period = "date";
+        state.usage.date = val;
+        state.usage.hour = "";
+        loadTokenUsage(true);
+      });
+    }
+    const usageRefreshBtn = $("btn-usage-refresh");
+    if (usageRefreshBtn) {
+      usageRefreshBtn.addEventListener("click", () => loadTokenUsage(false));
+    }
+    const usageExportBtn = $("btn-usage-export-csv");
+    if (usageExportBtn) {
+      usageExportBtn.addEventListener("click", exportTokenUsageCsv);
+    }
+    const usageClearDrillBtn = $("btn-usage-clear-drill");
+    if (usageClearDrillBtn) {
+      usageClearDrillBtn.addEventListener("click", clearUsageDrilldown);
+    }
+    const usageDrillChips = $("usage-drill-chips");
+    if (usageDrillChips) {
+      usageDrillChips.addEventListener("click", (ev) => {
+        const btn = ev.target.closest("[data-usage-clear-field]");
+        if (!btn) return;
+        const field = btn.dataset.usageClearField || "";
+        if (field === "date") {
+          state.usage.period = "7d";
+          state.usage.date = "";
+          state.usage.hour = "";
+        } else if (field === "hour") {
+          state.usage.hour = "";
+        } else if (field === "scene") {
+          state.usage.scene = "";
+        } else if (field === "model") {
+          state.usage.model = "";
+        } else if (field === "status") {
+          state.usage.status = "all";
+        } else if (field === "q") {
+          state.usage.q = "";
+        }
+        loadTokenUsage(true);
+      });
+    }
+    const usageTrendTabs = $("usage-trend-mode-tabs");
+    if (usageTrendTabs) {
+      usageTrendTabs.addEventListener("click", (ev) => {
+        const btn = ev.target.closest("[data-usage-trend]");
+        if (!btn) return;
+        state.usage.trendMode = btn.dataset.usageTrend === "hourly" ? "hourly" : "daily";
+        if (state.usage.data) renderUsageTrend(state.usage.data);
+      });
+    }
+    const usageCompTabs = $("usage-comp-mode-tabs");
+    if (usageCompTabs) {
+      usageCompTabs.addEventListener("click", (ev) => {
+        const btn = ev.target.closest("[data-usage-comp]");
+        if (!btn) return;
+        state.usage.compMode = btn.dataset.usageComp === "model" ? "model" : "scene";
+        if (state.usage.data) renderUsageComposition(state.usage.data);
+      });
+    }
+    const usageDetailTabs = $("usage-detail-tabs");
+    if (usageDetailTabs) {
+      usageDetailTabs.addEventListener("click", (ev) => {
+        const btn = ev.target.closest("[data-usage-detail]");
+        if (!btn) return;
+        const nextTab = btn.dataset.usageDetail || "recent";
+        if (!["recent", "scene", "model", "daily"].includes(nextTab)) return;
+        state.usage.detailTab = nextTab;
+        if (state.usage.data) renderUsageDetails(state.usage.data);
+      });
+    }
+    const usageSearchInput = $("usage-search-input");
+    if (usageSearchInput) {
+      usageSearchInput.addEventListener("input", (ev) => {
+        state.usage.q = String(ev.currentTarget.value || "");
+        if (state.usage.searchTimer) window.clearTimeout(state.usage.searchTimer);
+        state.usage.searchTimer = window.setTimeout(() => {
+          state.usage.searchTimer = null;
+          loadTokenUsage(true);
+        }, 260);
+      });
+    }
+    const usageSceneFilter = $("usage-filter-scene");
+    if (usageSceneFilter) {
+      usageSceneFilter.addEventListener("change", (ev) => {
+        state.usage.scene = String(ev.currentTarget.value || "");
+        loadTokenUsage(true);
+      });
+    }
+    const usageModelFilter = $("usage-filter-model");
+    if (usageModelFilter) {
+      usageModelFilter.addEventListener("change", (ev) => {
+        state.usage.model = String(ev.currentTarget.value || "");
+        loadTokenUsage(true);
+      });
+    }
+    const usageStatusFilter = $("usage-filter-status");
+    if (usageStatusFilter) {
+      usageStatusFilter.addEventListener("change", (ev) => {
+        state.usage.status = String(ev.currentTarget.value || "all");
+        loadTokenUsage(true);
+      });
+    }
+    const usagePanel = $("panel-usage");
+    if (usagePanel) {
+      usagePanel.addEventListener("click", (ev) => {
+        const quickBtn = ev.target.closest("[data-usage-quick-period]");
+        if (quickBtn) {
+          const qp = quickBtn.dataset.usageQuickPeriod || "7d";
+          state.usage.period = qp;
+          state.usage.date = "";
+          state.usage.hour = "";
+          loadTokenUsage(true);
+          return;
+        }
+        const dayBtn = ev.target.closest("[data-usage-day]");
+        if (dayBtn) {
+          const day = String(dayBtn.dataset.usageDay || "").trim();
+          if (!day) return;
+          if (state.usage.period === "date" && state.usage.date === day) {
+            state.usage.period = "7d";
+            state.usage.date = "";
+            state.usage.hour = "";
+          } else {
+            state.usage.period = "date";
+            state.usage.date = day;
+            state.usage.hour = "";
+            state.usage.trendMode = "hourly";
+          }
+          loadTokenUsage(true);
+          return;
+        }
+        const hourBtn = ev.target.closest("[data-usage-hour]");
+        if (hourBtn) {
+          const hk = String(hourBtn.dataset.usageHour || "").trim();
+          if (!hk) return;
+          state.usage.hour = state.usage.hour === hk ? "" : hk;
+          state.usage.detailTab = "recent";
+          loadTokenUsage(true);
+          return;
+        }
+        const sceneBtn = ev.target.closest("[data-usage-scene]");
+        if (sceneBtn) {
+          const sc = String(sceneBtn.dataset.usageScene || "").trim();
+          if (!sc) return;
+          state.usage.scene = state.usage.scene === sc ? "" : sc;
+          state.usage.detailTab = "recent";
+          loadTokenUsage(true);
+          return;
+        }
+        const modelBtn = ev.target.closest("[data-usage-model]");
+        if (modelBtn) {
+          const mk = String(modelBtn.dataset.usageModel || "").trim();
+          if (!mk) return;
+          state.usage.model = state.usage.model === mk ? "" : mk;
+          state.usage.detailTab = "recent";
+          loadTokenUsage(true);
+        }
+      });
+    }
 
     // Keyboard shortcuts: Ctrl/Cmd+S saves Settings; Escape closes popovers/modals or clears Settings search
     document.addEventListener("keydown", (ev) => {

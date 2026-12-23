@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import inspect
 import json
 import re
 import time
@@ -1120,6 +1121,110 @@ def parse_comment_gate_response(
     )
 
 
+def _resolve_llm_model_name(
+    ctx: Any = None,
+    provider_id: str = "",
+    *,
+    provider_obj: Any = None,
+    resp: Any = None,
+) -> str:
+    if resp is not None:
+        raw = getattr(resp, "raw_completion", None)
+        if isinstance(raw, Mapping):
+            m = str(raw.get("model") or "").strip()
+            if m:
+                return m
+        elif raw is not None:
+            for attr in ("model", "model_version"):
+                m = str(getattr(raw, attr, "") or "").strip()
+                if m:
+                    return m
+        for attr in ("model", "model_name"):
+            m = str(getattr(resp, attr, "") or "").strip()
+            if m:
+                return m
+
+    def _from_prov(p: Any) -> str:
+        if p is None:
+            return ""
+        get_model = getattr(p, "get_model", None)
+        if callable(get_model):
+            try:
+                m = str(get_model() or "").strip()
+                if m:
+                    return m
+            except Exception:
+                pass
+        meta_fn = getattr(p, "meta", None)
+        if callable(meta_fn):
+            try:
+                m = str(getattr(meta_fn(), "model", "") or "").strip()
+                if m:
+                    return m
+            except Exception:
+                pass
+        cfg = getattr(p, "provider_config", None)
+        if isinstance(cfg, Mapping):
+            m = str(cfg.get("model") or "").strip()
+            if m:
+                return m
+        return str(getattr(p, "model_name", "") or "").strip()
+
+    m = _from_prov(provider_obj)
+    if m:
+        return m
+
+    clean_pid = str(provider_id or "").strip()
+    if ctx is not None and clean_pid:
+        get_by_id = getattr(ctx, "get_provider_by_id", None)
+        if callable(get_by_id) and not inspect.iscoroutinefunction(get_by_id):
+            try:
+                cand = get_by_id(clean_pid)
+                if inspect.isawaitable(cand):
+                    close_fn = getattr(cand, "close", None)
+                    if callable(close_fn):
+                        close_fn()
+                else:
+                    m = _from_prov(cand)
+                    if m:
+                        return m
+            except Exception:
+                pass
+        get_all = getattr(ctx, "get_all_providers", None)
+        if callable(get_all) and not inspect.iscoroutinefunction(get_all):
+            try:
+                for cand in list(get_all() or ()):
+                    meta_fn = getattr(cand, "meta", None)
+                    cid = ""
+                    if callable(meta_fn):
+                        try:
+                            cid = str(getattr(meta_fn(), "id", "") or "").strip()
+                        except Exception:
+                            cid = ""
+                    if not cid:
+                        cid = str(getattr(cand, "provider_id", "") or getattr(cand, "id", "") or "").strip()
+                    if cid == clean_pid:
+                        m = _from_prov(cand)
+                        if m:
+                            return m
+            except Exception:
+                pass
+    return ""
+
+
+async def _safe_record_llm_call(recorder_or_store: Any = None, **kwargs: Any) -> None:
+    try:
+        from ..usage_tracker import record_llm_call
+    except Exception:
+        return
+    try:
+        await record_llm_call(recorder_or_store, **kwargs)
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        return
+
+
 class RoleBrowseGate:
     """Two-tier role-state browse gate with fingerprint caching and fail-closed/open semantics."""
 
@@ -1205,15 +1310,63 @@ class RoleBrowseGate:
         if not callable(llm_generate):
             raise RuntimeError("astrbot_context_llm_generate_unavailable")
 
-        coro = llm_generate(
-            chat_provider_id=provider_id,
-            prompt=user_prompt,
-            system_prompt=system_prompt,
+        recorder = (
+            getattr(self, "usage_recorder", None)
+            or getattr(self, "store", None)
+            or getattr(getattr(self, "bridge", None), "usage_recorder", None)
+            or getattr(getattr(self, "bridge", None), "store", None)
         )
-        resp = await asyncio.wait_for(coro, timeout=float(self.config.judge_timeout_s))
+        t0 = time.perf_counter()
+        try:
+            coro = llm_generate(
+                chat_provider_id=provider_id,
+                prompt=user_prompt,
+                system_prompt=system_prompt,
+            )
+            resp = await asyncio.wait_for(coro, timeout=float(self.config.judge_timeout_s))
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            latency_ms = int(round((time.perf_counter() - t0) * 1000))
+            await _safe_record_llm_call(
+                recorder,
+                scene="role_gate_llm",
+                call_kind="llm",
+                provider_id=provider_id,
+                model_name=_resolve_llm_model_name(ctx, provider_id),
+                response=None,
+                latency_ms=latency_ms,
+                status="error",
+                error_type=type(exc).__name__,
+            )
+            raise
+
+        latency_ms = int(round((time.perf_counter() - t0) * 1000))
+        model_name = _resolve_llm_model_name(ctx, provider_id, resp=resp)
         text = str(getattr(resp, "completion_text", None) or "").strip()
         if not text:
+            await _safe_record_llm_call(
+                recorder,
+                scene="role_gate_llm",
+                call_kind="llm",
+                provider_id=provider_id,
+                model_name=model_name,
+                response=resp,
+                latency_ms=latency_ms,
+                status="error",
+                error_type="ValueError",
+            )
             raise ValueError("empty completion_text from judge provider")
+        await _safe_record_llm_call(
+            recorder,
+            scene="role_gate_llm",
+            call_kind="llm",
+            provider_id=provider_id,
+            model_name=model_name,
+            response=resp,
+            latency_ms=latency_ms,
+            status="ok",
+        )
         return text
 
     def _decision_client_ready(self) -> Any | None:

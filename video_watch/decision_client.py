@@ -24,6 +24,7 @@ from typing import Any
 from astrbot.api import logger
 
 from .models import ALL_DECISION_SCENES, VALID_DECISION_SCENES, WatchConfig
+from .usage_tracker import DECISION_SCENE_MAP, record_llm_call
 
 OFF_PROVIDER_SENTINELS: frozenset[str] = frozenset({"__off__", "off", "disabled", "none"})
 _PAID_DECISION_TYPES: frozenset[str] = frozenset(
@@ -1471,6 +1472,13 @@ class AstrBotDecisionClient:
         started = time.monotonic()
         deadline = started + eff_timeout
         ptype = extract_decision_provider_type(provider)
+        pmodel = extract_decision_provider_model(provider)
+        usage_scene = DECISION_SCENE_MAP.get(
+            str(scene or "").strip(),
+            f"decision_{str(scene or '').strip()}" if str(scene or "").strip() else "decision_triage",
+        )
+        is_fast = is_fast_decision_provider(provider)
+        is_paid = is_paid_decision_provider(provider)
 
         # SystemOne / JEV endpoints enforce a hard server-side cap of 16 questions per HTTP request
         # (returning HTTP 422 JEV_INVALID_REQUEST when len(questions) >= 17). Transparently chunk
@@ -1490,6 +1498,26 @@ class AstrBotDecisionClient:
         else:
             chunks = [q_map]
 
+        usage_meta = {
+            "chunks": len(chunks),
+            "questions": len(q_map),
+            "has_images": used_images,
+            "fast": is_fast,
+            "paid": is_paid,
+        }
+
+        async def _record_decision(*, status: str, error_type: str = "") -> None:
+            await record_llm_call(
+                scene=usage_scene,
+                call_kind="decision",
+                provider_id=eff_id,
+                model_name=pmodel,
+                latency_ms=int(round((time.monotonic() - started) * 1000.0)),
+                status=status,
+                error_type=error_type,
+                meta=usage_meta,
+            )
+
         normalized: dict[str, NormalizedAnswer] = {}
         recovered_any = False
 
@@ -1497,6 +1525,7 @@ class AstrBotDecisionClient:
             chunk_timeout = eff_timeout if chunk_idx == 0 else (deadline - time.monotonic())
             if chunk_timeout <= 0.05:
                 breaker.record_failure()
+                await _record_decision(status="error", error_type="TimeoutError")
                 logger.debug(
                     "Decision batch timed out before chunk %d/%d (scene=%s, provider=%s, breaker=%s)",
                     chunk_idx + 1,
@@ -1536,6 +1565,7 @@ class AstrBotDecisionClient:
                         recovered_any = True
                         continue
                 breaker.record_failure()
+                await _record_decision(status="error", error_type=type(exc).__name__)
                 logger.debug(
                     "Decision batch failed (scene=%s, provider=%s, chunk=%d/%d, breaker=%s): %s: %s",
                     scene,
@@ -1550,6 +1580,7 @@ class AstrBotDecisionClient:
 
             if not isinstance(raw_answers, Mapping):
                 breaker.record_failure()
+                await _record_decision(status="error", error_type="InvalidResponse")
                 return None
 
             chunk_norm_count = 0
@@ -1568,13 +1599,17 @@ class AstrBotDecisionClient:
 
             if chunk_norm_count == 0:
                 breaker.record_failure()
+                await _record_decision(status="error", error_type="EmptyDecisionAnswers")
                 return None
 
         if not normalized:
             breaker.record_failure()
+            await _record_decision(status="error", error_type="EmptyDecisionAnswers")
             return None
 
         breaker.record_success()
+        latency_ms_val = round((time.monotonic() - started) * 1000.0, 1)
+        await _record_decision(status="ok")
         return DecisionBatchResult(
             provider_id=eff_id,
             provider_type=ptype,
@@ -1582,7 +1617,7 @@ class AstrBotDecisionClient:
             used_images=used_images,
             answers=normalized,
             recovered_from_float32=recovered_any,
-            latency_ms=round((time.monotonic() - started) * 1000.0, 1),
+            latency_ms=latency_ms_val,
         )
 
 

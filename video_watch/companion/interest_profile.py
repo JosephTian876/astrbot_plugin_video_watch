@@ -309,6 +309,110 @@ def parse_interest_draft_json(raw_text: str) -> dict[str, list[dict[str, str]]]:
     }
 
 
+def _resolve_llm_model_name(
+    ctx: Any = None,
+    provider_id: str = "",
+    *,
+    provider_obj: Any = None,
+    resp: Any = None,
+) -> str:
+    if resp is not None:
+        raw = getattr(resp, "raw_completion", None)
+        if isinstance(raw, Mapping):
+            m = str(raw.get("model") or "").strip()
+            if m:
+                return m
+        elif raw is not None:
+            for attr in ("model", "model_version"):
+                m = str(getattr(raw, attr, "") or "").strip()
+                if m:
+                    return m
+        for attr in ("model", "model_name"):
+            m = str(getattr(resp, attr, "") or "").strip()
+            if m:
+                return m
+
+    def _from_prov(p: Any) -> str:
+        if p is None:
+            return ""
+        get_model = getattr(p, "get_model", None)
+        if callable(get_model):
+            try:
+                m = str(get_model() or "").strip()
+                if m:
+                    return m
+            except Exception:
+                pass
+        meta_fn = getattr(p, "meta", None)
+        if callable(meta_fn):
+            try:
+                m = str(getattr(meta_fn(), "model", "") or "").strip()
+                if m:
+                    return m
+            except Exception:
+                pass
+        cfg = getattr(p, "provider_config", None)
+        if isinstance(cfg, Mapping):
+            m = str(cfg.get("model") or "").strip()
+            if m:
+                return m
+        return str(getattr(p, "model_name", "") or "").strip()
+
+    m = _from_prov(provider_obj)
+    if m:
+        return m
+
+    clean_pid = str(provider_id or "").strip()
+    if ctx is not None and clean_pid:
+        get_by_id = getattr(ctx, "get_provider_by_id", None)
+        if callable(get_by_id) and not inspect.iscoroutinefunction(get_by_id):
+            try:
+                cand = get_by_id(clean_pid)
+                if inspect.isawaitable(cand):
+                    close_fn = getattr(cand, "close", None)
+                    if callable(close_fn):
+                        close_fn()
+                else:
+                    m = _from_prov(cand)
+                    if m:
+                        return m
+            except Exception:
+                pass
+        get_all = getattr(ctx, "get_all_providers", None)
+        if callable(get_all) and not inspect.iscoroutinefunction(get_all):
+            try:
+                for cand in list(get_all() or ()):
+                    meta_fn = getattr(cand, "meta", None)
+                    cid = ""
+                    if callable(meta_fn):
+                        try:
+                            cid = str(getattr(meta_fn(), "id", "") or "").strip()
+                        except Exception:
+                            cid = ""
+                    if not cid:
+                        cid = str(getattr(cand, "provider_id", "") or getattr(cand, "id", "") or "").strip()
+                    if cid == clean_pid:
+                        m = _from_prov(cand)
+                        if m:
+                            return m
+            except Exception:
+                pass
+    return ""
+
+
+async def _safe_record_llm_call(recorder_or_store: Any = None, **kwargs: Any) -> None:
+    try:
+        from ..usage_tracker import record_llm_call
+    except Exception:
+        return
+    try:
+        await record_llm_call(recorder_or_store, **kwargs)
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        return
+
+
 async def draft_interest_profile_from_persona(
     persona_text: str,
     *,
@@ -317,6 +421,7 @@ async def draft_interest_profile_from_persona(
     context: Any = None,
     provider_id: str = "",
     timeout_s: float = 25.0,
+    usage_recorder: Any = None,
 ) -> dict[str, list[dict[str, str]]]:
     """Generate candidate interest/dislike/explore entries from persona text via LLM."""
     clean_persona = _clean_text(persona_text, max_chars=2400)
@@ -374,19 +479,50 @@ async def draft_interest_profile_from_persona(
                         pid = ""
             llm_generate = getattr(context, "llm_generate", None)
             if callable(llm_generate) and pid:
-                resp = await asyncio.wait_for(
-                    llm_generate(
-                        chat_provider_id=pid,
-                        prompt=user_prompt,
-                        system_prompt=_DRAFT_SYSTEM_PROMPT,
-                    ),
-                    timeout=eff_timeout,
+                t0 = time.perf_counter()
+                try:
+                    resp = await asyncio.wait_for(
+                        llm_generate(
+                            chat_provider_id=pid,
+                            prompt=user_prompt,
+                            system_prompt=_DRAFT_SYSTEM_PROMPT,
+                        ),
+                        timeout=eff_timeout,
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    latency_ms = int(round((time.perf_counter() - t0) * 1000))
+                    await _safe_record_llm_call(
+                        usage_recorder,
+                        scene="interest_profile_draft",
+                        call_kind="llm",
+                        provider_id=pid,
+                        model_name=_resolve_llm_model_name(context, pid),
+                        response=None,
+                        latency_ms=latency_ms,
+                        status="error",
+                        error_type=type(exc).__name__,
+                    )
+                    raise
+                latency_ms = int(round((time.perf_counter() - t0) * 1000))
+                await _safe_record_llm_call(
+                    usage_recorder,
+                    scene="interest_profile_draft",
+                    call_kind="llm",
+                    provider_id=pid,
+                    model_name=_resolve_llm_model_name(context, pid, resp=resp),
+                    response=resp,
+                    latency_ms=latency_ms,
+                    status="ok",
                 )
                 raw_text = (
                     resp.strip()
                     if isinstance(resp, str)
                     else str(getattr(resp, "completion_text", None) or "").strip()
                 )
+    except asyncio.CancelledError:
+        raise
     except Exception as exc:
         logger.debug("Persona interest profile draft failed (fail-open): %s", exc)
         return {"interests": [], "dislikes": [], "explore_seeds": []}

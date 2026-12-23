@@ -52,6 +52,7 @@ from ..decision_client import (
     ChoiceQuestionSpec,
     ScoreQuestionSpec,
 )
+from ..usage_tracker import record_llm_call
 from .ad_filter import AdFilterResult, filter_sponsored_segments
 from .danmaku_filter import purify_danmaku
 from .extractor import (
@@ -2056,15 +2057,28 @@ async def refine_digest_taste_with_llm(
         return digest
 
     user_prompt = _build_taste_refine_user_prompt(digest, clean_persona)
+    taste_pid = clean_pid
+    taste_model = ""
+    taste_t0 = time.perf_counter()
+    taste_invoked = False
+    taste_recorded = False
 
     try:
         raw_text = ""
+        raw_resp: Any = None
         if callable(llm_fn):
+            taste_invoked = True
+            taste_t0 = time.perf_counter()
             res = await _maybe_await_with_timeout(
                 llm_fn(_TASTE_REFINE_SYSTEM_PROMPT, user_prompt),
                 timeout_s=eff_timeout,
             )
-            raw_text = str(res or "").strip()
+            raw_resp = res
+            raw_text = (
+                res.strip()
+                if isinstance(res, str)
+                else str(getattr(res, "completion_text", None) or res or "").strip()
+            )
         else:
             if context is None:
                 return digest
@@ -2074,6 +2088,8 @@ async def refine_digest_taste_with_llm(
                 umo=umo,
             )
             effective_target_pid = resolved_pid or _extract_provider_id_generic(provider_obj)
+            taste_pid = effective_target_pid or clean_pid
+            taste_model = _get_provider_model(provider_obj) if provider_obj is not None else ""
             if (
                 not force_same_provider
                 and has_inline_taste
@@ -2089,6 +2105,8 @@ async def refine_digest_taste_with_llm(
             if callable(llm_generate):
                 if not resolved_pid and provider_obj is None:
                     return digest
+                taste_invoked = True
+                taste_t0 = time.perf_counter()
                 resp = await _call_with_optional_low_reasoning(
                     llm_generate,
                     timeout_s=eff_timeout,
@@ -2097,12 +2115,15 @@ async def refine_digest_taste_with_llm(
                     prompt=user_prompt,
                     system_prompt=_TASTE_REFINE_SYSTEM_PROMPT,
                 )
+                raw_resp = resp
                 raw_text = (
                     resp.strip()
                     if isinstance(resp, str)
                     else str(getattr(resp, "completion_text", None) or "").strip()
                 )
             elif provider_obj is not None and callable(getattr(provider_obj, "text_chat", None)):
+                taste_invoked = True
+                taste_t0 = time.perf_counter()
                 resp = await _call_with_optional_low_reasoning(
                     provider_obj.text_chat,
                     timeout_s=eff_timeout,
@@ -2110,6 +2131,7 @@ async def refine_digest_taste_with_llm(
                     prompt=user_prompt,
                     system_prompt=_TASTE_REFINE_SYSTEM_PROMPT,
                 )
+                raw_resp = resp
                 raw_text = (
                     resp.strip()
                     if isinstance(resp, str)
@@ -2117,6 +2139,20 @@ async def refine_digest_taste_with_llm(
                 )
             else:
                 return digest
+
+        if taste_invoked:
+            taste_recorded = True
+            await record_llm_call(
+                scene="taste_refine",
+                call_kind="llm",
+                provider_id=taste_pid,
+                model_name=taste_model,
+                response=raw_resp,
+                latency_ms=int((time.perf_counter() - taste_t0) * 1000),
+                status="ok",
+                platform=digest.platform,
+                media_key=digest.media_key,
+            )
 
         if not raw_text:
             return digest
@@ -2142,7 +2178,21 @@ async def refine_digest_taste_with_llm(
             self_score=(new_score if new_score is not None else digest.self_score),
             taste_reason=(new_reason or digest.taste_reason),
         )
+    except asyncio.CancelledError:
+        raise
     except Exception as exc:
+        if taste_invoked and not taste_recorded:
+            await record_llm_call(
+                scene="taste_refine",
+                call_kind="llm",
+                provider_id=taste_pid,
+                model_name=taste_model,
+                latency_ms=int((time.perf_counter() - taste_t0) * 1000),
+                status="error",
+                error_type=type(exc).__name__,
+                platform=digest.platform,
+                media_key=digest.media_key,
+            )
         logger.debug(
             "Optional second-pass taste refinement failed for %s (fail-open): %s",
             digest.media_key,
@@ -2885,9 +2935,14 @@ class VideoUnderstandingEngine:
         max_output_tokens: int,
         system_prompt: str = _SYSTEM_PROMPT,
         timeout_override_s: float | None = None,
+        usage_scene: str = "video_understand_native",
+        platform: str = "",
+        media_key: str = "",
+        usage_meta: dict[str, Any] | None = None,
     ) -> tuple[str, int]:
         from google.genai import types  # type: ignore[import-not-found]
 
+        pid = _get_provider_id(provider)
         model = _get_provider_model(provider)
         eff_max_tokens = _resolve_thinking_safe_max_output_tokens(
             max_output_tokens,
@@ -2966,19 +3021,66 @@ class VideoUnderstandingEngine:
             if timeout_override_s is not None
             else float(self.config.llm_timeout_s)
         )
-        result = await asyncio.wait_for(
-            provider.client.models.generate_content(
-                model=model,
-                contents=contents,
-                config=config,
-            ),
-            timeout=eff_timeout,
-        )
+        call_meta = dict(usage_meta or {})
+        call_meta.setdefault("mode", "native_video_gemini")
+        call_meta.setdefault("video_bytes", len(mp4_bytes))
+        t0 = time.perf_counter()
+        try:
+            result = await asyncio.wait_for(
+                provider.client.models.generate_content(
+                    model=model,
+                    contents=contents,
+                    config=config,
+                ),
+                timeout=eff_timeout,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            await record_llm_call(
+                scene=usage_scene,
+                call_kind="llm",
+                provider_id=pid,
+                model_name=model,
+                latency_ms=int((time.perf_counter() - t0) * 1000),
+                status="error",
+                error_type=type(exc).__name__,
+                platform=platform,
+                media_key=media_key,
+                meta=call_meta,
+            )
+            raise
+        latency_ms = int((time.perf_counter() - t0) * 1000)
         text, finish_reason, tokens = _extract_gemini_result_text(result)
         if not text:
+            await record_llm_call(
+                scene=usage_scene,
+                call_kind="llm",
+                provider_id=pid,
+                model_name=model,
+                response=result,
+                latency_ms=latency_ms,
+                status="error",
+                error_type="EmptyResponse",
+                platform=platform,
+                media_key=media_key,
+                meta=call_meta,
+            )
             raise ValueError(
                 f"Gemini native video returned empty visible text (finish_reason={finish_reason})"
             )
+        await record_llm_call(
+            scene=usage_scene,
+            call_kind="llm",
+            provider_id=pid,
+            model_name=model,
+            response=result,
+            latency_ms=latency_ms,
+            status="ok",
+            platform=platform,
+            media_key=media_key,
+            meta=call_meta,
+        )
         return text, tokens
 
     async def _call_openai_compat_video(
@@ -2990,12 +3092,17 @@ class VideoUnderstandingEngine:
         max_output_tokens: int,
         system_prompt: str = _SYSTEM_PROMPT,
         timeout_override_s: float | None = None,
+        usage_scene: str = "video_understand_native",
+        platform: str = "",
+        media_key: str = "",
+        usage_meta: dict[str, Any] | None = None,
     ) -> tuple[str, int]:
+        pid = _get_provider_id(provider)
         model = _get_provider_model(provider)
         if not provider_supports_video(provider):
-            pid = _get_provider_id(provider) or model or "unknown"
+            eff_pid = pid or model or "unknown"
             raise ValueError(
-                f"Provider {pid} does not support video_url modality (text-only or non-video model)"
+                f"Provider {eff_pid} does not support video_url modality (text-only or non-video model)"
             )
         eff_max_tokens = _resolve_thinking_safe_max_output_tokens(
             max_output_tokens,
@@ -3028,25 +3135,85 @@ class VideoUnderstandingEngine:
             if timeout_override_s is not None
             else float(self.config.llm_timeout_s)
         )
-        resp = await asyncio.wait_for(
-            provider.client.chat.completions.create(
-                model=model,
-                messages=messages,
-                max_tokens=eff_max_tokens,
-                temperature=0.4,
-                stream=False,
-            ),
-            timeout=eff_timeout,
-        )
+        call_meta = dict(usage_meta or {})
+        call_meta.setdefault("mode", "native_video_openai")
+        call_meta.setdefault("video_bytes", len(mp4_bytes))
+        t0 = time.perf_counter()
+        try:
+            resp = await asyncio.wait_for(
+                provider.client.chat.completions.create(
+                    model=model,
+                    messages=messages,
+                    max_tokens=eff_max_tokens,
+                    temperature=0.4,
+                    stream=False,
+                ),
+                timeout=eff_timeout,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            await record_llm_call(
+                scene=usage_scene,
+                call_kind="llm",
+                provider_id=pid,
+                model_name=model,
+                latency_ms=int((time.perf_counter() - t0) * 1000),
+                status="error",
+                error_type=type(exc).__name__,
+                platform=platform,
+                media_key=media_key,
+                meta=call_meta,
+            )
+            raise
+        latency_ms = int((time.perf_counter() - t0) * 1000)
         choices = getattr(resp, "choices", None) or ()
         if not choices:
+            await record_llm_call(
+                scene=usage_scene,
+                call_kind="llm",
+                provider_id=pid,
+                model_name=model,
+                response=resp,
+                latency_ms=latency_ms,
+                status="error",
+                error_type="EmptyChoices",
+                platform=platform,
+                media_key=media_key,
+                meta=call_meta,
+            )
             raise ValueError("OpenAI-compat video relay returned 0 choices")
         msg = getattr(choices[0], "message", None)
         text = str(getattr(msg, "content", "") or "").strip()
         usage = getattr(resp, "usage", None)
         tokens = int(getattr(usage, "total_tokens", 0) or 0) if usage else 0
         if not text:
+            await record_llm_call(
+                scene=usage_scene,
+                call_kind="llm",
+                provider_id=pid,
+                model_name=model,
+                response=resp,
+                latency_ms=latency_ms,
+                status="error",
+                error_type="EmptyResponse",
+                platform=platform,
+                media_key=media_key,
+                meta=call_meta,
+            )
             raise ValueError("OpenAI-compat video relay returned empty text")
+        await record_llm_call(
+            scene=usage_scene,
+            call_kind="llm",
+            provider_id=pid,
+            model_name=model,
+            response=resp,
+            latency_ms=latency_ms,
+            status="ok",
+            platform=platform,
+            media_key=media_key,
+            meta=call_meta,
+        )
         return text, tokens
 
     async def _call_gemini_native_multimodal(
@@ -3059,6 +3226,10 @@ class VideoUnderstandingEngine:
         max_output_tokens: int = 4096,
         system_prompt: str = _SYSTEM_PROMPT,
         timeout_override_s: float | None = None,
+        usage_scene: str = "video_understand_keyframes",
+        platform: str = "",
+        media_key: str = "",
+        usage_meta: dict[str, Any] | None = None,
     ) -> tuple[str, int]:
         """Send JPEG/PNG keyframes (+ optional MP3 audio) directly via non-streaming Gemini generate_content.
 
@@ -3096,6 +3267,7 @@ class VideoUnderstandingEngine:
             raw_audio = await asyncio.to_thread(audio_path.read_bytes)
             parts.append(types.Part.from_bytes(data=raw_audio, mime_type=amime))
 
+        pid = _get_provider_id(provider)
         model = _get_provider_model(provider)
         eff_max_tokens = _resolve_thinking_safe_max_output_tokens(
             max_output_tokens,
@@ -3166,16 +3338,63 @@ class VideoUnderstandingEngine:
             if timeout_override_s is not None
             else float(self.config.llm_timeout_s)
         )
-        result = await asyncio.wait_for(
-            gen_fn(model=model, contents=contents, config=config),
-            timeout=eff_timeout,
-        )
+        call_meta = dict(usage_meta or {})
+        call_meta.setdefault("frame_count", len(image_paths))
+        call_meta.setdefault("has_audio", bool(audio_path is not None and audio_path.is_file()))
+        t0 = time.perf_counter()
+        try:
+            result = await asyncio.wait_for(
+                gen_fn(model=model, contents=contents, config=config),
+                timeout=eff_timeout,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            await record_llm_call(
+                scene=usage_scene,
+                call_kind="llm",
+                provider_id=pid,
+                model_name=model,
+                latency_ms=int((time.perf_counter() - t0) * 1000),
+                status="error",
+                error_type=type(exc).__name__,
+                platform=platform,
+                media_key=media_key,
+                meta=call_meta,
+            )
+            raise
+        latency_ms = int((time.perf_counter() - t0) * 1000)
         text, finish_reason, tokens = _extract_gemini_result_text(result)
         if not text:
+            await record_llm_call(
+                scene=usage_scene,
+                call_kind="llm",
+                provider_id=pid,
+                model_name=model,
+                response=result,
+                latency_ms=latency_ms,
+                status="error",
+                error_type="EmptyResponse",
+                platform=platform,
+                media_key=media_key,
+                meta=call_meta,
+            )
             raise ValueError(
                 f"Gemini frames/audio returned empty visible text "
                 f"(finish_reason={finish_reason or 'UNKNOWN'})"
             )
+        await record_llm_call(
+            scene=usage_scene,
+            call_kind="llm",
+            provider_id=pid,
+            model_name=model,
+            response=result,
+            latency_ms=latency_ms,
+            status="ok",
+            platform=platform,
+            media_key=media_key,
+            meta=call_meta,
+        )
         return text, tokens
 
     async def _call_vlm_for_provider(
@@ -3189,6 +3408,10 @@ class VideoUnderstandingEngine:
         max_output_tokens: int = 4096,
         system_prompt: str = _SYSTEM_PROMPT,
         timeout_override_s: float | None = None,
+        usage_scene: str = "video_understand_keyframes",
+        platform: str = "",
+        media_key: str = "",
+        usage_meta: dict[str, Any] | None = None,
     ) -> tuple[str, int]:
         """Prefer direct non-streaming Gemini generate_content for local keyframes/audio; fall back to AstrBot llm_generate."""
         if image_urls and prov is not None and not provider_supports_image(prov):
@@ -3209,6 +3432,10 @@ class VideoUnderstandingEngine:
                     max_output_tokens=max_output_tokens,
                     system_prompt=system_prompt,
                     timeout_override_s=timeout_override_s,
+                    usage_scene=usage_scene,
+                    platform=platform,
+                    media_key=media_key,
+                    usage_meta=usage_meta,
                 )
             except (TimeoutError, asyncio.TimeoutError):
                 raise
@@ -3229,6 +3456,10 @@ class VideoUnderstandingEngine:
             max_output_tokens=max_output_tokens,
             system_prompt=system_prompt,
             timeout_override_s=timeout_override_s,
+            usage_scene=usage_scene,
+            platform=platform,
+            media_key=media_key,
+            usage_meta=usage_meta,
         )
 
     async def _call_astrbot_vlm(
@@ -3241,6 +3472,10 @@ class VideoUnderstandingEngine:
         max_output_tokens: int = 4096,
         system_prompt: str = _SYSTEM_PROMPT,
         timeout_override_s: float | None = None,
+        usage_scene: str = "video_understand_keyframes",
+        platform: str = "",
+        media_key: str = "",
+        usage_meta: dict[str, Any] | None = None,
     ) -> tuple[str, int]:
         prov_obj: Any = None
         getter = getattr(self.context, "get_provider_by_id", None) if self.context is not None else None
@@ -3252,10 +3487,11 @@ class VideoUnderstandingEngine:
                 prov_obj = cand
             except Exception:
                 prov_obj = None
+        model_name = _get_provider_model(prov_obj) if prov_obj is not None else ""
         eff_max_tokens = _resolve_thinking_safe_max_output_tokens(
             max_output_tokens,
             provider=prov_obj,
-            model_name=_get_provider_model(prov_obj) if prov_obj is not None else provider_id,
+            model_name=model_name or provider_id,
             thinking_mode=self.config.thinking_mode,
             config_max_output_tokens=self.config.max_output_tokens,
             allow_omit=True,
@@ -3275,13 +3511,60 @@ class VideoUnderstandingEngine:
             if timeout_override_s is not None
             else float(self.config.llm_timeout_s)
         )
-        resp = await asyncio.wait_for(
-            self.context.llm_generate(**kwargs),
-            timeout=eff_timeout,
-        )
+        call_meta = dict(usage_meta or {})
+        call_meta.setdefault("frame_count", len(image_urls))
+        call_meta.setdefault("has_audio", bool(audio_urls))
+        t0 = time.perf_counter()
+        try:
+            resp = await asyncio.wait_for(
+                self.context.llm_generate(**kwargs),
+                timeout=eff_timeout,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            await record_llm_call(
+                scene=usage_scene,
+                call_kind="llm",
+                provider_id=provider_id,
+                model_name=model_name,
+                latency_ms=int((time.perf_counter() - t0) * 1000),
+                status="error",
+                error_type=type(exc).__name__,
+                platform=platform,
+                media_key=media_key,
+                meta=call_meta,
+            )
+            raise
+        latency_ms = int((time.perf_counter() - t0) * 1000)
         text, tokens = _extract_llm_response_text(resp)
         if image_urls and not (text or "").strip():
+            await record_llm_call(
+                scene=usage_scene,
+                call_kind="llm",
+                provider_id=provider_id,
+                model_name=model_name,
+                response=resp,
+                latency_ms=latency_ms,
+                status="error",
+                error_type="EmptyResponse",
+                platform=platform,
+                media_key=media_key,
+                meta=call_meta,
+            )
             raise ValueError(f"AstrBot VLM returned empty text on {provider_id}")
+        await record_llm_call(
+            scene=usage_scene,
+            call_kind="llm",
+            provider_id=provider_id,
+            model_name=model_name,
+            response=resp,
+            latency_ms=latency_ms,
+            status="ok",
+            platform=platform,
+            media_key=media_key,
+            meta=call_meta,
+        )
         return text, tokens
 
     async def _resolve_stt_provider(self) -> Any | None:
@@ -3354,11 +3637,15 @@ class VideoUnderstandingEngine:
         video_path: Path | None = None,
         duration_s: float = 0.0,
         workdir: Path | None = None,
+        platform: str = "",
+        media_key: str = "",
     ) -> str:
         stt_prov = await self._resolve_stt_provider()
         if stt_prov is None:
             return ""
 
+        stt_pid = _get_provider_id(stt_prov) or str(self.config.stt_provider_id or "").strip() or "stt"
+        stt_model = _get_provider_model(stt_prov)
         per_call_timeout = min(30.0, self.config.llm_timeout_s)
 
         # Long-video windowed STT (> 180s): up to 3 compact 80s head/mid/tail chunks with [MM:SS-MM:SS] labels.
@@ -3384,7 +3671,15 @@ class VideoUnderstandingEngine:
 
             if windows:
                 chunks: list[str] = []
+                total_bytes = 0
+                t0 = time.perf_counter()
+                err_type = ""
                 for w_start, w_end, win_path in windows:
+                    try:
+                        if Path(win_path).is_file():
+                            total_bytes += Path(win_path).stat().st_size
+                    except OSError:
+                        pass
                     try:
                         chunk_txt = await asyncio.wait_for(
                             stt_prov.get_text(str(win_path)),
@@ -3395,22 +3690,83 @@ class VideoUnderstandingEngine:
                             chunks.append(
                                 f"[{_format_mmss(w_start)}-{_format_mmss(w_end)}] {cleaned_chunk}"
                             )
+                    except asyncio.CancelledError:
+                        raise
                     except Exception as exc:
+                        err_type = type(exc).__name__
                         logger.debug(
                             "Windowed STT failed for %s..%s: %s", w_start, w_end, exc
                         )
+                joined = "\n".join(chunks)
+                await record_llm_call(
+                    scene="stt_transcribe",
+                    call_kind="stt",
+                    provider_id=stt_pid,
+                    model_name=stt_model,
+                    latency_ms=int((time.perf_counter() - t0) * 1000),
+                    status="ok" if (chunks or not err_type) else "error",
+                    error_type="" if chunks else err_type,
+                    platform=platform,
+                    media_key=media_key,
+                    meta={
+                        "audio_segments": len(windows),
+                        "audio_bytes": total_bytes,
+                        "output_chars": len(joined),
+                        "duration_s": round(float(duration_s), 1),
+                    },
+                )
                 if chunks:
-                    return "\n".join(chunks)
+                    return joined
 
         if audio_path is None:
             return ""
+        audio_bytes = 0
+        try:
+            if Path(audio_path).is_file():
+                audio_bytes = Path(audio_path).stat().st_size
+        except OSError:
+            pass
+        t0 = time.perf_counter()
         try:
             text = await asyncio.wait_for(
                 stt_prov.get_text(str(audio_path)),
                 timeout=per_call_timeout,
             )
-            return str(text or "").strip()
+            cleaned = str(text or "").strip()
+            await record_llm_call(
+                scene="stt_transcribe",
+                call_kind="stt",
+                provider_id=stt_pid,
+                model_name=stt_model,
+                latency_ms=int((time.perf_counter() - t0) * 1000),
+                status="ok",
+                platform=platform,
+                media_key=media_key,
+                meta={
+                    "audio_segments": 1,
+                    "audio_bytes": audio_bytes,
+                    "output_chars": len(cleaned),
+                },
+            )
+            return cleaned
+        except asyncio.CancelledError:
+            raise
         except Exception as exc:
+            await record_llm_call(
+                scene="stt_transcribe",
+                call_kind="stt",
+                provider_id=stt_pid,
+                model_name=stt_model,
+                latency_ms=int((time.perf_counter() - t0) * 1000),
+                status="error",
+                error_type=type(exc).__name__,
+                platform=platform,
+                media_key=media_key,
+                meta={
+                    "audio_segments": 1,
+                    "audio_bytes": audio_bytes,
+                },
+            )
             logger.debug("AstrBot STT fallback failed: %s", exc)
             return ""
 
@@ -3587,6 +3943,10 @@ class VideoUnderstandingEngine:
                     prompt=prompt,
                     image_urls=active_images,
                     max_output_tokens=fallback_tokens,
+                    usage_scene="video_understand_fallback",
+                    platform=media.platform,
+                    media_key=media.media_key,
+                    usage_meta={"tier": "3.5", "depth": preset.name},
                 )
             except Exception as exc:
                 if is_model_not_found_error(exc):
@@ -3607,6 +3967,10 @@ class VideoUnderstandingEngine:
                             prompt=text_only_prompt,
                             image_urls=[],
                             max_output_tokens=fallback_tokens,
+                            usage_scene="video_understand_fallback",
+                            platform=media.platform,
+                            media_key=media.media_key,
+                            usage_meta={"tier": "3.5_text_only", "depth": preset.name},
                         )
                         active_images = []
                     except Exception as exc2:
@@ -3815,6 +4179,7 @@ class VideoUnderstandingEngine:
                     preferred_provider_id=route_preferred_pid,
                     timeout_override_s=route_timeout_override_s,
                     target_bytes_override=native_target_bytes_override,
+                    is_long_video=is_long_video_route,
                 )
                 if native_digest is not None:
                     if (
@@ -3918,6 +4283,7 @@ class VideoUnderstandingEngine:
                     persona_taste_profile=persona_taste_profile,
                     preferred_provider_id=route_preferred_pid,
                     timeout_override_s=route_timeout_override_s,
+                    is_long_video=is_long_video_route,
                 )
                 if tier2_digest is not None:
                     if (
@@ -3955,6 +4321,7 @@ class VideoUnderstandingEngine:
                 persona_taste_profile=persona_taste_profile,
                 preferred_provider_id=route_preferred_pid,
                 timeout_override_s=route_timeout_override_s,
+                is_long_video=is_long_video_route,
             )
             if tier3_digest is not None:
                 if (
@@ -4169,6 +4536,10 @@ class VideoUnderstandingEngine:
                                 max_output_tokens=max_out_tokens,
                                 system_prompt=_SEGMENT_INSPECT_SYSTEM_PROMPT,
                                 timeout_override_s=attempt_timeout,
+                                usage_scene="video_rewatch",
+                                platform=media.platform,
+                                media_key=media.media_key,
+                                usage_meta={"duration_s": round(clamped_end - clamped_start, 1)},
                             )
                         else:
                             text, _tokens = await self._call_openai_compat_video(
@@ -4178,6 +4549,10 @@ class VideoUnderstandingEngine:
                                 max_output_tokens=max_out_tokens,
                                 system_prompt=_SEGMENT_INSPECT_SYSTEM_PROMPT,
                                 timeout_override_s=attempt_timeout,
+                                usage_scene="video_rewatch",
+                                platform=media.platform,
+                                media_key=media.media_key,
+                                usage_meta={"duration_s": round(clamped_end - clamped_start, 1)},
                             )
                     except Exception as exc:
                         self._handle_tier1_provider_error(pid, exc)
@@ -4228,6 +4603,10 @@ class VideoUnderstandingEngine:
                         image_urls=frame_strs,
                         max_output_tokens=max_out_tokens,
                         system_prompt=_SEGMENT_INSPECT_SYSTEM_PROMPT,
+                        usage_scene="video_rewatch",
+                        platform=media.platform,
+                        media_key=media.media_key,
+                        usage_meta={"mode": "segment_keyframes"},
                     )
                 except Exception as exc:
                     if is_model_not_found_error(exc):
@@ -4317,6 +4696,10 @@ class VideoUnderstandingEngine:
                         prompt=prompt,
                         image_urls=image_strs,
                         max_output_tokens=max_output_tokens,
+                        usage_scene="note_understand",
+                        platform=media.platform,
+                        media_key=media.media_key,
+                        usage_meta={"image_count": len(image_strs), "depth": preset.name},
                     )
                 except Exception as exc:
                     if is_model_not_found_error(exc):
@@ -4354,6 +4737,7 @@ class VideoUnderstandingEngine:
         preferred_provider_id: str = "",
         timeout_override_s: float | None = None,
         target_bytes_override: int | None = None,
+        is_long_video: bool = False,
     ) -> VideoDigest | None:
         routes = self.select_native_video_providers(
             preferred_provider_id=preferred_provider_id
@@ -4479,6 +4863,11 @@ class VideoUnderstandingEngine:
                     min(per_attempt_cap, remaining) if remaining > 0 else per_attempt_cap
                 )
 
+            tier1_scene = (
+                "video_understand_long"
+                if (is_long_video and clean_pref and pid == clean_pref)
+                else "video_understand_native"
+            )
             try:
                 if mode_name == "native_video_gemini":
                     text, tokens = await self._call_gemini_native_video(
@@ -4487,6 +4876,14 @@ class VideoUnderstandingEngine:
                         prompt,
                         max_output_tokens=max_output_tokens,
                         timeout_override_s=attempt_timeout,
+                        usage_scene=tier1_scene,
+                        platform=media.platform,
+                        media_key=media.media_key,
+                        usage_meta={
+                            "tier": "1",
+                            "depth": preset.name,
+                            "long_video": bool(is_long_video),
+                        },
                     )
                 else:
                     text, tokens = await self._call_openai_compat_video(
@@ -4495,6 +4892,14 @@ class VideoUnderstandingEngine:
                         prompt,
                         max_output_tokens=max_output_tokens,
                         timeout_override_s=attempt_timeout,
+                        usage_scene=tier1_scene,
+                        platform=media.platform,
+                        media_key=media.media_key,
+                        usage_meta={
+                            "tier": "1",
+                            "depth": preset.name,
+                            "long_video": bool(is_long_video),
+                        },
                     )
             except Exception as exc:
                 self._handle_tier1_provider_error(pid, exc)
@@ -4536,6 +4941,7 @@ class VideoUnderstandingEngine:
         persona_taste_profile: str = "",
         preferred_provider_id: str = "",
         timeout_override_s: float | None = None,
+        is_long_video: bool = False,
     ) -> VideoDigest | None:
         providers = self.select_vision_providers(
             require_audio=True,
@@ -4544,6 +4950,7 @@ class VideoUnderstandingEngine:
         if not providers:
             return None
 
+        clean_pref = str(preferred_provider_id or "").strip()
         prompt = _build_user_prompt(
             media,
             mode_hint="keyframes_audio",
@@ -4554,6 +4961,11 @@ class VideoUnderstandingEngine:
             persona_taste_profile=persona_taste_profile,
         )
         for pid, prov in providers:
+            tier2_scene = (
+                "video_understand_long"
+                if (is_long_video and clean_pref and pid == clean_pref)
+                else "video_understand_keyframes"
+            )
             try:
                 text, tokens = await self._call_vlm_for_provider(
                     pid,
@@ -4563,6 +4975,14 @@ class VideoUnderstandingEngine:
                     audio_path=audio_path,
                     max_output_tokens=max_output_tokens,
                     timeout_override_s=timeout_override_s,
+                    usage_scene=tier2_scene,
+                    platform=media.platform,
+                    media_key=media.media_key,
+                    usage_meta={
+                        "tier": "2",
+                        "depth": preset.name,
+                        "long_video": bool(is_long_video),
+                    },
                 )
             except Exception as exc:
                 if is_model_not_found_error(exc):
@@ -4613,6 +5033,7 @@ class VideoUnderstandingEngine:
         persona_taste_profile: str = "",
         preferred_provider_id: str = "",
         timeout_override_s: float | None = None,
+        is_long_video: bool = False,
     ) -> VideoDigest | None:
         providers = self.select_vision_providers(
             require_audio=False,
@@ -4648,6 +5069,8 @@ class VideoUnderstandingEngine:
                 video_path=video_path,
                 duration_s=duration_s,
                 workdir=workdir,
+                platform=media.platform,
+                media_key=media.media_key,
             )
             if raw_transcript and self.config.enable_ad_filter:
                 stt_ad = filter_sponsored_segments(
@@ -4700,7 +5123,13 @@ class VideoUnderstandingEngine:
             persona_taste_profile=persona_taste_profile,
         )
 
+        clean_pref = str(preferred_provider_id or "").strip()
         for pid, prov in providers:
+            tier3_scene = (
+                "video_understand_long"
+                if (is_long_video and clean_pref and pid == clean_pref)
+                else "video_understand_keyframes"
+            )
             try:
                 text, tokens = await self._call_vlm_for_provider(
                     pid,
@@ -4709,6 +5138,15 @@ class VideoUnderstandingEngine:
                     image_urls=frame_strs,
                     max_output_tokens=max_output_tokens,
                     timeout_override_s=timeout_override_s,
+                    usage_scene=tier3_scene,
+                    platform=media.platform,
+                    media_key=media.media_key,
+                    usage_meta={
+                        "tier": "3",
+                        "mode": mode_used,
+                        "depth": preset.name,
+                        "long_video": bool(is_long_video),
+                    },
                 )
             except Exception as exc:
                 if is_model_not_found_error(exc):

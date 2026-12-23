@@ -12,9 +12,12 @@ import asyncio
 from collections.abc import Mapping, Sequence
 import inspect
 import math
+import time
 from typing import Any
 
 from astrbot.api import logger
+
+from ..usage_tracker import record_llm_call
 
 DEFAULT_EMBED_TIMEOUT_S = 10.0
 DEFAULT_EMBED_MAX_CHARS = 2000
@@ -205,6 +208,38 @@ async def _invoke_provider(
     return None
 
 
+def _extract_embedding_identity(provider: Any, fallback_provider_id: str = "") -> tuple[str, str]:
+    """Best-effort extract `(provider_id, model_name)` from an embedding provider."""
+    pid = ""
+    model = ""
+    meta_fn = getattr(provider, "meta", None)
+    if callable(meta_fn):
+        try:
+            meta = meta_fn()
+            pid = str(getattr(meta, "id", "") or "").strip()
+            model = str(getattr(meta, "model", "") or "").strip()
+        except Exception:
+            pass
+    cfg = getattr(provider, "provider_config", None)
+    if isinstance(cfg, Mapping):
+        pid = pid or str(cfg.get("id") or "").strip()
+        m_cfg = cfg.get("model_config") if isinstance(cfg.get("model_config"), Mapping) else {}
+        model = model or str(m_cfg.get("model") or cfg.get("model") or "").strip()
+    if not pid:
+        for attr in ("provider_id", "id", "name"):
+            val = getattr(provider, attr, None)
+            if isinstance(val, str) and val.strip():
+                pid = val.strip()
+                break
+    if not model:
+        for attr in ("model_name", "model"):
+            val = getattr(provider, attr, None)
+            if isinstance(val, str) and val.strip():
+                model = val.strip()
+                break
+    return pid or str(fallback_provider_id or "").strip(), model
+
+
 async def embed_text_fail_open(
     context: Any,
     text: str,
@@ -237,17 +272,42 @@ async def embed_text_fail_open(
             return None
 
         for provider in providers:
+            p_id, m_name = _extract_embedding_identity(provider, fallback_provider_id=provider_id)
+            t0 = time.perf_counter()
             try:
                 vec = await _invoke_provider(provider, cleaned, timeout_s=eff_timeout)
                 if vec is not None:
+                    await record_llm_call(
+                        scene="embedding_search",
+                        call_kind="embedding",
+                        provider_id=p_id,
+                        model_name=m_name,
+                        latency_ms=int((time.perf_counter() - t0) * 1000),
+                        status="ok",
+                        meta={"chars": len(cleaned), "dim": len(vec)},
+                    )
                     return vec
+            except asyncio.CancelledError:
+                raise
             except Exception as exc:
+                await record_llm_call(
+                    scene="embedding_search",
+                    call_kind="embedding",
+                    provider_id=p_id,
+                    model_name=m_name,
+                    latency_ms=int((time.perf_counter() - t0) * 1000),
+                    status="error",
+                    error_type=type(exc).__name__,
+                    meta={"chars": len(cleaned)},
+                )
                 logger.debug(
                     "Embedding provider %s failed (fail-open): %s",
                     type(provider).__name__,
                     exc,
                 )
         return None
+    except asyncio.CancelledError:
+        raise
     except Exception as exc:
         logger.debug("embed_text_fail_open unexpected failure (fail-open): %s", exc)
         return None

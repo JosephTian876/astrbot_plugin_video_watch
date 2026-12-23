@@ -31,6 +31,13 @@ from .models import (
     make_media_key,
     normalize_persona_affinity,
 )
+from .usage_tracker import (
+    SCENE_CATALOG,
+    get_scene_call_kind,
+    get_scene_label,
+    sanitize_usage_meta,
+    split_model_identity,
+)
 from .web.cover_helper import normalize_cover_url
 
 RETRY_BACKOFF_SECONDS: tuple[int, ...] = (3_600, 21_600, 86_400)  # 1h, 6h, 24h
@@ -378,6 +385,70 @@ CREATE INDEX IF NOT EXISTS idx_douyin_replied_comments_created_at
     ON douyin_replied_comments (created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_douyin_replied_comments_decision_created
     ON douyin_replied_comments (decision, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS token_usage_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at REAL NOT NULL,
+    day_local TEXT NOT NULL,
+    hour_local TEXT NOT NULL,
+    scene TEXT NOT NULL,
+    call_kind TEXT NOT NULL DEFAULT 'llm',
+    provider_name TEXT NOT NULL DEFAULT '',
+    model_name TEXT NOT NULL DEFAULT '',
+    model_key TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'ok',
+    error_type TEXT NOT NULL DEFAULT '',
+    usage_source TEXT NOT NULL DEFAULT 'unconfirmed',
+    input_tokens INTEGER NOT NULL DEFAULT 0,
+    cached_input_tokens INTEGER NOT NULL DEFAULT 0,
+    cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+    output_tokens INTEGER NOT NULL DEFAULT 0,
+    reasoning_tokens INTEGER NOT NULL DEFAULT 0,
+    total_tokens INTEGER NOT NULL DEFAULT 0,
+    cache_reported INTEGER NOT NULL DEFAULT 0,
+    latency_ms INTEGER NOT NULL DEFAULT 0,
+    platform TEXT NOT NULL DEFAULT '',
+    media_key TEXT NOT NULL DEFAULT '',
+    meta_json TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS idx_token_usage_events_created
+    ON token_usage_events (created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_token_usage_events_day_scene
+    ON token_usage_events (day_local, scene);
+CREATE INDEX IF NOT EXISTS idx_token_usage_events_day_model
+    ON token_usage_events (day_local, model_key);
+CREATE INDEX IF NOT EXISTS idx_token_usage_events_hour
+    ON token_usage_events (hour_local);
+CREATE INDEX IF NOT EXISTS idx_token_usage_events_scene_created
+    ON token_usage_events (scene, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS token_usage_daily_rollups (
+    day_local TEXT NOT NULL,
+    scene TEXT NOT NULL,
+    call_kind TEXT NOT NULL DEFAULT 'llm',
+    model_key TEXT NOT NULL DEFAULT '',
+    provider_name TEXT NOT NULL DEFAULT '',
+    model_name TEXT NOT NULL DEFAULT '',
+    input_tokens INTEGER NOT NULL DEFAULT 0,
+    cached_input_tokens INTEGER NOT NULL DEFAULT 0,
+    cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+    output_tokens INTEGER NOT NULL DEFAULT 0,
+    reasoning_tokens INTEGER NOT NULL DEFAULT 0,
+    total_tokens INTEGER NOT NULL DEFAULT 0,
+    cache_input_tokens INTEGER NOT NULL DEFAULT 0,
+    cache_reported_calls INTEGER NOT NULL DEFAULT 0,
+    total_calls INTEGER NOT NULL DEFAULT 0,
+    ok_calls INTEGER NOT NULL DEFAULT 0,
+    error_calls INTEGER NOT NULL DEFAULT 0,
+    reported_calls INTEGER NOT NULL DEFAULT 0,
+    unconfirmed_calls INTEGER NOT NULL DEFAULT 0,
+    non_token_calls INTEGER NOT NULL DEFAULT 0,
+    latency_ms_sum INTEGER NOT NULL DEFAULT 0,
+    updated_at REAL NOT NULL,
+    PRIMARY KEY (day_local, scene, call_kind, model_key, provider_name, model_name)
+);
+CREATE INDEX IF NOT EXISTS idx_token_usage_rollups_day
+    ON token_usage_daily_rollups (day_local DESC);
 """
 
 _POST_MIGRATION_INDEX_SQL = """
@@ -389,6 +460,18 @@ CREATE INDEX IF NOT EXISTS idx_videos_digest_checked
     ON videos (state, digest_checked_at);
 CREATE INDEX IF NOT EXISTS idx_comment_verifications_bvid
     ON comment_verifications (bvid, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_token_usage_events_created
+    ON token_usage_events (created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_token_usage_events_day_scene
+    ON token_usage_events (day_local, scene);
+CREATE INDEX IF NOT EXISTS idx_token_usage_events_day_model
+    ON token_usage_events (day_local, model_key);
+CREATE INDEX IF NOT EXISTS idx_token_usage_events_hour
+    ON token_usage_events (hour_local);
+CREATE INDEX IF NOT EXISTS idx_token_usage_events_scene_created
+    ON token_usage_events (scene, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_token_usage_rollups_day
+    ON token_usage_daily_rollups (day_local DESC);
 """
 
 _VIDEOS_MIGRATION_COLUMNS: tuple[tuple[str, str], ...] = (
@@ -1023,6 +1106,7 @@ class WatchStore:
         self._conn: aiosqlite.Connection | None = None
         self._lock = asyncio.Lock()
         self._fts5_enabled: bool = False
+        self._token_usage_writes_since_prune: int = 0
 
     async def __aenter__(self) -> WatchStore:
         await self.initialize()
@@ -5687,3 +5771,1239 @@ class WatchStore:
                 updated = int(cur.rowcount or 0) > 0
             await conn.commit()
         return updated
+
+    # ------------------------------------------------------------------
+    # Token Usage Metering, Rollup & Analytics (v1.5.1)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _empty_usage_acc() -> dict[str, int]:
+        return {
+            "input_tokens": 0,
+            "cached_input_tokens": 0,
+            "cache_write_tokens": 0,
+            "output_tokens": 0,
+            "reasoning_tokens": 0,
+            "total_tokens": 0,
+            "cache_input_tokens": 0,
+            "cache_reported_calls": 0,
+            "total_calls": 0,
+            "ok_calls": 0,
+            "error_calls": 0,
+            "reported_calls": 0,
+            "unconfirmed_calls": 0,
+            "non_token_calls": 0,
+            "latency_ms_sum": 0,
+        }
+
+    @staticmethod
+    def _accumulate_usage_row(acc: dict[str, int], row: Mapping[str, Any]) -> None:
+        for k in (
+            "input_tokens",
+            "cached_input_tokens",
+            "cache_write_tokens",
+            "output_tokens",
+            "reasoning_tokens",
+            "total_tokens",
+            "cache_input_tokens",
+            "cache_reported_calls",
+            "total_calls",
+            "ok_calls",
+            "error_calls",
+            "reported_calls",
+            "unconfirmed_calls",
+            "non_token_calls",
+            "latency_ms_sum",
+        ):
+            acc[k] += int(row.get(k, 0) or 0)
+
+    @staticmethod
+    def _compute_cache_hit_rate(cached_input_tokens: int, cache_input_tokens: int) -> float | None:
+        """Compute cache hit rate (0.0..100.0) strictly against cache-reported input denominator."""
+        if cache_input_tokens <= 0:
+            return None
+        rate = (cached_input_tokens * 100.0) / float(cache_input_tokens)
+        return round(max(0.0, min(100.0, rate)), 1)
+
+    @staticmethod
+    def _parse_iso_date(raw: str) -> Any | None:
+        text = str(raw or "").strip()
+        if len(text) != 10:
+            return None
+        try:
+            return datetime.strptime(text, "%Y-%m-%d").date()
+        except ValueError:
+            return None
+
+    @classmethod
+    def _parse_hour_filter(cls, raw: str, *, fallback_day: str) -> str:
+        text = str(raw or "").strip()
+        if not text:
+            return ""
+        m_full = re.match(r"^(\d{4}-\d{2}-\d{2})[ T](\d{1,2})(?::\d{2})?$", text)
+        if m_full:
+            day_part = m_full.group(1)
+            hh = int(m_full.group(2))
+            if cls._parse_iso_date(day_part) is not None and 0 <= hh <= 23:
+                return f"{day_part} {hh:02d}"
+            return ""
+        m_short = re.match(r"^(\d{1,2})(?::\d{2})?$", text)
+        if m_short:
+            hh = int(m_short.group(1))
+            if 0 <= hh <= 23 and cls._parse_iso_date(fallback_day) is not None:
+                return f"{fallback_day} {hh:02d}"
+        return ""
+
+    async def record_token_usage(
+        self,
+        *,
+        scene: str,
+        call_kind: str = "llm",
+        provider_name: str = "",
+        model_name: str = "",
+        model_key: str = "",
+        status: str = "ok",
+        error_type: str = "",
+        usage_source: str = "unconfirmed",
+        input_tokens: int = 0,
+        cached_input_tokens: int = 0,
+        cache_write_tokens: int = 0,
+        output_tokens: int = 0,
+        reasoning_tokens: int = 0,
+        total_tokens: int = 0,
+        cache_reported: bool | int = False,
+        latency_ms: int = 0,
+        platform: str = "",
+        media_key: str = "",
+        meta: Mapping[str, Any] | None = None,
+        created_at: float | None = None,
+        tz_name: str = "Asia/Shanghai",
+    ) -> int:
+        """Persist one model/decision/STT/embedding invocation into `token_usage_events`."""
+        ts = float(created_at) if created_at is not None else float(self._clock())
+        dt = datetime.fromtimestamp(ts, tz=_local_tzinfo(tz_name))
+        day_local = dt.strftime("%Y-%m-%d")
+        hour_local = dt.strftime("%Y-%m-%d %H")
+
+        clean_scene = str(scene or "").strip()[:64] or "unknown"
+        eff_kind = get_scene_call_kind(clean_scene, default=call_kind)
+        eff_status = "error" if str(status or "").strip().lower() == "error" else "ok"
+        eff_source = str(usage_source or "unconfirmed").strip().lower()
+        if eff_source not in ("reported", "unconfirmed", "non_token"):
+            eff_source = "non_token" if eff_kind in ("decision", "stt", "embedding") else "unconfirmed"
+        if eff_kind in ("decision", "stt", "embedding"):
+            eff_source = "non_token"
+
+        norm_key, norm_prov, norm_model = split_model_identity(provider_name, model_name)
+        eff_model_key = str(model_key or "").strip()[:160] or norm_key[:160]
+        eff_prov = str(provider_name or norm_prov).strip()[:96]
+        eff_model = str(model_name or norm_model).strip()[:120]
+
+        if eff_source == "reported":
+            inp = max(0, int(input_tokens or 0))
+            cached = max(0, int(cached_input_tokens or 0))
+            c_write = max(0, int(cache_write_tokens or 0))
+            out = max(0, int(output_tokens or 0))
+            reasoning = max(0, int(reasoning_tokens or 0))
+            tot = max(0, int(total_tokens or 0))
+            if tot == 0 and (inp + out) > 0:
+                tot = inp + out
+            if out > 0 and reasoning > out:
+                reasoning = out
+            eff_cache_rep = 1 if bool(cache_reported) else 0
+            if eff_cache_rep and (cached > inp or (cached + c_write) > inp):
+                cached = 0
+                c_write = 0
+                eff_cache_rep = 0
+        else:
+            inp = cached = c_write = out = reasoning = tot = 0
+            eff_cache_rep = 0
+
+        safe_meta = sanitize_usage_meta(meta)
+        meta_json = json.dumps(safe_meta, ensure_ascii=False, separators=(",", ":"))
+        lat = max(0, int(latency_ms or 0))
+        eff_error = str(error_type or "").strip()[:80]
+        eff_platform = str(platform or "").strip().lower()[:24]
+        eff_media_key = str(media_key or "").strip()[:160]
+
+        async with self._lock:
+            conn = self._require_conn()
+            async with conn.execute(
+                """
+                INSERT INTO token_usage_events (
+                    created_at, day_local, hour_local, scene, call_kind,
+                    provider_name, model_name, model_key, status, error_type,
+                    usage_source, input_tokens, cached_input_tokens, cache_write_tokens,
+                    output_tokens, reasoning_tokens, total_tokens, cache_reported,
+                    latency_ms, platform, media_key, meta_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    ts,
+                    day_local,
+                    hour_local,
+                    clean_scene,
+                    eff_kind,
+                    eff_prov,
+                    eff_model,
+                    eff_model_key,
+                    eff_status,
+                    eff_error,
+                    eff_source,
+                    inp,
+                    cached,
+                    c_write,
+                    out,
+                    reasoning,
+                    tot,
+                    eff_cache_rep,
+                    lat,
+                    eff_platform,
+                    eff_media_key,
+                    meta_json,
+                ),
+            ) as cur:
+                row_id = int(cur.lastrowid or 0)
+            self._token_usage_writes_since_prune += 1
+            if self._token_usage_writes_since_prune >= 200:
+                self._token_usage_writes_since_prune = 0
+                await self._prune_and_rollup_token_usage_locked(
+                    conn,
+                    retain_days=30,
+                    max_events=10_000,
+                    keep_events=5_000,
+                    tz_name=tz_name,
+                    commit=False,
+                )
+            await conn.commit()
+        return row_id
+
+    async def _prune_and_rollup_token_usage_locked(
+        self,
+        conn: aiosqlite.Connection,
+        *,
+        retain_days: int = 30,
+        max_events: int = 10_000,
+        keep_events: int = 5_000,
+        tz_name: str = "Asia/Shanghai",
+        commit: bool = True,
+    ) -> dict[str, int]:
+        now = float(self._clock())
+        eff_retain = max(1, int(retain_days))
+        eff_max = max(1, int(max_events))
+        eff_keep = max(1, min(eff_max, int(keep_events)))
+        cutoff_day = (
+            datetime.fromtimestamp(now, tz=_local_tzinfo(tz_name)).date()
+            - timedelta(days=eff_retain)
+        ).isoformat()
+
+        evict_ids: list[int] = []
+        async with conn.execute(
+            "SELECT id FROM token_usage_events WHERE day_local < ? ORDER BY created_at ASC, id ASC",
+            (cutoff_day,),
+        ) as cur:
+            for r in await cur.fetchall():
+                evict_ids.append(int(r["id"]))
+
+        async with conn.execute(
+            "SELECT COUNT(*) AS cnt FROM token_usage_events WHERE day_local >= ?",
+            (cutoff_day,),
+        ) as cur:
+            row_cnt = await cur.fetchone()
+            recent_cnt = int(row_cnt["cnt"] or 0) if row_cnt is not None else 0
+
+        if recent_cnt > eff_max:
+            excess = recent_cnt - eff_keep
+            async with conn.execute(
+                """
+                SELECT id FROM token_usage_events
+                WHERE day_local >= ?
+                ORDER BY created_at ASC, id ASC
+                LIMIT ?
+                """,
+                (cutoff_day, excess),
+            ) as cur:
+                for r in await cur.fetchall():
+                    evict_ids.append(int(r["id"]))
+
+        if not evict_ids:
+            return {"rolled_up_groups": 0, "deleted_events": 0}
+
+        rolled_up_groups = 0
+        deleted_events = 0
+        chunk_size = 400
+        for idx in range(0, len(evict_ids), chunk_size):
+            chunk = evict_ids[idx : idx + chunk_size]
+            placeholders = ",".join("?" for _ in chunk)
+            async with conn.execute(
+                f"""
+                SELECT
+                    day_local, scene, call_kind, model_key, provider_name, model_name,
+                    SUM(CASE WHEN usage_source = 'reported' THEN input_tokens ELSE 0 END) AS input_tokens,
+                    SUM(CASE WHEN usage_source = 'reported' THEN cached_input_tokens ELSE 0 END) AS cached_input_tokens,
+                    SUM(CASE WHEN usage_source = 'reported' THEN cache_write_tokens ELSE 0 END) AS cache_write_tokens,
+                    SUM(CASE WHEN usage_source = 'reported' THEN output_tokens ELSE 0 END) AS output_tokens,
+                    SUM(CASE WHEN usage_source = 'reported' THEN reasoning_tokens ELSE 0 END) AS reasoning_tokens,
+                    SUM(CASE WHEN usage_source = 'reported' THEN total_tokens ELSE 0 END) AS total_tokens,
+                    SUM(CASE WHEN usage_source = 'reported' AND cache_reported = 1 THEN input_tokens ELSE 0 END) AS cache_input_tokens,
+                    SUM(CASE WHEN usage_source = 'reported' AND cache_reported = 1 THEN 1 ELSE 0 END) AS cache_reported_calls,
+                    COUNT(*) AS total_calls,
+                    SUM(CASE WHEN status = 'ok' THEN 1 ELSE 0 END) AS ok_calls,
+                    SUM(CASE WHEN status = 'error' THEN 1 ELSE 0 END) AS error_calls,
+                    SUM(CASE WHEN usage_source = 'reported' THEN 1 ELSE 0 END) AS reported_calls,
+                    SUM(CASE WHEN usage_source = 'unconfirmed' THEN 1 ELSE 0 END) AS unconfirmed_calls,
+                    SUM(CASE WHEN usage_source = 'non_token' THEN 1 ELSE 0 END) AS non_token_calls,
+                    SUM(latency_ms) AS latency_ms_sum
+                FROM token_usage_events
+                WHERE id IN ({placeholders})
+                GROUP BY day_local, scene, call_kind, model_key, provider_name, model_name
+                """,
+                chunk,
+            ) as cur:
+                groups = await cur.fetchall()
+
+            for g in groups:
+                async with conn.execute(
+                    """
+                    INSERT INTO token_usage_daily_rollups (
+                        day_local, scene, call_kind, model_key, provider_name, model_name,
+                        input_tokens, cached_input_tokens, cache_write_tokens,
+                        output_tokens, reasoning_tokens, total_tokens,
+                        cache_input_tokens, cache_reported_calls,
+                        total_calls, ok_calls, error_calls,
+                        reported_calls, unconfirmed_calls, non_token_calls,
+                        latency_ms_sum, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT (day_local, scene, call_kind, model_key, provider_name, model_name)
+                    DO UPDATE SET
+                        input_tokens = input_tokens + excluded.input_tokens,
+                        cached_input_tokens = cached_input_tokens + excluded.cached_input_tokens,
+                        cache_write_tokens = cache_write_tokens + excluded.cache_write_tokens,
+                        output_tokens = output_tokens + excluded.output_tokens,
+                        reasoning_tokens = reasoning_tokens + excluded.reasoning_tokens,
+                        total_tokens = total_tokens + excluded.total_tokens,
+                        cache_input_tokens = cache_input_tokens + excluded.cache_input_tokens,
+                        cache_reported_calls = cache_reported_calls + excluded.cache_reported_calls,
+                        total_calls = total_calls + excluded.total_calls,
+                        ok_calls = ok_calls + excluded.ok_calls,
+                        error_calls = error_calls + excluded.error_calls,
+                        reported_calls = reported_calls + excluded.reported_calls,
+                        unconfirmed_calls = unconfirmed_calls + excluded.unconfirmed_calls,
+                        non_token_calls = non_token_calls + excluded.non_token_calls,
+                        latency_ms_sum = latency_ms_sum + excluded.latency_ms_sum,
+                        updated_at = excluded.updated_at
+                    """,
+                    (
+                        str(g["day_local"]),
+                        str(g["scene"]),
+                        str(g["call_kind"]),
+                        str(g["model_key"]),
+                        str(g["provider_name"]),
+                        str(g["model_name"]),
+                        int(g["input_tokens"] or 0),
+                        int(g["cached_input_tokens"] or 0),
+                        int(g["cache_write_tokens"] or 0),
+                        int(g["output_tokens"] or 0),
+                        int(g["reasoning_tokens"] or 0),
+                        int(g["total_tokens"] or 0),
+                        int(g["cache_input_tokens"] or 0),
+                        int(g["cache_reported_calls"] or 0),
+                        int(g["total_calls"] or 0),
+                        int(g["ok_calls"] or 0),
+                        int(g["error_calls"] or 0),
+                        int(g["reported_calls"] or 0),
+                        int(g["unconfirmed_calls"] or 0),
+                        int(g["non_token_calls"] or 0),
+                        int(g["latency_ms_sum"] or 0),
+                        now,
+                    ),
+                ):
+                    pass
+                rolled_up_groups += 1
+
+            async with conn.execute(
+                f"DELETE FROM token_usage_events WHERE id IN ({placeholders})",
+                chunk,
+            ) as del_cur:
+                deleted_events += int(del_cur.rowcount or 0)
+
+        if commit:
+            await conn.commit()
+        return {"rolled_up_groups": rolled_up_groups, "deleted_events": deleted_events}
+
+    async def prune_and_rollup_token_usage(
+        self,
+        *,
+        retain_days: int = 30,
+        max_events: int = 10_000,
+        keep_events: int = 5_000,
+        tz_name: str = "Asia/Shanghai",
+    ) -> dict[str, int]:
+        """Atomically fold old/excess detail events into `token_usage_daily_rollups` before pruning."""
+        async with self._lock:
+            conn = self._require_conn()
+            return await self._prune_and_rollup_token_usage_locked(
+                conn,
+                retain_days=retain_days,
+                max_events=max_events,
+                keep_events=keep_events,
+                tz_name=tz_name,
+                commit=True,
+            )
+
+    async def _fetch_combined_day_groups_locked(
+        self,
+        conn: aiosqlite.Connection,
+        *,
+        start_day: str = "",
+        end_day: str = "",
+        scene: str = "",
+        model: str = "",
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if start_day:
+            clauses.append("day_local >= ?")
+            params.append(start_day)
+        if end_day:
+            clauses.append("day_local <= ?")
+            params.append(end_day)
+        if scene:
+            clauses.append("scene = ?")
+            params.append(scene)
+        if model:
+            clauses.append("model_key = ?")
+            params.append(model)
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        sql = f"""
+            SELECT
+                day_local, scene, call_kind, model_key, provider_name, model_name,
+                SUM(input_tokens) AS input_tokens,
+                SUM(cached_input_tokens) AS cached_input_tokens,
+                SUM(cache_write_tokens) AS cache_write_tokens,
+                SUM(output_tokens) AS output_tokens,
+                SUM(reasoning_tokens) AS reasoning_tokens,
+                SUM(total_tokens) AS total_tokens,
+                SUM(cache_input_tokens) AS cache_input_tokens,
+                SUM(cache_reported_calls) AS cache_reported_calls,
+                SUM(total_calls) AS total_calls,
+                SUM(ok_calls) AS ok_calls,
+                SUM(error_calls) AS error_calls,
+                SUM(reported_calls) AS reported_calls,
+                SUM(unconfirmed_calls) AS unconfirmed_calls,
+                SUM(non_token_calls) AS non_token_calls,
+                SUM(latency_ms_sum) AS latency_ms_sum
+            FROM (
+                SELECT
+                    day_local, scene, call_kind, model_key, provider_name, model_name,
+                    CASE WHEN usage_source = 'reported' THEN input_tokens ELSE 0 END AS input_tokens,
+                    CASE WHEN usage_source = 'reported' THEN cached_input_tokens ELSE 0 END AS cached_input_tokens,
+                    CASE WHEN usage_source = 'reported' THEN cache_write_tokens ELSE 0 END AS cache_write_tokens,
+                    CASE WHEN usage_source = 'reported' THEN output_tokens ELSE 0 END AS output_tokens,
+                    CASE WHEN usage_source = 'reported' THEN reasoning_tokens ELSE 0 END AS reasoning_tokens,
+                    CASE WHEN usage_source = 'reported' THEN total_tokens ELSE 0 END AS total_tokens,
+                    CASE WHEN usage_source = 'reported' AND cache_reported = 1 THEN input_tokens ELSE 0 END AS cache_input_tokens,
+                    CASE WHEN usage_source = 'reported' AND cache_reported = 1 THEN 1 ELSE 0 END AS cache_reported_calls,
+                    1 AS total_calls,
+                    CASE WHEN status = 'ok' THEN 1 ELSE 0 END AS ok_calls,
+                    CASE WHEN status = 'error' THEN 1 ELSE 0 END AS error_calls,
+                    CASE WHEN usage_source = 'reported' THEN 1 ELSE 0 END AS reported_calls,
+                    CASE WHEN usage_source = 'unconfirmed' THEN 1 ELSE 0 END AS unconfirmed_calls,
+                    CASE WHEN usage_source = 'non_token' THEN 1 ELSE 0 END AS non_token_calls,
+                    latency_ms AS latency_ms_sum
+                FROM token_usage_events
+                {where_sql}
+                UNION ALL
+                SELECT
+                    day_local, scene, call_kind, model_key, provider_name, model_name,
+                    input_tokens, cached_input_tokens, cache_write_tokens,
+                    output_tokens, reasoning_tokens, total_tokens,
+                    cache_input_tokens, cache_reported_calls,
+                    total_calls, ok_calls, error_calls,
+                    reported_calls, unconfirmed_calls, non_token_calls,
+                    latency_ms_sum
+                FROM token_usage_daily_rollups
+                {where_sql}
+            )
+            GROUP BY day_local, scene, call_kind, model_key, provider_name, model_name
+        """
+        async with conn.execute(sql, params + params) as cur:
+            rows = await cur.fetchall()
+        return [dict(r) for r in rows]
+
+    async def query_token_usage(
+        self,
+        *,
+        period: str = "7d",
+        date: str = "",
+        hour: str = "",
+        scene: str = "",
+        model: str = "",
+        status: str = "all",
+        q: str = "",
+        limit: int = 80,
+        budget: Mapping[str, Any] | None = None,
+        tz_name: str = "Asia/Shanghai",
+    ) -> dict[str, Any]:
+        """Query combined hot-event + daily-rollup token analytics for the Dashboard Web API."""
+        tz = _local_tzinfo(tz_name)
+        now_ts = float(self._clock())
+        now_dt = datetime.fromtimestamp(now_ts, tz=tz)
+        today_date = now_dt.date()
+        today_str = today_date.isoformat()
+
+        eff_period = str(period or "7d").strip().lower()
+        if eff_period not in ("today", "7d", "30d", "all", "date"):
+            eff_period = "7d"
+
+        parsed_date = self._parse_iso_date(date)
+        selected_date = parsed_date.isoformat() if parsed_date is not None else ""
+
+        if eff_period == "date":
+            target_d = parsed_date or today_date
+            selected_date = target_d.isoformat()
+            window_start = window_end = selected_date
+            prev_start = prev_end = (target_d - timedelta(days=1)).isoformat()
+            comp_label = "较前一日"
+        elif eff_period == "today":
+            selected_date = today_str
+            window_start = window_end = today_str
+            prev_start = prev_end = (today_date - timedelta(days=1)).isoformat()
+            comp_label = "较昨日"
+        elif eff_period == "7d":
+            window_start = (today_date - timedelta(days=6)).isoformat()
+            window_end = today_str
+            prev_start = (today_date - timedelta(days=13)).isoformat()
+            prev_end = (today_date - timedelta(days=7)).isoformat()
+            comp_label = "较前 7 日"
+        elif eff_period == "30d":
+            window_start = (today_date - timedelta(days=29)).isoformat()
+            window_end = today_str
+            prev_start = (today_date - timedelta(days=59)).isoformat()
+            prev_end = (today_date - timedelta(days=30)).isoformat()
+            comp_label = "较前 30 日"
+        else:  # all
+            window_start = ""
+            window_end = ""
+            prev_start = ""
+            prev_end = ""
+            comp_label = ""
+
+        selected_hour = self._parse_hour_filter(hour, fallback_day=selected_date or today_str)
+        if selected_hour and not selected_date and eff_period in ("today", "date"):
+            selected_date = selected_hour[:10]
+
+        clean_scene = str(scene or "").strip()
+        clean_model = str(model or "").strip()
+        clean_status = str(status or "all").strip().lower()
+        if clean_status not in ("all", "ok", "error", "unconfirmed", "low_cache"):
+            clean_status = "all"
+        clean_q = str(q or "").strip()
+        eff_limit = max(10, min(200, int(limit or 80)))
+
+        async with self._lock:
+            conn = self._require_conn()
+
+            # 1. Combined day-level groups for full window (unfiltered by scene/model so filters stay complete)
+            all_window_rows = await self._fetch_combined_day_groups_locked(
+                conn,
+                start_day=window_start,
+                end_day=window_end,
+            )
+
+            # 2. Today's unfiltered confirmed token total for budget progress bar
+            today_rows = await self._fetch_combined_day_groups_locked(
+                conn,
+                start_day=today_str,
+                end_day=today_str,
+            )
+            today_tokens = sum(int(r.get("total_tokens", 0) or 0) for r in today_rows)
+
+            # 3. Previous period comparison (same scene/model filters)
+            prev_total_tokens = 0
+            prev_total_calls = 0
+            if prev_start and prev_end:
+                prev_rows = await self._fetch_combined_day_groups_locked(
+                    conn,
+                    start_day=prev_start,
+                    end_day=prev_end,
+                    scene=clean_scene,
+                    model=clean_model,
+                )
+                prev_total_tokens = sum(int(r.get("total_tokens", 0) or 0) for r in prev_rows)
+                prev_total_calls = sum(int(r.get("total_calls", 0) or 0) for r in prev_rows)
+
+            # 4. If drilled into a specific hour, aggregate summary/by_scene/by_model from events of that hour
+            hour_scope_rows: list[dict[str, Any]] | None = None
+            if selected_hour:
+                h_clauses = ["hour_local = ?"]
+                h_params: list[Any] = [selected_hour]
+                if clean_scene:
+                    h_clauses.append("scene = ?")
+                    h_params.append(clean_scene)
+                if clean_model:
+                    h_clauses.append("model_key = ?")
+                    h_params.append(clean_model)
+                async with conn.execute(
+                    f"""
+                    SELECT
+                        day_local, scene, call_kind, model_key, provider_name, model_name,
+                        SUM(CASE WHEN usage_source = 'reported' THEN input_tokens ELSE 0 END) AS input_tokens,
+                        SUM(CASE WHEN usage_source = 'reported' THEN cached_input_tokens ELSE 0 END) AS cached_input_tokens,
+                        SUM(CASE WHEN usage_source = 'reported' THEN cache_write_tokens ELSE 0 END) AS cache_write_tokens,
+                        SUM(CASE WHEN usage_source = 'reported' THEN output_tokens ELSE 0 END) AS output_tokens,
+                        SUM(CASE WHEN usage_source = 'reported' THEN reasoning_tokens ELSE 0 END) AS reasoning_tokens,
+                        SUM(CASE WHEN usage_source = 'reported' THEN total_tokens ELSE 0 END) AS total_tokens,
+                        SUM(CASE WHEN usage_source = 'reported' AND cache_reported = 1 THEN input_tokens ELSE 0 END) AS cache_input_tokens,
+                        SUM(CASE WHEN usage_source = 'reported' AND cache_reported = 1 THEN 1 ELSE 0 END) AS cache_reported_calls,
+                        COUNT(*) AS total_calls,
+                        SUM(CASE WHEN status = 'ok' THEN 1 ELSE 0 END) AS ok_calls,
+                        SUM(CASE WHEN status = 'error' THEN 1 ELSE 0 END) AS error_calls,
+                        SUM(CASE WHEN usage_source = 'reported' THEN 1 ELSE 0 END) AS reported_calls,
+                        SUM(CASE WHEN usage_source = 'unconfirmed' THEN 1 ELSE 0 END) AS unconfirmed_calls,
+                        SUM(CASE WHEN usage_source = 'non_token' THEN 1 ELSE 0 END) AS non_token_calls,
+                        SUM(latency_ms) AS latency_ms_sum
+                    FROM token_usage_events
+                    WHERE {' AND '.join(h_clauses)}
+                    GROUP BY day_local, scene, call_kind, model_key, provider_name, model_name
+                    """,
+                    h_params,
+                ) as cur:
+                    hour_scope_rows = [dict(r) for r in await cur.fetchall()]
+
+            # 5. Hourly distribution buckets (always 24 ordered buckets)
+            hourly_target_day = selected_hour[:10] if selected_hour else selected_date
+            hr_clauses: list[str] = []
+            hr_params: list[Any] = []
+            if clean_scene:
+                hr_clauses.append("scene = ?")
+                hr_params.append(clean_scene)
+            if clean_model:
+                hr_clauses.append("model_key = ?")
+                hr_params.append(clean_model)
+
+            if hourly_target_day:
+                hr_keys = [f"{hourly_target_day} {h:02d}" for h in range(24)]
+                hr_meta = [(k, f"{h:02d}:00", hourly_target_day) for h, k in enumerate(hr_keys)]
+                hr_clauses.append("day_local = ?")
+                hr_params.append(hourly_target_day)
+            else:
+                # Rolling 24h ending at current local hour; if empty but window has events on an earlier day, show latest active day
+                cur_hour_dt = now_dt.replace(minute=0, second=0, microsecond=0)
+                rolling_dts = [cur_hour_dt - timedelta(hours=23 - i) for i in range(24)]
+                rolling_keys = [d.strftime("%Y-%m-%d %H") for d in rolling_dts]
+                start_h_key, end_h_key = rolling_keys[0], rolling_keys[-1]
+                r_clauses = list(hr_clauses) + ["hour_local >= ?", "hour_local <= ?"]
+                r_params = list(hr_params) + [start_h_key, end_h_key]
+                async with conn.execute(
+                    f"SELECT COUNT(*) AS cnt FROM token_usage_events WHERE {' AND '.join(r_clauses)}",
+                    r_params,
+                ) as cur:
+                    r_row = await cur.fetchone()
+                    rolling_cnt = int(r_row["cnt"] or 0) if r_row is not None else 0
+
+                if rolling_cnt > 0:
+                    spans_two_days = rolling_dts[0].date() != rolling_dts[-1].date()
+                    hr_keys = rolling_keys
+                    hr_meta = [
+                        (
+                            d.strftime("%Y-%m-%d %H"),
+                            d.strftime("%m-%d %H:00") if spans_two_days else d.strftime("%H:00"),
+                            d.strftime("%Y-%m-%d"),
+                        )
+                        for d in rolling_dts
+                    ]
+                    hr_clauses = r_clauses
+                    hr_params = r_params
+                else:
+                    # Find latest day with events inside the active window
+                    latest_clauses = list(hr_clauses)
+                    latest_params = list(hr_params)
+                    if window_start:
+                        latest_clauses.append("day_local >= ?")
+                        latest_params.append(window_start)
+                    if window_end:
+                        latest_clauses.append("day_local <= ?")
+                        latest_params.append(window_end)
+                    lw = f"WHERE {' AND '.join(latest_clauses)}" if latest_clauses else ""
+                    async with conn.execute(
+                        f"SELECT MAX(day_local) AS max_day FROM token_usage_events {lw}",
+                        latest_params,
+                    ) as cur:
+                        ld_row = await cur.fetchone()
+                        fallback_day = str((ld_row["max_day"] if ld_row is not None else "") or today_str)
+                    hr_keys = [f"{fallback_day} {h:02d}" for h in range(24)]
+                    hr_meta = [(k, f"{h:02d}:00", fallback_day) for h, k in enumerate(hr_keys)]
+                    hr_clauses.append("day_local = ?")
+                    hr_params.append(fallback_day)
+
+            hr_where = f"WHERE {' AND '.join(hr_clauses)}" if hr_clauses else ""
+            async with conn.execute(
+                f"""
+                SELECT
+                    hour_local,
+                    SUM(CASE WHEN usage_source = 'reported' THEN total_tokens ELSE 0 END) AS total_tokens,
+                    SUM(CASE WHEN usage_source = 'reported' THEN input_tokens ELSE 0 END) AS input_tokens,
+                    SUM(CASE WHEN usage_source = 'reported' THEN cached_input_tokens ELSE 0 END) AS cached_input_tokens,
+                    SUM(CASE WHEN usage_source = 'reported' THEN output_tokens ELSE 0 END) AS output_tokens,
+                    COUNT(*) AS total_calls,
+                    SUM(CASE WHEN status = 'error' THEN 1 ELSE 0 END) AS error_calls
+                FROM token_usage_events
+                {hr_where}
+                GROUP BY hour_local
+                """,
+                hr_params,
+            ) as cur:
+                hourly_map = {str(r["hour_local"]): dict(r) for r in await cur.fetchall()}
+
+            # 6. Recent call events with full filter support (including Chinese scene label search)
+            rec_clauses: list[str] = []
+            rec_params: list[Any] = []
+            if selected_hour:
+                rec_clauses.append("hour_local = ?")
+                rec_params.append(selected_hour)
+            elif selected_date:
+                rec_clauses.append("day_local = ?")
+                rec_params.append(selected_date)
+            else:
+                if window_start:
+                    rec_clauses.append("day_local >= ?")
+                    rec_params.append(window_start)
+                if window_end:
+                    rec_clauses.append("day_local <= ?")
+                    rec_params.append(window_end)
+            if clean_scene:
+                rec_clauses.append("scene = ?")
+                rec_params.append(clean_scene)
+            if clean_model:
+                rec_clauses.append("model_key = ?")
+                rec_params.append(clean_model)
+            if clean_status == "ok":
+                rec_clauses.append("status = 'ok'")
+            elif clean_status == "error":
+                rec_clauses.append("status = 'error'")
+            elif clean_status == "unconfirmed":
+                rec_clauses.append("usage_source = 'unconfirmed'")
+            elif clean_status == "low_cache":
+                rec_clauses.append(
+                    "usage_source = 'reported' AND cache_reported = 1 AND input_tokens > 0 "
+                    "AND (cached_input_tokens * 100.0 / input_tokens) < 20.0"
+                )
+            if clean_q:
+                q_low = clean_q.lower()
+                like_pat = f"%{_escape_like_pattern(q_low)}%"
+                matched_scenes = [
+                    sk for sk, sm in SCENE_CATALOG.items() if q_low in sm["label"].lower()
+                ]
+                q_parts = [
+                    "LOWER(scene) LIKE ? ESCAPE '\\'",
+                    "LOWER(model_key) LIKE ? ESCAPE '\\'",
+                    "LOWER(provider_name) LIKE ? ESCAPE '\\'",
+                    "LOWER(model_name) LIKE ? ESCAPE '\\'",
+                    "LOWER(platform) LIKE ? ESCAPE '\\'",
+                    "LOWER(media_key) LIKE ? ESCAPE '\\'",
+                    "LOWER(error_type) LIKE ? ESCAPE '\\'",
+                ]
+                rec_params.extend([like_pat] * 7)
+                if matched_scenes:
+                    ph = ",".join("?" for _ in matched_scenes)
+                    q_parts.append(f"scene IN ({ph})")
+                    rec_params.extend(matched_scenes)
+                rec_clauses.append(f"({' OR '.join(q_parts)})")
+
+            rec_where = f"WHERE {' AND '.join(rec_clauses)}" if rec_clauses else ""
+            async with conn.execute(
+                f"""
+                SELECT
+                    id, created_at, day_local, hour_local, scene, call_kind,
+                    model_key, provider_name, model_name, status, error_type,
+                    usage_source, input_tokens, cached_input_tokens, cache_write_tokens,
+                    output_tokens, reasoning_tokens, total_tokens, cache_reported,
+                    latency_ms, platform, media_key, meta_json
+                FROM token_usage_events
+                {rec_where}
+                ORDER BY created_at DESC, id DESC
+                LIMIT ?
+                """,
+                rec_params + [eff_limit],
+            ) as cur:
+                recent_raw_rows = [dict(r) for r in await cur.fetchall()]
+
+        # Build filter options from all rows in window (before scene/model drill-down)
+        seen_scenes: set[str] = {str(r["scene"]) for r in all_window_rows if r.get("scene")}
+        seen_models: set[str] = {str(r["model_key"]) for r in all_window_rows if r.get("model_key")}
+        if clean_scene:
+            seen_scenes.add(clean_scene)
+        if clean_model:
+            seen_models.add(clean_model)
+        catalog_order = {k: i for i, k in enumerate(SCENE_CATALOG.keys())}
+        sorted_scenes = sorted(seen_scenes, key=lambda k: (catalog_order.get(k, 999), k))
+        filter_scenes = [{"key": sk, "label": get_scene_label(sk)} for sk in sorted_scenes]
+        filter_models = sorted(seen_models)
+
+        # Apply scene/model filters for daily series
+        filtered_window_rows = [
+            r
+            for r in all_window_rows
+            if (not clean_scene or str(r["scene"]) == clean_scene)
+            and (not clean_model or str(r["model_key"]) == clean_model)
+        ]
+
+        # Build daily series (continuous calendar days for bounded windows)
+        by_day_acc: dict[str, dict[str, int]] = {}
+        for r in filtered_window_rows:
+            d = str(r["day_local"])
+            acc = by_day_acc.setdefault(d, self._empty_usage_acc())
+            self._accumulate_usage_row(acc, r)
+
+        if window_start and window_end:
+            d_start = self._parse_iso_date(window_start) or today_date
+            d_end = self._parse_iso_date(window_end) or today_date
+            day_keys: list[str] = []
+            cur_d = d_start
+            while cur_d <= d_end:
+                day_keys.append(cur_d.isoformat())
+                cur_d += timedelta(days=1)
+        else:
+            day_keys = sorted(by_day_acc.keys()) if by_day_acc else [today_str]
+
+        daily: list[dict[str, Any]] = []
+        for dk in day_keys:
+            acc = by_day_acc.get(dk, self._empty_usage_acc())
+            uncached = max(0, acc["input_tokens"] - acc["cached_input_tokens"])
+            avg_lat = round(acc["latency_ms_sum"] / acc["total_calls"]) if acc["total_calls"] > 0 else 0
+            daily.append(
+                {
+                    "day": dk,
+                    "label": dk[5:] if len(dk) == 10 else dk,
+                    "total_tokens": acc["total_tokens"],
+                    "input_tokens": acc["input_tokens"],
+                    "uncached_input_tokens": uncached,
+                    "cached_input_tokens": acc["cached_input_tokens"],
+                    "output_tokens": acc["output_tokens"],
+                    "reasoning_tokens": acc["reasoning_tokens"],
+                    "total_calls": acc["total_calls"],
+                    "reported_calls": acc["reported_calls"],
+                    "unconfirmed_calls": acc["unconfirmed_calls"],
+                    "error_calls": acc["error_calls"],
+                    "avg_latency_ms": avg_lat,
+                }
+            )
+
+        # Build summary, by_scene, by_model from active scope (hour > date > window)
+        if hour_scope_rows is not None:
+            scope_rows = hour_scope_rows
+        elif selected_date:
+            scope_rows = [r for r in filtered_window_rows if str(r["day_local"]) == selected_date]
+        else:
+            scope_rows = filtered_window_rows
+
+        summary_acc = self._empty_usage_acc()
+        scene_accs: dict[str, tuple[str, dict[str, int]]] = {}
+        model_accs: dict[str, tuple[str, str, dict[str, int]]] = {}
+        for r in scope_rows:
+            self._accumulate_usage_row(summary_acc, r)
+            sc = str(r["scene"])
+            ck = str(r["call_kind"] or get_scene_call_kind(sc))
+            if sc not in scene_accs:
+                scene_accs[sc] = (ck, self._empty_usage_acc())
+            self._accumulate_usage_row(scene_accs[sc][1], r)
+
+            mk = str(r["model_key"] or "默认模型")
+            pn = str(r["provider_name"] or "")
+            mn = str(r["model_name"] or "")
+            if mk not in model_accs:
+                model_accs[mk] = (pn, mn, self._empty_usage_acc())
+            self._accumulate_usage_row(model_accs[mk][2], r)
+
+        s_total = summary_acc["total_tokens"]
+        s_in = summary_acc["input_tokens"]
+        s_cached = summary_acc["cached_input_tokens"]
+        s_calls = summary_acc["total_calls"]
+        s_rep = summary_acc["reported_calls"]
+        s_unconf = summary_acc["unconfirmed_calls"]
+        llm_calls = s_rep + s_unconf
+
+        summary = {
+            "total_tokens": s_total,
+            "input_tokens": s_in,
+            "uncached_input_tokens": max(0, s_in - s_cached),
+            "cached_input_tokens": s_cached,
+            "cache_write_tokens": summary_acc["cache_write_tokens"],
+            "output_tokens": summary_acc["output_tokens"],
+            "reasoning_tokens": summary_acc["reasoning_tokens"],
+            "total_calls": s_calls,
+            "ok_calls": summary_acc["ok_calls"],
+            "error_calls": summary_acc["error_calls"],
+            "reported_calls": s_rep,
+            "unconfirmed_calls": s_unconf,
+            "non_token_calls": summary_acc["non_token_calls"],
+            "avg_tokens_per_call": round(s_total / s_rep, 1) if s_rep > 0 else 0.0,
+            "avg_latency_ms": round(summary_acc["latency_ms_sum"] / s_calls) if s_calls > 0 else 0,
+            "cache_reported_calls": summary_acc["cache_reported_calls"],
+            "cache_input_tokens": summary_acc["cache_input_tokens"],
+            "cache_hit_rate": self._compute_cache_hit_rate(s_cached, summary_acc["cache_input_tokens"]),
+            "confirmed_rate": round((s_rep * 100.0) / llm_calls, 1) if llm_calls > 0 else None,
+        }
+
+        # Comparison compares full window total against previous window; suppress distorted
+        # period-over-period delta when drilled down to a single hour slice.
+        eff_comp_label = "" if selected_hour else comp_label
+        window_acc = self._empty_usage_acc()
+        for r in filtered_window_rows:
+            self._accumulate_usage_row(window_acc, r)
+        cur_comp_tokens = window_acc["total_tokens"] if not (eff_period in ("today", "date")) else s_total
+        cur_comp_calls = window_acc["total_calls"] if not (eff_period in ("today", "date")) else s_calls
+        delta_tokens = cur_comp_tokens - prev_total_tokens if eff_comp_label else 0
+        delta_calls = cur_comp_calls - prev_total_calls if eff_comp_label else 0
+        delta_pct = (
+            round((delta_tokens * 100.0) / prev_total_tokens, 1)
+            if (eff_comp_label and prev_total_tokens > 0)
+            else None
+        )
+        comparison = {
+            "label": eff_comp_label,
+            "prev_total_tokens": prev_total_tokens if eff_comp_label else 0,
+            "delta_tokens": delta_tokens,
+            "delta_pct": delta_pct,
+            "prev_total_calls": prev_total_calls if eff_comp_label else 0,
+            "delta_calls": delta_calls,
+        }
+
+        # Hourly output
+        hourly: list[dict[str, Any]] = []
+        for hk, hlabel, hday in hr_meta:
+            hr_row = hourly_map.get(hk) or {}
+            hourly.append(
+                {
+                    "hour_key": hk,
+                    "label": hlabel,
+                    "day": hday,
+                    "total_tokens": int(hr_row.get("total_tokens", 0) or 0),
+                    "input_tokens": int(hr_row.get("input_tokens", 0) or 0),
+                    "cached_input_tokens": int(hr_row.get("cached_input_tokens", 0) or 0),
+                    "output_tokens": int(hr_row.get("output_tokens", 0) or 0),
+                    "total_calls": int(hr_row.get("total_calls", 0) or 0),
+                    "error_calls": int(hr_row.get("error_calls", 0) or 0),
+                }
+            )
+
+        # by_scene
+        by_scene: list[dict[str, Any]] = []
+        for sc, (ck, acc) in scene_accs.items():
+            sc_tot = acc["total_tokens"]
+            sc_rep = acc["reported_calls"]
+            sc_calls = acc["total_calls"]
+            by_scene.append(
+                {
+                    "scene": sc,
+                    "label": get_scene_label(sc),
+                    "call_kind": ck,
+                    "total_tokens": sc_tot,
+                    "input_tokens": acc["input_tokens"],
+                    "cached_input_tokens": acc["cached_input_tokens"],
+                    "output_tokens": acc["output_tokens"],
+                    "reasoning_tokens": acc["reasoning_tokens"],
+                    "total_calls": sc_calls,
+                    "reported_calls": sc_rep,
+                    "unconfirmed_calls": acc["unconfirmed_calls"],
+                    "non_token_calls": acc["non_token_calls"],
+                    "error_calls": acc["error_calls"],
+                    "avg_tokens_per_call": round(sc_tot / sc_rep, 1) if sc_rep > 0 else 0.0,
+                    "avg_latency_ms": round(acc["latency_ms_sum"] / sc_calls) if sc_calls > 0 else 0,
+                    "cache_hit_rate": self._compute_cache_hit_rate(
+                        acc["cached_input_tokens"], acc["cache_input_tokens"]
+                    ),
+                    "share_pct": round((sc_tot * 100.0) / s_total, 1) if s_total > 0 else 0.0,
+                }
+            )
+        by_scene.sort(key=lambda it: (it["total_tokens"], it["total_calls"], it["scene"]), reverse=True)
+
+        # by_model
+        by_model: list[dict[str, Any]] = []
+        for mk, (pn, mn, acc) in model_accs.items():
+            m_tot = acc["total_tokens"]
+            m_rep = acc["reported_calls"]
+            m_calls = acc["total_calls"]
+            by_model.append(
+                {
+                    "model_key": mk,
+                    "provider_name": pn,
+                    "model_name": mn,
+                    "total_tokens": m_tot,
+                    "input_tokens": acc["input_tokens"],
+                    "cached_input_tokens": acc["cached_input_tokens"],
+                    "output_tokens": acc["output_tokens"],
+                    "reasoning_tokens": acc["reasoning_tokens"],
+                    "total_calls": m_calls,
+                    "reported_calls": m_rep,
+                    "unconfirmed_calls": acc["unconfirmed_calls"],
+                    "non_token_calls": acc["non_token_calls"],
+                    "error_calls": acc["error_calls"],
+                    "avg_tokens_per_call": round(m_tot / m_rep, 1) if m_rep > 0 else 0.0,
+                    "avg_latency_ms": round(acc["latency_ms_sum"] / m_calls) if m_calls > 0 else 0,
+                    "cache_hit_rate": self._compute_cache_hit_rate(
+                        acc["cached_input_tokens"], acc["cache_input_tokens"]
+                    ),
+                    "share_pct": round((m_tot * 100.0) / s_total, 1) if s_total > 0 else 0.0,
+                }
+            )
+        by_model.sort(key=lambda it: (it["total_tokens"], it["total_calls"], it["model_key"]), reverse=True)
+
+        # recent
+        recent: list[dict[str, Any]] = []
+        for r in recent_raw_rows:
+            sc = str(r["scene"] or "")
+            c_rep = bool(r["cache_reported"])
+            r_in = int(r["input_tokens"] or 0)
+            r_cached = int(r["cached_input_tokens"] or 0)
+            r_hit = (
+                self._compute_cache_hit_rate(r_cached, r_in)
+                if (c_rep and str(r["usage_source"]) == "reported" and r_in > 0)
+                else None
+            )
+            try:
+                meta_obj = json.loads(str(r["meta_json"] or "{}"))
+                if not isinstance(meta_obj, dict):
+                    meta_obj = {}
+            except (json.JSONDecodeError, TypeError, ValueError):
+                meta_obj = {}
+            recent.append(
+                {
+                    "id": int(r["id"] or 0),
+                    "created_at": float(r["created_at"] or 0.0),
+                    "day_local": str(r["day_local"] or ""),
+                    "hour_local": str(r["hour_local"] or ""),
+                    "scene": sc,
+                    "scene_label": get_scene_label(sc),
+                    "call_kind": str(r["call_kind"] or "llm"),
+                    "model_key": str(r["model_key"] or ""),
+                    "provider_name": str(r["provider_name"] or ""),
+                    "model_name": str(r["model_name"] or ""),
+                    "status": str(r["status"] or "ok"),
+                    "error_type": str(r["error_type"] or ""),
+                    "usage_source": str(r["usage_source"] or "unconfirmed"),
+                    "input_tokens": r_in,
+                    "cached_input_tokens": r_cached,
+                    "cache_write_tokens": int(r["cache_write_tokens"] or 0),
+                    "output_tokens": int(r["output_tokens"] or 0),
+                    "reasoning_tokens": int(r["reasoning_tokens"] or 0),
+                    "total_tokens": int(r["total_tokens"] or 0),
+                    "cache_reported": c_rep,
+                    "cache_hit_rate": r_hit,
+                    "latency_ms": int(r["latency_ms"] or 0),
+                    "platform": str(r["platform"] or ""),
+                    "media_key": str(r["media_key"] or ""),
+                    "meta": meta_obj,
+                }
+            )
+
+        b_map = budget if isinstance(budget, Mapping) else {}
+        soft_cap = int(b_map.get("soft_cap", 120_000))
+        hard_cap = int(b_map.get("hard_cap", 250_000))
+
+        return {
+            "ok": True,
+            "generated_at": now_dt.isoformat(timespec="seconds"),
+            "period": eff_period,
+            "selected_date": selected_date,
+            "selected_hour": selected_hour,
+            "timezone": str(tz_name or "Asia/Shanghai"),
+            "budget": {
+                "today_tokens": today_tokens,
+                "soft_cap": soft_cap,
+                "hard_cap": hard_cap,
+            },
+            "summary": summary,
+            "comparison": comparison,
+            "daily": daily,
+            "hourly": hourly,
+            "by_scene": by_scene,
+            "by_model": by_model,
+            "recent": recent,
+            "filters": {
+                "scenes": filter_scenes,
+                "models": filter_models,
+            },
+        }
+
+    @classmethod
+    def _companion_bucket_from_acc(cls, acc: Mapping[str, int]) -> dict[str, Any]:
+        calls = int(acc.get("total_calls", 0) or 0)
+        rep_calls = int(acc.get("reported_calls", 0) or 0)
+        tot = int(acc.get("total_tokens", 0) or 0)
+        inp = int(acc.get("input_tokens", 0) or 0)
+        out = int(acc.get("output_tokens", 0) or 0)
+        cached = int(acc.get("cached_input_tokens", 0) or 0)
+        c_write = int(acc.get("cache_write_tokens", 0) or 0)
+        c_in = int(acc.get("cache_input_tokens", 0) or 0)
+        c_rep_calls = int(acc.get("cache_reported_calls", 0) or 0)
+        lat_sum = int(acc.get("latency_ms_sum", 0) or 0)
+        has_reported = rep_calls > 0
+        return {
+            "calls": calls,
+            "tokens": tot if has_reported else None,
+            "total_tokens": tot if has_reported else None,
+            "reported_tokens": tot if has_reported else None,
+            "estimated_tokens": 0,
+            "input_tokens": inp if has_reported else None,
+            "output_tokens": out if has_reported else None,
+            "cached_input_tokens": cached if c_rep_calls > 0 else None,
+            "cache_creation_tokens": c_write if c_rep_calls > 0 else None,
+            "cache_input_tokens": c_in,
+            "cache_reported_calls": c_rep_calls,
+            "cache_hit_reported": c_rep_calls > 0,
+            "failures": int(acc.get("error_calls", 0) or 0),
+            "errors": int(acc.get("error_calls", 0) or 0),
+            "unconfirmed_calls": int(acc.get("unconfirmed_calls", 0) or 0),
+            "usage_reported_calls": rep_calls,
+            "elapsed_ms": lat_sum,
+            "avg_latency_ms": round(lat_sum / calls) if calls > 0 else None,
+        }
+
+    async def get_token_usage_summary_dict(
+        self,
+        *,
+        tz_name: str = "Asia/Shanghai",
+        recent_limit: int = 80,
+    ) -> dict[str, Any]:
+        """Return cross-plugin summary dict compatible with `private_companion`'s `token_sources.py`."""
+        tz = _local_tzinfo(tz_name)
+        eff_recent = max(1, min(200, int(recent_limit or 80)))
+        async with self._lock:
+            conn = self._require_conn()
+            all_rows = await self._fetch_combined_day_groups_locked(conn)
+            async with conn.execute(
+                """
+                SELECT
+                    hour_local,
+                    SUM(CASE WHEN usage_source = 'reported' THEN input_tokens ELSE 0 END) AS input_tokens,
+                    SUM(CASE WHEN usage_source = 'reported' THEN cached_input_tokens ELSE 0 END) AS cached_input_tokens,
+                    SUM(CASE WHEN usage_source = 'reported' THEN cache_write_tokens ELSE 0 END) AS cache_write_tokens,
+                    SUM(CASE WHEN usage_source = 'reported' THEN output_tokens ELSE 0 END) AS output_tokens,
+                    SUM(CASE WHEN usage_source = 'reported' THEN reasoning_tokens ELSE 0 END) AS reasoning_tokens,
+                    SUM(CASE WHEN usage_source = 'reported' THEN total_tokens ELSE 0 END) AS total_tokens,
+                    SUM(CASE WHEN usage_source = 'reported' AND cache_reported = 1 THEN input_tokens ELSE 0 END) AS cache_input_tokens,
+                    SUM(CASE WHEN usage_source = 'reported' AND cache_reported = 1 THEN 1 ELSE 0 END) AS cache_reported_calls,
+                    COUNT(*) AS total_calls,
+                    SUM(CASE WHEN status = 'ok' THEN 1 ELSE 0 END) AS ok_calls,
+                    SUM(CASE WHEN status = 'error' THEN 1 ELSE 0 END) AS error_calls,
+                    SUM(CASE WHEN usage_source = 'reported' THEN 1 ELSE 0 END) AS reported_calls,
+                    SUM(CASE WHEN usage_source = 'unconfirmed' THEN 1 ELSE 0 END) AS unconfirmed_calls,
+                    SUM(CASE WHEN usage_source = 'non_token' THEN 1 ELSE 0 END) AS non_token_calls,
+                    SUM(latency_ms) AS latency_ms_sum
+                FROM token_usage_events
+                GROUP BY hour_local
+                ORDER BY hour_local DESC
+                LIMIT 336
+                """
+            ) as cur:
+                hour_rows = [dict(r) for r in await cur.fetchall()]
+
+            async with conn.execute(
+                """
+                SELECT
+                    created_at, scene, model_key, status, usage_source,
+                    input_tokens, cached_input_tokens, cache_write_tokens,
+                    output_tokens, total_tokens, cache_reported, latency_ms
+                FROM token_usage_events
+                ORDER BY created_at DESC, id DESC
+                LIMIT ?
+                """,
+                (eff_recent,),
+            ) as cur:
+                rec_rows = [dict(r) for r in await cur.fetchall()]
+
+        totals_acc = self._empty_usage_acc()
+        by_provider_acc: dict[str, dict[str, int]] = {}
+        by_task_acc: dict[str, dict[str, int]] = {}
+        by_day_acc: dict[str, dict[str, int]] = {}
+        by_day_provider_acc: dict[str, dict[str, dict[str, int]]] = {}
+        by_day_task_acc: dict[str, dict[str, dict[str, int]]] = {}
+
+        for r in all_rows:
+            day = str(r["day_local"] or "")
+            prov = str(r["model_key"] or "默认模型")
+            task = get_scene_label(str(r["scene"] or ""))
+            self._accumulate_usage_row(totals_acc, r)
+            self._accumulate_usage_row(by_provider_acc.setdefault(prov, self._empty_usage_acc()), r)
+            self._accumulate_usage_row(by_task_acc.setdefault(task, self._empty_usage_acc()), r)
+            if day:
+                self._accumulate_usage_row(by_day_acc.setdefault(day, self._empty_usage_acc()), r)
+                self._accumulate_usage_row(
+                    by_day_provider_acc.setdefault(day, {}).setdefault(prov, self._empty_usage_acc()),
+                    r,
+                )
+                self._accumulate_usage_row(
+                    by_day_task_acc.setdefault(day, {}).setdefault(task, self._empty_usage_acc()),
+                    r,
+                )
+
+        by_provider = [
+            {"key": k, **self._companion_bucket_from_acc(v)} for k, v in by_provider_acc.items()
+        ]
+        by_provider.sort(key=lambda x: (x["tokens"] or 0, x["calls"], x["key"]), reverse=True)
+
+        by_task = [
+            {"key": k, **self._companion_bucket_from_acc(v)} for k, v in by_task_acc.items()
+        ]
+        by_task.sort(key=lambda x: (x["tokens"] or 0, x["calls"], x["key"]), reverse=True)
+
+        by_day = [
+            {"key": d, **self._companion_bucket_from_acc(by_day_acc[d])}
+            for d in sorted(by_day_acc.keys())
+        ]
+        by_day_provider = {
+            d: [{"key": k, **self._companion_bucket_from_acc(v)} for k, v in pm.items()]
+            for d, pm in sorted(by_day_provider_acc.items())
+        }
+        by_day_task = {
+            d: [{"key": k, **self._companion_bucket_from_acc(v)} for k, v in tm.items()]
+            for d, tm in sorted(by_day_task_acc.items())
+        }
+        by_hour = [
+            {"key": str(hr["hour_local"]), **self._companion_bucket_from_acc(hr)}
+            for hr in reversed(hour_rows)
+        ]
+
+        # Oldest->newest so `private_companion` `_recent()` reversing yields newest-first
+        recent: list[dict[str, Any]] = []
+        for r in reversed(rec_rows):
+            ts = float(r["created_at"] or 0.0)
+            iso_t = datetime.fromtimestamp(ts, tz=tz).isoformat(timespec="seconds") if ts > 0 else ""
+            is_rep = str(r["usage_source"]) == "reported"
+            c_rep = bool(r["cache_reported"]) and is_rep
+            recent.append(
+                {
+                    "ts": ts,
+                    "time": iso_t,
+                    "task": get_scene_label(str(r["scene"] or "")),
+                    "provider": str(r["model_key"] or "默认模型"),
+                    "success": str(r["status"]) != "error",
+                    "tokens": int(r["total_tokens"] or 0) if is_rep else None,
+                    "total_tokens": int(r["total_tokens"] or 0) if is_rep else None,
+                    "reported_tokens": int(r["total_tokens"] or 0) if is_rep else None,
+                    "estimated_tokens": 0,
+                    "input_tokens": int(r["input_tokens"] or 0) if is_rep else None,
+                    "output_tokens": int(r["output_tokens"] or 0) if is_rep else None,
+                    "cached_input_tokens": int(r["cached_input_tokens"] or 0) if c_rep else None,
+                    "cache_creation_tokens": int(r["cache_write_tokens"] or 0) if c_rep else None,
+                    "cache_hit_reported": c_rep,
+                    "latency_ms": int(r["latency_ms"] or 0),
+                    "elapsed_ms": int(r["latency_ms"] or 0),
+                    "usage_availability": "reported" if is_rep else "unavailable",
+                }
+            )
+
+        return {
+            "available": True,
+            "display_name": "我会陪你刷视频",
+            "totals": self._companion_bucket_from_acc(totals_acc),
+            "by_provider": by_provider,
+            "by_task": by_task,
+            "by_day": by_day,
+            "by_day_provider": by_day_provider,
+            "by_day_task": by_day_task,
+            "by_hour": by_hour,
+            "recent": recent,
+        }

@@ -128,6 +128,10 @@
             <span class="tab-index">05</span>
             <span>分享与详细设置</span>
           </button>
+          <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="usage" id="tab-btn-usage">
+            <span class="tab-index">06</span>
+            <span>用量统计</span>
+          </button>
         </nav>
       </div>
     </header>
@@ -3611,6 +3615,218 @@
             </div>
           </div>
         </form>
+      </section>
+
+      <!-- ==================== TAB 06: 用量统计 ==================== -->
+      <section id="panel-usage" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-usage" data-panel="usage" hidden>
+        <!-- 顶栏工具条与时间窗 -->
+        <article class="card usage-toolbar-card">
+          <div class="usage-toolbar-head">
+            <div class="section-title-wrap">
+              <span class="section-index">06</span>
+              <div>
+                <div class="platform-name-row">
+                  <h2>模型 Token 消耗统计</h2>
+                  <span id="usage-period-badge" class="status-pill pill-info">近 7 日</span>
+                  <span id="usage-tz-pill" class="mini-badge">本地时区</span>
+                </div>
+                <p class="panel-sub">汇总看视频理解、角色门禁、选片、评论互动、语音转写与语义检索的真实消耗，点击图表柱条或排行可直接下钻排查</p>
+              </div>
+            </div>
+            <div class="usage-toolbar-actions">
+              <button id="btn-usage-export-csv" type="button" class="btn btn-secondary btn-sm">导出 CSV</button>
+              <button id="btn-usage-refresh" type="button" class="btn btn-ghost btn-sm">刷新</button>
+            </div>
+          </div>
+
+          <div class="usage-controls-row">
+            <div id="usage-period-tabs" class="usage-seg-tabs" role="tablist" aria-label="统计时间窗口">
+              <button type="button" class="usage-seg-btn" data-usage-period="today" role="tab" aria-selected="false">今日</button>
+              <button type="button" class="usage-seg-btn is-active" data-usage-period="7d" role="tab" aria-selected="true">近 7 日</button>
+              <button type="button" class="usage-seg-btn" data-usage-period="30d" role="tab" aria-selected="false">近 30 日</button>
+              <button type="button" class="usage-seg-btn" data-usage-period="all" role="tab" aria-selected="false">全部</button>
+              <button type="button" class="usage-seg-btn" data-usage-period="date" role="tab" aria-selected="false">按日期</button>
+            </div>
+
+            <div id="usage-date-wrap" class="usage-date-wrap" hidden>
+              <label for="usage-date-picker" class="muted-text text-xs">指定日期</label>
+              <input id="usage-date-picker" type="date" class="input input-sm usage-date-input" aria-label="选择统计日期">
+            </div>
+
+            <span id="usage-updated-hint" class="muted-text text-xs usage-updated-hint">尚未加载</span>
+          </div>
+
+          <details id="usage-methodology-details" class="usage-methodology">
+            <summary>统计口径说明（实报优先 · 缓存独立分母 · 辅助调用分列）</summary>
+            <div class="usage-methodology-body">
+              <p><strong>已确认 Token：</strong>仅统计模型服务真实返回用量的调用，不把无回执的估算值混进实报数字；未返回回执的调用单独计入「未确认」。</p>
+              <p><strong>缓存命中率：</strong>以「实际返回缓存字段的调用输入」为独立分母，避免未提供缓存回执的模型稀释命中率；无缓存回执时诚实显示「暂无回执」。</p>
+              <p><strong>思考 Token 与辅助调用：</strong>推理模型的思考消耗既已计入输出总量，也会单独拆出展示；决策模型、语音转写与语义向量检索记为「辅助调用（非 Token 计费）」，只记次数与耗时、不虚增 Token。</p>
+            </div>
+          </details>
+
+          <div id="usage-drill-bar" class="usage-drill-bar" hidden>
+            <span class="usage-drill-label">当前钻取：</span>
+            <div id="usage-drill-chips" class="usage-drill-chips"></div>
+            <button id="btn-usage-clear-drill" type="button" class="btn btn-ghost btn-xs">清除钻取</button>
+          </div>
+        </article>
+
+        <!-- 加载提示条 -->
+        <div id="usage-loading-box" class="loading-box" hidden>
+          <span class="spinner" aria-hidden="true"></span>
+          <div>
+            <strong>正在汇总模型消耗数据…</strong>
+            <p class="muted-text text-sm">正在读取本地统计记录并生成趋势与构成图表</p>
+          </div>
+        </div>
+
+        <!-- Hero 概览区 + 今日预算 + 核心 KPI -->
+        <div class="usage-hero-grid">
+          <article id="usage-hero-card" class="card usage-hero-card">
+            <div class="usage-hero-top">
+              <div>
+                <div class="usage-eyebrow">模型已确认 Token 消耗</div>
+                <div class="usage-hero-num-row">
+                  <span id="usage-hero-total" class="usage-hero-number tabular">0</span>
+                  <span id="usage-hero-delta" class="usage-delta-badge is-flat" hidden>较上周期持平</span>
+                </div>
+              </div>
+              <div id="usage-hero-pills" class="usage-hero-pills">
+                <span class="mini-badge">共 0 次调用</span>
+              </div>
+            </div>
+
+            <!-- 比例色带（缓存命中 / 其余输入 / 常规输出 / 思考） -->
+            <div class="usage-split-section">
+              <div class="usage-split-head">
+                <span class="muted-text text-xs">消耗构成色带</span>
+                <span id="usage-split-caption" class="muted-text text-xs tabular">暂无已确认消耗</span>
+              </div>
+              <div id="usage-split-ribbon" class="usage-split-ribbon" aria-label="Token 构成比例"></div>
+              <div id="usage-split-legend" class="usage-split-legend">
+                <span class="usage-leg-item"><i class="usage-dot is-cache"></i>缓存命中 <strong id="usage-leg-cache" class="tabular">0</strong></span>
+                <span class="usage-leg-item"><i class="usage-dot is-input"></i>其余输入 <strong id="usage-leg-input" class="tabular">0</strong></span>
+                <span class="usage-leg-item"><i class="usage-dot is-output"></i>常规输出 <strong id="usage-leg-output" class="tabular">0</strong></span>
+                <span class="usage-leg-item"><i class="usage-dot is-reason"></i>思考 Token <strong id="usage-leg-reason" class="tabular">0</strong></span>
+              </div>
+            </div>
+
+            <!-- 今日预算水位条 -->
+            <div id="usage-budget-wrap" class="usage-budget-wrap">
+              <div class="usage-budget-head">
+                <span class="usage-budget-title">今日 Token 预算水位</span>
+                <span id="usage-budget-text" class="muted-text text-xs tabular">今日已用 0 · 未设上限</span>
+              </div>
+              <div class="usage-budget-track">
+                <div id="usage-budget-bar" class="usage-budget-bar" style="width: 0%"></div>
+                <span id="usage-budget-soft-mark" class="usage-budget-soft-mark" hidden title="软上限位置"></span>
+              </div>
+            </div>
+          </article>
+
+          <div class="usage-kpi-stack">
+            <div class="usage-kpi-grid">
+              <article class="card usage-kpi-card">
+                <span class="kpi-label">输入与缓存命中</span>
+                <span id="usage-kpi-input" class="usage-kpi-value tabular">0</span>
+                <span id="usage-kpi-cache" class="kpi-sub">缓存命中率：暂无回执</span>
+              </article>
+              <article class="card usage-kpi-card">
+                <span class="kpi-label">输出与思考消耗</span>
+                <span id="usage-kpi-output" class="usage-kpi-value tabular">0</span>
+                <span id="usage-kpi-reasoning" class="kpi-sub">含思考 Token：0</span>
+              </article>
+              <article class="card usage-kpi-card">
+                <span class="kpi-label">调用成功率与确认率</span>
+                <span id="usage-kpi-success" class="usage-kpi-value tabular">—</span>
+                <span id="usage-kpi-confirmed" class="kpi-sub">回执确认率：—</span>
+              </article>
+              <article class="card usage-kpi-card">
+                <span class="kpi-label">单次均值与平均耗时</span>
+                <span id="usage-kpi-avg-tokens" class="usage-kpi-value tabular">—</span>
+                <span id="usage-kpi-latency" class="kpi-sub">平均耗时：—</span>
+              </article>
+            </div>
+
+            <details id="usage-more-metrics" class="card usage-more-metrics">
+              <summary>展开更多用量指标与周期对比</summary>
+              <div id="usage-more-grid" class="usage-more-grid"></div>
+            </details>
+          </div>
+        </div>
+
+        <!-- 双栏可视化图表（纯内联 SVG + CSS 变量） -->
+        <div class="usage-charts-grid">
+          <article id="usage-trend-card" class="card usage-chart-card">
+            <div class="usage-chart-head">
+              <div>
+                <h3>消耗趋势</h3>
+                <p id="usage-trend-sub" class="panel-sub">堆叠柱展示输入 / 缓存 / 输出构成，折线标示总量走势，点击柱条可按日下钻</p>
+              </div>
+              <div id="usage-trend-mode-tabs" class="usage-mini-tabs" role="tablist" aria-label="趋势维度切换">
+                <button type="button" class="usage-mini-tab is-active" data-usage-trend="daily" role="tab" aria-selected="true">按日趋势</button>
+                <button type="button" class="usage-mini-tab" data-usage-trend="hourly" role="tab" aria-selected="false">按时分布</button>
+              </div>
+            </div>
+            <div class="usage-chart-legend">
+              <span class="usage-leg-item"><i class="usage-dot is-cache"></i>缓存输入</span>
+              <span class="usage-leg-item"><i class="usage-dot is-input"></i>其余输入</span>
+              <span class="usage-leg-item"><i class="usage-dot is-output"></i>输出</span>
+              <span id="usage-trend-line-leg" class="usage-leg-item"><i class="usage-line-swatch"></i>总量折线</span>
+            </div>
+            <div id="usage-trend-chart" class="usage-trend-stage"></div>
+          </article>
+
+          <article id="usage-comp-card" class="card usage-chart-card">
+            <div class="usage-chart-head">
+              <div>
+                <h3>消耗构成排行</h3>
+                <p id="usage-comp-sub" class="panel-sub">Top 8 占比分布，点击排行行过滤明细</p>
+              </div>
+              <div id="usage-comp-mode-tabs" class="usage-mini-tabs" role="tablist" aria-label="构成维度切换">
+                <button type="button" class="usage-mini-tab is-active" data-usage-comp="scene" role="tab" aria-selected="true">按功能场景</button>
+                <button type="button" class="usage-mini-tab" data-usage-comp="model" role="tab" aria-selected="false">按模型渠道</button>
+              </div>
+            </div>
+            <div id="usage-comp-chart" class="usage-comp-stage"></div>
+          </article>
+        </div>
+
+        <!-- 底部明细区（4 联子 Tab） -->
+        <article class="card usage-details-card">
+          <div class="usage-details-head">
+            <div id="usage-detail-tabs" class="usage-seg-tabs" role="tablist" aria-label="明细视图切换">
+              <button type="button" class="usage-seg-btn is-active" data-usage-detail="recent" role="tab" aria-selected="true">最近调用</button>
+              <button type="button" class="usage-seg-btn" data-usage-detail="scene" role="tab" aria-selected="false">场景明细</button>
+              <button type="button" class="usage-seg-btn" data-usage-detail="model" role="tab" aria-selected="false">模型明细</button>
+              <button type="button" class="usage-seg-btn" data-usage-detail="daily" role="tab" aria-selected="false">每日明细</button>
+            </div>
+            <span id="usage-detail-count" class="muted-text text-xs tabular">共 0 条记录</span>
+          </div>
+
+          <div id="usage-recent-filters" class="usage-recent-filters">
+            <input id="usage-search-input" type="search" class="input input-sm usage-search-input" placeholder="搜索场景、模型、视频或状态…" aria-label="搜索调用记录">
+            <select id="usage-filter-scene" class="select input-sm" aria-label="按功能场景筛选">
+              <option value="">全部功能场景</option>
+            </select>
+            <select id="usage-filter-model" class="select input-sm" aria-label="按模型渠道筛选">
+              <option value="">全部模型渠道</option>
+            </select>
+            <select id="usage-filter-status" class="select input-sm" aria-label="按状态筛选">
+              <option value="all">全部状态</option>
+              <option value="ok">仅成功</option>
+              <option value="error">仅失败</option>
+              <option value="unconfirmed">用量未确认</option>
+              <option value="low_cache">低缓存命中</option>
+            </select>
+          </div>
+
+          <div id="usage-detail-recent" class="usage-detail-pane"></div>
+          <div id="usage-detail-scene" class="usage-detail-pane" hidden></div>
+          <div id="usage-detail-model" class="usage-detail-pane" hidden></div>
+          <div id="usage-detail-daily" class="usage-detail-pane" hidden></div>
+        </article>
       </section>
     </main>
 

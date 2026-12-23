@@ -19,7 +19,7 @@ Covers:
 5. Dashboard HTML / JS / CSS contracts:
    - Zero banned visible jargon (`Cookie`, `document.cookie`, `SESSDATA`, `UMO`, `provider_id`, etc.).
    - Zero duplicate HTML IDs, zero inline `on*=`, zero `target="_blank"`, zero `<11.5px` CSS fonts.
-   - `API_ROUTES == 42`, `SETTINGS_SUBPAGES == 7`, `browser.cdp_url` wired, `node --check` passes.
+   - `API_ROUTES == 43`, `SETTINGS_SUBPAGES == 7`, `browser.cdp_url` wired, `node --check` passes.
 """
 
 from __future__ import annotations
@@ -501,7 +501,7 @@ async def test_config_cdp_url_loopback_whitelist_and_ssrf_rejection(tmp_path: Pa
     plugin, api, req_holder = _make_plugin_and_api(tmp_path, store=store, shared_browser=None)
 
     try:
-        assert api.register() == 42
+        assert api.register() == 43
         post_config = next(
             handler
             for route, handler, methods, _desc in plugin.context.registered_web_apis
@@ -550,7 +550,7 @@ async def test_config_cdp_url_loopback_whitelist_and_ssrf_rejection(tmp_path: Pa
 async def test_api_status_exposes_douyin_mainstream_fields_and_merges_cooldown(
     tmp_path: Path,
 ) -> None:
-    """Verify GET /status exposes all 5 new Douyin fields, merges SQLite cooldown, and keeps 42 routes."""
+    """Verify GET /status exposes all 5 new Douyin fields, merges SQLite cooldown, and keeps 43 routes."""
     store = WatchStore(tmp_path / "dy_status_mainstream.sqlite3")
     await store.initialize()
     await store.open_circuit("browser_captcha", "secsdk", cooldown_seconds=1800)
@@ -578,7 +578,7 @@ async def test_api_status_exposes_douyin_mainstream_fields_and_merges_cooldown(
     )
 
     try:
-        assert api.register() == 42
+        assert api.register() == 43
         r_status = await api.api_status()
         assert r_status["status"] == "ok"
         dy = r_status["data"]["accounts"]["douyin"]

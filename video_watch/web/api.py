@@ -943,7 +943,7 @@ def _extract_provider_info(prov: Any, *, active_id: str = "") -> dict[str, Any]:
 
 
 class VideoWatchWebAPI:
-    """Owns and registers all 42 Dashboard Web API routes for `astrbot_plugin_video_watch`."""
+    """Owns and registers all 43 Dashboard Web API routes for `astrbot_plugin_video_watch`."""
 
     def __init__(
         self,
@@ -1009,10 +1009,11 @@ class VideoWatchWebAPI:
             (f"{API_PREFIX}/comment-interact/status", self.api_comment_interact_status, ["GET"], "Read Bilibili comment @-interact status and history"),
             (f"{API_PREFIX}/comment-interact/run", self.api_comment_interact_run, ["POST"], "Trigger one-shot Bilibili comment @-interact poll or dry-run"),
             (f"{API_PREFIX}/ui/theme", self.api_set_ui_theme, ["POST"], "Persist dashboard UI theme preference"),
+            (f"{API_PREFIX}/token-usage", self._handle_token_usage, ["GET"], "Read token usage analytics and recent model call history"),
         ]
 
     def register(self) -> int:
-        """Register all 42 routes on `plugin.context.register_web_api()`."""
+        """Register all 43 routes on `plugin.context.register_web_api()`."""
         ctx = getattr(self.plugin, "context", None)
         register_fn = getattr(ctx, "register_web_api", None) if ctx is not None else None
         if not callable(register_fn):
@@ -5392,3 +5393,117 @@ class VideoWatchWebAPI:
                 payload["douyin"] = {"status": "error", "reason": f"{type(exc).__name__}: {exc}"}
         msg = "已完成一次评论区巡检演练（未真实发送评论）" if dry_run else "已完成一次 B 站评论区 @ 互动巡检"
         return _ok(payload, message=msg)
+
+    # ------------------------------------------------------------------
+    # 43. GET /token-usage
+    # ------------------------------------------------------------------
+
+    async def _handle_token_usage(self) -> dict[str, Any]:
+        """Return structured token consumption analytics, trends, breakdowns, and recent history."""
+        self._require_operator()
+        ensure = getattr(self.plugin, "_ensure_initialized", None)
+        if callable(ensure):
+            await ensure()
+
+        period = self._query_param("period", "7d").strip().lower() or "7d"
+        if period not in ("today", "7d", "30d", "all", "date"):
+            period = "7d"
+        date = self._query_param("date", "").strip()
+        hour = self._query_param("hour", "").strip()
+        scene = self._query_param("scene", "").strip()
+        model = self._query_param("model", "").strip()
+        status = self._query_param("status", "all").strip().lower() or "all"
+        if status not in ("all", "ok", "error", "unconfirmed", "low_cache"):
+            status = "all"
+        q = self._query_param("q", "").strip()
+        limit = _safe_int(self._query_param("limit", "80"), 80, lo=10, hi=200)
+
+        wc = getattr(self.plugin, "watch_config", None)
+        soft_cap = getattr(wc, "daily_token_soft_cap", 120_000) if wc is not None else 120_000
+        hard_cap = getattr(wc, "daily_token_hard_cap", 250_000) if wc is not None else 250_000
+        try:
+            soft_cap = int(soft_cap)
+        except (TypeError, ValueError):
+            soft_cap = 120_000
+        try:
+            hard_cap = int(hard_cap)
+        except (TypeError, ValueError):
+            hard_cap = 250_000
+        budget = {"soft_cap": soft_cap, "hard_cap": hard_cap}
+
+        store = getattr(self.plugin, "store", None)
+        query_fn = getattr(store, "query_token_usage", None) if store is not None else None
+        if not callable(query_fn):
+            now_iso = datetime.now(timezone.utc).isoformat(timespec="seconds")
+            return _ok(
+                {
+                    "ok": True,
+                    "generated_at": now_iso,
+                    "period": period,
+                    "selected_date": date,
+                    "selected_hour": hour,
+                    "timezone": "Asia/Shanghai",
+                    "budget": {"today_tokens": 0, "soft_cap": soft_cap, "hard_cap": hard_cap},
+                    "summary": {
+                        "total_tokens": 0,
+                        "input_tokens": 0,
+                        "uncached_input_tokens": 0,
+                        "cached_input_tokens": 0,
+                        "cache_write_tokens": 0,
+                        "output_tokens": 0,
+                        "reasoning_tokens": 0,
+                        "total_calls": 0,
+                        "ok_calls": 0,
+                        "error_calls": 0,
+                        "reported_calls": 0,
+                        "unconfirmed_calls": 0,
+                        "non_token_calls": 0,
+                        "avg_tokens_per_call": 0.0,
+                        "avg_latency_ms": 0,
+                        "cache_reported_calls": 0,
+                        "cache_input_tokens": 0,
+                        "cache_hit_rate": None,
+                        "confirmed_rate": None,
+                    },
+                    "comparison": {
+                        "label": "",
+                        "prev_total_tokens": 0,
+                        "delta_tokens": 0,
+                        "delta_pct": None,
+                        "prev_total_calls": 0,
+                        "delta_calls": 0,
+                    },
+                    "daily": [],
+                    "hourly": [],
+                    "by_scene": [],
+                    "by_model": [],
+                    "recent": [],
+                    "filters": {"scenes": [], "models": []},
+                }
+            )
+
+        payload = await query_fn(
+            period=period,
+            date=date,
+            hour=hour,
+            scene=scene,
+            model=model,
+            status=status,
+            q=q,
+            limit=limit,
+            budget=budget,
+        )
+
+        usage_recorder = getattr(self.plugin, "usage_recorder", None)
+        refresh_fn = getattr(usage_recorder, "refresh_companion_summary", None)
+        if callable(refresh_fn):
+            try:
+                await refresh_fn()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.debug("refresh_companion_summary inside /token-usage skipped: %s", exc)
+
+        return _ok(payload)
+
+    api_token_usage = _handle_token_usage
