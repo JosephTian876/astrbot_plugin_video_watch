@@ -9,7 +9,7 @@
   <p>
     <a href="https://github.com/AstrBotDevs/AstrBot"><img src="https://img.shields.io/badge/AstrBot-%3E%3D4.27.2-blue" alt="AstrBot"></a>
     <a href="https://www.python.org/"><img src="https://img.shields.io/badge/Python-3.10%2B-3776AB" alt="Python"></a>
-    <a href="./metadata.yaml"><img src="https://img.shields.io/badge/Version-1.5.0-f472b6" alt="Version"></a>
+    <a href="./metadata.yaml"><img src="https://img.shields.io/badge/Version-1.5.1-f472b6" alt="Version"></a>
     <a href="https://github.com/menglimi/astrbot_plugin_private_companion"><img src="https://img.shields.io/badge/Tailored%20for-private__companion-4a7c50" alt="Tailored for private_companion"></a>
     <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-green.svg" alt="License: MIT"></a>
   </p>
@@ -33,6 +33,12 @@
    - 内置「我会陪你刷视频」可视化面板直接对齐 `private_companion` 的 **6 套同款主题**：日间 **庭院 / 晨雾 / 暮色 / 高对比** 与夜间 **夜读 / 深林**（支持顶栏一键切换、跟随系统，并在 AstrBot 沙箱内通过服务端持久化保存），保持一致的温暖排版与零技术术语的引导式大白话配置体验。
 4. **未安装 `private_companion` 亦可优雅独立运行**
    - 如果你尚未安装 `private_companion`，插件的所有被动看片注入、8 个对话工具（含主动刷片、B 站评论区 `@` 主人、全文记忆检索与片段回看）、可视化控制台以及独立兜底主动分享模式均可完整流畅运行，零报错、零强制依赖。
+
+### `v1.5.1` 重点更新
+
+- **插件内「06 用量统计」Token 消耗页与 21 处全链实报计量**：新增 `GET /token-usage` 接口与 6 套主题自适应纯 SVG/CSS 用量看板，覆盖全部 21 处模型调用点（视觉理解、品味复评、角色门禁、挑片、评论互动、主题汇总及决策/语音/向量辅助计量），支持独立缓存命中率、思考 Token 拆列、按日/小时下钻与防公式注入 CSV 导出，同时提供同步非阻塞摘要供 `private_companion` 跨插件聚合。
+- **抖音风控止血、桌面人工验证与本机回环 CDP 接管**：消除验证码误报与熔断死锁（TTL 自动到期/重开清零/导入清持久化熔断），桌面端触发验证保持可见窗口供人工完成验证、无头端明确提示凭据导入；新增仅限本机回环的外部浏览器 `browser.cdp_url` 接管（严格 SSRF/路径穿越校验，严守零自动绕过验证码与不关闭用户标签页红线）。
+- **B 站评论 `@` 并发锁与门禁节拍收口（PR `#48` / Issue `#50`）**：落地 `_run_lock -> _comment_at_lock` 严格单向串行与发评释锁前即时落库、`channel="bilibili"` 禁用通道快失败与平台过滤待看原子租约；优化 `RoleBrowseGate` 零上限提示词清洗、Tier-1 脱敏诊断日志与缓存分键，并彻底隔离后台定时复检与手动/对话/演练刷片。
 
 ### `v1.5.0` 重点更新
 
