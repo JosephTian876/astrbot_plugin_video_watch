@@ -426,6 +426,48 @@ def test_dashboard_css_wcag_aa_contrast_and_mobile_popover() -> None:
     assert "left: 12px;" in mobile_block
     assert "right: 12px;" in mobile_block
 
+    # WCAG AA >= 4.5:1 for Bilibili level badge (--bili-sky-ink on --bili-sky-soft) in light themes
+    courtyard_vars = dict(re.findall(r"(--[a-z0-9-]+)\s*:\s*(#[0-9a-fA-F]{6})\b", theme_blocks["courtyard"].group(1)))
+    assert _hex_contrast(courtyard_vars["--bili-sky-ink"], courtyard_vars["--bili-sky-soft"]) >= 4.5
+    assert re.search(r"\.level-badge\s*\{[^}]*color:\s*var\(--bili-sky-ink\)", css)
+    assert re.search(r"\.level-badge\s*\{[^}]*border-radius:\s*var\(--r-xs\)", css)
+
+    # History detail modal overrides .modal-dialog max-width: 430px & keeps full-bleed non-shrinking cover
+    detail_dialog = re.search(r"\.detail-modal-dialog\s*\{([^}]+)\}", css)
+    assert detail_dialog is not None and "max-width: 680px;" in detail_dialog.group(1)
+    detail_cover = re.search(r"\.detail-cover-wrap\s*\{([^}]+)\}", css)
+    assert detail_cover is not None
+    assert "flex-shrink: 0;" in detail_cover.group(1)
+    assert "aspect-ratio:" not in detail_cover.group(1)
+
+    # Mobile overflow & squish fixes
+    assert re.search(r"\.settings-banner-actions\s*\{[^}]*max-width:\s*100%", css)
+    assert re.search(r"#llm-slots-active-pill\s*\{[^}]*overflow-wrap:\s*anywhere", css)
+    assert re.search(r"\.wizard-footer\s*\{[^}]*flex-wrap:\s*wrap", css)
+    assert ".wizard-footer-btns" in mobile_block
+    assert ".qr-mode-tabs" in mobile_block
+    assert ".platform-header" in mobile_block
+    assert ".usage-toolbar-head" in mobile_block
+
+    # Concentric theme tokens (no hardcoded px radii on key themed chrome)
+    for selector, expected_var in (
+        (r"\.theme-swatch", "var(--r-xs)"),
+        (r"\.tab-index", "var(--r-xs)"),
+        (r"\.section-index", "var(--r-xs)"),
+        (r"\.platform-logo", "var(--r-sm)"),
+        (r"\.info-icon", "var(--r-sm)"),
+        (r"\.icon-close-btn", "var(--r-xs)"),
+    ):
+        m = re.search(selector + r"\s*\{([^}]+)\}", css)
+        assert m is not None and f"border-radius: {expected_var};" in m.group(1), f"{selector} must use {expected_var}"
+
+    # Smooth reduced-motion-safe entrance animations for modals & theme popover
+    assert "@keyframes popover-in" in css
+    assert "@keyframes modal-backdrop-in" in css
+    assert "@keyframes modal-dialog-in" in css
+    assert ".theme-popover:not([hidden])" in css
+    assert ".modal-backdrop:not([hidden]) .modal-dialog" in css
+
 
 def test_dashboard_js_has_diff_save_beforeunload_and_history_seq_guard() -> None:
     js = (PLUGIN_ROOT / "views" / "dashboard" / "app.js").read_text(encoding="utf-8")
