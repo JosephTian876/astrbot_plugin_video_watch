@@ -272,6 +272,8 @@
     const raw = String(mode || "").toLowerCase();
     if (!raw) return "智能理解";
     if (raw.includes("native_video") || raw.includes("stream")) return "原生视频直看";
+    if (raw.includes("audio_cover_stt")) return "纯音轨 STT + 封面";
+    if (raw.includes("audio_cover")) return "纯音轨 + 封面";
     if (raw.includes("stt")) return "多帧画面 + STT 转写";
     if (raw.includes("audio")) return "关键帧 + 音频";
     if (raw.includes("keyframe") || raw.includes("frame")) return "多帧画面 + 字幕";
@@ -696,7 +698,7 @@
       },
       extract: {
         prefer_lowbr: true,
-        max_video_bytes_mb: 25,
+        max_video_bytes_mb: 50,
         max_duration_s: 120,
         analysis_depth: "standard",
         frames_target: 0,
@@ -721,6 +723,7 @@
         taste_provider_id: "",
         use_stt_fallback: true,
         try_native_video: true,
+        native_video_target_mb: 9.5,
         try_native_audio: true,
         thinking_mode: "inherit",
         max_output_tokens: 4096,
@@ -8561,7 +8564,7 @@
           if (hit) cardMatches += 1;
         });
 
-        card.querySelectorAll(".settings-fields-row, .settings-grid, .settings-info-list, .dm-config-box").forEach((grp) => {
+        card.querySelectorAll(".settings-fields-row, .settings-grid, .settings-info-list, .dm-config-box, .media-cap-guide").forEach((grp) => {
           const kids = Array.from(grp.querySelectorAll(itemSelector)).filter(
             (el) => !el.parentElement?.closest(itemSelector)
           );

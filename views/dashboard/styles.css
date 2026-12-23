@@ -3612,6 +3612,90 @@ button.kpi-card:hover {
   line-height: 1.5;
 }
 
+.media-cap-guide {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px 12px 18px;
+  border-radius: var(--r-md);
+  background: var(--surface-muted);
+  border: 1px solid var(--info-border);
+  transition: border-color 0.16s var(--ease-out), background 0.16s var(--ease-out);
+}
+.media-cap-guide::before {
+  content: "";
+  position: absolute;
+  left: 6px;
+  top: 9px;
+  bottom: 9px;
+  width: 3px;
+  border-radius: var(--r-pill);
+  background: var(--info);
+  pointer-events: none;
+}
+.media-cap-guide-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.media-cap-guide-head strong {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--ink-strong);
+  line-height: 1.4;
+}
+.media-cap-guide-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 8px;
+  border-radius: var(--r-pill);
+  background: var(--info-soft);
+  border: 1px solid var(--info-border);
+  color: var(--info);
+  font-size: 11.5px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+.media-cap-guide-grid {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 9px;
+}
+.media-cap-guide-item {
+  background: var(--surface);
+  border-color: var(--line);
+  padding: 10px 11px;
+  gap: 6px;
+  min-width: 0;
+}
+.media-cap-tag {
+  display: inline-flex;
+  align-items: center;
+  align-self: flex-start;
+  padding: 2px 8px;
+  border-radius: var(--r-pill);
+  font-size: 11.5px;
+  font-weight: 700;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+.media-cap-tag.is-download {
+  background: var(--info-soft);
+  border: 1px solid var(--info-border);
+  color: var(--info);
+}
+.media-cap-tag.is-model {
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-border);
+  color: var(--accent-ink);
+}
+.media-cap-tag.is-qq {
+  background: var(--warn-soft);
+  border: 1px solid var(--warn-border);
+  color: var(--warn-ink);
+}
+
 .dm-config-head {
   display: flex;
   align-items: center;
@@ -6741,6 +6825,7 @@ button.kpi-card:hover {
   .grid-3, .provider-grid, .zone-score-grid, .wiz-theme-strip, .history-wall-grid, .interest-buckets-grid, .interest-draft-list { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .ci-bind-form, .wiz-live-facts { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .settings-subnav { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .media-cap-guide-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .usage-hero-grid, .usage-charts-grid { grid-template-columns: minmax(0, 1fr); }
   .usage-recent-filters { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .usage-more-grid, .usage-call-body { grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -6749,7 +6834,7 @@ button.kpi-card:hover {
 @media (max-width: 760px) {
   .topbar-inner, .main-container { width: min(100% - 24px, 760px); }
   .wizard-shell { padding: 16px; }
-  .kpi-strip, .grid-2, .grid-3, .grid-4, .bili-risk-grid, .provider-grid, .provider-picker-card, .preset-grid, .history-grid, .history-wall-grid, .interest-buckets-grid, .interest-draft-list, .result-sections, .selftest-checks, .rg-grid, .wiz-judge-row, .watchlist-add-row, .watchlist-list, .zone-score-grid, .skipped-up-list, .scored-watch-list, .ci-history-list, .ci-bind-form, .guide-toggle-grid, .wiz-verify-grid, .topic-grid, .audit-split, .archive-controls, .wiz-ci-quick-row, .wiz-ci-bind-row, .wiz-eco-grid, .wiz-theme-strip, .settings-subnav, .settings-info-list, .companion-targets-grid, .usage-kpi-grid, .usage-comp-layout, .usage-recent-filters {
+  .kpi-strip, .grid-2, .grid-3, .grid-4, .bili-risk-grid, .provider-grid, .provider-picker-card, .preset-grid, .history-grid, .history-wall-grid, .interest-buckets-grid, .interest-draft-list, .result-sections, .selftest-checks, .rg-grid, .wiz-judge-row, .watchlist-add-row, .watchlist-list, .zone-score-grid, .skipped-up-list, .scored-watch-list, .ci-history-list, .ci-bind-form, .guide-toggle-grid, .wiz-verify-grid, .topic-grid, .audit-split, .archive-controls, .wiz-ci-quick-row, .wiz-ci-bind-row, .wiz-eco-grid, .wiz-theme-strip, .settings-subnav, .settings-info-list, .media-cap-guide-grid, .companion-targets-grid, .usage-kpi-grid, .usage-comp-layout, .usage-recent-filters {
     grid-template-columns: minmax(0, 1fr);
   }
   .wiz-live-facts { grid-template-columns: repeat(2, minmax(0, 1fr)); }

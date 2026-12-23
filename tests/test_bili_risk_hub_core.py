@@ -718,7 +718,7 @@ def test_main_reset_all_runtime_breakers_clears_all_layers(tmp_path: Path) -> No
 
 @pytest.mark.asyncio
 async def test_web_api_status_breaker_reset_config_validation_and_43_routes_invariant(tmp_path: Path) -> None:
-    # Verify _conf_schema.json leaf count == 171 and bilibili_risk has 5 keys
+    # Verify _conf_schema.json leaf count == 172 and bilibili_risk has 5 keys
     schema_path = Path(__file__).resolve().parent.parent / "_conf_schema.json"
     schema_raw = json.loads(schema_path.read_text(encoding="utf-8"))
     assert "bilibili_risk" in schema_raw
@@ -730,7 +730,7 @@ async def test_web_api_status_breaker_reset_config_validation_and_43_routes_inva
         "local_quiet_hours",
     }
     leaf_count = sum(len(sec.get("items") or {}) for sec in schema_raw.values() if isinstance(sec, dict))
-    assert leaf_count == 171
+    assert leaf_count == 172
 
     clk = _FakeClock()
     store = WatchStore(tmp_path / "web_api.sqlite3", clock=clk)

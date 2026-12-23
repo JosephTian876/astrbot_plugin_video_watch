@@ -19,6 +19,7 @@ from PIL import Image, ImageOps
 from ..decision_client import BooleanQuestionSpec, ChoiceQuestionSpec
 
 from ..media import (
+    LocalMediaCache,
     VideoUnderstandingEngine,
     async_media_workdir,
     build_metadata_only_digest,
@@ -45,6 +46,7 @@ from ..providers.base import (
     CaptchaError,
     InvalidMediaRefError,
     LoginWallError,
+    MediaTooLargeError,
     NotFoundError,
     RateLimitError,
     VideoTransportError,
@@ -644,6 +646,8 @@ def build_reactive_override_block(
         if digest.media_type == "video" and digest.duration_s > 0:
             meta_parts.append(f"时长：{digest.duration_s:.1f}秒")
         meta_parts.append(f"解析层：{digest.mode_used}（可信度：{digest.confidence}）")
+        if digest.mode_used in ("audio_cover_fallback", "audio_cover_stt_fallback"):
+            meta_parts.append("降级说明：原视频超本地下载上限，本次基于纯音轨+封面理解")
         if item.from_cache:
             meta_parts.append("命中缓存")
         lines.append(" | ".join(meta_parts))
@@ -884,6 +888,7 @@ class VideoWatchService:
         bili_http_client: BilibiliHttpClient | None = None,
         topic_synthesizer: Any | None = None,
         bridge: Any | None = None,
+        media_cache: LocalMediaCache | None = None,
     ) -> None:
         self.context = context
         self.http_transport = http_transport
@@ -897,6 +902,7 @@ class VideoWatchService:
         self.bridge = bridge
         self.decision_client: Any | None = None
         self.thumb_cache = ThumbnailLruCache(thumb_cache_dir)
+        self.media_cache: LocalMediaCache | None = media_cache
         self.debounce = UrlDebounceCache(ttl_seconds=watch_config.url_debounce_ttl_s)
         self._inflight: dict[str, asyncio.Task[WatchResult]] = {}
         self._recent_session_shares: dict[str, list[dict[str, Any]]] = {}
@@ -1151,6 +1157,7 @@ class VideoWatchService:
         *,
         transport: Any = None,
         local_video_path: Path | None = None,
+        local_audio_path: Path | None = None,
         local_image_paths: list[Path] | None = None,
         analysis_depth: AnalysisDepth,
         persona_taste_profile: str = "",
@@ -1171,6 +1178,8 @@ class VideoWatchService:
             has_varkw = any(
                 p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
             )
+            if local_audio_path is not None and (has_varkw or "local_audio_path" in sig.parameters):
+                kwargs["local_audio_path"] = local_audio_path
             if persona_taste_profile and (has_varkw or "persona_taste_profile" in sig.parameters):
                 kwargs["persona_taste_profile"] = persona_taste_profile
             if taste_provider_id and (has_varkw or "taste_provider_id" in sig.parameters):
@@ -1625,9 +1634,15 @@ class VideoWatchService:
                     if self.watch_config.max_download_bytes <= 0
                     else self.watch_config.max_download_bytes
                 )
+                local_audio_path: Path | None = None
                 dl_exc_note = ""
+                if self.media_cache is not None:
+                    cached_video = self.media_cache.get(mkey)
+                    if cached_video is not None:
+                        local_video_path = cached_video
                 if (
-                    media.preferred_download_urls(prefer_lowbr=self.watch_config.prefer_lowbr)
+                    local_video_path is None
+                    and media.preferred_download_urls(prefer_lowbr=self.watch_config.prefer_lowbr)
                     and provider is not None
                     and hasattr(provider, "download_video")
                 ):
@@ -1647,18 +1662,74 @@ class VideoWatchService:
                                 dl_kwargs["timeout_s"] = float(download_timeout_override)
                         except (TypeError, ValueError):
                             pass
-                    try:
+
+                    async def _run_video_download() -> Path:
                         coro = dl_fn(
                             media,
                             workdir / f"{_safe_thumb_prefix(mkey)}.mp4",
                             **dl_kwargs,
                         )
                         if download_timeout_override is not None and download_timeout_override > 0:
-                            local_video_path = await asyncio.wait_for(
+                            return await asyncio.wait_for(
                                 coro, timeout=float(download_timeout_override)
                             )
+                        return await coro
+
+                    try:
+                        if self.media_cache is not None:
+                            local_video_path, _cache_hit = await self.media_cache.get_or_fetch(
+                                mkey, _run_video_download, suffix=".mp4"
+                            )
                         else:
-                            local_video_path = await coro
+                            local_video_path = await _run_video_download()
+                    except MediaTooLargeError as exc:
+                        dl_exc_note = str(exc) or type(exc).__name__
+                        audio_dl_fn = getattr(provider, "download_audio_only", None)
+                        if callable(audio_dl_fn):
+                            audio_kwargs: dict[str, Any] = {"max_bytes": eff_max_bytes}
+                            if download_timeout_override is not None and download_timeout_override > 0:
+                                try:
+                                    asig = inspect.signature(audio_dl_fn)
+                                    has_avarkw = any(
+                                        p.kind == inspect.Parameter.VAR_KEYWORD
+                                        for p in asig.parameters.values()
+                                    )
+                                    if has_avarkw or "timeout_s" in asig.parameters:
+                                        audio_kwargs["timeout_s"] = float(download_timeout_override)
+                                except (TypeError, ValueError):
+                                    pass
+                            try:
+                                audio_coro = audio_dl_fn(
+                                    media,
+                                    workdir / f"{_safe_thumb_prefix(mkey)}_audio.m4a",
+                                    **audio_kwargs,
+                                )
+                                if download_timeout_override is not None and download_timeout_override > 0:
+                                    local_audio_path = await asyncio.wait_for(
+                                        audio_coro, timeout=float(download_timeout_override)
+                                    )
+                                else:
+                                    local_audio_path = await audio_coro
+                                dl_exc_note = (
+                                    "完整视频超出本地下载体积上限，已自动切换为纯音轨 + 封面理解模式"
+                                )
+                                logger.info(
+                                    "Video download exceeded cap for %s (%s); switched to DASH audio-only + cover fallback.",
+                                    mkey,
+                                    exc,
+                                )
+                            except Exception as audio_exc:
+                                logger.warning(
+                                    "DASH audio-only fallback failed for %s (%s); falling back to Tier-3.5 subtitles/danmaku/cover.",
+                                    mkey,
+                                    audio_exc,
+                                )
+                        else:
+                            logger.warning(
+                                "Video download exceeded cap for %s (%s); falling back to Tier-3.5 subtitles/danmaku/cover.",
+                                mkey,
+                                exc,
+                            )
                     except asyncio.TimeoutError:
                         dl_exc_note = f"视频下载超时（>{float(download_timeout_override or 0):.0f}s）"
                         logger.warning(
@@ -1682,6 +1753,31 @@ class VideoWatchService:
                         taste_provider_id=eff_taste_pid,
                         umo=umo,
                     )
+                elif local_audio_path is not None:
+                    try:
+                        digest = await self._call_understand_engine(
+                            media,
+                            transport=None,
+                            local_video_path=None,
+                            local_audio_path=local_audio_path,
+                            analysis_depth=eff_depth,
+                            persona_taste_profile=eff_profile,
+                            taste_provider_id=eff_taste_pid,
+                            umo=umo,
+                            fallback_reason=dl_exc_note,
+                        )
+                    except Exception as exc:
+                        logger.debug(
+                            "Audio-only fallback engine call failed for %s (%s); using metadata_only.",
+                            mkey,
+                            exc,
+                        )
+                        digest = build_metadata_only_digest(
+                            media,
+                            analysis_depth=eff_depth,
+                            reason=dl_exc_note,
+                        )
+                        digest.cacheable = False
                 else:
                     fallback_reason = dl_exc_note or (
                         "视频流不可用（已保留文案/字幕/弹幕/热评）"

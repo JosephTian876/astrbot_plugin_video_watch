@@ -1772,6 +1772,61 @@ class BilibiliHttpClient:
         )
         return lowbr_urls, video_urls, dash_audio_urls
 
+    async def _fetch_dash_audio_tracks(
+        self, bvid: str, cid: int, *, duration_s: float = 0.0
+    ) -> tuple[list[str], int]:
+        """Fetch smallest-first Bilibili DASH audio track URLs and estimated byte size."""
+        if not bvid or cid <= 0:
+            return [], 0
+        try:
+            payload = await self._api_get(
+                BILI_PLAYURL_WBI_URL,
+                params={
+                    "bvid": bvid,
+                    "cid": cid,
+                    "qn": 16,
+                    "fnval": 16,
+                },
+                signed=True,
+            )
+            if int(payload.get("code", -1)) != 0:
+                return [], 0
+            data = payload.get("data") if isinstance(payload.get("data"), Mapping) else {}
+            dash = data.get("dash")
+            if not isinstance(dash, Mapping):
+                return [], 0
+            audios = [a for a in (dash.get("audio") or []) if isinstance(a, Mapping)]
+            if not audios:
+                return [], 0
+            audios.sort(key=lambda a: int(a.get("bandwidth") or 0))
+            audio_urls: list[str] = []
+            for track in audios[:2]:
+                for cand in (
+                    track.get("baseUrl"),
+                    track.get("base_url"),
+                    *(track.get("backupUrl") or ()),
+                    *(track.get("backup_url") or ()),
+                ):
+                    if isinstance(cand, str):
+                        u = normalize_bili_url(cand)
+                        if u.startswith("https://") and u not in audio_urls:
+                            audio_urls.append(u)
+            eff_dur = float(dash.get("duration") or duration_s or 0.0)
+            min_bw = int(audios[0].get("bandwidth") or 0)
+            est_bytes = (
+                int((min_bw * eff_dur / 8.0) * 1.05)
+                if (eff_dur > 0 and min_bw > 0)
+                else 0
+            )
+            return audio_urls, est_bytes
+        except Exception as exc:
+            logger.debug(
+                "Bilibili DASH audio-only playurl fetch failed for %s: %s",
+                bvid,
+                _format_error_detail(exc),
+            )
+            return [], 0
+
     async def fetch_cover_url(self, bvid: str) -> str:
         """Lightweight metadata lookup returning only the normalized HTTPS cover URL for a BV video."""
         cleaned = str(bvid or "").strip()
@@ -2446,6 +2501,49 @@ class BilibiliHttpClient:
         finally:
             vid_tmp.unlink(missing_ok=True)
             aud_tmp.unlink(missing_ok=True)
+
+    async def download_audio_only(
+        self,
+        media: VideoMedia,
+        dest_path: str | Path,
+        *,
+        max_bytes: int | None = None,
+        timeout_s: float | None = None,
+    ) -> Path:
+        """Download only the smallest Bilibili DASH audio track within `max_bytes`.
+
+        Used as an automatic fallback when even the lowest-bitrate full video stream
+        exceeds `max_download_bytes` (e.g. long concerts/podcasts whose 64kbps audio
+        still fits comfortably under the download cap).
+        """
+        raw_cap = int(
+            self.config.max_download_bytes if max_bytes is None else max_bytes
+        )
+        cap = -1 if raw_cap <= 0 else max(1_024, raw_cap)
+        dst = Path(dest_path)
+
+        audio_urls = [
+            u
+            for raw in (media.dash_audio_urls or ())
+            if (u := normalize_bili_url(str(raw))) and u.startswith("https://")
+        ]
+        if not audio_urls and media.bvid and media.cid > 0:
+            fetched_urls, _est_audio = await self._fetch_dash_audio_tracks(
+                media.bvid, media.cid, duration_s=media.duration_s
+            )
+            if fetched_urls:
+                audio_urls = fetched_urls
+                media.dash_audio_urls = list(fetched_urls)
+
+        if not audio_urls:
+            raise MediaDownloadError(
+                f"No Bilibili DASH audio tracks available for {media.media_id}"
+            )
+
+        saved_path, _ = await self._stream_cdn_file(
+            audio_urls, dst, max_bytes=cap, timeout_s=timeout_s
+        )
+        return saved_path
 
     async def _verify_h264_if_probeable(self, file_path: Path) -> None:
         """If ffprobe is available and reports a real non-H.264 video codec, reject cleanly."""

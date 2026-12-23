@@ -55,6 +55,7 @@ if __package__:
     )
     from .video_watch.decision_client import AstrBotDecisionClient
     from .video_watch.media import (
+        LocalMediaCache,
         VideoUnderstandingEngine,
         async_media_workdir,
         configure_ffmpeg_concurrency,
@@ -63,6 +64,7 @@ if __package__:
     )
     from .video_watch.media.embedding import embed_text_fail_open
     from .video_watch.models import (
+        DEFAULT_MAX_DOWNLOAD_MB,
         UNLIMITED_CAP,
         VALID_ANALYSIS_DEPTHS,
         AnalysisDepth,
@@ -71,6 +73,7 @@ if __package__:
         format_cap_display,
         is_unlimited_cap,
         make_media_key,
+        native_video_target_mb_to_bytes,
         parse_cap_int,
     )
     from .video_watch.provider_guard import host_chat_providers_ready
@@ -150,6 +153,7 @@ else:
     )
     from video_watch.decision_client import AstrBotDecisionClient
     from video_watch.media import (
+        LocalMediaCache,
         VideoUnderstandingEngine,
         async_media_workdir,
         configure_ffmpeg_concurrency,
@@ -158,6 +162,7 @@ else:
     )
     from video_watch.media.embedding import embed_text_fail_open
     from video_watch.models import (
+        DEFAULT_MAX_DOWNLOAD_MB,
         UNLIMITED_CAP,
         VALID_ANALYSIS_DEPTHS,
         AnalysisDepth,
@@ -166,6 +171,7 @@ else:
         format_cap_display,
         is_unlimited_cap,
         make_media_key,
+        native_video_target_mb_to_bytes,
         parse_cap_int,
     )
     from video_watch.provider_guard import host_chat_providers_ready
@@ -406,7 +412,9 @@ def build_watch_config(
     comments_count = _int(ext, "comments_count", 8, lo=0) if fetch_comments else 0
     daily_watch_limit = parse_cap_int(pro.get("daily_watch_limit"), 20, min_positive=1)
     daily_share_limit = parse_cap_int(pro.get("daily_share_limit"), 5, min_positive=0)
-    max_video_mb = parse_cap_int(ext.get("max_video_bytes_mb"), 25, min_positive=1)
+    max_video_mb = parse_cap_int(
+        ext.get("max_video_bytes_mb"), DEFAULT_MAX_DOWNLOAD_MB, min_positive=1
+    )
     max_duration_s = parse_cap_int(ext.get("max_duration_s"), 120, min_positive=10)
     cache_ttl_hours = _int(reac, "cache_ttl_hours", 24, lo=0)
     captcha_cooldown_min = _int(pol, "captcha_cooldown_minutes", 120, lo=1)
@@ -431,6 +439,9 @@ def build_watch_config(
         "frame_max_edge": _int(ext, "frame_max_edge", 0, lo=0),
         "native_video_max_duration_s": (
             float(UNLIMITED_CAP) if is_unlimited_cap(max_duration_s) else float(max_duration_s)
+        ),
+        "native_video_target_bytes": native_video_target_mb_to_bytes(
+            und.get("native_video_target_mb")
         ),
         "max_download_bytes": (
             UNLIMITED_CAP if is_unlimited_cap(max_video_mb) else max_video_mb * 1_000_000
@@ -782,6 +793,7 @@ class VideoWatchPlugin(Star):
         self._bili_cookie_check_interval_s: float = 21600.0
 
         self.understand_engine: VideoUnderstandingEngine | None = None
+        self.media_cache: LocalMediaCache | None = None
         self.decision_client: AstrBotDecisionClient | None = None
         self.bridge: CompanionBridge = CompanionBridge(self.context, self.bridge_config)
         self.role_gate: RoleBrowseGate | None = None
@@ -1164,8 +1176,11 @@ class VideoWatchPlugin(Star):
         # 3. Unified multimodal engine, decision client, companion bridge, role gate, topic synthesizer, reactive, proactive & comment interactor
         self.comment_interact_config = CommentInteractConfig.from_plugin_config(self.config)
         self.topic_digest_config = TopicDigestConfig.from_plugin_config(self.config)
+        self.media_cache = LocalMediaCache(self.data_dir / "cache" / "media")
         self.decision_client = AstrBotDecisionClient(self.context, self.watch_config)
-        self.understand_engine = VideoUnderstandingEngine(self.context, self.watch_config)
+        self.understand_engine = VideoUnderstandingEngine(
+            self.context, self.watch_config, media_cache=self.media_cache
+        )
         self.bridge = CompanionBridge(self.context, self.bridge_config)
         role_gate_kwargs: dict[str, Any] = {
             "bridge": self.bridge,
@@ -1198,6 +1213,7 @@ class VideoWatchPlugin(Star):
             watch_config=self.watch_config,
             reactive_config=self.reactive_config,
             thumb_cache_dir=self.data_dir / "cache" / "thumbs",
+            media_cache=self.media_cache,
         )
         self.reactive.bridge = self.bridge  # type: ignore[attr-defined]
         self.reactive.topic_synthesizer = self.topic_synthesizer  # type: ignore[attr-defined]
@@ -1523,6 +1539,7 @@ class VideoWatchPlugin(Star):
             ("Bilibili comment client", self.bili_comment_client),
             ("Bilibili HTTP client", self.bili_http_client),
             ("Bilibili auth manager", self.bili_auth),
+            ("Local media cache", getattr(self, "media_cache", None)),
             ("SQLite store", self.store),
         ):
             if obj is not None and callable(getattr(obj, "close", None)):
@@ -2186,22 +2203,27 @@ class VideoWatchPlugin(Star):
         if media.media_type == "note":
             return "该作品是图文动态而非视频，无法按时间片段回看。"
 
-        async with async_media_workdir(self.watch_config.temp_dir or None) as workdir:
-            video_dst = workdir / f"rewatch_{platform}_{media.media_id}.mp4"
-            try:
-                video_path = await provider.download_video(
-                    media,
-                    video_dst,
-                    max_bytes=max(self.watch_config.max_download_bytes, 40_000_000),
-                    prefer_lowbr=self.watch_config.prefer_lowbr,
-                )
-            except Exception as exc:
-                logger.warning("[%s] rewatch_video_segment download failed: %s", PLUGIN_NAME, exc)
-                return f"下载视频流失败，无法回看 {s_sec}s-{e_sec}s 片段：{exc}"
+        media_cache = getattr(self, "media_cache", None)
+        cache_mkey = (
+            make_media_key(
+                media.platform,
+                media.media_id,
+                page=max(1, int(getattr(media, "page_num", 1) or 1)),
+            )
+            if media.media_id
+            else media.media_key
+        )
+        rewatch_max_bytes = (
+            -1
+            if self.watch_config.max_download_bytes <= 0
+            else max(self.watch_config.max_download_bytes, 40_000_000)
+        )
 
+        cached_video = media_cache.get(cache_mkey) if media_cache is not None else None
+        if cached_video is not None:
             try:
                 res = await self.understand_engine.inspect_video_segment(
-                    video_path,
+                    cached_video,
                     media,
                     start_s=s_sec,
                     end_s=e_sec,
@@ -2210,6 +2232,40 @@ class VideoWatchPlugin(Star):
             except Exception as exc:
                 logger.warning("[%s] rewatch_video_segment inspect failed: %s", PLUGIN_NAME, exc)
                 return f"片段精查失败：{exc}"
+        else:
+            async with async_media_workdir(self.watch_config.temp_dir or None) as workdir:
+                video_dst = workdir / f"rewatch_{platform}_{media.media_id}.mp4"
+
+                async def _do_rewatch_download() -> Path:
+                    return await provider.download_video(
+                        media,
+                        video_dst,
+                        max_bytes=rewatch_max_bytes,
+                        prefer_lowbr=self.watch_config.prefer_lowbr,
+                    )
+
+                try:
+                    if media_cache is not None:
+                        video_path, _cache_hit = await media_cache.get_or_fetch(
+                            cache_mkey, _do_rewatch_download, suffix=".mp4"
+                        )
+                    else:
+                        video_path = await _do_rewatch_download()
+                except Exception as exc:
+                    logger.warning("[%s] rewatch_video_segment download failed: %s", PLUGIN_NAME, exc)
+                    return f"下载视频流失败，无法回看 {s_sec}s-{e_sec}s 片段：{exc}"
+
+                try:
+                    res = await self.understand_engine.inspect_video_segment(
+                        video_path,
+                        media,
+                        start_s=s_sec,
+                        end_s=e_sec,
+                        question=q_text,
+                    )
+                except Exception as exc:
+                    logger.warning("[%s] rewatch_video_segment inspect failed: %s", PLUGIN_NAME, exc)
+                    return f"片段精查失败：{exc}"
 
         finding = str(res.get("finding") or "uncertain")
         evidence = str(res.get("evidence") or "").strip()

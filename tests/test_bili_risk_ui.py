@@ -73,15 +73,15 @@ def test_bili_risk_overview_card_and_5_settings_controls() -> None:
         assert f'id="{elem_id}"' in bili_adv_html, f"Missing #{elem_id} in #settings-page-bili-advanced"
         assert f'data-cfg="{cfg_key}"' in bili_adv_html, f"Missing data-cfg={cfg_key}"
 
-    # 3. Exact data-cfg counts (FORM_CFG == 143, DATA_CFG == 144, zero duplicates)
+    # 3. Exact data-cfg counts (FORM_CFG == 144, DATA_CFG == 145, zero duplicates)
     m_form = re.search(r'<form[^>]*id="settings-form"[\s\S]*?</form>', html)
     assert m_form is not None
     form_keys = re.findall(r'data-cfg="([^"]+)"', m_form.group(0))
     all_keys = re.findall(r'data-cfg="([^"]+)"', html)
     assert {k: c for k, c in Counter(form_keys).items() if c > 1} == {}
     assert {k: c for k, c in Counter(all_keys).items() if c > 1} == {}
-    assert len(form_keys) == 143
-    assert len(all_keys) == 144
+    assert len(form_keys) == 144
+    assert len(all_keys) == 145
 
     # 4. JS wiring uses existing singular `breaker/reset` route + offline mock support
     for js_tok in (

@@ -55,6 +55,39 @@ ALL_DECISION_SCENES: tuple[str, ...] = (
 VALID_DECISION_SCENES: frozenset[str] = frozenset(ALL_DECISION_SCENES)
 
 UNLIMITED_CAP: int = -1
+DEFAULT_MAX_DOWNLOAD_MB: int = 50
+DEFAULT_NATIVE_VIDEO_TARGET_MB: float = 9.5
+MIN_NATIVE_VIDEO_TARGET_MB: float = 2.0
+MAX_NATIVE_VIDEO_TARGET_MB: float = 14.0
+
+
+def clamp_native_video_target_mb(
+    raw: Any,
+    default: float = DEFAULT_NATIVE_VIDEO_TARGET_MB,
+) -> float:
+    """Parse and clamp `understanding.native_video_target_mb` into `[2.0, 14.0]` MB."""
+    fallback = max(
+        MIN_NATIVE_VIDEO_TARGET_MB,
+        min(MAX_NATIVE_VIDEO_TARGET_MB, float(default)),
+    )
+    if raw is None or isinstance(raw, bool):
+        return round(fallback, 2)
+    try:
+        val = float(raw)
+        if not math.isfinite(val):
+            return round(fallback, 2)
+    except (TypeError, ValueError):
+        return round(fallback, 2)
+    clamped = max(MIN_NATIVE_VIDEO_TARGET_MB, min(MAX_NATIVE_VIDEO_TARGET_MB, val))
+    return round(clamped, 2)
+
+
+def native_video_target_mb_to_bytes(
+    raw: Any,
+    default: float = DEFAULT_NATIVE_VIDEO_TARGET_MB,
+) -> int:
+    """Convert `native_video_target_mb` (clamped 2.0–14.0 MB) to decimal bytes."""
+    return int(round(clamp_native_video_target_mb(raw, default=default) * 1_000_000))
 
 
 def is_unlimited_cap(value: int | float | None) -> bool:
@@ -1144,7 +1177,7 @@ class WatchConfig:
     frame_max_edge: int = 0
     native_video_max_duration_s: float = 120.0
     native_video_target_bytes: int = 9_500_000
-    max_download_bytes: int = 25_000_000
+    max_download_bytes: int = 50_000_000
     max_video_duration_s: float = 300.0
     max_note_images: int = 6
     comment_count: int = 8
@@ -1257,6 +1290,11 @@ class WatchConfig:
     # Bilibili account-level risk governance (P0/P1/P2)
     bilibili_risk: BilibiliRiskConfig = field(default_factory=BilibiliRiskConfig)
 
+    @property
+    def native_video_target_mb(self) -> float:
+        """Configured native video compression target in decimal MB."""
+        return round(max(0, int(self.native_video_target_bytes)) / 1_000_000, 2)
+
     @classmethod
     def from_mapping(cls, cfg: Mapping[str, Any] | None) -> WatchConfig:
         if not cfg:
@@ -1322,7 +1360,11 @@ class WatchConfig:
         if "fetch_comments" in extract and not _safe_bool(extract.get("fetch_comments"), True):
             flat["comment_count"] = 0
         if "max_video_bytes_mb" in extract and "max_download_bytes" not in flat:
-            mb_cap = parse_cap_int(extract.get("max_video_bytes_mb"), 25, min_positive=1)
+            mb_cap = parse_cap_int(
+                extract.get("max_video_bytes_mb"),
+                DEFAULT_MAX_DOWNLOAD_MB,
+                min_positive=1,
+            )
             flat["max_download_bytes"] = (
                 UNLIMITED_CAP if is_unlimited_cap(mb_cap) else mb_cap * 1_000_000
             )
@@ -1360,6 +1402,14 @@ class WatchConfig:
                 flat[dst_k] = understanding[src_k]
         if "try_native_audio" in flat and "enable_native_audio" not in flat:
             flat["enable_native_audio"] = flat["try_native_audio"]
+        if "native_video_target_mb" in understanding and "native_video_target_bytes" not in flat:
+            flat["native_video_target_bytes"] = native_video_target_mb_to_bytes(
+                understanding.get("native_video_target_mb")
+            )
+        elif "native_video_target_mb" in flat and "native_video_target_bytes" not in flat:
+            flat["native_video_target_bytes"] = native_video_target_mb_to_bytes(
+                flat.get("native_video_target_mb")
+            )
 
         # Browser
         for src_k, dst_k in (
