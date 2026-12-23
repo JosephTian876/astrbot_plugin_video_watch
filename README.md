@@ -9,7 +9,7 @@
   <p>
     <a href="https://github.com/AstrBotDevs/AstrBot"><img src="https://img.shields.io/badge/AstrBot-%3E%3D4.27.2-blue" alt="AstrBot"></a>
     <a href="https://www.python.org/"><img src="https://img.shields.io/badge/Python-3.10%2B-3776AB" alt="Python"></a>
-    <a href="./metadata.yaml"><img src="https://img.shields.io/badge/Version-1.5.1-f472b6" alt="Version"></a>
+    <a href="./metadata.yaml"><img src="https://img.shields.io/badge/Version-1.5.2-f472b6" alt="Version"></a>
     <a href="https://github.com/menglimi/astrbot_plugin_private_companion"><img src="https://img.shields.io/badge/Tailored%20for-private__companion-4a7c50" alt="Tailored for private_companion"></a>
     <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-green.svg" alt="License: MIT"></a>
   </p>
@@ -33,6 +33,11 @@
    - 内置「我会陪你刷视频」可视化面板直接对齐 `private_companion` 的 **6 套同款主题**：日间 **庭院 / 晨雾 / 暮色 / 高对比** 与夜间 **夜读 / 深林**（支持顶栏一键切换、跟随系统，并在 AstrBot 沙箱内通过服务端持久化保存），保持一致的温暖排版与零技术术语的引导式大白话配置体验。
 4. **未安装 `private_companion` 亦可优雅独立运行**
    - 如果你尚未安装 `private_companion`，插件的所有被动看片注入、8 个对话工具（含主动刷片、B 站评论区 `@` 主人、全文记忆检索与片段回看）、可视化控制台以及独立兜底主动分享模式均可完整流畅运行，零报错、零强制依赖。
+
+### `v1.5.2` 重点更新
+
+- **B 站评论区阿瓦隆 `state=17` 发前预检与双视角可见性核验（Issue `#51`）**：评论互动看片前先核查原评论状态（提前跳过已删除 / 仅自己可见目标，省看片 Token 且不扣回复额度）；`replied_comments` 幂等扩展 7 列记录 `posted_rpid`/`root_rpid`/`visibility_status`/`remote_state`（零串扰 `comment_verifications` 分享配额）；支持发后 T+0 拦截虚报回写及 `/x/v2/reply/reply` 顶层与楼中楼隔离游客双视角 CP1/CP2 异步回检。
+- **请求加固与控制台一键重新核对可见性**：`POST /x/v2/reply/add` 补齐精确视频页 `Referer` 并将错误码 `12006` 纳入永久跳过；控制台评论互动区新增诚实可见性状态徽标与单条/批量一键重新核对可见性按钮（严格兼容历史 `posted_rpid=0` 记录零污染）。
 
 ### `v1.5.1` 重点更新
 

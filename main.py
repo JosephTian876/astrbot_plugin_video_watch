@@ -349,7 +349,7 @@ def _set_event_flag(event: Any, key: str, value: bool) -> None:
 
 PLUGIN_NAME = "astrbot_plugin_video_watch"
 LEGACY_PLUGIN_NAME = "astrbot_plugin_douyin_watch"
-PLUGIN_VERSION = "1.5.1"
+PLUGIN_VERSION = "1.5.2"
 
 
 def build_watch_config(
