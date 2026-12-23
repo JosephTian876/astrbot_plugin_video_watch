@@ -351,3 +351,29 @@ def test_room_media_route_name_and_friendly_role_label(tmp_path):
     assert "小晴" in label
     assert ctx["user_id"] not in label
     assert ctx["account_id"] not in label
+
+
+def test_room_media_dashboard_assets_and_standalone_mock():
+    from pathlib import Path
+    import re
+
+    root = Path(__file__).resolve().parent.parent
+    css = (root / "views" / "dashboard" / "styles.css").read_text(encoding="utf-8")
+    js = (root / "views" / "dashboard" / "app.js").read_text(encoding="utf-8")
+
+    panel_match = re.search(r"#room-access-panel\s*\{([^}]+)\}", css)
+    assert panel_match is not None
+    assert "border-radius: var(--r-md);" in panel_match.group(1)
+    assert "border-radius: 14px;" not in panel_match.group(1)
+
+    # Touch target min-height must stay inside coarse/mobile media query so desktop rows align
+    assert re.search(r"@media\s*\(pointer:\s*coarse\),\s*\(max-width:\s*760px\)\s*\{[^}]*\.room-access\s+\.btn\s*\{\s*min-height:\s*40px;\s*\}", css)
+    assert not re.search(r"(?m)^\.room-access\s+\.btn\s*\{\s*min-height:\s*40px;\s*\}", css)
+
+    # Standalone mock bridge implements bilibili/room-access with grant/revoke/duration_options
+    mock_start = js.index("function createStandaloneMockBridge()")
+    mock_end = js.index("3. Application State", mock_start)
+    mock_block = js[mock_start:mock_end]
+    assert 'clean === "bilibili/room-access"' in mock_block
+    assert "duration_options" in mock_block
+    assert "roomAccessGrants" in mock_block

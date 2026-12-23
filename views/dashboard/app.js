@@ -1221,6 +1221,7 @@
         },
       ],
       archivedCount: 0,
+      roomAccessGrants: {},
     };
 
     function mergeDeep(target, patch) {
@@ -2193,6 +2194,7 @@
         }
         if (clean === "auth/bilibili/logout") {
           mockState.biliLoggedIn = false;
+          mockState.roomAccessGrants = {};
           return { logged_out: true };
         }
         if (clean === "auth/douyin/logout") {
@@ -2575,6 +2577,64 @@
           mockState.biliRisk.account_backoff_streak = 0;
           mockState.biliRisk.shadow_hidden_streak = 0;
           return { cleared: true };
+        }
+        if (clean === "bilibili/room-access") {
+          const durationOptions = ["2h", "24h", "never"];
+          if (!mockState.biliLoggedIn) {
+            mockState.roomAccessGrants = {};
+            return { available: false, targets: [], duration_options: durationOptions };
+          }
+          const action = String(body.action || "list").trim();
+          const selector = String(body.selector || "").trim();
+          const demoTargets = mockCompanionTargets
+            .filter((t) => t.proactive_authorized)
+            .map((t, idx) => ({
+              selector: `mock-room-${t.id}`,
+              label: `${t.role_name || "演示角色"} · qq · 账号 …0001 · 私聊 …${String(t.id).slice(-4)} · demo0${idx + 1}`,
+            }));
+          const validSelectors = new Set(demoTargets.map((t) => t.selector));
+          const nowMs = Date.now();
+          for (const [key, grant] of Object.entries(mockState.roomAccessGrants)) {
+            if (!validSelectors.has(key) || (grant && !grant.never_expire && Number(grant.expires_at_ms || 0) <= nowMs)) {
+              delete mockState.roomAccessGrants[key];
+            }
+          }
+          if (action === "grant") {
+            if (!validSelectors.has(selector)) throw new Error("未找到对应的私聊窗口");
+            const rawDur = String(body.duration || "2h").trim();
+            const mode = durationOptions.includes(rawDur) ? rawDur : "2h";
+            const neverExpire = mode === "never";
+            const ttlSec = mode === "24h" ? 86400 : 7200;
+            mockState.roomAccessGrants[selector] = {
+              duration_mode: mode,
+              never_expire: neverExpire,
+              expires_at_ms: neverExpire ? null : nowMs + ttlSec * 1000,
+            };
+          } else if (action === "revoke") {
+            if (!validSelectors.has(selector)) throw new Error("未找到对应的私聊窗口");
+            delete mockState.roomAccessGrants[selector];
+          }
+          const targets = demoTargets.map((t) => {
+            const grant = mockState.roomAccessGrants[t.selector] || null;
+            const active = Boolean(grant);
+            const neverExpire = Boolean(grant && grant.never_expire);
+            const secondsLeft = (!grant || neverExpire)
+              ? 0
+              : Math.max(0, Math.ceil((Number(grant.expires_at_ms || 0) - Date.now()) / 1000));
+            return {
+              selector: t.selector,
+              active,
+              label: t.label,
+              seconds_left: secondsLeft,
+              duration_mode: grant ? grant.duration_mode : "",
+              never_expire: neverExpire,
+            };
+          });
+          return {
+            available: true,
+            targets,
+            duration_options: durationOptions,
+          };
         }
         if (clean === "ui/theme") {
           mockState.uiTheme = normalizeThemeChoice(body.theme);

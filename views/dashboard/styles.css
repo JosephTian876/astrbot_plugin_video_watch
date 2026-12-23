@@ -1445,12 +1445,11 @@ button.kpi-card:hover {
 
 .room-access, .room-access .dm-strip-info { min-width: 0; }
 .room-access .dm-strip { flex-wrap: wrap; }
-.room-access .btn { min-height: 40px; }
 #room-access-panel {
   margin-top: 10px;
   padding: 14px;
   border: 1px solid var(--line);
-  border-radius: 14px;
+  border-radius: var(--r-md);
   background: var(--surface-muted);
   line-height: 1.65;
   overflow-wrap: anywhere;
@@ -1483,6 +1482,9 @@ button.kpi-card:hover {
 }
 .room-access-entry span { min-width: 0; flex: 1 1 10rem; }
 #room-access-refresh { margin-top: 6px; }
+@media (pointer: coarse), (max-width: 760px) {
+  .room-access .btn { min-height: 40px; }
+}
 @media (prefers-reduced-motion: no-preference) {
   #room-access-panel:not([hidden]) { animation: room-access-open 160ms ease-out; }
   @keyframes room-access-open {
