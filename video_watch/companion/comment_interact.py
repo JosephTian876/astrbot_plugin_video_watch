@@ -906,6 +906,7 @@ class BilibiliCommentInteractor:
         sleep_fn: Callable[[float], Awaitable[None]] | None = None,
         web_search_fn: Callable[[str], Awaitable[str] | str] | None = None,
         watch_config: Any | None = None,
+        comment_verifier: Any | None = None,
     ) -> None:
         self.comment_client = comment_client
         self.watch_service = watch_service
@@ -922,6 +923,7 @@ class BilibiliCommentInteractor:
         self._sleep = sleep_fn or asyncio.sleep
         self._web_search_fn = web_search_fn
         self._watch_config = watch_config
+        self.comment_verifier = comment_verifier
         self.decision_client: Any | None = None
 
         self._task: asyncio.Task[None] | None = None
@@ -2035,6 +2037,152 @@ class BilibiliCommentInteractor:
         )
         return decision, reply_text, reason, provider_id, provider_source
 
+    @staticmethod
+    def _coerce_optional_int(raw: Any) -> int | None:
+        if raw is None or isinstance(raw, bool):
+            return None
+        try:
+            return int(raw)
+        except (TypeError, ValueError):
+            return None
+
+    async def _inspect_target_comment_safe(
+        self,
+        item: CommentInboxItem,
+    ) -> dict[str, Any] | None:
+        """Pre-flight check whether the incoming Bilibili comment is still publicly visible (fail-open)."""
+        inspect_fn = getattr(self.comment_client, "inspect_target_comment", None)
+        if not callable(inspect_fn):
+            return None
+        try:
+            res = inspect_fn(
+                oid=item.oid,
+                rpid=item.rpid,
+                reply_type=item.reply_type,
+                root_id=item.root_id,
+            )
+            if inspect.isawaitable(res):
+                res = await res
+            return dict(res) if isinstance(res, Mapping) else None
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.debug(
+                "Pre-flight inspect_target_comment failed for rpid=%s (fail-open): %s",
+                item.rpid,
+                exc,
+            )
+            return None
+
+    @classmethod
+    def _format_target_hidden_reason(cls, inspect_res: Mapping[str, Any]) -> str:
+        code = cls._coerce_optional_int(inspect_res.get("code"))
+        remote_state = cls._coerce_optional_int(inspect_res.get("remote_state"))
+        reason_key = str(inspect_res.get("reason") or "").strip().lower()
+        if code in (12006, 12022) or reason_key == "deleted_or_hidden":
+            code_tag = code if code is not None else 12006
+            return f"原评论已删除或仅作者可见（code={code_tag}），已跳过看片与回复"
+        if remote_state == 17 or reason_key == "shadow_hidden":
+            st_tag = remote_state if remote_state is not None else 17
+            return f"原评论被系统隐藏仅作者可见（state={st_tag}），已跳过看片与回复"
+        if remote_state == 11 or reason_key == "under_review":
+            return "原评论正在审核中（state=11），暂跳过看片与回复"
+        return f"原评论当前不可见（{reason_key or 'hidden'}），已跳过看片与回复"
+
+    async def _post_comment_reply_safe(
+        self,
+        item: CommentInboxItem,
+        reply_text: str,
+    ) -> dict[str, Any]:
+        """Call `comment_client.post_comment_reply` forwarding `bvid` when supported."""
+        post_fn = self.comment_client.post_comment_reply
+        pass_bvid = False
+        if item.bvid:
+            try:
+                sig = inspect.signature(post_fn)
+                pass_bvid = "bvid" in sig.parameters or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                )
+            except (TypeError, ValueError):
+                pass_bvid = False
+        if pass_bvid:
+            try:
+                res = await post_fn(item, reply_text, bvid=item.bvid)
+                return dict(res) if isinstance(res, Mapping) else {}
+            except TypeError:
+                pass
+        res = await post_fn(item, reply_text)
+        return dict(res) if isinstance(res, Mapping) else {}
+
+    @classmethod
+    def _classify_t0_reply_visibility(
+        cls,
+        post_res: Mapping[str, Any],
+    ) -> tuple[str, int | None, str]:
+        """Derive T+0 visibility status from `/x/v2/reply/add` response fields."""
+        posted_rpid = cls._coerce_optional_int(post_res.get("rpid")) or 0
+        reply_state = cls._coerce_optional_int(post_res.get("reply_state"))
+        reply_invisible = bool(post_res.get("reply_invisible"))
+        reply_folded = bool(post_res.get("reply_folded"))
+
+        if reply_state == 17 or reply_invisible or (reply_state is not None and reply_state not in (0, 11)):
+            eff_state = reply_state if reply_state is not None else (17 if reply_invisible else None)
+            detail = f"t0:reply_add(state={eff_state},invisible={int(reply_invisible)})"
+            return "shadow_hidden", eff_state, detail
+        if reply_state == 11:
+            return "under_review", 11, "t0:reply_add(state=11)"
+        if reply_folded:
+            eff_state = reply_state if reply_state is not None else 0
+            return "folded", eff_state, f"t0:reply_add(state={eff_state},folded=1)"
+        if posted_rpid > 0:
+            detail = (
+                f"t0:reply_add(state={reply_state})"
+                if reply_state is not None
+                else "t0:reply_add(awaiting_verify)"
+            )
+            return "pending", reply_state, detail
+        return "", reply_state, ""
+
+    async def _schedule_interaction_verification_safe(
+        self,
+        *,
+        source_rpid: int,
+        oid: int,
+        posted_rpid: int,
+        reply_type: int,
+        root_rpid: int,
+        bvid: str,
+    ) -> bool:
+        """Schedule asynchronous CP1+CP2 interaction visibility verification (fail-open)."""
+        if int(posted_rpid or 0) <= 0 or self.comment_verifier is None:
+            return False
+        sched_fn = getattr(self.comment_verifier, "schedule_interaction_verification", None)
+        if not callable(sched_fn):
+            return False
+        try:
+            res = sched_fn(
+                source_rpid=int(source_rpid),
+                oid=int(oid),
+                posted_rpid=int(posted_rpid),
+                reply_type=int(reply_type or 1),
+                root_rpid=int(root_rpid or 0),
+                bvid=str(bvid or ""),
+                platform="bilibili",
+            )
+            if inspect.isawaitable(res):
+                res = await res
+            return bool(res)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.debug(
+                "Scheduling interaction visibility verification failed for source_rpid=%s posted_rpid=%s: %s",
+                source_rpid,
+                posted_rpid,
+                exc,
+            )
+            return False
+
     async def _safe_record_interaction(
         self,
         item: CommentInboxItem,
@@ -2046,8 +2194,30 @@ class BilibiliCommentInteractor:
         companion_umo: str = "",
         bound_user_label: str = "",
         provider_used: str = "",
+        reply_type: int | None = None,
+        root_rpid: int | None = None,
+        posted_rpid: int | None = None,
+        visibility_status: str = "",
+        remote_state: int | None = None,
+        visibility_checked_at: float | None = None,
+        visibility_detail: str = "",
     ) -> None:
         fn = self.store.record_comment_interaction
+        eff_reply_type = int(item.reply_type or 1) if reply_type is None else int(reply_type)
+        eff_root_rpid = (
+            int(item.root_id or item.rpid or 0)
+            if root_rpid is None
+            else max(0, int(root_rpid))
+        )
+        vis_kwargs: dict[str, Any] = {
+            "reply_type": eff_reply_type,
+            "root_rpid": eff_root_rpid,
+            "posted_rpid": max(0, int(posted_rpid or 0)),
+            "visibility_status": str(visibility_status or "").strip()[:32],
+            "remote_state": self._coerce_optional_int(remote_state),
+            "visibility_checked_at": float(visibility_checked_at or 0.0),
+            "visibility_detail": str(visibility_detail or "").strip()[:240],
+        }
         kwargs: dict[str, Any] = {
             "feed_kind": item.feed_kind,
             "oid": item.oid,
@@ -2062,7 +2232,14 @@ class BilibiliCommentInteractor:
             "companion_umo": companion_umo,
             "bound_user_label": bound_user_label,
             "provider_used": provider_used,
+            **vis_kwargs,
         }
+        try:
+            await fn(item.rpid, **kwargs)
+            return
+        except TypeError:
+            for k in vis_kwargs:
+                kwargs.pop(k, None)
         try:
             await fn(item.rpid, **kwargs)
         except TypeError:
@@ -2241,15 +2418,46 @@ class BilibiliCommentInteractor:
                         pending_dirty = True
                         summary["reconciled_count"] += 1
                         summary["replied_count"] += 1
+                        rec_posted_rpid = int(probe.get("rpid") or 0)
+                        rec_root_rpid = int(
+                            pending_rec.get("root_id") or item.root_id or item.rpid or 0
+                        )
+                        rec_state = self._coerce_optional_int(
+                            probe.get("remote_state")
+                            if "remote_state" in probe
+                            else probe.get("state")
+                        )
+                        rec_invisible = bool(probe.get("invisible"))
+                        now_rec = float(self._clock())
+                        if rec_state == 17 or rec_invisible or (rec_state is not None and rec_state not in (0, 11)):
+                            rec_vis_status = "shadow_hidden"
+                            rec_vis_checked = now_rec
+                            rec_vis_detail = f"reconcile:state={rec_state},invisible={int(rec_invisible)}"
+                        elif rec_state == 11:
+                            rec_vis_status = "under_review"
+                            rec_vis_checked = now_rec
+                            rec_vis_detail = "reconcile:state=11"
+                        elif rec_posted_rpid > 0:
+                            rec_vis_status = "pending"
+                            rec_vis_checked = 0.0
+                            rec_vis_detail = "reconcile:awaiting_verify"
+                        else:
+                            rec_vis_status = ""
+                            rec_vis_checked = 0.0
+                            rec_vis_detail = ""
                         summary["items"].append(
                             {
                                 "rpid": item.rpid,
-                                "posted_rpid": int(probe.get("rpid") or 0),
+                                "posted_rpid": rec_posted_rpid,
+                                "root_rpid": rec_root_rpid,
                                 "bvid": item.bvid,
                                 "sender_name": item.sender_name,
                                 "reply_text": saved_reply_text or str(probe.get("matched_text") or ""),
                                 "decision": "reconciled_reply",
                                 "reason": f"reconciled:{saved_reason}",
+                                "visibility_status": rec_vis_status,
+                                "remote_state": rec_state,
+                                "visibility_detail": rec_vis_detail,
                                 "matched_companion_user": bound_label_p,
                                 "provider_used": saved_provider,
                                 "provider_source": "reconcile",
@@ -2261,12 +2469,36 @@ class BilibiliCommentInteractor:
                             reply_text=saved_reply_text or str(probe.get("matched_text") or ""),
                             decision="reply",
                             reason=f"reconciled:{saved_reason}",
-                            created_at=float(self._clock()),
+                            created_at=now_rec,
                             companion_umo=bound_umo_p,
                             bound_user_label=bound_label_p,
                             provider_used=saved_provider,
+                            reply_type=item.reply_type,
+                            root_rpid=rec_root_rpid,
+                            posted_rpid=rec_posted_rpid,
+                            visibility_status=rec_vis_status,
+                            remote_state=rec_state,
+                            visibility_checked_at=rec_vis_checked,
+                            visibility_detail=rec_vis_detail,
                         )
-                        if self.config.record_to_companion:
+                        if rec_vis_status == "shadow_hidden":
+                            logger.warning(
+                                "Reconciled Bilibili reply flagged shadow_hidden (source_rpid=%s, posted_rpid=%s, bvid=%s, state=%s)",
+                                item.rpid,
+                                rec_posted_rpid,
+                                item.bvid,
+                                rec_state,
+                            )
+                        elif not dry_run and rec_posted_rpid > 0 and rec_vis_status in ("pending", "under_review", "folded"):
+                            await self._schedule_interaction_verification_safe(
+                                source_rpid=item.rpid,
+                                oid=item.oid,
+                                posted_rpid=rec_posted_rpid,
+                                reply_type=item.reply_type,
+                                root_rpid=rec_root_rpid,
+                                bvid=item.bvid,
+                            )
+                        if self.config.record_to_companion and rec_vis_status != "shadow_hidden":
                             await self._safe_writeback_to_companion(
                                 item,
                                 saved_reply_text or str(probe.get("matched_text") or ""),
@@ -2464,6 +2696,66 @@ class BilibiliCommentInteractor:
                 bound_label = str(sender_info.get("user_label") or "").strip()
                 prev_pending = reconcile_retry_map.get(item.rpid)
 
+                # Pre-flight target comment visibility check (Issue #51):
+                # Skip invisible/deleted/state=17 source comments BEFORE VLM watch & LLM compose!
+                if prev_pending is None and not dry_run:
+                    inspect_res = await self._inspect_target_comment_safe(item)
+                    if (
+                        inspect_res is not None
+                        and inspect_res.get("checked")
+                        and not inspect_res.get("visible", True)
+                    ):
+                        skip_reason = self._format_target_hidden_reason(inspect_res)
+                        checked_ts = float(self._clock())
+                        eff_root = int(item.root_id or item.rpid or 0)
+                        rem_state = self._coerce_optional_int(inspect_res.get("remote_state"))
+                        vis_detail = str(
+                            inspect_res.get("detail") or inspect_res.get("reason") or ""
+                        ).strip()[:240]
+                        logger.info(
+                            "Skipping Bilibili comment rpid=%s (bvid=%s): target not publicly visible (code=%s, state=%s, reason=%s)",
+                            item.rpid,
+                            item.bvid,
+                            inspect_res.get("code"),
+                            rem_state,
+                            inspect_res.get("reason"),
+                        )
+                        summary["skipped_count"] += 1
+                        summary["items"].append(
+                            {
+                                "rpid": item.rpid,
+                                "bvid": item.bvid,
+                                "sender_name": item.sender_name,
+                                "decision": "skip",
+                                "reason": skip_reason,
+                                "visibility_status": "target_hidden",
+                                "remote_state": rem_state,
+                                "visibility_detail": vis_detail,
+                                "matched_companion_user": bound_label,
+                                "provider_used": "",
+                                "provider_source": "target_visibility_preflight",
+                                "persona_name": "",
+                            }
+                        )
+                        await self._safe_record_interaction(
+                            item,
+                            reply_text="",
+                            decision="skip",
+                            reason=skip_reason,
+                            created_at=checked_ts,
+                            companion_umo=bound_umo,
+                            bound_user_label=bound_label,
+                            provider_used="",
+                            reply_type=item.reply_type,
+                            root_rpid=eff_root,
+                            posted_rpid=0,
+                            visibility_status="target_hidden",
+                            remote_state=rem_state,
+                            visibility_checked_at=checked_ts,
+                            visibility_detail=vis_detail,
+                        )
+                        continue
+
                 if prev_pending is not None and str(prev_pending.get("reply_text") or "").strip():
                     decision = "reply"
                     reply_text = str(prev_pending.get("reply_text") or "").strip()
@@ -2611,21 +2903,34 @@ class BilibiliCommentInteractor:
                     )
                     continue
 
-                post_res = await self.comment_client.post_comment_reply(item, reply_text)
+                post_res = await self._post_comment_reply_safe(item, reply_text)
                 if post_res.get("ok"):
                     if prev_pending is not None or item.rpid in pending_map:
                         pending_map.pop(item.rpid, None)
                         await self._save_pending_reconcile(pending_map)
+                    posted_rpid = int(post_res.get("rpid") or 0)
+                    eff_root = int(post_res.get("root_rpid") or item.root_id or item.rpid or 0)
+                    vis_status, rem_state, vis_detail = self._classify_t0_reply_visibility(post_res)
+                    now_posted = float(self._clock())
+                    checked_at = (
+                        now_posted
+                        if vis_status in ("shadow_hidden", "under_review", "folded")
+                        else 0.0
+                    )
                     summary["replied_count"] += 1
                     summary["items"].append(
                         {
                             "rpid": item.rpid,
-                            "posted_rpid": post_res.get("rpid", 0),
+                            "posted_rpid": posted_rpid,
+                            "root_rpid": eff_root,
                             "bvid": item.bvid,
                             "sender_name": item.sender_name,
                             "reply_text": reply_text,
                             "decision": "reply",
                             "reason": reason,
+                            "visibility_status": vis_status,
+                            "remote_state": rem_state,
+                            "visibility_detail": vis_detail,
                             "matched_companion_user": bound_label,
                             "provider_used": provider_used,
                             "provider_source": provider_source,
@@ -2637,12 +2942,36 @@ class BilibiliCommentInteractor:
                         reply_text=reply_text,
                         decision="reply",
                         reason=reason,
-                        created_at=float(self._clock()),
+                        created_at=now_posted,
                         companion_umo=bound_umo,
                         bound_user_label=bound_label,
                         provider_used=provider_used,
+                        reply_type=item.reply_type,
+                        root_rpid=eff_root,
+                        posted_rpid=posted_rpid,
+                        visibility_status=vis_status,
+                        remote_state=rem_state,
+                        visibility_checked_at=checked_at,
+                        visibility_detail=vis_detail,
                     )
-                    if self.config.record_to_companion:
+                    if vis_status == "shadow_hidden":
+                        logger.warning(
+                            "Bilibili reply submitted but flagged shadow_hidden at T+0 (source_rpid=%s, posted_rpid=%s, bvid=%s, state=%s); suppressing companion replied writeback.",
+                            item.rpid,
+                            posted_rpid,
+                            item.bvid,
+                            rem_state,
+                        )
+                    elif not dry_run and posted_rpid > 0 and vis_status in ("pending", "under_review", "folded"):
+                        await self._schedule_interaction_verification_safe(
+                            source_rpid=item.rpid,
+                            oid=item.oid,
+                            posted_rpid=posted_rpid,
+                            reply_type=item.reply_type,
+                            root_rpid=eff_root,
+                            bvid=item.bvid,
+                        )
+                    if self.config.record_to_companion and vis_status != "shadow_hidden":
                         await self._safe_writeback_to_companion(
                             item,
                             reply_text,

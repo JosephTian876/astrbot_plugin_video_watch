@@ -1084,15 +1084,26 @@ class VideoWatchPlugin(Star):
         )
         self.proactive.topic_synthesizer = self.topic_synthesizer  # type: ignore[attr-defined]
 
-        self.comment_interactor = BilibiliCommentInteractor(
-            comment_client=self.bili_comment_client,
-            watch_service=self.reactive,
-            bridge=self.bridge,
-            role_gate=self.role_gate,
-            store=self.store,
-            config=self.comment_interact_config,
-            context=self.context,
-        )
+        interactor_kwargs: dict[str, Any] = {
+            "comment_client": self.bili_comment_client,
+            "watch_service": self.reactive,
+            "bridge": self.bridge,
+            "role_gate": self.role_gate,
+            "store": self.store,
+            "config": self.comment_interact_config,
+            "context": self.context,
+        }
+        try:
+            _ci_params = inspect.signature(BilibiliCommentInteractor.__init__).parameters
+            if "comment_verifier" in _ci_params or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in _ci_params.values()
+            ):
+                interactor_kwargs["comment_verifier"] = self.comment_verifier
+        except (TypeError, ValueError):
+            interactor_kwargs["comment_verifier"] = self.comment_verifier
+        self.comment_interactor = BilibiliCommentInteractor(**interactor_kwargs)
+        if getattr(self.comment_interactor, "comment_verifier", None) is None:
+            self.comment_interactor.comment_verifier = self.comment_verifier  # type: ignore[attr-defined]
         self._build_douyin_comment_stack()
         self._attach_decision_client()
 

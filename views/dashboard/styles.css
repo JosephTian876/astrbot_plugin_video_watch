@@ -2926,6 +2926,21 @@ button.kpi-card:hover {
   border-top: 1px solid var(--line);
 }
 
+.ci-history-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 8px;
+}
+
+.ci-history-title {
+  font-weight: 650;
+  color: var(--ink-strong);
+  margin: 0;
+}
+
 .ci-history-list {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -2940,6 +2955,69 @@ button.kpi-card:hover {
   display: flex;
   flex-direction: column;
   gap: 8px;
+}
+
+.ci-history-item.is-shadow-hidden {
+  border-color: var(--danger-border);
+}
+
+.ci-history-item.is-under-review {
+  border-color: var(--warn-border);
+}
+
+.ci-visibility-alert {
+  padding: 7px 10px;
+  border-radius: var(--r-xs);
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--ink);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.ci-visibility-alert.is-danger {
+  border-color: var(--danger-border);
+  background: var(--danger-soft);
+  color: var(--danger-ink);
+}
+
+.ci-visibility-alert.is-warn {
+  border-color: var(--warn-border);
+  background: var(--warn-soft);
+  color: var(--warn-ink);
+}
+
+.ci-visibility-alert.is-info {
+  border-color: var(--info-border);
+  background: var(--info-soft);
+  color: var(--ink);
+}
+
+.ci-visibility-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding-top: 6px;
+  border-top: 1px dashed var(--line);
+}
+
+.ci-visibility-facts {
+  display: flex;
+  align-items: center;
+  gap: 6px 10px;
+  flex-wrap: wrap;
+  min-width: 0;
+  flex: 1 1 200px;
+  font-size: 12px;
+  color: var(--muted);
+  line-height: 1.45;
+}
+
+.ci-visibility-detail {
+  color: var(--ink-soft);
+  overflow-wrap: anywhere;
 }
 
 .ci-quote-box {

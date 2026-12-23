@@ -271,6 +271,13 @@ CREATE TABLE IF NOT EXISTS replied_comments (
     companion_umo TEXT NOT NULL DEFAULT '',
     bound_user_label TEXT NOT NULL DEFAULT '',
     provider_used TEXT NOT NULL DEFAULT '',
+    reply_type INTEGER NOT NULL DEFAULT 1,
+    root_rpid INTEGER NOT NULL DEFAULT 0,
+    posted_rpid INTEGER NOT NULL DEFAULT 0,
+    visibility_status TEXT NOT NULL DEFAULT '',
+    remote_state INTEGER,
+    visibility_checked_at REAL NOT NULL DEFAULT 0.0,
+    visibility_detail TEXT NOT NULL DEFAULT '',
     created_at REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_replied_comments_created_at
@@ -500,6 +507,13 @@ _REPLIED_COMMENTS_MIGRATION_COLUMNS: tuple[tuple[str, str], ...] = (
     ("companion_umo", "TEXT NOT NULL DEFAULT ''"),
     ("bound_user_label", "TEXT NOT NULL DEFAULT ''"),
     ("provider_used", "TEXT NOT NULL DEFAULT ''"),
+    ("reply_type", "INTEGER NOT NULL DEFAULT 1"),
+    ("root_rpid", "INTEGER NOT NULL DEFAULT 0"),
+    ("posted_rpid", "INTEGER NOT NULL DEFAULT 0"),
+    ("visibility_status", "TEXT NOT NULL DEFAULT ''"),
+    ("remote_state", "INTEGER"),
+    ("visibility_checked_at", "REAL NOT NULL DEFAULT 0.0"),
+    ("visibility_detail", "TEXT NOT NULL DEFAULT ''"),
 )
 
 CONTENT_HASH_COLLISION_SQL = """
@@ -3456,6 +3470,13 @@ class WatchStore:
         companion_umo: str = "",
         bound_user_label: str = "",
         provider_used: str = "",
+        reply_type: int = 1,
+        root_rpid: int = 0,
+        posted_rpid: int = 0,
+        visibility_status: str = "",
+        remote_state: int | None = None,
+        visibility_checked_at: float = 0.0,
+        visibility_detail: str = "",
         created_at: float | None = None,
     ) -> bool:
         """Persist a handled Bilibili comment interaction keyed by unique `rpid`."""
@@ -3471,6 +3492,31 @@ class WatchStore:
         cleaned_umo = str(companion_umo or "").strip()[:160]
         cleaned_label = str(bound_user_label or "").strip()[:80]
         cleaned_prov = str(provider_used or "").strip()[:160]
+        try:
+            eff_reply_type = max(1, int(reply_type or 1))
+        except (TypeError, ValueError):
+            eff_reply_type = 1
+        try:
+            eff_root_rpid = max(0, int(root_rpid or 0))
+        except (TypeError, ValueError):
+            eff_root_rpid = 0
+        try:
+            eff_posted_rpid = max(0, int(posted_rpid or 0))
+        except (TypeError, ValueError):
+            eff_posted_rpid = 0
+        cleaned_vis = str(visibility_status or "").strip().lower()[:32]
+        eff_remote_state: int | None = None
+        if remote_state is not None and not isinstance(remote_state, bool):
+            try:
+                eff_remote_state = int(remote_state)
+            except (TypeError, ValueError):
+                eff_remote_state = None
+        try:
+            eff_checked_at = max(0.0, float(visibility_checked_at or 0.0))
+        except (TypeError, ValueError):
+            eff_checked_at = 0.0
+        cleaned_detail = str(visibility_detail or "").strip()[:240]
+
         async with self._lock:
             conn = self._require_conn()
             async with conn.execute(
@@ -3478,15 +3524,25 @@ class WatchStore:
                 INSERT INTO replied_comments (
                     rpid, feed_kind, oid, bvid, sender_mid, sender_name,
                     incoming_text, reply_text, decision, reason,
-                    companion_umo, bound_user_label, provider_used, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    companion_umo, bound_user_label, provider_used,
+                    reply_type, root_rpid, posted_rpid,
+                    visibility_status, remote_state, visibility_checked_at, visibility_detail,
+                    created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(rpid) DO UPDATE SET
                     reply_text = CASE WHEN excluded.reply_text != '' THEN excluded.reply_text ELSE replied_comments.reply_text END,
                     decision = excluded.decision,
                     reason = excluded.reason,
                     companion_umo = CASE WHEN excluded.companion_umo != '' THEN excluded.companion_umo ELSE replied_comments.companion_umo END,
                     bound_user_label = CASE WHEN excluded.bound_user_label != '' THEN excluded.bound_user_label ELSE replied_comments.bound_user_label END,
-                    provider_used = CASE WHEN excluded.provider_used != '' THEN excluded.provider_used ELSE replied_comments.provider_used END
+                    provider_used = CASE WHEN excluded.provider_used != '' THEN excluded.provider_used ELSE replied_comments.provider_used END,
+                    reply_type = CASE WHEN excluded.reply_type > 0 THEN excluded.reply_type ELSE replied_comments.reply_type END,
+                    root_rpid = CASE WHEN excluded.root_rpid > 0 THEN excluded.root_rpid ELSE replied_comments.root_rpid END,
+                    posted_rpid = CASE WHEN excluded.posted_rpid > 0 THEN excluded.posted_rpid ELSE replied_comments.posted_rpid END,
+                    visibility_status = CASE WHEN excluded.visibility_status != '' THEN excluded.visibility_status ELSE replied_comments.visibility_status END,
+                    remote_state = CASE WHEN excluded.remote_state IS NOT NULL THEN excluded.remote_state ELSE replied_comments.remote_state END,
+                    visibility_checked_at = CASE WHEN excluded.visibility_checked_at > 0 THEN excluded.visibility_checked_at ELSE replied_comments.visibility_checked_at END,
+                    visibility_detail = CASE WHEN excluded.visibility_detail != '' THEN excluded.visibility_detail ELSE replied_comments.visibility_detail END
                 """,
                 (
                     rpid_int,
@@ -3502,6 +3558,13 @@ class WatchStore:
                     cleaned_umo,
                     cleaned_label,
                     cleaned_prov,
+                    eff_reply_type,
+                    eff_root_rpid,
+                    eff_posted_rpid,
+                    cleaned_vis,
+                    eff_remote_state,
+                    eff_checked_at,
+                    cleaned_detail,
                     ts,
                 ),
             ):
@@ -3538,6 +3601,39 @@ class WatchStore:
                 row = await cur.fetchone()
         return int(row["cnt"]) if row is not None else 0
 
+    @staticmethod
+    def _row_to_comment_interaction(r: Mapping[str, Any]) -> dict[str, Any]:
+        raw_state = r["remote_state"]
+        remote_state: int | None = None
+        if raw_state is not None and not isinstance(raw_state, bool):
+            try:
+                remote_state = int(raw_state)
+            except (TypeError, ValueError):
+                remote_state = None
+        return {
+            "rpid": int(r["rpid"]),
+            "feed_kind": str(r["feed_kind"]),
+            "oid": int(r["oid"]),
+            "bvid": str(r["bvid"]),
+            "sender_mid": str(r["sender_mid"]),
+            "sender_name": str(r["sender_name"]),
+            "incoming_text": str(r["incoming_text"]),
+            "reply_text": str(r["reply_text"]),
+            "decision": str(r["decision"]),
+            "reason": str(r["reason"]),
+            "companion_umo": str(r["companion_umo"] or ""),
+            "bound_user_label": str(r["bound_user_label"] or ""),
+            "provider_used": str(r["provider_used"] or ""),
+            "reply_type": int(r["reply_type"] if r["reply_type"] is not None else 1),
+            "root_rpid": int(r["root_rpid"] or 0),
+            "posted_rpid": int(r["posted_rpid"] or 0),
+            "visibility_status": str(r["visibility_status"] or ""),
+            "remote_state": remote_state,
+            "visibility_checked_at": float(r["visibility_checked_at"] or 0.0),
+            "visibility_detail": str(r["visibility_detail"] or ""),
+            "created_at": float(r["created_at"]),
+        }
+
     async def list_comment_interactions(self, limit: int = 30) -> list[dict[str, Any]]:
         """Return recent Bilibili comment @/reply interaction records (newest first)."""
         async with self._lock:
@@ -3546,7 +3642,10 @@ class WatchStore:
                 """
                 SELECT rpid, feed_kind, oid, bvid, sender_mid, sender_name,
                        incoming_text, reply_text, decision, reason,
-                       companion_umo, bound_user_label, provider_used, created_at
+                       companion_umo, bound_user_label, provider_used,
+                       reply_type, root_rpid, posted_rpid,
+                       visibility_status, remote_state, visibility_checked_at, visibility_detail,
+                       created_at
                 FROM replied_comments
                 ORDER BY created_at DESC, rpid DESC
                 LIMIT ?
@@ -3554,27 +3653,120 @@ class WatchStore:
                 (max(1, int(limit)),),
             ) as cur:
                 rows = await cur.fetchall()
-        return [
-            {
-                "rpid": int(r["rpid"]),
-                "feed_kind": str(r["feed_kind"]),
-                "oid": int(r["oid"]),
-                "bvid": str(r["bvid"]),
-                "sender_mid": str(r["sender_mid"]),
-                "sender_name": str(r["sender_name"]),
-                "incoming_text": str(r["incoming_text"]),
-                "reply_text": str(r["reply_text"]),
-                "decision": str(r["decision"]),
-                "reason": str(r["reason"]),
-                "companion_umo": str(r["companion_umo"] or ""),
-                "bound_user_label": str(r["bound_user_label"] or ""),
-                "provider_used": str(r["provider_used"] or ""),
-                "created_at": float(r["created_at"]),
-            }
-            for r in rows
-        ]
+        return [self._row_to_comment_interaction(r) for r in rows]
 
     list_replied_comments = list_comment_interactions
+
+    async def get_comment_interaction(
+        self,
+        rpid: int | str,
+        *,
+        platform: str = "",
+    ) -> dict[str, Any] | None:
+        """Fetch a single Bilibili comment interaction row by source `rpid`."""
+        plat = str(platform or "").strip().lower()
+        if plat and plat != "bilibili":
+            return None
+        try:
+            rpid_int = int(rpid)
+        except (TypeError, ValueError):
+            return None
+        if rpid_int <= 0:
+            return None
+        async with self._lock:
+            conn = self._require_conn()
+            async with conn.execute(
+                """
+                SELECT rpid, feed_kind, oid, bvid, sender_mid, sender_name,
+                       incoming_text, reply_text, decision, reason,
+                       companion_umo, bound_user_label, provider_used,
+                       reply_type, root_rpid, posted_rpid,
+                       visibility_status, remote_state, visibility_checked_at, visibility_detail,
+                       created_at
+                FROM replied_comments
+                WHERE rpid = ?
+                LIMIT 1
+                """,
+                (rpid_int,),
+            ) as cur:
+                row = await cur.fetchone()
+        return self._row_to_comment_interaction(row) if row is not None else None
+
+    async def update_comment_interaction_visibility(
+        self,
+        rpid: int | str,
+        *,
+        visibility_status: str,
+        remote_state: int | None = None,
+        visibility_checked_at: float | None = None,
+        visibility_detail: str = "",
+        posted_rpid: int | None = None,
+        root_rpid: int | None = None,
+        platform: str = "",
+    ) -> bool:
+        """Update post-reply visibility columns on `replied_comments` (isolated from `comment_verifications`)."""
+        plat = str(platform or "").strip().lower()
+        if plat and plat != "bilibili":
+            return False
+        try:
+            rpid_int = int(rpid)
+        except (TypeError, ValueError):
+            return False
+        if rpid_int <= 0:
+            return False
+
+        eff_vis = str(visibility_status or "").strip().lower()[:32]
+        eff_state: int | None = None
+        if remote_state is not None and not isinstance(remote_state, bool):
+            try:
+                eff_state = int(remote_state)
+            except (TypeError, ValueError):
+                eff_state = None
+        eff_checked = (
+            float(self._clock())
+            if visibility_checked_at is None
+            else max(0.0, float(visibility_checked_at))
+        )
+        eff_detail = str(visibility_detail or "").strip()[:240]
+        eff_posted = (
+            max(0, int(posted_rpid))
+            if (posted_rpid is not None and not isinstance(posted_rpid, bool))
+            else 0
+        )
+        eff_root = (
+            max(0, int(root_rpid))
+            if (root_rpid is not None and not isinstance(root_rpid, bool))
+            else 0
+        )
+
+        async with self._lock:
+            conn = self._require_conn()
+            async with conn.execute(
+                """
+                UPDATE replied_comments
+                SET visibility_status = ?,
+                    remote_state = ?,
+                    visibility_checked_at = ?,
+                    visibility_detail = ?,
+                    posted_rpid = CASE WHEN ? > 0 THEN ? ELSE posted_rpid END,
+                    root_rpid = CASE WHEN ? > 0 THEN ? ELSE root_rpid END
+                WHERE rpid = ?
+                """,
+                (
+                    eff_vis,
+                    eff_state,
+                    eff_checked,
+                    eff_detail,
+                    eff_posted,
+                    eff_posted,
+                    eff_root,
+                    eff_root,
+                    rpid_int,
+                ),
+            ) as cur:
+                updated = int(cur.rowcount or 0) > 0
+            await conn.commit()
+        return updated
 
     # ------------------------------------------------------------------
     # Douyin Comment @ / Reply Interaction Ledger (Issue #22, opaque string cid)

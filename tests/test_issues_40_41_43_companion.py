@@ -712,7 +712,9 @@ async def test_issue_43_interactor_reconciles_uncertain_posts_and_prevents_dupli
             item = _sample_comment_item(rpid=888100, oid=555001, root_id=0, event_time=int(now_ts - 30))
             post_idx = [0]
             rec_idx = [0]
+            in_preflight = [False]
             post_log: list[dict[str, Any]] = []
+            inspect_log: list[dict[str, Any]] = []
             rec_log: list[dict[str, Any]] = []
 
             def _handler(request: httpx.Request) -> httpx.Response:
@@ -753,6 +755,24 @@ async def test_issue_43_interactor_reconciles_uncertain_posts_and_prevents_dupli
                         raise action
                     return action
                 if request.url.path == "/x/v2/reply/reply":
+                    if in_preflight[0]:
+                        inspect_log.append(dict(request.url.params))
+                        return httpx.Response(
+                            200,
+                            json={
+                                "code": 0,
+                                "data": {
+                                    "root": {
+                                        "rpid": item.rpid,
+                                        "state": 0,
+                                        "invisible": False,
+                                        "folder": {"is_folded": False},
+                                    },
+                                    "page": {"num": 1, "size": 20, "count": 0},
+                                    "replies": [],
+                                },
+                            },
+                        )
                     rec_log.append(dict(request.url.params))
                     action = reconcile_outcomes[min(rec_idx[0], len(reconcile_outcomes) - 1)]
                     rec_idx[0] += 1
@@ -783,6 +803,16 @@ async def test_issue_43_interactor_reconciles_uncertain_posts_and_prevents_dupli
 
             async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as hc:
                 client = BilibiliCommentClient(auth, WatchConfig(), http_client=hc)
+                orig_inspect = client.inspect_target_comment
+
+                async def _tracked_inspect(*args: Any, **kwargs: Any) -> dict[str, Any]:
+                    in_preflight[0] = True
+                    try:
+                        return await orig_inspect(*args, **kwargs)
+                    finally:
+                        in_preflight[0] = False
+
+                client.inspect_target_comment = _tracked_inspect  # type: ignore[method-assign]
                 ctx = _FixedReplyLLMContext(reply_text)
                 bridge = CompanionBridge(ctx, CompanionBridgeConfig())
 
@@ -814,6 +844,7 @@ async def test_issue_43_interactor_reconciles_uncertain_posts_and_prevents_dupli
                 "res2": res2,
                 "res3": res3,
                 "post_count": len(post_log),
+                "inspect_count": len(inspect_log),
                 "rec_count": len(rec_log),
                 "history": history,
                 "today_cnt": today_cnt,

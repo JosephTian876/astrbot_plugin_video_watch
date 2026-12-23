@@ -23,6 +23,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass
+import inspect
 import time
 from typing import Any, Literal
 
@@ -32,8 +33,10 @@ VisibilityStatus = Literal[
     "pending",
     "visible",
     "folded",
+    "under_review",
     "shadow_hidden",
     "deleted_or_filtered",
+    "target_hidden",
     "inconclusive",
 ]
 
@@ -61,18 +64,70 @@ class CommentVerificationRecord:
         return asdict(self)
 
 
+def _opt_int(val: Any) -> int | None:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return None
+
+
 def classify_dual_view_visibility(
     anon_check: Mapping[str, Any] | None,
     auth_check: Mapping[str, Any] | None,
+    *,
+    remote_state: int | None = None,
+    root_state: int | None = None,
+    auth_invisible: bool = False,
+    anon_skipped: bool = False,
 ) -> VisibilityStatus:
-    """Classify comment visibility from anonymous and authenticated `seek_rpid` probes."""
+    """Classify comment visibility from anonymous + authenticated probes & server `state`.
+
+    Authoritative server-side flags from logged-in view (`state=17`, `state=11`,
+    `invisible=True`, or non-zero hidden states) take precedence even when the guest
+    probe was skipped or rate-limited.
+    """
     anon_ok = bool(isinstance(anon_check, Mapping) and anon_check.get("checked"))
     auth_ok = bool(isinstance(auth_check, Mapping) and auth_check.get("checked"))
     anon_found = bool(anon_ok and anon_check.get("found"))  # type: ignore[union-attr]
     anon_folded = bool(anon_ok and anon_check.get("folded"))  # type: ignore[union-attr]
     anon_invisible = bool(anon_ok and anon_check.get("invisible"))  # type: ignore[union-attr]
     auth_found = bool(auth_ok and auth_check.get("found"))  # type: ignore[union-attr]
+    auth_folded = bool(auth_ok and auth_check.get("folded"))  # type: ignore[union-attr]
 
+    eff_remote_state = _opt_int(remote_state)
+    if eff_remote_state is None and isinstance(auth_check, Mapping) and auth_found:
+        eff_remote_state = _opt_int(auth_check.get("remote_state"))
+    if eff_remote_state is None and isinstance(anon_check, Mapping) and anon_found:
+        eff_remote_state = _opt_int(anon_check.get("remote_state"))
+
+    eff_root_state = _opt_int(root_state)
+    if eff_root_state is None and isinstance(auth_check, Mapping) and auth_ok:
+        eff_root_state = _opt_int(auth_check.get("root_state"))
+
+    eff_auth_inv = bool(
+        auth_invisible
+        or (
+            isinstance(auth_check, Mapping)
+            and auth_found
+            and (auth_check.get("invisible") or auth_check.get("auth_invisible"))
+        )
+    )
+
+    # 1. Authoritative Avalon / moderation state from server (`state=17` / `state=11` / `invisible`)
+    if (
+        eff_remote_state == 17
+        or eff_root_state == 17
+        or eff_auth_inv
+        or (eff_remote_state is not None and eff_remote_state not in (0, 11))
+        or (eff_root_state is not None and eff_root_state not in (0, 11))
+    ):
+        return "shadow_hidden"
+    if eff_remote_state == 11 or eff_root_state == 11:
+        return "under_review"
+
+    # 2. Dual-view guest visibility
     if anon_found:
         if anon_invisible:
             return "shadow_hidden"
@@ -80,10 +135,20 @@ def classify_dual_view_visibility(
             return "folded"
         return "visible"
 
-    if anon_ok and auth_ok:
+    if anon_ok and auth_ok and not anon_skipped:
         if auth_found:
             return "shadow_hidden"
         return "deleted_or_filtered"
+
+    # 3. Logged-in authoritative fallback when guest probe was skipped / rate-limited
+    auth_code = _opt_int(auth_check.get("code")) if isinstance(auth_check, Mapping) else None
+    if auth_ok and not auth_found and auth_code in (12006, 12022):
+        return "deleted_or_filtered"
+    if auth_ok and auth_found and anon_skipped:
+        if auth_folded:
+            return "folded"
+        if eff_remote_state == 0 and eff_root_state in (None, 0):
+            return "visible"
 
     return "inconclusive"
 
@@ -110,6 +175,7 @@ class CommentVisibilityVerifier:
         self._clock = clock or time.time
         self._sleep = sleep_fn or asyncio.sleep
         self._tasks: set[asyncio.Task[Any]] = set()
+        self._interaction_tasks: dict[int, asyncio.Task[Any]] = {}
         self._records: dict[int, CommentVerificationRecord] = {}
         self._closed = False
 
@@ -168,6 +234,7 @@ class CommentVisibilityVerifier:
             and anon_res.get("found")
             and not anon_res.get("folded")
             and not anon_res.get("invisible")
+            and _opt_int(anon_res.get("remote_state")) in (None, 0)
         ):
             rec = CommentVerificationRecord(
                 rpid=int(rpid),
@@ -262,6 +329,7 @@ class CommentVisibilityVerifier:
             and cp1_anon.get("found")
             and not cp1_anon.get("folded")
             and not cp1_anon.get("invisible")
+            and _opt_int(cp1_anon.get("remote_state")) in (None, 0)
         ):
             rec.status = "visible"
             rec.checkpoint1_status = "visible"
@@ -389,6 +457,365 @@ class CommentVisibilityVerifier:
         task.add_done_callback(_cleanup)
         return task
 
+    @staticmethod
+    def _build_interaction_detail(
+        *,
+        status: VisibilityStatus,
+        remote_state: int | None,
+        root_state: int | None,
+        auth_invisible: bool,
+        anon_found: bool,
+        auth_found: bool,
+        anon_skipped: bool,
+        code: int,
+        error: str = "",
+    ) -> str:
+        if status == "shadow_hidden":
+            if remote_state == 17:
+                return "登录态返回 state=17（阿瓦隆隐藏，仅自己可见，对方看不到也收不到通知）"
+            if root_state == 17:
+                return "主楼评论状态为 state=17（仅作者可见，楼中楼对方看不到）"
+            if auth_invisible:
+                return "服务端标记 invisible=true（仅自己可见）"
+            if remote_state is not None and remote_state not in (0, 11):
+                return f"登录态返回受限状态 state={remote_state}（他人不可见）"
+            if auth_found and not anon_found and not anon_skipped:
+                return "登录态可见但游客视角不可见（疑似仅自己可见/吞评）"
+            return "疑似仅自己可见"
+        if status == "under_review":
+            return "服务端返回 state=11（评论审核中，稍后自动复核）"
+        if status == "folded":
+            return "评论已公开但被折叠（可见性正常）"
+        if status == "visible":
+            if anon_found:
+                return "登录态与游客双视角均正常公开可见 (state=0)"
+            if anon_skipped:
+                return "登录态确认 state=0 正常（游客探针受限跳过）"
+            return "评论正常公开可见"
+        if status == "deleted_or_filtered":
+            if code in (12006, 12022):
+                return f"评论不存在或已被删除/拦截 (code={code})"
+            return "登录态与游客视角均未找到该回复（可能已被删除或拦截）"
+        err_note = f"（{error[:80]}）" if error else ""
+        return f"暂未能确认最终可见性{err_note}"
+
+    async def _probe_interaction_visibility(
+        self,
+        *,
+        oid: int,
+        target_rpid: int,
+        reply_type: int = 1,
+        root_rpid: int = 0,
+        bvid: str = "",
+        check_anonymous: bool = True,
+    ) -> dict[str, Any]:
+        check_fn = getattr(self.comment_client, "check_comment_visibility", None)
+        if not callable(check_fn):
+            return {
+                "checked": False,
+                "status": "inconclusive",
+                "remote_state": None,
+                "root_state": None,
+                "auth_invisible": False,
+                "anon_found": False,
+                "auth_found": False,
+                "anon_skipped": True,
+                "code": -1,
+                "error": "comment_client_unavailable",
+            }
+
+        supports_unified = False
+        try:
+            params = inspect.signature(check_fn).parameters
+            has_varkw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+            supports_unified = has_varkw or ("root_id" in params and "check_anonymous" in params)
+        except (TypeError, ValueError):
+            supports_unified = False
+
+        if supports_unified:
+            raw = await check_fn(
+                oid=int(oid),
+                rpid=int(target_rpid),
+                reply_type=int(reply_type),
+                root_id=max(0, int(root_rpid or 0)),
+                check_anonymous=bool(check_anonymous),
+                bvid=str(bvid or ""),
+            )
+            if isinstance(raw, Mapping) and ("auth_check" in raw or "anon_skipped" in raw):
+                auth_check = raw.get("auth_check") if isinstance(raw.get("auth_check"), Mapping) else raw
+                anon_check = raw.get("anon_check") if isinstance(raw.get("anon_check"), Mapping) else None
+                remote_state = _opt_int(raw.get("remote_state"))
+                root_state = _opt_int(raw.get("root_state"))
+                auth_invisible = bool(raw.get("auth_invisible", raw.get("invisible", False)))
+                anon_skipped = bool(raw.get("anon_skipped", not bool(check_anonymous)))
+                status = classify_dual_view_visibility(
+                    anon_check,
+                    auth_check,
+                    remote_state=remote_state,
+                    root_state=root_state,
+                    auth_invisible=auth_invisible,
+                    anon_skipped=anon_skipped,
+                )
+                return {
+                    "checked": bool(raw.get("checked", False)),
+                    "status": status,
+                    "remote_state": remote_state,
+                    "root_state": root_state,
+                    "auth_invisible": auth_invisible,
+                    "anon_found": bool(raw.get("anon_found", False)),
+                    "auth_found": bool(raw.get("auth_found", raw.get("found", False))),
+                    "anon_skipped": anon_skipped,
+                    "code": int(raw.get("code", 0) or 0),
+                    "error": str(raw.get("error") or ""),
+                }
+
+        # Fallback for legacy mock comment_clients accepting only `authenticated=True/False`
+        auth_res = await check_fn(
+            oid=int(oid),
+            rpid=int(target_rpid),
+            reply_type=int(reply_type),
+            authenticated=True,
+        )
+        auth_map = auth_res if isinstance(auth_res, Mapping) else {}
+        remote_state = _opt_int(auth_map.get("remote_state"))
+        root_state = _opt_int(auth_map.get("root_state"))
+        auth_invisible = bool(auth_map.get("invisible", False))
+        auth_found = bool(auth_map.get("checked") and auth_map.get("found"))
+
+        anon_map: Mapping[str, Any] | None = None
+        anon_skipped = True
+        if (
+            check_anonymous
+            and auth_found
+            and remote_state in (None, 0)
+            and root_state in (None, 0)
+            and not auth_invisible
+        ):
+            anon_res = await check_fn(
+                oid=int(oid),
+                rpid=int(target_rpid),
+                reply_type=int(reply_type),
+                authenticated=False,
+            )
+            if isinstance(anon_res, Mapping):
+                anon_map = anon_res
+                anon_skipped = not bool(anon_res.get("checked"))
+
+        status = classify_dual_view_visibility(
+            anon_map,
+            auth_map,
+            remote_state=remote_state,
+            root_state=root_state,
+            auth_invisible=auth_invisible,
+            anon_skipped=anon_skipped,
+        )
+        return {
+            "checked": bool(auth_map.get("checked") or (anon_map and anon_map.get("checked"))),
+            "status": status,
+            "remote_state": remote_state,
+            "root_state": root_state,
+            "auth_invisible": auth_invisible,
+            "anon_found": bool(anon_map and anon_map.get("checked") and anon_map.get("found")),
+            "auth_found": auth_found,
+            "anon_skipped": anon_skipped,
+            "code": int(auth_map.get("code", 0) or 0),
+            "error": str(auth_map.get("error") or (anon_map.get("error") if anon_map else "") or ""),
+        }
+
+    async def verify_interaction_now(
+        self,
+        *,
+        source_rpid: int,
+        oid: int,
+        posted_rpid: int,
+        reply_type: int = 1,
+        root_rpid: int = 0,
+        bvid: str = "",
+        platform: str = "bilibili",
+        check_anonymous: bool = True,
+        persist: bool = True,
+    ) -> dict[str, Any]:
+        """Immediately probe a `comment_interact` reply and persist ONLY to `replied_comments`.
+
+        Strictly never writes to `comment_verifications` so `bili_comment_at` quotas and
+        video-dedup queries stay 100% isolated.
+        """
+        src_rpid = int(source_rpid or 0)
+        post_rpid = int(posted_rpid or 0)
+        target_rpid = post_rpid if post_rpid > 0 else src_rpid
+        eff_root = max(0, int(root_rpid or 0))
+        if eff_root <= 0 and post_rpid > 0 and src_rpid > 0 and post_rpid != src_rpid:
+            eff_root = src_rpid
+
+        probe = await self._probe_interaction_visibility(
+            oid=int(oid),
+            target_rpid=target_rpid,
+            reply_type=int(reply_type or 1),
+            root_rpid=eff_root,
+            bvid=str(bvid or ""),
+            check_anonymous=check_anonymous,
+        )
+        now = float(self._clock())
+        status: VisibilityStatus = probe["status"]
+        remote_state = probe["remote_state"]
+        detail = self._build_interaction_detail(
+            status=status,
+            remote_state=remote_state,
+            root_state=probe["root_state"],
+            auth_invisible=bool(probe["auth_invisible"]),
+            anon_found=bool(probe["anon_found"]),
+            auth_found=bool(probe["auth_found"]),
+            anon_skipped=bool(probe["anon_skipped"]),
+            code=int(probe["code"]),
+            error=str(probe["error"]),
+        )
+
+        if persist and self.store is not None and src_rpid > 0:
+            upd_fn = getattr(self.store, "update_comment_interaction_visibility", None)
+            if callable(upd_fn):
+                try:
+                    await upd_fn(
+                        src_rpid,
+                        visibility_status=status,
+                        remote_state=remote_state,
+                        visibility_checked_at=now,
+                        visibility_detail=detail,
+                        posted_rpid=post_rpid if post_rpid > 0 else None,
+                        root_rpid=eff_root if eff_root > 0 else None,
+                        platform=str(platform or "bilibili"),
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.debug(
+                        "Updating replied_comments visibility failed for source_rpid=%s: %s",
+                        src_rpid,
+                        exc,
+                    )
+
+        if status in ("shadow_hidden", "deleted_or_filtered"):
+            logger.warning(
+                "Bilibili comment_interact visibility alert source_rpid=%s posted_rpid=%s oid=%s status=%s remote_state=%s",
+                src_rpid,
+                post_rpid,
+                oid,
+                status,
+                remote_state,
+            )
+
+        return {
+            "source_rpid": src_rpid,
+            "posted_rpid": post_rpid,
+            "oid": int(oid),
+            "reply_type": int(reply_type or 1),
+            "root_rpid": eff_root,
+            "bvid": str(bvid or ""),
+            "platform": str(platform or "bilibili"),
+            "visibility_status": status,
+            "remote_state": remote_state,
+            "root_state": probe["root_state"],
+            "visibility_checked_at": now,
+            "visibility_detail": detail,
+            "anon_found": bool(probe["anon_found"]),
+            "auth_found": bool(probe["auth_found"]),
+            "anon_skipped": bool(probe["anon_skipped"]),
+            "code": int(probe["code"]),
+        }
+
+    def schedule_interaction_verification(
+        self,
+        *,
+        source_rpid: int,
+        oid: int,
+        posted_rpid: int,
+        reply_type: int = 1,
+        root_rpid: int = 0,
+        bvid: str = "",
+        platform: str = "bilibili",
+        checkpoint1_delay_s: float | None = None,
+        checkpoint2_delay_s: float | None = None,
+    ) -> bool:
+        """Schedule bounded CP1+CP2 background verification updating ONLY `replied_comments`."""
+        src_rpid = int(source_rpid or 0)
+        post_rpid = int(posted_rpid or 0)
+        oid_i = int(oid or 0)
+        if self._closed or src_rpid <= 0 or post_rpid <= 0 or oid_i <= 0:
+            return False
+
+        existing = self._interaction_tasks.get(src_rpid)
+        if existing is not None and not existing.done():
+            return True
+
+        if len(self._tasks) >= self.max_inflight:
+            logger.debug(
+                "Skipping background interaction verification for source_rpid=%s: max_inflight=%d reached.",
+                src_rpid,
+                self.max_inflight,
+            )
+            return False
+
+        d1 = self.checkpoint1_delay_s if checkpoint1_delay_s is None else max(0.0, float(checkpoint1_delay_s))
+        d2 = self.checkpoint2_delay_s if checkpoint2_delay_s is None else max(d1, float(checkpoint2_delay_s))
+
+        async def _runner() -> dict[str, Any]:
+            if d1 > 0:
+                await self._sleep(d1)
+            cp1 = await self.verify_interaction_now(
+                source_rpid=src_rpid,
+                oid=oid_i,
+                posted_rpid=post_rpid,
+                reply_type=reply_type,
+                root_rpid=root_rpid,
+                bvid=bvid,
+                platform=platform,
+                check_anonymous=True,
+                persist=True,
+            )
+            cp1_status = str(cp1.get("visibility_status") or "")
+            cp1_state = _opt_int(cp1.get("remote_state"))
+            cp1_code = int(cp1.get("code", 0) or 0)
+            # Early-exit only on confirmed authoritative Avalon hide (state=17) or hard delete (12006/12022)
+            if (cp1_status == "shadow_hidden" and cp1_state == 17) or (
+                cp1_status == "deleted_or_filtered" and cp1_code in (12006, 12022)
+            ):
+                return cp1
+
+            rem_d2 = max(0.0, d2 - d1)
+            if rem_d2 > 0:
+                await self._sleep(rem_d2)
+            return await self.verify_interaction_now(
+                source_rpid=src_rpid,
+                oid=oid_i,
+                posted_rpid=post_rpid,
+                reply_type=reply_type,
+                root_rpid=root_rpid,
+                bvid=bvid,
+                platform=platform,
+                check_anonymous=True,
+                persist=True,
+            )
+
+        task = asyncio.create_task(_runner())
+        self._tasks.add(task)
+        self._interaction_tasks[src_rpid] = task
+
+        def _cleanup(done_task: asyncio.Task[Any]) -> None:
+            self._tasks.discard(done_task)
+            if self._interaction_tasks.get(src_rpid) is done_task:
+                self._interaction_tasks.pop(src_rpid, None)
+            if done_task.cancelled():
+                return
+            exc = done_task.exception()
+            if exc is not None:
+                logger.debug(
+                    "Background interaction verification failed for source_rpid=%s: %s",
+                    src_rpid,
+                    exc,
+                )
+
+        task.add_done_callback(_cleanup)
+        return True
+
     async def close(self) -> None:
         """Cancel and await all active verification tasks cleanly on plugin shutdown."""
         self._closed = True
@@ -398,6 +825,7 @@ class CommentVisibilityVerifier:
         if pending:
             await asyncio.gather(*pending, return_exceptions=True)
         self._tasks.clear()
+        self._interaction_tasks.clear()
 
 
 __all__ = [

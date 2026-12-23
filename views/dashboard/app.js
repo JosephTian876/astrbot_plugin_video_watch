@@ -496,9 +496,90 @@
     if (raw === "visible") return { text: "双视角可见", cls: "pill-success" };
     if (raw === "folded") return { text: "已被折叠", cls: "pill-warning" };
     if (raw === "shadow_hidden") return { text: "仅自己可见（疑似吞评）", cls: "pill-danger" };
+    if (raw === "under_review") return { text: "审核中", cls: "pill-warning" };
+    if (raw === "target_hidden") return { text: "原评论不可见", cls: "pill-warning" };
     if (raw === "deleted_or_filtered") return { text: "已删除或被拦截", cls: "pill-danger" };
     if (raw === "inconclusive") return { text: "暂未定论", cls: "pill-neutral" };
     return { text: "复核排队中", cls: "pill-info" };
+  }
+
+  function formatBiliRemoteState(remoteState) {
+    if (remoteState === null || remoteState === undefined || remoteState === "") return "";
+    const st = Number(remoteState);
+    if (!Number.isFinite(st)) return "";
+    if (st === 0) return "正常 (state=0)";
+    if (st === 17) return "仅自己可见 (state=17)";
+    if (st === 11) return "审核中 (state=11)";
+    return `受限态 (state=${Math.trunc(st)})`;
+  }
+
+  function resolveCommentInteractBadge(item) {
+    const dec = String(item?.decision || "").trim().toLowerCase();
+    const vis = String(item?.visibility_status || "").trim().toLowerCase();
+    if (dec === "replied" || dec === "reply") {
+      if (vis === "visible") {
+        return { text: "已回复 · 公开可见", cls: "pill-success", cardCls: "", alertCls: "", alertText: "" };
+      }
+      if (vis === "folded") {
+        return {
+          text: "已回复 · 已折叠",
+          cls: "pill-warning",
+          cardCls: "is-under-review",
+          alertCls: "is-warn",
+          alertText: "评论目前位于折叠栏中（公开可见，部分新评短暂折叠后可能自动恢复）。",
+        };
+      }
+      if (vis === "shadow_hidden") {
+        return {
+          text: "已提交 · 仅自己可见",
+          cls: "pill-danger",
+          cardCls: "is-shadow-hidden",
+          alertCls: "is-danger",
+          alertText: "该回复被阿瓦隆隐藏（仅自己可见），对方看不到也不会收到通知。",
+        };
+      }
+      if (vis === "under_review") {
+        return {
+          text: "已提交 · 审核中",
+          cls: "pill-warning",
+          cardCls: "is-under-review",
+          alertCls: "is-warn",
+          alertText: "该回复正处于 B 站审核过渡态，可稍后点击「重新核对可见性」确认最终状态。",
+        };
+      }
+      if (vis === "deleted_or_filtered") {
+        return {
+          text: "已提交 · 已消失/被拦截",
+          cls: "pill-danger",
+          cardCls: "is-shadow-hidden",
+          alertCls: "is-danger",
+          alertText: "发评后未在公开与登录视角查到该回复，可能已被删除或拦截。",
+        };
+      }
+      if (vis === "pending") {
+        return { text: "已提交 · 复核中", cls: "pill-info", cardCls: "", alertCls: "", alertText: "" };
+      }
+      if (vis === "inconclusive") {
+        return { text: "已提交 · 待确认", cls: "pill-warning", cardCls: "", alertCls: "", alertText: "" };
+      }
+      return { text: "已回复", cls: "pill-success", cardCls: "", alertCls: "", alertText: "" };
+    }
+    if (dec === "dry_run" || dec === "dry_run_reply") {
+      return { text: "演练命中", cls: "pill-info", cardCls: "", alertCls: "", alertText: "" };
+    }
+    if (dec === "failed" || dec === "error" || dec === "timeout") {
+      return { text: "发送失败", cls: "pill-danger", cardCls: "is-shadow-hidden", alertCls: "", alertText: "" };
+    }
+    if ((dec === "skip" || dec === "skipped") && vis === "target_hidden") {
+      return {
+        text: "已跳过 · 原评论不可见",
+        cls: "pill-warning",
+        cardCls: "is-under-review",
+        alertCls: "is-warn",
+        alertText: "原评论已删除或仅原作者自己可见（阿瓦隆隐藏），已自动跳过，未消耗看片与回复额度。",
+      };
+    }
+    return { text: "已跳过", cls: "pill-neutral", cardCls: "", alertCls: "", alertText: "" };
   }
 
   function labelModality(mod) {
@@ -904,32 +985,120 @@
       ],
       commentInteractions: [
         {
-          rpid: "200001",
+          rpid: 200001,
+          platform: "bilibili",
           feed_kind: "at",
           oid: "10001",
           bvid: "BV1demo001",
+          reply_type: 1,
+          root_rpid: 200001,
+          posted_rpid: 900101,
           sender_mid: "123456",
           sender_name: "路人阿橘",
           incoming_text: "@演示B站小号 哈哈这只橘猫偷喝奶泡是不是像你上次说的那只",
           reply_text: "对！！而且它还一脸淡定地擦了擦嘴，太会装无辜了哈哈",
-          decision: "replied",
+          decision: "reply",
           reason: "友好日常互动",
+          visibility_status: "visible",
+          remote_state: 0,
+          visibility_checked_at: Math.floor(Date.now() / 1000) - 2340,
+          visibility_detail: "登录态 state=0，游客视角已确认公开可见",
           companion_umo: "aiocqhttp:FriendMessage:12000089",
           bound_user_label: "小陈",
           provider_used: "gpt-4o-mini-chat",
           created_at: Math.floor(Date.now() / 1000) - 2400,
         },
         {
-          rpid: "200002",
+          rpid: 200003,
+          platform: "bilibili",
+          feed_kind: "reply",
+          oid: "10003",
+          bvid: "BV1demo003",
+          reply_type: 1,
+          root_rpid: 200003,
+          posted_rpid: 900103,
+          sender_mid: "123456",
+          sender_name: "熟人小陈",
+          incoming_text: "这个转场剪辑太丝滑了吧，你也来看看！",
+          reply_text: "刚看完！第二段无缝切镜真的惊艳，节奏踩得超准",
+          decision: "reply",
+          reason: "友好日常互动",
+          visibility_status: "shadow_hidden",
+          remote_state: 17,
+          visibility_checked_at: Math.floor(Date.now() / 1000) - 1150,
+          visibility_detail: "登录态读到 state=17（仅自己可见），游客视角未见该回复",
+          companion_umo: "aiocqhttp:FriendMessage:12000089",
+          bound_user_label: "小陈",
+          provider_used: "gpt-4o-mini-chat",
+          created_at: Math.floor(Date.now() / 1000) - 1200,
+        },
+        {
+          rpid: 200004,
+          platform: "bilibili",
+          feed_kind: "at",
+          oid: "10004",
+          bvid: "BV1demo004",
+          reply_type: 1,
+          root_rpid: 200004,
+          posted_rpid: 900104,
+          sender_mid: "223344",
+          sender_name: "路人小青",
+          incoming_text: "@演示B站小号 晚安电台这首配乐叫什么名字呀",
+          reply_text: "听起来像是原声吉他改编版，氛围特别治愈",
+          decision: "reply",
+          reason: "友好日常互动",
+          visibility_status: "under_review",
+          remote_state: 11,
+          visibility_checked_at: Math.floor(Date.now() / 1000) - 300,
+          visibility_detail: "服务端返回 state=11（审核过渡态），可点击重新核对确认最终结果",
+          companion_umo: "",
+          bound_user_label: "",
+          provider_used: "gpt-4o-mini-chat",
+          created_at: Math.floor(Date.now() / 1000) - 360,
+        },
+        {
+          rpid: 200005,
+          platform: "bilibili",
+          feed_kind: "at",
+          oid: "10005",
+          bvid: "BV1demo005",
+          reply_type: 1,
+          root_rpid: 200005,
+          posted_rpid: 0,
+          sender_mid: "123456",
+          sender_name: "熟人小陈",
+          incoming_text: "@演示B站小号 来看看这条评论区",
+          reply_text: "",
+          decision: "skip",
+          reason: "原评论已被阿瓦隆隐藏或删除（code=12006 / state=17），跳过未回复",
+          visibility_status: "target_hidden",
+          remote_state: 17,
+          visibility_checked_at: Math.floor(Date.now() / 1000) - 4200,
+          visibility_detail: "发前预检命中 code=12006，未消耗看片与回复额度",
+          companion_umo: "",
+          bound_user_label: "小陈",
+          provider_used: "",
+          created_at: Math.floor(Date.now() / 1000) - 4200,
+        },
+        {
+          rpid: 200002,
+          platform: "bilibili",
           feed_kind: "reply",
           oid: "10002",
           bvid: "BV1demo009",
+          reply_type: 1,
+          root_rpid: 200002,
+          posted_rpid: 0,
           sender_mid: "654321",
           sender_name: "演示广告号",
           incoming_text: "点击主页链接免费领取福利课程",
           reply_text: "",
           decision: "skipped",
           reason: "疑似推广引流信息",
+          visibility_status: "",
+          remote_state: null,
+          visibility_checked_at: 0,
+          visibility_detail: "",
           companion_umo: "",
           bound_user_label: "",
           provider_used: "",
@@ -1288,7 +1457,7 @@
           running: Boolean(mockConfig.comment_interact.enabled && mockState.biliLoggedIn),
           reply_scope: mockConfig.comment_interact.reply_scope,
           daily_reply_limit: mockConfig.comment_interact.daily_reply_limit,
-          today_replies: mockState.commentInteractions.filter((x) => x.decision === "replied").length,
+          today_replies: mockState.commentInteractions.filter((x) => x.decision === "replied" || x.decision === "reply").length,
           handle_at: mockConfig.comment_interact.handle_at,
           handle_reply: mockConfig.comment_interact.handle_reply,
         },
@@ -1440,7 +1609,7 @@
           };
         }
         if (clean === "comment-interact/status") {
-          const repliedToday = mockState.commentInteractions.filter((x) => x.decision === "replied").length;
+          const repliedToday = mockState.commentInteractions.filter((x) => x.decision === "replied" || x.decision === "reply").length;
           const replySlot = String(mockConfig.comment_interact.reply_provider_id || "").trim();
           const effProvId = replySlot || "gemini-flash-vision";
           const effProvName = effProvId === "gemini-flash-vision"
@@ -2100,7 +2269,7 @@
             unanswered_proactive_count: 0,
           };
           if (mode === "comment_reply") {
-            const repliedToday = mockState.commentInteractions.filter((x) => x.decision === "replied").length;
+            const repliedToday = mockState.commentInteractions.filter((x) => x.decision === "replied" || x.decision === "reply").length;
             return {
               mode: "comment_reply",
               allow_reply: true,
@@ -2142,6 +2311,45 @@
           return preview;
         }
         if (clean === "comment-interact/run") {
+          if (String(body.action || "").trim() === "recheck_visibility") {
+            const nowSec = Math.floor(Date.now() / 1000);
+            const targetRpid = body.rpid !== undefined && body.rpid !== null && String(body.rpid).trim() !== ""
+              ? String(body.rpid).trim()
+              : "";
+            const updatedRows = [];
+            if (targetRpid) {
+              const row = mockState.commentInteractions.find((x) => String(x.rpid) === targetRpid);
+              if (!row) throw new Error("未找到对应的评论区互动记录");
+              row.visibility_checked_at = nowSec;
+              if (row.visibility_status === "under_review" || row.visibility_status === "pending") {
+                row.visibility_status = "visible";
+                row.remote_state = 0;
+                row.visibility_detail = "预览复核：已通过审核，登录态 state=0 且游客视角公开可见";
+              } else if (row.visibility_status === "shadow_hidden") {
+                row.visibility_detail = "预览复核：仍为 state=17（仅自己可见），游客视角不可见";
+              }
+              updatedRows.push(deepClone(row));
+            } else {
+              const candidates = mockState.commentInteractions
+                .filter((x) => (x.decision === "reply" || x.decision === "replied") && Number(x.posted_rpid || 0) > 0)
+                .slice(0, 5);
+              for (const row of candidates) {
+                row.visibility_checked_at = nowSec;
+                if (row.visibility_status === "under_review" || row.visibility_status === "pending") {
+                  row.visibility_status = "visible";
+                  row.remote_state = 0;
+                  row.visibility_detail = "批量复核：已转正为 state=0，双视角公开可见";
+                }
+                updatedRows.push(deepClone(row));
+              }
+            }
+            return {
+              action: "recheck_visibility",
+              checked_count: updatedRows.length,
+              updated: updatedRows,
+              interaction: updatedRows[0] || null,
+            };
+          }
           const reqPlatform = String(body.platform || "bilibili").toLowerCase();
           if (reqPlatform === "douyin") {
             if (!mockConfig.comment_interact.douyin_enabled) {
@@ -2420,6 +2628,7 @@
       douyin: false,
       bilibili: false,
     },
+    ciRecheckInFlight: new Set(),
     usage: {
       loaded: false,
       loading: false,
@@ -4579,43 +4788,125 @@
     const listEl = $("ci-history-list");
     if (!listEl) return;
     const items = Array.isArray(state.commentInteract.interactions) ? state.commentInteract.interactions : [];
+    const batchBtn = $("btn-ci-recheck-all");
+    if (batchBtn) {
+      const hasBiliReply = items.some((it) => {
+        const d = String(it?.decision || "").toLowerCase();
+        const plat = String(it?.platform || "").trim().toLowerCase();
+        const isDy = plat === "douyin" || (!it?.bvid && String(it?.feed_kind || "").toLowerCase().includes("douyin"));
+        return !isDy && (d === "reply" || d === "replied");
+      });
+      batchBtn.hidden = !hasBiliReply;
+      batchBtn.disabled = state.ciRecheckInFlight.has("__all__");
+      batchBtn.textContent = state.ciRecheckInFlight.has("__all__") ? "批量复核中…" : "批量复核可见性";
+    }
     if (items.length === 0) {
       listEl.innerHTML = `<div class="empty-state">暂时还没有评论区 @ 或回复互动记录</div>`;
       return;
     }
 
     listEl.innerHTML = items.map((item) => {
-      const isAt = String(item.feed_kind || "").toLowerCase() === "at";
+      const feedKind = String(item.feed_kind || "").toLowerCase();
+      const isAt = feedKind === "at";
+      const plat = String(item.platform || "").trim().toLowerCase();
+      const isDouyin = plat === "douyin" || (!item.bvid && feedKind.includes("douyin"));
+      const isBili = !isDouyin;
       const dec = String(item.decision || "").toLowerCase();
-      const decPill = (dec === "replied" || dec === "reply")
-        ? { text: "已回复", cls: "pill-success" }
-        : ((dec === "dry_run" || dec === "dry_run_reply")
-          ? { text: "演练命中", cls: "pill-info" }
-          : ((dec === "failed" || dec === "error" || dec === "timeout")
-            ? { text: "发送失败", cls: "pill-danger" }
-            : { text: "已跳过", cls: "pill-neutral" }));
-      const sender = item.sender_name || item.sender_mid || "B 站网友";
+      const isReplied = dec === "replied" || dec === "reply";
+      const badge = resolveCommentInteractBadge(item);
+      const sender = item.sender_name || item.sender_mid || (isDouyin ? "抖音网友" : "B 站网友");
       const bvid = String(item.bvid || "").trim();
       const boundLabel = String(item.bound_user_label || item.matched_companion_user || "").trim();
       const providerUsed = String(item.provider_used || "").trim();
+
+      const postedRpid = Number(item.posted_rpid || 0);
+      const rpidStr = item.rpid !== undefined && item.rpid !== null ? String(item.rpid).trim() : "";
+      const stateLabel = formatBiliRemoteState(item.remote_state);
+      const checkedAt = Number(item.visibility_checked_at || 0);
+      const visDetail = String(item.visibility_detail || "").trim();
+      const canRecheck = isBili && isReplied && (postedRpid > 0 || Boolean(rpidStr));
+      const busySingle = rpidStr ? state.ciRecheckInFlight.has(rpidStr) : false;
+
+      const metaFacts = [];
+      if (postedRpid > 0) metaFacts.push(`<span class="tabular">回复编号 #${escapeHtml(String(postedRpid))}</span>`);
+      if (stateLabel) metaFacts.push(`<span>B 站状态：${escapeHtml(stateLabel)}</span>`);
+      if (checkedAt > 0) metaFacts.push(`<span>最近核对：${escapeHtml(formatRelativeTime(checkedAt))}</span>`);
+      if (visDetail) metaFacts.push(`<span class="ci-visibility-detail">${escapeHtml(visDetail)}</span>`);
+
+      const showMetaBar = isBili && (metaFacts.length > 0 || canRecheck);
       return `
-        <article class="ci-history-item">
+        <article class="ci-history-item${badge.cardCls ? ` ${badge.cardCls}` : ""}">
           <div class="watchlist-item-head">
             <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
-              <span class="platform-tag ${isAt ? "tag-bilibili" : "tag-sage"}">${isAt ? "@ 提及" : "评论回复"}</span>
-              <span class="status-pill ${decPill.cls}">${escapeHtml(decPill.text)}</span>
+              <span class="platform-tag ${isDouyin ? "tag-douyin" : (isAt ? "tag-bilibili" : "tag-sage")}">${isDouyin ? "抖音评论" : (isAt ? "@ 提及" : "评论回复")}</span>
+              <span class="status-pill ${badge.cls}">${escapeHtml(badge.text)}</span>
               ${bvid ? `<span class="chip">${escapeHtml(bvid)}</span>` : ""}
               ${boundLabel ? `<span class="ci-companion-badge">已识别陪伴对象：${escapeHtml(boundLabel)}</span>` : ""}
               ${providerUsed ? `<span class="ci-model-badge">模型：${escapeHtml(resolveProviderDisplayName(providerUsed))}</span>` : ""}
             </div>
             <span class="muted-text text-xs">${escapeHtml(formatRelativeTime(item.created_at))}</span>
           </div>
+          ${badge.alertText ? `<div class="ci-visibility-alert ${badge.alertCls}">${escapeHtml(badge.alertText)}</div>` : ""}
           <div class="ci-quote-box"><strong>${escapeHtml(sender)}：</strong>${escapeHtml(item.incoming_text || "（无正文）")}</div>
           ${item.reply_text ? `<div class="ci-reply-box"><strong>她的回复：</strong>${escapeHtml(item.reply_text)}</div>` : ""}
           ${item.reason ? `<div class="muted-text text-xs">判断说明：${escapeHtml(item.reason)}</div>` : ""}
+          ${showMetaBar ? `
+            <div class="ci-visibility-meta">
+              <div class="ci-visibility-facts">${metaFacts.join("") || "<span>尚未执行双视角可见性核对</span>"}</div>
+              ${canRecheck ? `<button type="button" class="btn btn-ghost btn-xs" data-ci-recheck-rpid="${escapeHtml(rpidStr)}"${busySingle ? " disabled" : ""}>${busySingle ? "核对中…" : "重新核对可见性"}</button>` : ""}
+            </div>
+          ` : ""}
         </article>
       `;
     }).join("");
+  }
+
+  async function handleRecheckCommentVisibility(rpid = "", triggerBtn = null) {
+    const cleanRpid = rpid !== undefined && rpid !== null ? String(rpid).trim() : "";
+    const lockKey = cleanRpid || "__all__";
+    if (state.ciRecheckInFlight.has(lockKey)) return;
+    state.ciRecheckInFlight.add(lockKey);
+    if (triggerBtn) {
+      triggerBtn.disabled = true;
+      triggerBtn.textContent = cleanRpid ? "核对中…" : "批量复核中…";
+    }
+    renderCommentInteractHistory();
+    try {
+      const payload = cleanRpid
+        ? { action: "recheck_visibility", rpid: /^\d+$/.test(cleanRpid) ? Number(cleanRpid) : cleanRpid }
+        : { action: "recheck_visibility" };
+      const res = await apiPost("comment-interact/run", payload, cleanRpid ? 25000 : 35000);
+      const updatedList = Array.isArray(res?.updated)
+        ? res.updated
+        : (res?.interaction ? [res.interaction] : []);
+      if (updatedList.length > 0 && Array.isArray(state.commentInteract.interactions)) {
+        const byRpid = new Map(updatedList.map((u) => [String(u.rpid), u]));
+        state.commentInteract.interactions = state.commentInteract.interactions.map((orig) => (
+          byRpid.has(String(orig.rpid)) ? Object.assign({}, orig, byRpid.get(String(orig.rpid))) : orig
+        ));
+      }
+      renderCommentInteractHistory();
+      if (cleanRpid) {
+        const one = res?.interaction || updatedList[0];
+        if (one) {
+          const b = resolveCommentInteractBadge(one);
+          const stTxt = formatBiliRemoteState(one.remote_state);
+          const tone = b.cls === "pill-danger" ? "warning" : (b.cls === "pill-success" ? "success" : "info");
+          showToast(`核对完成：${b.text}${stTxt ? `（${stTxt}）` : ""}`, tone, 3600);
+        } else {
+          showToast("已完成可见性核对", "info", 2400);
+        }
+      } else {
+        const cnt = Number(res?.checked_count ?? updatedList.length);
+        showToast(cnt > 0 ? `已完成 ${cnt} 条回复的可见性批量复核` : "暂无可复核的 B 站已回复记录", cnt > 0 ? "success" : "info", 3000);
+      }
+      await loadCommentInteract(true);
+    } catch (err) {
+      showToast(extractErrorMessage(err, "重新核对可见性失败，请稍后重试"), "error", 4200);
+    } finally {
+      state.ciRecheckInFlight.delete(lockKey);
+      renderCommentInteractHistory();
+    }
   }
 
   function renderCommentVerifications() {
@@ -10805,6 +11096,17 @@
       const btn = ev.target.closest("[data-unbind-mid]");
       if (btn) handleRemoveBinding(btn.dataset.unbindMid);
     });
+    const ciRecheckAllBtn = $("btn-ci-recheck-all");
+    if (ciRecheckAllBtn) {
+      ciRecheckAllBtn.addEventListener("click", () => handleRecheckCommentVisibility("", ciRecheckAllBtn));
+    }
+    const ciHistoryList = $("ci-history-list");
+    if (ciHistoryList) {
+      ciHistoryList.addEventListener("click", (ev) => {
+        const btn = ev.target.closest("[data-ci-recheck-rpid]");
+        if (btn) handleRecheckCommentVisibility(btn.dataset.ciRecheckRpid, btn);
+      });
+    }
 
     // Sandbox tab
     $("sandbox-url-input").addEventListener("input", (ev) => {

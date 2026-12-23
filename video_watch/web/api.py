@@ -5340,6 +5340,114 @@ class VideoWatchWebAPI:
             res = await res
         return self._normalize_comment_run_payload(res)
 
+    async def _recheck_comment_interaction_visibility(
+        self,
+        body: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        """Re-verify one or up to 5 recent Bilibili `comment_interact` replies via `replied_comments`."""
+        store = getattr(self.plugin, "store", None)
+        get_fn = getattr(store, "get_comment_interaction", None) if store is not None else None
+        list_fn = getattr(store, "list_comment_interactions", None) if store is not None else None
+        if store is None or not callable(get_fn) or not callable(list_fn):
+            return _err("评论互动存储尚未初始化", code="store_unavailable")
+
+        verifier = getattr(self.plugin, "comment_verifier", None)
+        if verifier is None or not callable(getattr(verifier, "verify_interaction_now", None)):
+            bili_client = getattr(self.plugin, "bili_comment_client", None)
+            if bili_client is not None:
+                from ..providers.bilibili.comment_verify import CommentVisibilityVerifier
+
+                verifier = CommentVisibilityVerifier(bili_client, store=store)
+        if verifier is None or not callable(getattr(verifier, "verify_interaction_now", None)):
+            return _err("评论可见性核验模块尚未初始化", code="comment_verifier_unavailable")
+
+        raw_rpid = body.get("rpid")
+        has_rpid = raw_rpid is not None and str(raw_rpid).strip() != ""
+        targets: list[dict[str, Any]] = []
+
+        if has_rpid:
+            if isinstance(raw_rpid, bool):
+                return _err("参数 rpid 必须为正整数", code="invalid_argument")
+            try:
+                rpid_int = int(str(raw_rpid).strip())
+            except (TypeError, ValueError):
+                return _err("参数 rpid 必须为正整数", code="invalid_argument")
+            if rpid_int <= 0:
+                return _err("参数 rpid 必须为正整数", code="invalid_argument")
+            row = await get_fn(rpid_int, platform="bilibili")
+            if row is None:
+                return _err("未找到对应的 B 站评论互动记录", code="not_found")
+            if int(row.get("oid") or 0) <= 0:
+                return _err("该评论互动记录缺少 oid，无法重新核对", code="invalid_record")
+            targets = [row]
+        else:
+            recent = await list_fn(limit=30)
+            for r in recent or ():
+                if not isinstance(r, Mapping):
+                    continue
+                if str(r.get("decision") or "").strip().lower() != "reply":
+                    continue
+                if int(r.get("posted_rpid") or 0) <= 0 or int(r.get("oid") or 0) <= 0:
+                    continue
+                targets.append(dict(r))
+                if len(targets) >= 5:
+                    break
+
+        updated_rows: list[dict[str, Any]] = []
+        for row in targets:
+            src_rpid = int(row.get("rpid") or 0)
+            oid = int(row.get("oid") or 0)
+            posted_rpid = int(row.get("posted_rpid") or 0)
+            reply_type = int(row.get("reply_type") or 1)
+            root_rpid = int(row.get("root_rpid") or 0)
+            if posted_rpid > 0 and root_rpid <= 0 and posted_rpid != src_rpid:
+                root_rpid = src_rpid
+            bvid = str(row.get("bvid") or "").strip()
+            try:
+                verify_res = await verifier.verify_interaction_now(
+                    source_rpid=src_rpid,
+                    oid=oid,
+                    posted_rpid=posted_rpid,
+                    reply_type=reply_type,
+                    root_rpid=root_rpid,
+                    bvid=bvid,
+                    platform="bilibili",
+                    check_anonymous=True,
+                    persist=True,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.debug("Manual visibility recheck failed for rpid=%s: %s", src_rpid, exc)
+                verify_res = None
+
+            fresh = await get_fn(src_rpid, platform="bilibili")
+            if isinstance(fresh, Mapping):
+                updated_rows.append(dict(fresh))
+            else:
+                merged = dict(row)
+                if isinstance(verify_res, Mapping):
+                    merged["visibility_status"] = str(verify_res.get("visibility_status") or "")
+                    merged["remote_state"] = verify_res.get("remote_state")
+                    merged["visibility_checked_at"] = float(verify_res.get("visibility_checked_at") or 0.0)
+                    merged["visibility_detail"] = str(verify_res.get("visibility_detail") or "")
+                updated_rows.append(merged)
+
+        payload = {
+            "action": "recheck_visibility",
+            "checked_count": len(updated_rows),
+            "updated": updated_rows,
+            "interaction": updated_rows[0] if updated_rows else None,
+        }
+        if not updated_rows:
+            msg = "当前没有可复核的 B 站已回复评论记录"
+        elif len(updated_rows) == 1:
+            st = str(updated_rows[0].get("visibility_status") or "")
+            msg = f"已完成评论可见性重新核对（当前状态：{st or '待确认'}）"
+        else:
+            msg = f"已完成最近 {len(updated_rows)} 条 B 站回复的可见性批量复核"
+        return _ok(payload, message=msg)
+
     async def api_comment_interact_run(self) -> dict[str, Any]:
         self._require_operator()
         ensure = getattr(self.plugin, "_ensure_initialized", None)
@@ -5347,6 +5455,10 @@ class VideoWatchWebAPI:
             await ensure()
 
         body = await self._read_json_body()
+        action = str(body.get("action") or "").strip().lower()
+        if action == "recheck_visibility":
+            return await self._recheck_comment_interaction_visibility(body)
+
         respect_role_gate = bool(body.get("respect_role_gate", True))
         dry_run = bool(body.get("dry_run", False))
         platform = str(body.get("platform") or "bilibili").strip().lower()
