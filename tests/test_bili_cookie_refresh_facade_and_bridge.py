@@ -302,9 +302,9 @@ async def test_plugin_bilibili_media_headers_and_duck_facade(
         plugin._ensure_initialized = _noop_init  # type: ignore[method-assign]
 
         hdrs = await plugin.get_bilibili_media_headers(auto_refresh=True)
-        assert "FACADE_SESS" in hdrs["Cookie"]
-        assert "FACADE_RT" not in json.dumps(hdrs)
-        assert plugin._headers()["Cookie"] == hdrs["Cookie"]
+        assert "Cookie" not in hdrs and "FACADE_" not in json.dumps(hdrs)
+        assert plugin._headers() == hdrs and hdrs["User-Agent"]
+        assert "FACADE_SESS" in plugin.bili_auth.get_media_headers()["Cookie"]
 
         ok, reason = await plugin.check_cookie()
         assert ok is True and reason == "ok"

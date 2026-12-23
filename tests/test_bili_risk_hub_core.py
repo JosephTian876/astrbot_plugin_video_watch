@@ -801,8 +801,8 @@ async def test_web_api_status_breaker_reset_config_validation_and_43_routes_inva
         current_req = {"req": _FakeReq()}
         api = VideoWatchWebAPI(plugin, request_getter=lambda: current_req["req"])
 
-        # Strict route count invariant: MUST remain exactly 43
-        assert len(api.route_specs()) == 43
+        # Strict route count invariant: 43 upstream + 1 local room-access route
+        assert len(api.route_specs()) == 44
 
         # 1) GET /status exposes locked bili_risk schema + all 4 active cooldown layers
         st_resp = await api.api_status()

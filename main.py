@@ -48,6 +48,7 @@ if __package__:
         WatchResult,
     )
     from .video_watch.companion.role_gate import RoleBrowseGate, RoleGateConfig
+    from .video_watch.companion.room_media import RoomMediaAccess
     from .video_watch.companion.cep_hub import CepMobileHubAdapter
     from .video_watch.companion.topic_digest import (
         TopicDigestConfig,
@@ -143,6 +144,7 @@ else:
         WatchResult,
     )
     from video_watch.companion.role_gate import RoleBrowseGate, RoleGateConfig
+    from video_watch.companion.room_media import RoomMediaAccess
     from video_watch.companion.cep_hub import CepMobileHubAdapter
     from video_watch.companion.topic_digest import (
         TopicDigestConfig,
@@ -773,6 +775,7 @@ class VideoWatchPlugin(Star):
         self.bili_auth: BilibiliAuthManager | None = None
         self.bili_risk_hub: BilibiliRiskHub | None = None
         self.bili_http_client: BilibiliHttpClient | None = None
+        self._preview_client: BilibiliHttpClient | None = None
         self.bili_comment_client: BilibiliCommentClient | None = None
         self.comment_verifier: CommentVisibilityVerifier | None = None
         self.bili_dm_client: Any = None
@@ -784,6 +787,7 @@ class VideoWatchPlugin(Star):
         self.understand_engine: VideoUnderstandingEngine | None = None
         self.decision_client: AstrBotDecisionClient | None = None
         self.bridge: CompanionBridge = CompanionBridge(self.context, self.bridge_config)
+        self.room_media = RoomMediaAccess(self)
         self.role_gate: RoleBrowseGate | None = None
         self.topic_synthesizer: TopicDigestSynthesizer | None = None
         self.reactive: VideoWatchService | None = None
@@ -1263,9 +1267,12 @@ class VideoWatchPlugin(Star):
         # 4. Mount built-in AstrBot Dashboard Web API
         self.web_api = VideoWatchWebAPI(self)
         mounted_routes = self.web_api.register()
+        # Mobile preview is public. Never derive it from the dashboard owner's login.
+        guest = BilibiliAuthManager(None, config=self.watch_config)
+        self._preview_client = BilibiliHttpClient(guest, self.watch_config)
         self.cep_hub = CepMobileHubAdapter(
             self.bridge,
-            bili_http_client=self.bili_http_client,
+            bili_http_client=self._preview_client,
             http_transport=self.http_transport,
             is_active=lambda: self.store is not None,
         )
@@ -1413,6 +1420,12 @@ class VideoWatchPlugin(Star):
             self.bili_http_client.config = self.watch_config
             if proxy_changed or bili_pool_changed:
                 await self.bili_http_client.close()
+        preview = getattr(self, "_preview_client", None)
+        if preview is not None:
+            preview.config = preview.auth.config = self.watch_config
+            if proxy_changed or bili_pool_changed:
+                await preview.close()
+                await preview.auth.close()
         if self.bili_comment_client is not None:
             self.bili_comment_client.config = self.watch_config
             if proxy_changed:
@@ -1472,6 +1485,7 @@ class VideoWatchPlugin(Star):
 
     async def terminate(self) -> None:
         """Unregister Web API routes, stop proactive & comment loops, and close all transports & SQLite cleanly."""
+        self.room_media.close()
         cep_hub = getattr(self, "cep_hub", None)
         if cep_hub is not None:
             try:
@@ -1519,6 +1533,8 @@ class VideoWatchPlugin(Star):
             ("Douyin browser transport", self.browser_transport),
             ("Douyin shared browser", self.shared_browser),
             ("Douyin HTTP transport", self.http_transport),
+            ("Public preview", getattr(self, "_preview_client", None)),
+            ("Public preview session", getattr(getattr(self, "_preview_client", None), "auth", None)),
             ("Bilibili comment verifier", self.comment_verifier),
             ("Bilibili comment client", self.bili_comment_client),
             ("Bilibili HTTP client", self.bili_http_client),
@@ -1974,11 +1990,12 @@ class VideoWatchPlugin(Star):
             return
 
     def _headers(self) -> dict[str, str]:
-        """Return safe read-only Bilibili request headers (never exposes refresh_token)."""
+        """Legacy consumers are anonymous. Only the provider can use login headers."""
         auth = self.bili_auth
         if auth is None:
             return {}
-        return auth.get_media_headers(include_auth=True)
+        public = auth.get_media_headers(include_auth=False)
+        return {k: public[k] for k in ("User-Agent", "Referer", "Accept", "Accept-Language") if k in public}
 
     async def check_cookie(self, *, auto_refresh: bool = True) -> tuple[bool, str]:
         """Bilibili session health check facade with optional silent RSA-OAEP auto-refresh."""
@@ -2017,33 +2034,18 @@ class VideoWatchPlugin(Star):
         *,
         auto_refresh: bool = True,
     ) -> dict[str, str]:
-        """Public read-only Bilibili media header facade for ecosystem plugins (e.g. Companion Together).
+        """Keep the old signature without transferring credentials or triggering login refresh."""
+        return self._headers()
 
-        Ensures anti-412 buvid fingerprints, optionally performs silent RSA-OAEP cookie rotation
-        when Bilibili signals ``need_refresh=True``, and returns only whitelisted media headers
-        without exposing ``refresh_token`` or logging credentials.
-        """
-        await self._ensure_initialized()
-        auth = self.bili_auth
-        if auth is None:
-            return {}
-        try:
-            await auth.ensure_buvid()
-        except Exception as exc:
-            logger.debug("Bilibili media headers buvid check skipped: %s", type(exc).__name__)
-        if auto_refresh and auth.is_logged_in():
-            try:
-                maybe_fn = getattr(auth, "maybe_auto_refresh", None)
-                if callable(maybe_fn):
-                    await maybe_fn(force_probe=False)
-                else:
-                    await auth.check_cookie_health(auto_refresh=True)
-            except Exception as exc:
-                logger.debug(
-                    "Bilibili media headers health/refresh check failed softly: %s",
-                    type(exc).__name__,
-                )
-        return auth.get_media_headers(include_auth=True)
+    def get_bilibili_room_binding(self, *, context: dict) -> dict | None:
+        return self.room_media.binding(context)
+
+    async def resolve_bilibili_room_playurl(
+        self, *, context: dict, binding_id: str, revision: int, params: dict
+    ) -> dict | None:
+        return await self.room_media.resolve(
+            context=context, binding_id=binding_id, revision=revision, params=params,
+        )
 
     @filter.llm_tool(name="rewatch_video_segment")
     async def rewatch_video_segment(

@@ -501,7 +501,7 @@ async def test_config_cdp_url_loopback_whitelist_and_ssrf_rejection(tmp_path: Pa
     plugin, api, req_holder = _make_plugin_and_api(tmp_path, store=store, shared_browser=None)
 
     try:
-        assert api.register() == 43
+        assert api.register() == 44
         post_config = next(
             handler
             for route, handler, methods, _desc in plugin.context.registered_web_apis
@@ -578,7 +578,7 @@ async def test_api_status_exposes_douyin_mainstream_fields_and_merges_cooldown(
     )
 
     try:
-        assert api.register() == 43
+        assert api.register() == 44
         r_status = await api.api_status()
         assert r_status["status"] == "ok"
         dy = r_status["data"]["accounts"]["douyin"]

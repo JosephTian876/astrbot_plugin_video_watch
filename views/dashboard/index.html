@@ -283,6 +283,30 @@
               <span id="bili-auto-refresh-meta" class="muted-text text-xs">免重扫静默续期</span>
             </div>
 
+            <section class="room-access" aria-labelledby="room-access-title">
+              <div class="dm-strip">
+                <div class="dm-strip-info">
+                  <span class="dm-strip-title" id="room-access-title">一起看 · 播放授权</span>
+                </div>
+                <button id="room-access-toggle" type="button" class="btn btn-ghost btn-sm"
+                        aria-controls="room-access-panel" aria-expanded="false">管理</button>
+              </div>
+              <div id="room-access-panel" hidden>
+                <p class="muted-text text-xs">允许选中的私聊窗口使用当前 B 站账号解析高清播放地址。默认授权 2 小时，也可选 24 小时或长期有效（重启后保留），换号、退出或撤销后失效。</p>
+                <div class="room-access-duration-row">
+                  <label class="text-xs muted-text" for="room-access-duration">新授权有效期</label>
+                  <select id="room-access-duration" class="select room-access-select">
+                    <option value="2h" selected>2 小时（默认）</option>
+                    <option value="24h">24 小时</option>
+                    <option value="never">长期有效（不自动过期）</option>
+                  </select>
+                </div>
+                <p class="room-access-state text-xs" id="room-access-state" role="status"></p>
+                <div id="room-access-list"></div>
+                <button id="room-access-refresh" type="button" class="btn btn-ghost btn-xs">刷新窗口</button>
+              </div>
+            </section>
+
             <div class="dm-strip">
               <div class="dm-strip-info">
                 <span class="dm-strip-title">QQ 智能分享</span>

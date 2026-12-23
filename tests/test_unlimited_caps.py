@@ -626,7 +626,7 @@ async def test_web_api_unlimited_caps_validation_status_and_routes(tmp_path: Pat
     req_holder: dict[str, Any] = {"req": _FakeReq(username="admin", body={})}
     api = VideoWatchWebAPI(plugin, request_getter=lambda: req_holder["req"])
     try:
-        assert len(api.route_specs()) == 43
+        assert len(api.route_specs()) == 44
 
         # 1. Save -1 on ALL 15 unlimited cap keys + watchlist -1 -> 0 normalization
         patch: dict[str, dict[str, Any]] = {}
@@ -746,7 +746,7 @@ async def test_main_proxy_update_recycles_browser_debounced_headers_and_status_d
     assert "http_close" in events
     assert plugin.shared_browser.is_shutting_down is False
 
-    # 2. get_bilibili_media_headers calls debounced maybe_auto_refresh(force_probe=False)
+    # 2. Legacy consumers must stay anonymous and never trigger account refresh.
     auth_calls: list[tuple[str, Any]] = []
 
     class _FakeAuth:
@@ -773,8 +773,8 @@ async def test_main_proxy_update_recycles_browser_debounced_headers_and_status_d
     plugin.bili_auth = _FakeAuth()
     plugin._ensure_initialized = _noop_init  # type: ignore[method-assign]
     hdrs = await plugin.get_bilibili_media_headers(auto_refresh=True)
-    assert "Cookie" in hdrs
-    assert auth_calls == [("maybe_auto_refresh", False)]
+    assert hdrs == {"User-Agent": "UA"}
+    assert auth_calls == []
 
     # 3. _build_status_report displays 不限 instead of -1
     store = WatchStore(tmp_path / "status_disp.sqlite3")
