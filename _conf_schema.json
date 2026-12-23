@@ -1275,5 +1275,42 @@
         ]
       }
     }
+  },
+  "bilibili_risk": {
+    "description": "B 站账号级风控治理与只读保护",
+    "hint": "统一管理 B 站账号共享冷却总线、连续仅自己可见自动只读止损、全局写操作双桶预算与独立模式本地作息静默时段。",
+    "type": "object",
+    "items": {
+      "auto_pause_on_risk": {
+        "description": "连续仅自己可见或遇验证码时自动切入只读并告警",
+        "hint": "开启后当连续多条评论被判定仅自己可见 (state=17) 或触发 12015 验证码拦截时，自动进入紧急只读模式冻结外发写操作并通知主人。",
+        "type": "bool",
+        "default": true
+      },
+      "shadow_hidden_pause_threshold": {
+        "description": "连续仅自己可见触发自动暂停次数",
+        "hint": "连续多少条 B 站评论被判定仅自己可见 (state=17) 时自动触发紧急只读（范围 1~10，默认 2 次）。",
+        "type": "int",
+        "default": 2
+      },
+      "write_max_per_minute": {
+        "description": "B 站写操作每分钟全局上限",
+        "hint": "限制评论回复、主动 @ 与私信等全部 B 站外发写操作每分钟最多执行次数（范围 1~30，默认 8 次）。",
+        "type": "int",
+        "default": 8
+      },
+      "write_max_per_day": {
+        "description": "B 站写操作每日全局上限（-1 为无上限）",
+        "hint": "限制全天 B 站外发写操作总次数（默认 60 次；设为 -1 表示无上限）。",
+        "type": "int",
+        "default": 60
+      },
+      "local_quiet_hours": {
+        "description": "独立模式本地作息静默时段",
+        "hint": "未连接陪伴插件时生效的本地作息免打扰窗口（格式 HH:MM-HH:MM，支持跨午夜如 01:30-07:30 或 23:30-07:00，留空关闭）。",
+        "type": "string",
+        "default": ""
+      }
+    }
   }
 }

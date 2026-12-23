@@ -38,6 +38,11 @@ from ..models import (
 )
 from ..network import validate_cdp_url, validate_proxy_url
 from ..provider_guard import host_chat_providers_ready, host_stt_providers_ready
+from ..providers.bilibili.risk_hub import (
+    ACCOUNT_RISK_BREAKER_KEY,
+    BilibiliRiskHub,
+    validate_local_quiet_hours,
+)
 from .cover_helper import CoverBackfillManager, CoverProxyFetcher
 
 PLUGIN_NAME = "astrbot_plugin_video_watch"
@@ -334,6 +339,8 @@ _CONFIG_NUMERIC_BOUNDS: dict[tuple[str, str], tuple[int | float | None, int | fl
     ("proactive", "owner_taste_bias_weight"): (0.0, 3.0),
     ("comment_interact", "douyin_poll_interval_minutes"): (10, 240),
     ("comment_interact", "douyin_min_reply_interval_s"): (60, 1800),
+    ("bilibili_risk", "shadow_hidden_pause_threshold"): (1, 10),
+    ("bilibili_risk", "write_max_per_minute"): (1, 30),
 }
 
 _UNLIMITED_CAP_KEYS: dict[tuple[str, str], tuple[int, int | None]] = {
@@ -746,6 +753,12 @@ def _validate_config_value(
             raise ValueError(f"配置项 {full_key} 仅支持以下取值：{options}")
         if (sec_name, key) == ("extract", "bilibili_preferred_qn") and num not in (16, 32, 64, 80):
             raise ValueError(f"配置项 {full_key} 仅支持以下取值：[16, 32, 64, 80]")
+        if (sec_name, key) == ("bilibili_risk", "write_max_per_day"):
+            if num == UNLIMITED_CAP:
+                return UNLIMITED_CAP
+            if num < 1:
+                raise ValueError(f"配置项 {full_key} 仅支持 -1（无上限）或不小于 1 的整数")
+            return num
         if (sec_name, key) in _ZERO_UNLIMITED_NORMALIZE_KEYS and num == UNLIMITED_CAP:
             num = 0
         cap_bounds = _UNLIMITED_CAP_KEYS.get((sec_name, key))
@@ -825,6 +838,8 @@ def _validate_config_value(
             sval = validate_proxy_url(sval)
         elif full_key == "browser.cdp_url":
             sval = validate_cdp_url(sval)
+        elif full_key == "bilibili_risk.local_quiet_hours":
+            sval = validate_local_quiet_hours(sval)
         return sval
 
     return copy.deepcopy(value)
@@ -1649,7 +1664,7 @@ class VideoWatchWebAPI:
         return max(60, mins * 60)
 
     def _reset_bili_runtime_breakers(self) -> None:
-        """Reset in-memory Bilibili risk gate and comment cooldowns alongside SQLite circuits."""
+        """Reset in-memory Bilibili risk gate, comment cooldowns, and live DM adapter cooldowns."""
         clear_bili = getattr(self.plugin, "clear_bilibili_adapter_breaker", None)
         if callable(clear_bili):
             try:
@@ -1658,7 +1673,11 @@ class VideoWatchWebAPI:
                 pass
         bili_http = getattr(self.plugin, "bili_http_client", None)
         risk_gate = getattr(bili_http, "risk_gate", None) if bili_http is not None else None
-        reset_gate = getattr(risk_gate, "reset", None) if risk_gate is not None else None
+        reset_gate = (
+            (getattr(risk_gate, "clear_all", None) or getattr(risk_gate, "reset", None))
+            if risk_gate is not None
+            else None
+        )
         if callable(reset_gate):
             try:
                 reset_gate()
@@ -1671,6 +1690,68 @@ class VideoWatchWebAPI:
                 clear_cd()
             except Exception:
                 pass
+        dm_adapter = self._find_primary_bili_dm_adapter()
+        clear_dm = getattr(dm_adapter, "clear_rate_limit", None) if dm_adapter is not None else None
+        if callable(clear_dm):
+            try:
+                clear_dm()
+            except Exception:
+                pass
+
+    def _find_primary_bili_dm_adapter(self) -> Any:
+        finder = getattr(self.plugin, "_find_live_bili_dm_adapters", None)
+        if callable(finder):
+            try:
+                items = list(finder() or ())
+                if items:
+                    return items[0]
+            except Exception:
+                pass
+        return getattr(self.plugin, "bili_dm_adapter", None)
+
+    def _get_or_init_bili_risk_hub(self, cfg: Mapping[str, Any] | None = None) -> BilibiliRiskHub | None:
+        hub = getattr(self.plugin, "bili_risk_hub", None)
+        if hub is not None:
+            return hub
+        store = getattr(self.plugin, "store", None)
+        watch_cfg = getattr(self.plugin, "watch_config", None)
+        if store is None and watch_cfg is None and cfg is None:
+            return None
+        hub = BilibiliRiskHub(store=store, config=(watch_cfg or cfg))
+        try:
+            setattr(self.plugin, "bili_risk_hub", hub)
+        except Exception:
+            pass
+        return hub
+
+    async def _build_bili_risk_snapshot(self, cfg: Mapping[str, Any]) -> dict[str, Any]:
+        """Build the locked `bili_risk` projection for `GET /status` and `POST /breaker/reset`."""
+        risk_cfg = cfg.get("bilibili_risk", {}) if isinstance(cfg.get("bilibili_risk"), Mapping) else {}
+        store = getattr(self.plugin, "store", None)
+        hub = getattr(self.plugin, "bili_risk_hub", None)
+        dm_adapter = self._find_primary_bili_dm_adapter()
+        if hub is not None and callable(getattr(hub, "get_snapshot", None)):
+            try:
+                snap = await hub.get_snapshot(
+                    store=store,
+                    comment_client=getattr(self.plugin, "bili_comment_client", None),
+                    http_client=getattr(self.plugin, "bili_http_client", None),
+                    dm_adapter=dm_adapter,
+                )
+                if isinstance(snap, Mapping):
+                    return dict(snap)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.debug("[%s] bili_risk snapshot degraded softly: %s", PLUGIN_NAME, exc)
+
+        fallback_hub = BilibiliRiskHub(store=store, config=risk_cfg)
+        return await fallback_hub.get_snapshot(
+            store=store,
+            comment_client=getattr(self.plugin, "bili_comment_client", None),
+            http_client=getattr(self.plugin, "bili_http_client", None),
+            dm_adapter=dm_adapter,
+        )
 
     # ------------------------------------------------------------------
     # 1. GET /status
@@ -2108,6 +2189,7 @@ class VideoWatchWebAPI:
         }
 
         ui_theme = await self._load_ui_theme(username)
+        bili_risk_snapshot = await self._build_bili_risk_snapshot(cfg)
 
         return _ok(
             {
@@ -2115,6 +2197,7 @@ class VideoWatchWebAPI:
                 "ui": {
                     "theme": ui_theme,
                 },
+                "bili_risk": bili_risk_snapshot,
                 "stt_available": stt_info["available"],
                 "stt_provider_id": stt_info["effective_id"],
                 "watchlist_pending_count": watchlist_pending_count,
@@ -2735,11 +2818,17 @@ class VideoWatchWebAPI:
             self._reset_bili_runtime_breakers()
             store = getattr(self.plugin, "store", None)
             if store is not None and callable(getattr(store, "reset_circuit", None)):
-                for ck in ("bilibili_auth_expired", "bilibili_rate_limit"):
+                for ck in ("bilibili_auth_expired", "bilibili_rate_limit", ACCOUNT_RISK_BREAKER_KEY):
                     try:
                         await store.reset_circuit(ck)
                     except Exception:
                         pass
+            bili_hub = getattr(self.plugin, "bili_risk_hub", None)
+            if bili_hub is not None and callable(getattr(bili_hub, "reset_all", None)):
+                try:
+                    await bili_hub.reset_all(clear_emergency_read_only=False)
+                except Exception:
+                    pass
             info = bili_auth.get_account_info() if callable(getattr(bili_auth, "get_account_info", None)) else None
             if info is not None:
                 payload["account"] = {
@@ -2794,11 +2883,17 @@ class VideoWatchWebAPI:
             self._reset_bili_runtime_breakers()
             store = getattr(self.plugin, "store", None)
             if store is not None and callable(getattr(store, "reset_circuit", None)):
-                for ck in ("bilibili_auth_expired", "bilibili_rate_limit"):
+                for ck in ("bilibili_auth_expired", "bilibili_rate_limit", ACCOUNT_RISK_BREAKER_KEY):
                     try:
                         await store.reset_circuit(ck)
                     except Exception:
                         pass
+            bili_hub = getattr(self.plugin, "bili_risk_hub", None)
+            if bili_hub is not None and callable(getattr(bili_hub, "reset_all", None)):
+                try:
+                    await bili_hub.reset_all(clear_emergency_read_only=False)
+                except Exception:
+                    pass
             acct = res.get("account") if isinstance(res.get("account"), Mapping) else {}
             account_out = {
                 "uid": str(res.get("uid") or acct.get("uid") or ""),
@@ -4062,7 +4157,38 @@ class VideoWatchWebAPI:
         if callable(ensure):
             await ensure()
         body = await self._read_json_body()
+        action = str(body.get("action") or "").strip().lower()
+
+        if action == "set_emergency_read_only":
+            cfg = self._build_full_config_view()
+            hub = self._get_or_init_bili_risk_hub(cfg)
+            if hub is None:
+                return _err("B 站风控治理模块尚未初始化", code="bili_risk_unavailable")
+            enabled = bool(body.get("enabled", False))
+            reason = str(body.get("reason") or "").strip()
+            triggered_by = str(body.get("triggered_by") or "manual").strip() or "manual"
+            ro_res = await hub.set_emergency_read_only(
+                enabled,
+                reason=reason,
+                triggered_by=triggered_by,
+            )
+            bili_risk = await self._build_bili_risk_snapshot(cfg)
+            msg = (
+                "已开启 B 站紧急只读模式（已暂停评论/私信/主动 @ 写操作，看片与读取不受影响）"
+                if enabled
+                else "已关闭 B 站紧急只读模式，恢复正常读写"
+            )
+            return _ok(
+                {
+                    "action": "set_emergency_read_only",
+                    **ro_res,
+                    "bili_risk": bili_risk,
+                },
+                message=msg,
+            )
+
         key = str(body.get("key") or "").strip()
+        clear_ro = bool(body.get("clear_emergency_read_only", False))
 
         store = getattr(self.plugin, "store", None)
         if store is not None:
@@ -4070,7 +4196,13 @@ class VideoWatchWebAPI:
                 await store.reset_circuit(key)
             else:
                 open_list = await store.list_open_circuits()
-                keys = {"browser_captcha", "browser_login_wall", "bilibili_rate_limit", "bilibili_auth_expired"}
+                keys = {
+                    "browser_captcha",
+                    "browser_login_wall",
+                    "bilibili_rate_limit",
+                    "bilibili_auth_expired",
+                    ACCOUNT_RISK_BREAKER_KEY,
+                }
                 for item in open_list:
                     if item.get("key"):
                         keys.add(str(item["key"]))
@@ -4084,6 +4216,9 @@ class VideoWatchWebAPI:
 
         if not key or "bili" in key:
             self._reset_bili_runtime_breakers()
+            hub = getattr(self.plugin, "bili_risk_hub", None)
+            if hub is not None and callable(getattr(hub, "reset_all", None)):
+                await hub.reset_all(clear_emergency_read_only=clear_ro)
 
         reset_all = getattr(self.plugin, "reset_all_runtime_breakers", None)
         if callable(reset_all) and (not key or "bili" in key or "captcha" in key or "browser" in key):
@@ -4091,7 +4226,8 @@ class VideoWatchWebAPI:
             if inspect.isawaitable(res):
                 await res
 
-        return _ok({"cleared": True}, message="已解除冷却保护")
+        bili_risk = await self._build_bili_risk_snapshot(self._build_full_config_view())
+        return _ok({"cleared": True, "bili_risk": bili_risk}, message="已解除冷却保护")
 
     # ------------------------------------------------------------------
     # 19. GET /history (+ v1.3.0 sort=recent|ranked)
@@ -5404,17 +5540,22 @@ class VideoWatchWebAPI:
                 root_rpid = src_rpid
             bvid = str(row.get("bvid") or "").strip()
             try:
-                verify_res = await verifier.verify_interaction_now(
-                    source_rpid=src_rpid,
-                    oid=oid,
-                    posted_rpid=posted_rpid,
-                    reply_type=reply_type,
-                    root_rpid=root_rpid,
-                    bvid=bvid,
-                    platform="bilibili",
-                    check_anonymous=True,
-                    persist=True,
-                )
+                verify_kwargs: dict[str, Any] = {
+                    "source_rpid": src_rpid,
+                    "oid": oid,
+                    "posted_rpid": posted_rpid,
+                    "reply_type": reply_type,
+                    "root_rpid": root_rpid,
+                    "bvid": bvid,
+                    "platform": "bilibili",
+                    "check_anonymous": True,
+                    "persist": True,
+                }
+                if self._callable_accepts_kwarg(
+                    verifier.verify_interaction_now, "notify_risk_hub"
+                ):
+                    verify_kwargs["notify_risk_hub"] = False
+                verify_res = await verifier.verify_interaction_now(**verify_kwargs)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:

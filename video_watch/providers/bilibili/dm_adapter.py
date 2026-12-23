@@ -173,6 +173,7 @@ _SHARED_BILI_DM_CLIENT: BilibiliDmClient | None = None
 _SHARED_WATCH_CONFIG: WatchConfig | None = None
 _SHARED_TEMP_DIR: Path | None = None
 _SHARED_PEER_MAP_PATH: Path | None = None
+_SHARED_RISK_HUB: Any | None = None
 _ACTIVE_BILI_ADAPTER: BilibiliPlatformAdapter | None = None
 
 
@@ -183,14 +184,16 @@ def bind_bilibili_runtime(
     watch_config: WatchConfig | None = None,
     temp_dir: str | Path | None = None,
     peer_map_path: str | Path | None = None,
+    risk_hub: Any | None = None,
 ) -> None:
     """Bind the plugin's single BilibiliAuthManager & BilibiliDmClient for the platform adapter."""
-    global _SHARED_BILI_AUTH, _SHARED_BILI_DM_CLIENT, _SHARED_WATCH_CONFIG, _SHARED_TEMP_DIR, _SHARED_PEER_MAP_PATH
+    global _SHARED_BILI_AUTH, _SHARED_BILI_DM_CLIENT, _SHARED_WATCH_CONFIG, _SHARED_TEMP_DIR, _SHARED_PEER_MAP_PATH, _SHARED_RISK_HUB
     _SHARED_BILI_AUTH = auth
     _SHARED_BILI_DM_CLIENT = dm_client
     _SHARED_WATCH_CONFIG = watch_config
     _SHARED_TEMP_DIR = Path(temp_dir) if temp_dir else None
     _SHARED_PEER_MAP_PATH = Path(peer_map_path) if peer_map_path else None
+    _SHARED_RISK_HUB = risk_hub
     if _ACTIVE_BILI_ADAPTER is not None:
         _ACTIVE_BILI_ADAPTER.attach_shared_runtime(
             auth,
@@ -198,17 +201,19 @@ def bind_bilibili_runtime(
             watch_config=watch_config,
             temp_dir=_SHARED_TEMP_DIR,
             peer_map_path=_SHARED_PEER_MAP_PATH,
+            risk_hub=risk_hub,
         )
 
 
 def unbind_bilibili_runtime() -> None:
     """Clear shared Bilibili DM runtime references during plugin unload/terminate."""
-    global _SHARED_BILI_AUTH, _SHARED_BILI_DM_CLIENT, _SHARED_WATCH_CONFIG, _SHARED_TEMP_DIR, _SHARED_PEER_MAP_PATH
+    global _SHARED_BILI_AUTH, _SHARED_BILI_DM_CLIENT, _SHARED_WATCH_CONFIG, _SHARED_TEMP_DIR, _SHARED_PEER_MAP_PATH, _SHARED_RISK_HUB
     _SHARED_BILI_AUTH = None
     _SHARED_BILI_DM_CLIENT = None
     _SHARED_WATCH_CONFIG = None
     _SHARED_TEMP_DIR = None
     _SHARED_PEER_MAP_PATH = None
+    _SHARED_RISK_HUB = None
 
 
 def get_active_bilibili_adapter() -> BilibiliPlatformAdapter | None:
@@ -593,6 +598,7 @@ class BilibiliPlatformAdapter(Platform):
         self._watch_config: WatchConfig | None = _SHARED_WATCH_CONFIG
         self._temp_dir: Path | None = _SHARED_TEMP_DIR
         self._peer_map_path: Path | None = _SHARED_PEER_MAP_PATH
+        self._risk_hub: Any | None = _SHARED_RISK_HUB
         self._load_peer_map()
 
         global _ACTIVE_BILI_ADAPTER
@@ -606,6 +612,7 @@ class BilibiliPlatformAdapter(Platform):
         watch_config: WatchConfig | None = None,
         temp_dir: Path | None = None,
         peer_map_path: Path | None = None,
+        risk_hub: Any | None = None,
     ) -> None:
         self._auth = auth
         self._dm_client = dm_client
@@ -617,6 +624,11 @@ class BilibiliPlatformAdapter(Platform):
         if peer_map_path is not None:
             self._peer_map_path = Path(peer_map_path)
             self._load_peer_map()
+        if risk_hub is not None:
+            self._risk_hub = risk_hub
+
+    def attach_risk_hub(self, risk_hub: Any | None) -> None:
+        self._risk_hub = risk_hub
 
     def meta(self) -> PlatformMetadata:
         return PlatformMetadata(
@@ -640,6 +652,16 @@ class BilibiliPlatformAdapter(Platform):
         self._consecutive_rate_limits = 0
         self._consecutive_auth_errors = 0
         self._last_error_text = ""
+
+    def snapshot_rate_limit(self) -> dict[str, Any]:
+        """Return active DM adapter rate-limit cooldown for unified Dashboard RiskHub projection."""
+        rem = max(0.0, self._rate_limited_until - time.monotonic())
+        return {
+            "rate_limited": rem > 0.0,
+            "remaining_s": round(rem, 1),
+            "consecutive": self._consecutive_rate_limits,
+            "reason": self._last_error_text[:140] if rem > 0.0 else "",
+        }
 
     def _compute_rate_limit_backoff_s(self) -> float:
         """Progressive short backoff (60s -> 300s -> 900s) instead of instant 2h lockout."""
@@ -805,6 +827,11 @@ class BilibiliPlatformAdapter(Platform):
         if self.is_rate_limited():
             self._poll_state = "rate_limited"
             return 0
+        if self._risk_hub is not None:
+            cd_fn = getattr(self._risk_hub, "is_cooling_down", None)
+            if callable(cd_fn) and cd_fn("dm_poll")[0]:
+                self._poll_state = "rate_limited"
+                return 0
 
         if not auth.is_logged_in():
             self._poll_state = "waiting_login"
@@ -886,6 +913,15 @@ class BilibiliPlatformAdapter(Platform):
         self._consecutive_auth_errors = 0
         self._poll_state = "active" if self._is_active_chat() else "idle"
         self._last_error_text = ""
+        if self._risk_hub is not None:
+            relax_fn = getattr(self._risk_hub, "maybe_relax_polling_floor", None)
+            if callable(relax_fn):
+                try:
+                    await relax_fn("dm_poll")
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    pass
         return committed
 
     def _is_active_chat(self) -> bool:
@@ -895,10 +931,19 @@ class BilibiliPlatformAdapter(Platform):
         if self._poll_state in ("waiting_runtime", "waiting_login", "no_watched_uids"):
             return min(8.0, self._idle_poll_interval())
         if self._poll_state == "rate_limited":
-            return max(30.0, self._idle_poll_interval())
-        if self._consecutive_rate_limits > 0 or self._consecutive_auth_errors > 0:
-            return max(15.0, self._idle_poll_interval())
-        return self._active_poll_interval() if self._is_active_chat() else self._idle_poll_interval()
+            base = max(30.0, self._idle_poll_interval())
+        elif self._consecutive_rate_limits > 0 or self._consecutive_auth_errors > 0:
+            base = max(15.0, self._idle_poll_interval())
+        else:
+            base = self._active_poll_interval() if self._is_active_chat() else self._idle_poll_interval()
+        if self._risk_hub is not None:
+            eff_fn = getattr(self._risk_hub, "effective_poll_interval", None)
+            if callable(eff_fn):
+                try:
+                    return float(eff_fn("dm_poll", base))
+                except Exception:
+                    pass
+        return base
 
     async def run(self) -> None:
         """Long-running adaptive Bilibili DM polling loop (zero browser!)."""
@@ -913,8 +958,26 @@ class BilibiliPlatformAdapter(Platform):
                     await self.poll_once()
                 except AuthExpiredError as exc:
                     self._handle_poll_auth_expired(exc)
+                    if self._risk_hub is not None:
+                        rep_fn = getattr(self._risk_hub, "record_risk_event", None)
+                        if callable(rep_fn):
+                            try:
+                                await rep_fn("bili_dm_poll", -101, detail=str(exc), channel="dm_poll")
+                            except asyncio.CancelledError:
+                                raise
+                            except Exception:
+                                pass
                 except RateLimitError as exc:
                     self._handle_poll_rate_limit(exc)
+                    if self._risk_hub is not None:
+                        rep_fn = getattr(self._risk_hub, "record_risk_event", None)
+                        if callable(rep_fn):
+                            try:
+                                await rep_fn("bili_dm_poll", -412, detail=str(exc), channel="dm_poll")
+                            except asyncio.CancelledError:
+                                raise
+                            except Exception:
+                                pass
                 except asyncio.CancelledError:
                     raise
                 except (BilibiliTransportError, Exception) as exc:
@@ -953,6 +1016,14 @@ class BilibiliPlatformAdapter(Platform):
         fails so `private_companion` never falsely marks an undelivered message as delivered.
         """
         dm_client = self._dm_client
+        if self._risk_hub is not None:
+            ro_fn = getattr(self._risk_hub, "is_emergency_read_only", None)
+            if callable(ro_fn):
+                ro_on, ro_reason = ro_fn()
+                if ro_on:
+                    raise BilibiliTransportError(
+                        f"Bilibili emergency read-only mode blocked DM send: {ro_reason}"
+                    )
         if dm_client is None or not self.is_client_healthy():
             reason_bits = [
                 f"dm_client={dm_client is not None}",

@@ -846,6 +846,13 @@
         provider_id: "",
         enabled_scenes: [...ALL_DECISION_SCENES],
       },
+      bilibili_risk: {
+        auto_pause_on_risk: true,
+        shadow_hidden_pause_threshold: 2,
+        write_max_per_minute: 8,
+        write_max_per_day: 60,
+        local_quiet_hours: "",
+      },
       comment_interact: {
         enabled: false,
         poll_interval_minutes: 15,
@@ -884,6 +891,36 @@
       uiTheme: "",
       pollCount: 0,
       breakers: [],
+      biliRisk: {
+        emergency_read_only: false,
+        emergency_reason: "",
+        emergency_triggered_by: "",
+        emergency_updated_at: 0,
+        account_cooldown_remaining_s: 0,
+        account_cooldown_reason: "",
+        account_backoff_streak: 0,
+        shadow_hidden_streak: 1,
+        polling_floors: {
+          comment_poll: { floor_s: 60, step: 0, clean_hours: 4.2 },
+          dm_poll: { floor_s: 60, step: 0, clean_hours: 6.0 },
+        },
+        write_budget: {
+          minute_used: 1,
+          day_used: 9,
+        },
+        active_cooldowns: [],
+        recent_top_endpoints: [
+          { method: "GET", path: "/x/v2/reply/reply", count: 14 },
+          { method: "GET", path: "/x/msgfeed/at", count: 9 },
+          { method: "GET", path: "/x/web-interface/view", count: 6 },
+          { method: "POST", path: "/x/v2/reply/add", count: 3 },
+        ],
+        last_alert: {
+          kind: "",
+          message: "",
+          at: 0,
+        },
+      },
       lastRoleDecision: null,
       nextWatchlistId: 3,
       watchlist: [
@@ -1460,6 +1497,30 @@
           today_replies: mockState.commentInteractions.filter((x) => x.decision === "replied" || x.decision === "reply").length,
           handle_at: mockConfig.comment_interact.handle_at,
           handle_reply: mockConfig.comment_interact.handle_reply,
+        },
+        bili_risk: {
+          emergency_read_only: Boolean(mockState.biliRisk.emergency_read_only),
+          emergency_reason: String(mockState.biliRisk.emergency_reason || ""),
+          emergency_triggered_by: String(mockState.biliRisk.emergency_triggered_by || ""),
+          emergency_updated_at: Number(mockState.biliRisk.emergency_updated_at || 0),
+          account_cooldown_remaining_s: Number(mockState.biliRisk.account_cooldown_remaining_s || 0),
+          account_cooldown_reason: String(mockState.biliRisk.account_cooldown_reason || ""),
+          account_backoff_streak: Number(mockState.biliRisk.account_backoff_streak || 0),
+          shadow_hidden_streak: Number(mockState.biliRisk.shadow_hidden_streak || 0),
+          shadow_hidden_threshold: Number(mockConfig.bilibili_risk?.shadow_hidden_pause_threshold ?? 2),
+          auto_pause_on_risk: mockConfig.bilibili_risk?.auto_pause_on_risk !== false,
+          local_quiet_hours: String(mockConfig.bilibili_risk?.local_quiet_hours || ""),
+          in_local_quiet_hours: false,
+          polling_floors: deepClone(mockState.biliRisk.polling_floors),
+          write_budget: {
+            minute_used: Number(mockState.biliRisk.write_budget.minute_used || 0),
+            minute_limit: Number(mockConfig.bilibili_risk?.write_max_per_minute ?? 8),
+            day_used: Number(mockState.biliRisk.write_budget.day_used || 0),
+            day_limit: Number(mockConfig.bilibili_risk?.write_max_per_day ?? 60),
+          },
+          active_cooldowns: deepClone(mockState.biliRisk.active_cooldowns),
+          recent_top_endpoints: deepClone(mockState.biliRisk.recent_top_endpoints),
+          last_alert: deepClone(mockState.biliRisk.last_alert),
         },
         model: {
           vision_provider_id: mockConfig.understanding.vision_provider_id,
@@ -2495,7 +2556,24 @@
           return { ok: true, status: "ok", synthesized: deepClone(mockState.topics), skipped: [], errors: [] };
         }
         if (clean === "breaker/reset") {
+          if (String(body.action || "").trim() === "set_emergency_read_only") {
+            const enableRo = Boolean(body.enabled);
+            mockState.biliRisk.emergency_read_only = enableRo;
+            mockState.biliRisk.emergency_reason = enableRo ? String(body.reason || "控制台手动切换") : "";
+            mockState.biliRisk.emergency_triggered_by = enableRo ? "manual" : "";
+            mockState.biliRisk.emergency_updated_at = Math.floor(Date.now() / 1000);
+            return {
+              cleared: false,
+              emergency_read_only: enableRo,
+              bili_risk: deepClone(mockState.biliRisk),
+            };
+          }
           mockState.breakers = [];
+          mockState.biliRisk.active_cooldowns = [];
+          mockState.biliRisk.account_cooldown_remaining_s = 0;
+          mockState.biliRisk.account_cooldown_reason = "";
+          mockState.biliRisk.account_backoff_streak = 0;
+          mockState.biliRisk.shadow_hidden_streak = 0;
           return { cleared: true };
         }
         if (clean === "ui/theme") {
@@ -2628,6 +2706,7 @@
       douyin: false,
       bilibili: false,
     },
+    biliRiskBusy: false,
     ciRecheckInFlight: new Set(),
     usage: {
       loaded: false,
@@ -6103,6 +6182,253 @@
 
     // 8. Role-State Browse Gate Card
     renderRoleGateCard(rg);
+
+    // 9. Bilibili Risk Governance & Emergency Read-Only Card
+    renderBiliRiskCard(st.bili_risk || {});
+  }
+
+  function labelBiliRiskTrigger(raw) {
+    const k = String(raw || "").trim().toLowerCase();
+    if (!k) return "";
+    if (k === "manual" || k === "dashboard" || k === "web_api" || k === "operator") return "手动切换";
+    if (
+      k === "auto"
+      || k === "auto_risk"
+      || k === "risk"
+      || k.includes("shadow")
+      || k.includes("12015")
+      || k.includes("captcha")
+      || k.includes("state_17")
+    ) {
+      return "风控自动保护";
+    }
+    if (k === "command" || k === "chat") return "指令切换";
+    return String(raw).trim();
+  }
+
+  function renderBiliRiskCard(risk) {
+    const info = risk && typeof risk === "object" ? risk : {};
+    const card = $("card-bili-risk-hub");
+    const isEmergency = Boolean(info.emergency_read_only);
+    if (card) card.classList.toggle("is-emergency", isEmergency);
+
+    const modePill = $("bili-risk-mode-pill");
+    if (modePill) {
+      modePill.className = `status-pill ${isEmergency ? "pill-danger" : "pill-success"}`;
+      modePill.textContent = isEmergency ? "紧急只读中" : "正常读写";
+    }
+
+    const quietPill = $("bili-risk-quiet-pill");
+    if (quietPill) {
+      const qRange = String(info.local_quiet_hours || "").trim();
+      if (info.in_local_quiet_hours) {
+        quietPill.className = "mini-badge is-warn";
+        quietPill.textContent = `本地作息静默中（${qRange || "已生效"}）`;
+        quietPill.hidden = false;
+      } else if (qRange) {
+        quietPill.className = "mini-badge";
+        quietPill.textContent = `本地静默 ${qRange}`;
+        quietPill.hidden = false;
+      } else {
+        quietPill.hidden = true;
+      }
+    }
+
+    const subEl = $("bili-risk-subtitle");
+    if (subEl) {
+      subEl.textContent = isEmergency
+        ? "紧急只读中（已冻结评论 / 私信 / 主动 @ 写操作，看片与读取不受影响）"
+        : "账号级共享冷却、全局写预算、自适应轮询地板与吞评自动保护均在实时守护";
+    }
+
+    const toggleBtn = $("btn-bili-emergency-ro");
+    if (toggleBtn) {
+      toggleBtn.disabled = Boolean(state.biliRiskBusy);
+      toggleBtn.className = `btn btn-sm ${isEmergency ? "btn-primary" : "btn-warning"}`;
+      toggleBtn.textContent = state.biliRiskBusy
+        ? "切换中…"
+        : (isEmergency ? "恢复读写" : "切入紧急只读");
+    }
+
+    const alertBanner = $("bili-risk-alert-banner");
+    const alertTitle = $("bili-risk-alert-title");
+    const alertText = $("bili-risk-alert-text");
+    const lastAlert = info.last_alert && typeof info.last_alert === "object" ? info.last_alert : {};
+    if (alertBanner && alertTitle && alertText) {
+      if (isEmergency) {
+        alertBanner.className = "bili-risk-alert-banner is-danger";
+        alertTitle.textContent = "已开启 B 站紧急只读模式";
+        const reasonStr = String(info.emergency_reason || "已冻结全部 B 站写动作").trim();
+        const trigLabel = labelBiliRiskTrigger(info.emergency_triggered_by);
+        const trigStr = trigLabel ? `来源：${trigLabel}` : "";
+        const timeStr = Number(info.emergency_updated_at || 0) > 0
+          ? `（${formatRelativeTime(info.emergency_updated_at)}）`
+          : "";
+        alertText.textContent = [reasonStr, trigStr].filter(Boolean).join(" · ") + timeStr;
+        alertBanner.hidden = false;
+      } else if (String(lastAlert.message || "").trim()) {
+        alertBanner.className = "bili-risk-alert-banner";
+        alertTitle.textContent = "最近风控提醒";
+        const atStr = Number(lastAlert.at || 0) > 0 ? `（${formatRelativeTime(lastAlert.at)}）` : "";
+        alertText.textContent = `${String(lastAlert.message).trim()}${atStr}`;
+        alertBanner.hidden = false;
+      } else {
+        alertBanner.hidden = true;
+      }
+    }
+
+    // 1. Global write budget
+    const wb = info.write_budget && typeof info.write_budget === "object" ? info.write_budget : {};
+    const minUsed = Number(wb.minute_used || 0);
+    const minLim = Number(wb.minute_limit ?? 8);
+    const dayUsed = Number(wb.day_used || 0);
+    const dayLim = Number(wb.day_limit ?? 60);
+    const dayLimText = dayLim < 0 ? "无上限" : String(dayLim);
+    const budgetValEl = $("bili-risk-budget-val");
+    const budgetSubEl = $("bili-risk-budget-sub");
+    if (budgetValEl) {
+      budgetValEl.textContent = `分钟 ${minUsed}/${minLim} · 今日 ${dayUsed}/${dayLimText}`;
+    }
+    if (budgetSubEl) {
+      budgetSubEl.textContent = dayLim < 0
+        ? "日写上限已设为无上限，仍保留分钟级防突发保护"
+        : "覆盖评论回复、主动 @ 与站内写动作原子配额";
+    }
+
+    // 2. Account & multi-layer active cooldowns
+    const activeCooldowns = Array.isArray(info.active_cooldowns) ? info.active_cooldowns : [];
+    const accRem = Number(info.account_cooldown_remaining_s || 0);
+    const cdValEl = $("bili-risk-cooldown-val");
+    const cdSubEl = $("bili-risk-cooldown-sub");
+    if (cdValEl && cdSubEl) {
+      if (activeCooldowns.length > 0 || accRem > 0) {
+        const maxRem = Math.max(accRem, ...activeCooldowns.map((c) => Number(c.remaining_s || 0)));
+        const cnt = Math.max(activeCooldowns.length, accRem > 0 ? 1 : 0);
+        cdValEl.textContent = `${cnt} 层冷却中 · 约 ${formatCountdown(maxRem)}`;
+        const streak = Number(info.account_backoff_streak || 0);
+        cdSubEl.textContent = info.account_cooldown_reason
+          ? `${info.account_cooldown_reason}${streak > 0 ? `（退避阶梯 ${streak}）` : ""}`
+          : "点击右上角「清空全部冷却」可同步重置各层冷却";
+      } else {
+        cdValEl.textContent = "全线畅通";
+        cdSubEl.textContent = "账号总线 / 接口层 / 评论与私信均无活跃冷却";
+      }
+    }
+
+    const chipsWrap = $("bili-risk-cooldown-chips");
+    if (chipsWrap) {
+      if (activeCooldowns.length === 0) {
+        chipsWrap.hidden = true;
+        chipsWrap.innerHTML = "";
+      } else {
+        chipsWrap.hidden = false;
+        chipsWrap.innerHTML = activeCooldowns.slice(0, 8).map((c) => {
+          const label = String(c.label || c.key || c.layer || "冷却项");
+          const rem = formatCountdown(c.remaining_s || 0);
+          const reason = String(c.reason || "").trim();
+          return `<span class="bili-risk-cd-chip" title="${escapeHtml(reason || label)}">${escapeHtml(label)} · ${escapeHtml(rem)}</span>`;
+        }).join("");
+      }
+    }
+
+    // 3. Adaptive polling floor ladder
+    const floors = info.polling_floors && typeof info.polling_floors === "object" ? info.polling_floors : {};
+    const cFloor = floors.comment_poll || {};
+    const dFloor = floors.dm_poll || {};
+    const cStep = Number(cFloor.step || 0);
+    const dStep = Number(dFloor.step || 0);
+    const floorValEl = $("bili-risk-floor-val");
+    const floorSubEl = $("bili-risk-floor-sub");
+    if (floorValEl && floorSubEl) {
+      if (cStep <= 0 && dStep <= 0) {
+        floorValEl.textContent = "基准正常";
+        floorSubEl.textContent = "评论与私信均按基准周期轮询（未触发降频升档）";
+      } else {
+        const parts = [];
+        if (cStep > 0) parts.push(`评论 ${Math.round(Number(cFloor.floor_s || 60))}s (档 ${cStep})`);
+        if (dStep > 0) parts.push(`私信 ${Math.round(Number(dFloor.floor_s || 60))}s (档 ${dStep})`);
+        floorValEl.textContent = parts.join(" · ");
+        floorSubEl.textContent = "连续 6 小时平稳无新风控将自动逐档回落";
+      }
+    }
+
+    // 4. Shadow-hidden streak & alert status
+    const shadowStreak = Number(info.shadow_hidden_streak || 0);
+    const shadowThresh = Math.max(1, Number(info.shadow_hidden_threshold ?? 2));
+    const autoPause = info.auto_pause_on_risk !== false;
+    const shadowValEl = $("bili-risk-shadow-val");
+    const shadowSubEl = $("bili-risk-shadow-sub");
+    if (shadowValEl && shadowSubEl) {
+      shadowValEl.textContent = `${shadowStreak} / ${shadowThresh} 次`;
+      shadowSubEl.textContent = autoPause
+        ? (shadowStreak > 0 ? "连续仅自己可见计数，达阈值自动切入紧急只读" : "已开启达阈值自动切入只读并去重告警")
+        : "自动切入只读已关闭（仅计数提示）";
+    }
+
+    // 5. Collapsible recent 5-minute top endpoints attribution
+    const eps = Array.isArray(info.recent_top_endpoints) ? info.recent_top_endpoints : [];
+    const epSummary = $("bili-risk-endpoints-summary");
+    const epList = $("bili-risk-endpoints-list");
+    if (epSummary) {
+      const totalReqs = eps.reduce((acc, e) => acc + Number(e.count || 0), 0);
+      epSummary.textContent = eps.length > 0
+        ? `最近 5 分钟 B 站请求归因（Top ${Math.min(8, eps.length)} · 共 ${totalReqs} 次）`
+        : "最近 5 分钟 B 站请求归因（Top 8）";
+    }
+    if (epList) {
+      if (eps.length === 0) {
+        epList.innerHTML = `<div class="muted-text text-xs">暂无近 5 分钟 B 站接口调用记录</div>`;
+      } else {
+        const top8 = eps.slice(0, 8);
+        const maxCnt = Math.max(1, ...top8.map((e) => Number(e.count || 0)));
+        epList.innerHTML = top8.map((e) => {
+          const method = String(e.method || "GET").toUpperCase();
+          const path = String(e.path || "/");
+          const cnt = Number(e.count || 0);
+          const pct = Math.max(6, Math.round((cnt / maxCnt) * 100));
+          return `
+            <div class="bili-risk-ep-row">
+              <div class="bili-risk-ep-meta">
+                <span class="bili-risk-ep-left">
+                  <span class="bili-risk-ep-method${method === "POST" ? " is-post" : ""}">${escapeHtml(method)}</span>
+                  <span class="bili-risk-ep-path" title="${escapeHtml(path)}">${escapeHtml(path)}</span>
+                </span>
+                <span class="bili-risk-ep-count tabular">${escapeHtml(String(cnt))} 次</span>
+              </div>
+              <div class="bili-risk-ep-track"><div class="bili-risk-ep-fill" style="width:${pct}%"></div></div>
+            </div>
+          `;
+        }).join("");
+      }
+    }
+  }
+
+  async function handleToggleBiliEmergencyReadOnly() {
+    if (state.biliRiskBusy) return;
+    const current = Boolean(state.status?.bili_risk?.emergency_read_only);
+    const nextEnabled = !current;
+    state.biliRiskBusy = true;
+    renderBiliRiskCard(state.status?.bili_risk || {});
+    try {
+      await apiPost("breaker/reset", {
+        action: "set_emergency_read_only",
+        enabled: nextEnabled,
+        reason: "控制台手动切换",
+      });
+      showToast(
+        nextEnabled
+          ? "已切入 B 站紧急只读模式（评论 / 私信 / 主动 @ 已冻结，看片读取正常）"
+          : "已恢复 B 站正常读写模式",
+        nextEnabled ? "warning" : "success",
+        3600
+      );
+      await refreshAll(true);
+    } catch (err) {
+      showToast(extractErrorMessage(err, "切换 B 站紧急只读状态失败，请重试"), "error", 4000);
+    } finally {
+      state.biliRiskBusy = false;
+      renderBiliRiskCard(state.status?.bili_risk || {});
+    }
   }
 
   function renderRoleGateCard(rg) {
@@ -10742,6 +11068,14 @@
       dyResetCooldownBtn.addEventListener("click", () => handleResetBreakers("browser_captcha"));
     }
     $("btn-clear-breakers-quick").addEventListener("click", () => handleResetBreakers(""));
+    const biliEmergBtn = $("btn-bili-emergency-ro");
+    if (biliEmergBtn) {
+      biliEmergBtn.addEventListener("click", handleToggleBiliEmergencyReadOnly);
+    }
+    const biliRiskClearBtn = $("btn-bili-risk-clear-cooldowns");
+    if (biliRiskClearBtn) {
+      biliRiskClearBtn.addEventListener("click", () => handleResetBreakers(""));
+    }
     $("btn-open-sandbox-quick").addEventListener("click", () => switchTab("sandbox"));
 
     // Wizard stepper & nav buttons (4 steps)

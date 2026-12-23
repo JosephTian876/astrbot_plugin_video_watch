@@ -20,6 +20,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass
+import asyncio
 import json
 import re
 import time
@@ -65,7 +66,7 @@ _PERMANENT_SKIP_CODES: frozenset[int] = frozenset(
         12061,  # reply permission restricted
     }
 )
-_RISK_CODES: frozenset[int] = frozenset({-352, -412})
+_RISK_CODES: frozenset[int] = frozenset({-352, -412, -509})
 _AUTH_CODES: frozenset[int] = frozenset({-101, -111})
 
 _BVID_RE = re.compile(r"\b(BV[0-9A-Za-z]{10})\b")
@@ -357,12 +358,14 @@ class BilibiliCommentClient:
         *,
         http_client: httpx.AsyncClient | None = None,
         clock: Callable[[], float] | None = None,
+        risk_hub: Any | None = None,
     ) -> None:
         self.auth = auth
         self.config = config or WatchConfig()
         self._client = http_client
         self._owns_client = http_client is None
         self._clock = clock or time.monotonic
+        self.risk_hub = risk_hub
         # Isolated per-endpoint cooldowns: key -> (cooldown_until_mono, fail_count, reason)
         self._cooldowns: dict[str, tuple[float, int, str]] = {}
 
@@ -410,6 +413,75 @@ class BilibiliCommentClient:
         """Clear all in-memory comment endpoint cooldowns (used by Dashboard breaker reset)."""
         self._cooldowns.clear()
 
+    def snapshot_cooldowns(self) -> list[dict[str, Any]]:
+        """Return active per-endpoint cooldowns for unified Dashboard RiskHub projection."""
+        out: list[dict[str, Any]] = []
+        now = self._clock()
+        for ep, (until, fails, reason) in self._cooldowns.items():
+            rem = until - now
+            if rem > 0.0:
+                out.append(
+                    {
+                        "key": ep,
+                        "endpoint": ep,
+                        "remaining_s": round(rem, 1),
+                        "fail_count": fails,
+                        "reason": reason,
+                    }
+                )
+        return out
+
+    def _record_hub_request(self, method: str, url: str) -> None:
+        hub = getattr(self, "risk_hub", None)
+        rec_fn = getattr(hub, "record_request", None) if hub is not None else None
+        if callable(rec_fn):
+            try:
+                rec_fn(method, url)
+            except Exception:
+                pass
+
+    def _capture_auth_cookies(self, resp: httpx.Response | None) -> None:
+        cap_fn = getattr(self.auth, "capture_response_cookies", None)
+        if callable(cap_fn):
+            try:
+                cap_fn(resp)
+            except Exception:
+                pass
+
+    async def _report_hub_risk(
+        self,
+        source: str,
+        code: int,
+        *,
+        detail: str = "",
+        channel: str = "",
+        is_write: bool = False,
+    ) -> None:
+        hub = getattr(self, "risk_hub", None)
+        rep_fn = getattr(hub, "record_risk_event", None) if hub is not None else None
+        if callable(rep_fn):
+            try:
+                await rep_fn(
+                    source,
+                    code,
+                    detail=detail,
+                    channel=channel,
+                    is_write=is_write,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                pass
+
+    def _report_hub_healthy(self) -> None:
+        hub = getattr(self, "risk_hub", None)
+        ok_fn = getattr(hub, "record_healthy_call", None) if hub is not None else None
+        if callable(ok_fn):
+            try:
+                ok_fn()
+            except Exception:
+                pass
+
     def status(self) -> dict[str, Any]:
         active: dict[str, dict[str, Any]] = {}
         now = self._clock()
@@ -439,6 +511,14 @@ class BilibiliCommentClient:
     async def _fetch_feed(self, *, url: str, endpoint: str, feed_kind: FeedKind, limit: int) -> list[CommentInboxItem]:
         if not self.auth.is_logged_in():
             raise AuthExpiredError("Bilibili account is not logged in")
+        if self.risk_hub is not None:
+            cd_fn = getattr(self.risk_hub, "is_cooling_down", None)
+            if callable(cd_fn):
+                cooling, acct_rem, acct_reason = cd_fn("comment_poll")
+                if cooling:
+                    raise RateLimitError(
+                        f"Bilibili account risk bus cooling down before {endpoint} ({acct_rem}s remaining: {acct_reason})"
+                    )
         in_cd, rem_s, reason = self._is_in_cooldown(endpoint)
         if in_cd:
             raise RateLimitError(f"Endpoint {endpoint} in cooldown ({rem_s}s remaining: {reason})")
@@ -459,6 +539,7 @@ class BilibiliCommentClient:
             origin="https://message.bilibili.com",
         )
         client = self._get_client()
+        self._record_hub_request("GET", url)
         try:
             resp = await client.get(
                 url,
@@ -469,8 +550,13 @@ class BilibiliCommentClient:
         except httpx.HTTPError as exc:
             raise BilibiliTransportError(f"Bilibili {endpoint} request failed: {exc}") from exc
 
+        self._capture_auth_cookies(resp)
+
         if resp.status_code == 412:
             self._trip_backoff(endpoint, "http_412")
+            await self._report_hub_risk(
+                f"bili_comment:{endpoint}", 412, detail="http_412", channel="comment_poll"
+            )
             raise RateLimitError(f"Bilibili {endpoint} returned HTTP 412")
         if resp.status_code != 200:
             raise BilibiliTransportError(f"Bilibili {endpoint} returned HTTP {resp.status_code}")
@@ -486,14 +572,21 @@ class BilibiliCommentClient:
         code = int(payload.get("code", -1))
         msg = str(payload.get("message") or payload.get("msg") or "")
         if code in _AUTH_CODES:
+            await self._report_hub_risk(
+                f"bili_comment:{endpoint}", code, detail=msg, channel="comment_poll"
+            )
             raise AuthExpiredError(f"Bilibili {endpoint} auth error ({code}): {msg}")
         if code in _RISK_CODES:
             self._trip_backoff(endpoint, f"code_{code}")
+            await self._report_hub_risk(
+                f"bili_comment:{endpoint}", code, detail=msg, channel="comment_poll"
+            )
             raise RateLimitError(f"Bilibili {endpoint} risk error ({code}): {msg}")
         if code != 0:
             raise BilibiliTransportError(f"Bilibili {endpoint} error ({code}): {msg}")
 
         self._clear_backoff(endpoint)
+        self._report_hub_healthy()
         return parse_msgfeed_items(payload, feed_kind=feed_kind, limit=limit)
 
     async def fetch_at_feed(self, limit: int = 20) -> list[CommentInboxItem]:
@@ -538,6 +631,36 @@ class BilibiliCommentClient:
                 "abort_round": True,
                 "at_verified_in_response": False,
             }
+
+        if self.risk_hub is not None:
+            ro_fn = getattr(self.risk_hub, "is_emergency_read_only", None)
+            if callable(ro_fn):
+                ro_on, ro_reason = ro_fn()
+                if ro_on:
+                    return {
+                        "ok": False,
+                        "rpid": 0,
+                        "code": -412,
+                        "status": "emergency_read_only",
+                        "uncertain": False,
+                        "error": f"B站紧急只读保护中，已暂停发送评论（{ro_reason}）",
+                        "abort_round": True,
+                        "at_verified_in_response": False,
+                    }
+            cd_fn = getattr(self.risk_hub, "is_cooling_down", None)
+            if callable(cd_fn):
+                cooling, acct_rem, acct_reason = cd_fn("reply_add")
+                if cooling:
+                    return {
+                        "ok": False,
+                        "rpid": 0,
+                        "code": -412,
+                        "status": "risk_blocked",
+                        "uncertain": False,
+                        "error": f"B站账号共享风控冷却中（剩余 {acct_rem}s：{acct_reason}）",
+                        "abort_round": True,
+                        "at_verified_in_response": False,
+                    }
 
         in_cd, rem_s, reason = self._is_in_cooldown("reply_add")
         if in_cd:
@@ -617,6 +740,7 @@ class BilibiliCommentClient:
         headers["Content-Type"] = "application/x-www-form-urlencoded; charset=UTF-8"
 
         client = self._get_client()
+        self._record_hub_request("POST", BILI_REPLY_ADD_URL)
         # CRITICAL: Single attempt ONLY — NEVER retry on timeout or network ambiguity!
         try:
             resp = await client.post(
@@ -698,8 +822,13 @@ class BilibiliCommentClient:
                 "at_verified_in_response": False,
             }
 
+        self._capture_auth_cookies(resp)
+
         if resp.status_code == 412:
             self._trip_backoff("reply_add", "http_412")
+            await self._report_hub_risk(
+                "bili_comment:reply_add", 412, detail="http_412", channel="reply_add", is_write=True
+            )
             return {
                 "ok": False,
                 "rpid": 0,
@@ -757,6 +886,7 @@ class BilibiliCommentClient:
 
         if code == 0:
             self._clear_backoff("reply_add")
+            self._report_hub_healthy()
             data = payload.get("data") if isinstance(payload.get("data"), Mapping) else {}
             reply_obj = data.get("reply") if isinstance(data.get("reply"), Mapping) else {}
             posted_rpid = int(data.get("rpid") or reply_obj.get("rpid") or 0)
@@ -789,6 +919,9 @@ class BilibiliCommentClient:
             }
 
         if code in _AUTH_CODES:
+            await self._report_hub_risk(
+                "bili_comment:reply_add", code, detail=msg, channel="reply_add", is_write=True
+            )
             return {
                 "ok": False,
                 "rpid": 0,
@@ -801,6 +934,9 @@ class BilibiliCommentClient:
             }
         if code in _RISK_CODES:
             self._trip_backoff("reply_add", f"code_{code}")
+            await self._report_hub_risk(
+                "bili_comment:reply_add", code, detail=msg, channel="reply_add", is_write=True
+            )
             return {
                 "ok": False,
                 "rpid": 0,
@@ -813,6 +949,9 @@ class BilibiliCommentClient:
             }
         if code == 12015:
             self._trip_backoff("reply_add", "captcha_12015", fixed_seconds=_CAPTCHA_COOLDOWN_S)
+            await self._report_hub_risk(
+                "bili_comment:reply_add", 12015, detail=msg, channel="reply_add", is_write=True
+            )
             return {
                 "ok": False,
                 "rpid": 0,
@@ -987,6 +1126,7 @@ class BilibiliCommentClient:
                 "pn": str(max(1, int(pn))),
                 "ps": str(max(1, int(ps))),
             }
+            self._record_hub_request("GET", BILI_REPLY_SUB_URL)
             try:
                 if not authenticated and (self._client is None or self._owns_client):
                     async with build_httpx_client(
@@ -1026,8 +1166,15 @@ class BilibiliCommentClient:
                     "error": f"http_error:{exc}",
                 }
 
+            if authenticated:
+                self._capture_auth_cookies(resp)
+
             if resp.status_code == 412:
                 self._trip_backoff(endpoint, "http_412")
+                if authenticated:
+                    await self._report_hub_risk(
+                        f"bili_comment:{endpoint}", 412, detail="http_412", channel="comment_probe"
+                    )
                 return None, {
                     "checked": False,
                     "found": False,
@@ -1098,6 +1245,10 @@ class BilibiliCommentClient:
             code = int(payload.get("code", -1))
             if code in _RISK_CODES:
                 self._trip_backoff(endpoint, f"code_{code}")
+                if authenticated:
+                    await self._report_hub_risk(
+                        f"bili_comment:{endpoint}", code, detail=f"risk_{code}", channel="comment_probe"
+                    )
                 return None, {
                     "checked": False,
                     "found": False,
@@ -1511,6 +1662,7 @@ class BilibiliCommentClient:
             headers.pop("Cookie", None)
 
         timeout_s = max(5.0, float(self.config.http_timeout_s))
+        self._record_hub_request("GET", BILI_REPLY_MAIN_URL)
         try:
             if not authenticated and (self._client is None or self._owns_client):
                 async with build_httpx_client(
@@ -1546,8 +1698,15 @@ class BilibiliCommentClient:
                 "error": f"http_error:{exc}",
             }
 
+        if authenticated:
+            self._capture_auth_cookies(resp)
+
         if resp.status_code == 412:
             self._trip_backoff(endpoint, "http_412")
+            if authenticated:
+                await self._report_hub_risk(
+                    f"bili_comment:{endpoint}", 412, detail="http_412", channel="comment_probe"
+                )
             return {
                 "checked": False,
                 "found": False,
@@ -1602,6 +1761,10 @@ class BilibiliCommentClient:
         code = int(payload.get("code", -1))
         if code in _RISK_CODES:
             self._trip_backoff(endpoint, f"code_{code}")
+            if authenticated:
+                await self._report_hub_risk(
+                    f"bili_comment:{endpoint}", code, detail=f"risk_{code}", channel="comment_probe"
+                )
             return {
                 "checked": False,
                 "found": False,
@@ -2022,6 +2185,7 @@ class BilibiliCommentClient:
                 "pn": str(max(1, int(pn))),
                 "ps": str(max(1, int(ps))),
             }
+            self._record_hub_request("GET", BILI_REPLY_SUB_URL)
             try:
                 resp = await client.get(
                     BILI_REPLY_SUB_URL,
@@ -2039,8 +2203,12 @@ class BilibiliCommentClient:
                     "code": -1,
                     "error": f"http_error:{exc}",
                 }
+            self._capture_auth_cookies(resp)
             if resp.status_code == 412:
                 self._trip_backoff(endpoint, "http_412")
+                await self._report_hub_risk(
+                    f"bili_comment:{endpoint}", 412, detail="http_412", channel="comment_probe"
+                )
                 return None, {
                     "checked": False,
                     "found": False,
@@ -2085,6 +2253,9 @@ class BilibiliCommentClient:
             code = int(payload.get("code", -1))
             if code in _RISK_CODES:
                 self._trip_backoff(endpoint, f"code_{code}")
+                await self._report_hub_risk(
+                    f"bili_comment:{endpoint}", code, detail=f"risk_{code}", channel="comment_probe"
+                )
                 return None, {
                     "checked": False,
                     "found": False,

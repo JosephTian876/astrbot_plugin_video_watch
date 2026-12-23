@@ -1073,6 +1073,67 @@ class BiliAccountInfo:
 
 
 @dataclass(slots=True)
+class BilibiliRiskConfig:
+    """Clean-Room Bilibili account-level risk governance settings (`bilibili_risk`)."""
+
+    auto_pause_on_risk: bool = True
+    shadow_hidden_pause_threshold: int = 2
+    write_max_per_minute: int = 8
+    write_max_per_day: int = 60
+    local_quiet_hours: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_plugin_config(cls, cfg: Mapping[str, Any] | None) -> BilibiliRiskConfig:
+        defaults = cls()
+        if not isinstance(cfg, Mapping):
+            return defaults
+        sec = cfg.get("bilibili_risk")
+        src = sec if isinstance(sec, Mapping) else cfg
+        quiet_raw = str(src.get("local_quiet_hours", defaults.local_quiet_hours) or "").strip()
+        try:
+            from .providers.bilibili.risk_hub import validate_local_quiet_hours
+
+            quiet_norm = validate_local_quiet_hours(quiet_raw)
+        except Exception:
+            quiet_norm = ""
+        day_cap = parse_cap_int(
+            src.get("write_max_per_day", defaults.write_max_per_day),
+            defaults.write_max_per_day,
+            min_positive=1,
+        )
+        return cls(
+            auto_pause_on_risk=_safe_bool(
+                src.get("auto_pause_on_risk"), defaults.auto_pause_on_risk
+            ),
+            shadow_hidden_pause_threshold=max(
+                1,
+                min(
+                    10,
+                    _safe_int(
+                        src.get("shadow_hidden_pause_threshold"),
+                        defaults.shadow_hidden_pause_threshold,
+                    ),
+                ),
+            ),
+            write_max_per_minute=max(
+                1,
+                min(
+                    30,
+                    _safe_int(
+                        src.get("write_max_per_minute"),
+                        defaults.write_max_per_minute,
+                    ),
+                ),
+            ),
+            write_max_per_day=day_cap,
+            local_quiet_hours=quiet_norm,
+        )
+
+
+@dataclass(slots=True)
 class WatchConfig:
     """Unified runtime configuration for Douyin + Bilibili extraction, understanding, and DM."""
 
@@ -1193,6 +1254,8 @@ class WatchConfig:
     # Decision model (AstrBot ProviderType.DECISION)
     decision_provider_id: str = ""
     decision_enabled_scenes: tuple[str, ...] = ALL_DECISION_SCENES
+    # Bilibili account-level risk governance (P0/P1/P2)
+    bilibili_risk: BilibiliRiskConfig = field(default_factory=BilibiliRiskConfig)
 
     @classmethod
     def from_mapping(cls, cfg: Mapping[str, Any] | None) -> WatchConfig:
@@ -1920,6 +1983,7 @@ class WatchConfig:
                 cfg.get("decision_provider_id", defaults.decision_provider_id) or ""
             ).strip(),
             decision_enabled_scenes=decision_scenes,
+            bilibili_risk=BilibiliRiskConfig.from_plugin_config(cfg),
         )
 
     @classmethod

@@ -87,6 +87,7 @@ if __package__:
     )
     from .video_watch.providers.bilibili.comment_client import BilibiliCommentClient
     from .video_watch.providers.bilibili.comment_verify import CommentVisibilityVerifier
+    from .video_watch.providers.bilibili.risk_hub import BilibiliRiskHub
     from .video_watch.providers.douyin import (
         BrowserXhrTransport,
         DouyinDmClient,
@@ -181,6 +182,7 @@ else:
     )
     from video_watch.providers.bilibili.comment_client import BilibiliCommentClient
     from video_watch.providers.bilibili.comment_verify import CommentVisibilityVerifier
+    from video_watch.providers.bilibili.risk_hub import BilibiliRiskHub
     from video_watch.providers.douyin import (
         BrowserXhrTransport,
         DouyinDmClient,
@@ -374,6 +376,7 @@ def build_watch_config(
     )
     pol = cfg.get("policy") if isinstance(cfg.get("policy"), Mapping) else {}
     net = cfg.get("network") if isinstance(cfg.get("network"), Mapping) else {}
+    bili_risk = cfg.get("bilibili_risk") if isinstance(cfg.get("bilibili_risk"), Mapping) else {}
 
     def _int(d: Mapping[str, Any], key: str, default: int, lo: int = 0) -> int:
         val = d.get(key, default)
@@ -533,6 +536,8 @@ def build_watch_config(
         "respect_env_proxy": _bool(net, "respect_env_proxy", False),
         # Decision model (AstrBot ProviderType.DECISION)
         "decision_provider_id": str(dec.get("provider_id") or "").strip(),
+        # Bilibili risk governance (P0/P1/P2)
+        "bilibili_risk": dict(bili_risk),
     }
     if "enabled_scenes" in dec:
         flat["decision_enabled_scenes"] = dec.get("enabled_scenes")
@@ -766,10 +771,12 @@ class VideoWatchPlugin(Star):
         self.browser_transport: BrowserXhrTransport | None = None
         # Bilibili stack (100% pure HTTP for auth, HD video, AI subtitles, popular, search & comment @-interact; DM adapter retired)
         self.bili_auth: BilibiliAuthManager | None = None
+        self.bili_risk_hub: BilibiliRiskHub | None = None
         self.bili_http_client: BilibiliHttpClient | None = None
         self.bili_comment_client: BilibiliCommentClient | None = None
         self.comment_verifier: CommentVisibilityVerifier | None = None
         self.bili_dm_client: Any = None
+        self.bili_dm_adapter: Any = None
         self._bili_cookie_task: asyncio.Task[Any] | None = None
         self._bili_cookie_startup_delay_s: float = 3.0
         self._bili_cookie_check_interval_s: float = 21600.0
@@ -828,12 +835,106 @@ class VideoWatchPlugin(Star):
                 except Exception as exc:
                     logger.warning("[%s] Failed to reattach live douyin adapter: %s", PLUGIN_NAME, exc)
 
+    def _find_live_bili_dm_adapters(self) -> list[Any]:
+        """Collect any live Bilibili DM adapter instances without registering retired adapters."""
+        found: list[Any] = []
+        seen: set[int] = set()
+
+        def _add(inst: Any) -> None:
+            if inst is not None and id(inst) not in seen:
+                seen.add(id(inst))
+                found.append(inst)
+
+        _add(getattr(self, "bili_dm_adapter", None))
+
+        ctx = getattr(self, "context", None)
+        pm = getattr(ctx, "platform_manager", None) if ctx is not None else None
+        get_insts = getattr(pm, "get_insts", None) if pm is not None else None
+        if callable(get_insts):
+            try:
+                for inst in get_insts() or ():
+                    meta_fn = getattr(inst, "meta", None)
+                    meta = meta_fn() if callable(meta_fn) else None
+                    pname = str(getattr(meta, "name", "") or "").strip().lower()
+                    if pname == "bilibili" or type(inst).__name__ == "BilibiliPlatformAdapter":
+                        _add(inst)
+            except Exception:
+                pass
+
+        return found
+
+    async def _send_bili_risk_owner_alert(
+        self,
+        kind: str,
+        message: str,
+        meta: dict[str, Any],
+    ) -> None:
+        """Fail-open owner QQ alert for severe Bilibili risk governance events (zero secrets)."""
+        _ = (kind, meta)
+        text = str(message or "").strip()
+        if not text:
+            return
+        try:
+            target_umo = ""
+            web_api = getattr(self, "web_api", None)
+            resolver = getattr(web_api, "_resolve_owner_qq_umo", None) if web_api is not None else None
+            if callable(resolver):
+                target_umo = str(resolver() or "").strip()
+            if not target_umo and self.bridge is not None:
+                res_fn = getattr(self.bridge, "resolve_target_umos", None)
+                if callable(res_fn):
+                    umos = [str(u).strip() for u in (res_fn() or ()) if str(u).strip()]
+                    if umos:
+                        target_umo = umos[0]
+            if not target_umo:
+                return
+            send_fn = getattr(self.context, "send_message", None)
+            if not callable(send_fn):
+                return
+            chain = MessageChain([_make_plain_component(f"【B站风控提醒】{text}")])
+            res = send_fn(target_umo, chain)
+            if inspect.isawaitable(res):
+                await res
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.debug("[%s] Bilibili risk owner alert skipped (fail-open): %s", PLUGIN_NAME, exc)
+
+    def _attach_bili_risk_hub(self) -> None:
+        """Attach the shared BilibiliRiskHub instance across all Bilibili transport & companion layers."""
+        hub = getattr(self, "bili_risk_hub", None)
+        if hub is None:
+            return
+        for attr in (
+            "bili_http_client",
+            "bili_comment_client",
+            "comment_verifier",
+            "bili_dm_client",
+            "role_gate",
+            "proactive",
+            "comment_interactor",
+        ):
+            comp = getattr(self, attr, None)
+            if comp is not None:
+                try:
+                    setattr(comp, "risk_hub", hub)
+                except Exception:
+                    pass
+        for adapter in self._find_live_bili_dm_adapters():
+            attach_fn = getattr(adapter, "attach_risk_hub", None)
+            if callable(attach_fn):
+                try:
+                    attach_fn(hub)
+                except Exception:
+                    pass
+
     def reset_all_runtime_breakers(self) -> dict[str, bool]:
         """Clear in-memory transport cooldowns and captcha flags across all providers."""
         cleared = {
             "douyin_browser_captcha": False,
             "bili_http_risk_gate": False,
             "bili_comment_cooldowns": False,
+            "bili_dm_rate_limit": False,
         }
         if self.shared_browser is not None:
             fn = getattr(self.shared_browser, "clear_captcha", None)
@@ -845,13 +946,17 @@ class VideoWatchPlugin(Star):
                     logger.debug("[%s] clear_captcha failed: %s", PLUGIN_NAME, exc)
         if self.bili_http_client is not None:
             risk_gate = getattr(self.bili_http_client, "risk_gate", None)
-            reset_fn = getattr(risk_gate, "reset", None) if risk_gate is not None else None
-            if callable(reset_fn):
+            clear_gate_fn = (
+                (getattr(risk_gate, "clear_all", None) or getattr(risk_gate, "reset", None))
+                if risk_gate is not None
+                else None
+            )
+            if callable(clear_gate_fn):
                 try:
-                    reset_fn()
+                    clear_gate_fn()
                     cleared["bili_http_risk_gate"] = True
                 except Exception as exc:
-                    logger.debug("[%s] bili_http_client.risk_gate.reset failed: %s", PLUGIN_NAME, exc)
+                    logger.debug("[%s] bili_http_client.risk_gate.clear_all failed: %s", PLUGIN_NAME, exc)
         if self.bili_comment_client is not None:
             clear_fn = getattr(self.bili_comment_client, "clear_cooldowns", None)
             if callable(clear_fn):
@@ -860,6 +965,14 @@ class VideoWatchPlugin(Star):
                     cleared["bili_comment_cooldowns"] = True
                 except Exception as exc:
                     logger.debug("[%s] bili_comment_client.clear_cooldowns failed: %s", PLUGIN_NAME, exc)
+        for adapter in self._find_live_bili_dm_adapters():
+            clear_dm = getattr(adapter, "clear_rate_limit", None)
+            if callable(clear_dm):
+                try:
+                    clear_dm()
+                    cleared["bili_dm_rate_limit"] = True
+                except Exception as exc:
+                    logger.debug("[%s] bili_dm_adapter.clear_rate_limit failed: %s", PLUGIN_NAME, exc)
         return cleared
 
     def clear_bilibili_adapter_breaker(self) -> None:
@@ -1025,9 +1138,26 @@ class VideoWatchPlugin(Star):
 
         # 2. Bilibili stack (100% pure HTTP for auth, HD video, AI subtitles, popular & search;
         #    Bilibili DM platform adapter retired in v1.1.0 so AstrBot never spawns bilibili_main)
+        self.bili_risk_hub = BilibiliRiskHub(
+            store=self.store,
+            config=self.watch_config,
+            alert_callback=self._send_bili_risk_owner_alert,
+        )
+        try:
+            await self.bili_risk_hub.load_persisted_state()
+        except Exception as exc:
+            logger.debug("[%s] Startup BilibiliRiskHub state restore skipped: %s", PLUGIN_NAME, exc)
         self.bili_auth = BilibiliAuthManager(self.data_dir, config=self.watch_config)
-        self.bili_http_client = BilibiliHttpClient(self.bili_auth, self.watch_config)
-        self.bili_comment_client = BilibiliCommentClient(self.bili_auth, self.watch_config)
+        self.bili_http_client = BilibiliHttpClient(
+            self.bili_auth,
+            self.watch_config,
+            risk_hub=self.bili_risk_hub,
+        )
+        self.bili_comment_client = BilibiliCommentClient(
+            self.bili_auth,
+            self.watch_config,
+            risk_hub=self.bili_risk_hub,
+        )
         self.bili_dm_client = None
         self._reattach_live_platform_adapters()
 
@@ -1037,11 +1167,20 @@ class VideoWatchPlugin(Star):
         self.decision_client = AstrBotDecisionClient(self.context, self.watch_config)
         self.understand_engine = VideoUnderstandingEngine(self.context, self.watch_config)
         self.bridge = CompanionBridge(self.context, self.bridge_config)
-        self.role_gate = RoleBrowseGate(
-            bridge=self.bridge,
-            context=self.context,
-            config=self.role_gate_config,
-        )
+        role_gate_kwargs: dict[str, Any] = {
+            "bridge": self.bridge,
+            "context": self.context,
+            "config": self.role_gate_config,
+        }
+        try:
+            _rg_params = inspect.signature(RoleBrowseGate.__init__).parameters
+            if "risk_hub" in _rg_params or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in _rg_params.values()
+            ):
+                role_gate_kwargs["risk_hub"] = self.bili_risk_hub
+        except (TypeError, ValueError):
+            pass
+        self.role_gate = RoleBrowseGate(**role_gate_kwargs)
         self.topic_synthesizer = TopicDigestSynthesizer(
             self.store,
             self.context,
@@ -1066,22 +1205,32 @@ class VideoWatchPlugin(Star):
         self.comment_verifier = CommentVisibilityVerifier(
             self.bili_comment_client,
             store=self.store,
+            risk_hub=self.bili_risk_hub,
         )
-        self.proactive = ProactiveBrowseOrchestrator(
-            http_transport=self.http_transport,
-            browser_transport=self.browser_transport,
-            bili_http_client=self.bili_http_client,
-            watch_service=self.reactive,
-            bridge=self.bridge,
-            store=self.store,
-            watch_config=self.watch_config,
-            proactive_config=self.proactive_config,
-            dm_client=self.dm_client,
-            bili_dm_client=None,
-            bili_comment_client=self.bili_comment_client,
-            comment_verifier=self.comment_verifier,
-            role_gate=self.role_gate,
-        )
+        proactive_kwargs: dict[str, Any] = {
+            "http_transport": self.http_transport,
+            "browser_transport": self.browser_transport,
+            "bili_http_client": self.bili_http_client,
+            "watch_service": self.reactive,
+            "bridge": self.bridge,
+            "store": self.store,
+            "watch_config": self.watch_config,
+            "proactive_config": self.proactive_config,
+            "dm_client": self.dm_client,
+            "bili_dm_client": None,
+            "bili_comment_client": self.bili_comment_client,
+            "comment_verifier": self.comment_verifier,
+            "role_gate": self.role_gate,
+        }
+        try:
+            _pro_params = inspect.signature(ProactiveBrowseOrchestrator.__init__).parameters
+            if "risk_hub" in _pro_params or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in _pro_params.values()
+            ):
+                proactive_kwargs["risk_hub"] = self.bili_risk_hub
+        except (TypeError, ValueError):
+            pass
+        self.proactive = ProactiveBrowseOrchestrator(**proactive_kwargs)
         self.proactive.topic_synthesizer = self.topic_synthesizer  # type: ignore[attr-defined]
 
         interactor_kwargs: dict[str, Any] = {
@@ -1095,10 +1244,13 @@ class VideoWatchPlugin(Star):
         }
         try:
             _ci_params = inspect.signature(BilibiliCommentInteractor.__init__).parameters
-            if "comment_verifier" in _ci_params or any(
+            has_ci_varkw = any(
                 p.kind == inspect.Parameter.VAR_KEYWORD for p in _ci_params.values()
-            ):
+            )
+            if "comment_verifier" in _ci_params or has_ci_varkw:
                 interactor_kwargs["comment_verifier"] = self.comment_verifier
+            if "risk_hub" in _ci_params or has_ci_varkw:
+                interactor_kwargs["risk_hub"] = self.bili_risk_hub
         except (TypeError, ValueError):
             interactor_kwargs["comment_verifier"] = self.comment_verifier
         self.comment_interactor = BilibiliCommentInteractor(**interactor_kwargs)
@@ -1106,6 +1258,7 @@ class VideoWatchPlugin(Star):
             self.comment_interactor.comment_verifier = self.comment_verifier  # type: ignore[attr-defined]
         self._build_douyin_comment_stack()
         self._attach_decision_client()
+        self._attach_bili_risk_hub()
 
         # 4. Mount built-in AstrBot Dashboard Web API
         self.web_api = VideoWatchWebAPI(self)
@@ -1243,6 +1396,15 @@ class VideoWatchPlugin(Star):
                         PLUGIN_NAME,
                         exc,
                     )
+        risk_hub = getattr(self, "bili_risk_hub", None)
+        if risk_hub is not None:
+            risk_hub.update_config(self.watch_config)
+        elif getattr(self, "store", None) is not None:
+            self.bili_risk_hub = BilibiliRiskHub(
+                store=self.store,
+                config=self.watch_config,
+                alert_callback=self._send_bili_risk_owner_alert,
+            )
         if self.bili_auth is not None:
             self.bili_auth.config = self.watch_config
             if proxy_changed:
@@ -1255,6 +1417,7 @@ class VideoWatchPlugin(Star):
             self.bili_comment_client.config = self.watch_config
             if proxy_changed:
                 await self.bili_comment_client.close()
+        self._attach_bili_risk_hub()
         if self.shared_browser is not None:
             self.shared_browser.config = self.watch_config
             if browser_endpoint_changed:

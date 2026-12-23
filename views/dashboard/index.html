@@ -419,6 +419,69 @@
           </article>
         </div>
 
+        <!-- B 站风控治理与只读保护 -->
+        <article id="card-bili-risk-hub" class="card bili-risk-card">
+          <div class="bili-risk-head">
+            <div class="bili-risk-title-wrap">
+              <span class="bili-risk-icon" aria-hidden="true">
+                <svg viewBox="0 0 20 20" width="18" height="18" fill="none">
+                  <path d="M10 2.5L16.5 5.1V9.6C16.5 13.7 13.7 16.8 10 18C6.3 16.8 3.5 13.7 3.5 9.6V5.1L10 2.5Z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/>
+                  <path d="M7.4 10.1L9.2 11.9L12.8 8.2" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+                </svg>
+              </span>
+              <div>
+                <div class="platform-name-row">
+                  <h3>B 站风控治理与只读保护</h3>
+                  <span id="bili-risk-mode-pill" class="status-pill pill-success">正常读写</span>
+                  <span id="bili-risk-quiet-pill" class="mini-badge" hidden>作息静默未启用</span>
+                </div>
+                <p id="bili-risk-subtitle" class="panel-sub">账号级共享冷却、全局写预算、自适应轮询地板与吞评自动保护均在实时守护</p>
+              </div>
+            </div>
+            <div class="bili-risk-actions">
+              <button id="btn-bili-emergency-ro" type="button" class="btn btn-warning btn-sm">切入紧急只读</button>
+              <button id="btn-bili-risk-clear-cooldowns" type="button" class="btn btn-ghost btn-sm">清空全部冷却</button>
+            </div>
+          </div>
+
+          <div id="bili-risk-alert-banner" class="bili-risk-alert-banner" hidden>
+            <strong id="bili-risk-alert-title">风控保护提示</strong>
+            <span id="bili-risk-alert-text" class="text-xs"></span>
+          </div>
+
+          <div class="bili-risk-grid">
+            <div class="bili-risk-tile">
+              <span class="bili-risk-tile-label">全局写预算</span>
+              <span id="bili-risk-budget-val" class="bili-risk-tile-val tabular">0 / 8 · 今日 0 / 60</span>
+              <span id="bili-risk-budget-sub" class="bili-risk-tile-sub">分钟 / 今日原子写配额</span>
+            </div>
+            <div class="bili-risk-tile">
+              <span class="bili-risk-tile-label">账号与全层冷却</span>
+              <span id="bili-risk-cooldown-val" class="bili-risk-tile-val">全线畅通</span>
+              <span id="bili-risk-cooldown-sub" class="bili-risk-tile-sub">账号总线与接口层无活跃冷却</span>
+            </div>
+            <div class="bili-risk-tile">
+              <span class="bili-risk-tile-label">自适应轮询地板</span>
+              <span id="bili-risk-floor-val" class="bili-risk-tile-val">基准正常</span>
+              <span id="bili-risk-floor-sub" class="bili-risk-tile-sub">评论 / 私信按标准节奏运行</span>
+            </div>
+            <div class="bili-risk-tile">
+              <span class="bili-risk-tile-label">吞评警戒与告警</span>
+              <span id="bili-risk-shadow-val" class="bili-risk-tile-val tabular">0 / 2 次</span>
+              <span id="bili-risk-shadow-sub" class="bili-risk-tile-sub">连续仅自己可见计数</span>
+            </div>
+          </div>
+
+          <div id="bili-risk-cooldown-chips" class="bili-risk-cooldown-chips" hidden></div>
+
+          <details id="bili-risk-endpoints-details" class="bili-risk-endpoints">
+            <summary id="bili-risk-endpoints-summary">最近 5 分钟 B 站请求归因（Top 8）</summary>
+            <div id="bili-risk-endpoints-list" class="bili-risk-endpoints-list">
+              <div class="muted-text text-xs">暂无近 5 分钟 B 站接口调用记录</div>
+            </div>
+          </details>
+        </article>
+
         <!-- 04. 快捷体检与维护 -->
         <article class="card">
           <div class="quick-bar">
@@ -3247,6 +3310,51 @@
                   </div>
                 </div>
                 <button id="btn-settings-goto-skipped-ups" type="button" class="btn btn-ghost btn-sm">查看自动暂避创作者 →</button>
+              </div>
+
+              <div class="settings-grid">
+                <label class="toggle-row">
+                  <span class="toggle-copy">
+                    <strong>连续仅自己可见或遇验证码时自动切入只读并告警</strong>
+                    <small>
+                      <span class="hint-line hint-on"><em>打开后：</em>连续触发阿瓦隆仅自己可见（state=17）或命中发评验证码（12015）时自动冻结 B 站写操作并去重提醒主人，看片与读取不受影响</span>
+                      <span class="hint-line hint-off"><em>关闭后：</em>仅记录风控状态，不会自动切入紧急只读</span>
+                    </small>
+                  </span>
+                  <span class="switch"><input id="cfg-bili-risk-auto-pause" type="checkbox" data-cfg="bilibili_risk.auto_pause_on_risk"><span class="switch-track"><span class="switch-thumb"></span></span></span>
+                </label>
+              </div>
+
+              <div class="grid-4 settings-fields-row">
+                <label class="field">
+                  <span class="field-label">连续仅自己可见触发自动暂停次数</span>
+                  <div class="input-unit-wrap">
+                    <input id="cfg-bili-risk-shadow-threshold" type="number" class="input" min="1" max="10" data-cfg="bilibili_risk.shadow_hidden_pause_threshold" data-type="int">
+                    <span class="input-unit">次</span>
+                  </div>
+                  <small class="field-hint">默认 2 次（1~10），一旦恢复公开可见自动清零。</small>
+                </label>
+                <label class="field">
+                  <span class="field-label">B 站写操作每分钟全局上限</span>
+                  <div class="input-unit-wrap">
+                    <input id="cfg-bili-risk-write-min" type="number" class="input" min="1" max="30" data-cfg="bilibili_risk.write_max_per_minute" data-type="int">
+                    <span class="input-unit">次/分</span>
+                  </div>
+                  <small class="field-hint">默认 8 次/分，覆盖评论、主动 @ 与站内写动作。</small>
+                </label>
+                <label class="field">
+                  <span class="field-label">B 站写操作每日全局上限</span>
+                  <div class="input-unit-wrap">
+                    <input id="cfg-bili-risk-write-day" type="number" class="input" min="-1" max="500" data-cfg="bilibili_risk.write_max_per_day" data-type="int">
+                    <span class="input-unit">次/天</span>
+                  </div>
+                  <small class="field-hint">默认 60 次/天；填 -1 表示无上限。</small>
+                </label>
+                <label class="field">
+                  <span class="field-label">独立模式本地作息静默时段</span>
+                  <input id="cfg-bili-risk-quiet-hours" type="text" class="input" placeholder="例如 01:30-07:30，留空关闭" data-cfg="bilibili_risk.local_quiet_hours" autocomplete="off">
+                  <small class="field-hint">仅未连陪伴插件时生效，支持跨午夜如 23:30-07:00，留空关闭。</small>
+                </label>
               </div>
 
               <div class="settings-info-list">

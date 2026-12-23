@@ -21,6 +21,41 @@ SUPPORTED_CDP_SCHEMES: frozenset[str] = frozenset(("http", "ws"))
 LOOPBACK_CDP_HOSTS: frozenset[str] = frozenset(("127.0.0.1", "localhost", "::1"))
 
 
+class ProxyDeliveryError(httpx.ProxyError):
+    """Raised when an explicit proxy fails; never silently falls back to direct egress."""
+
+    def __init__(self, message: str, *, redacted_proxy: str = "") -> None:
+        super().__init__(message)
+        self.redacted_proxy = redacted_proxy
+
+
+def wrap_proxy_error(exc: BaseException, proxy_url: str) -> ProxyDeliveryError:
+    """Wrap any proxy transport error with credential-redacted diagnostics."""
+    safe_proxy = redact_proxy_url(proxy_url) or "<configured-proxy>"
+    return ProxyDeliveryError(
+        f"代理连接失败（已禁止静默回退直连，proxy={safe_proxy}）：{type(exc).__name__}",
+        redacted_proxy=safe_proxy,
+    )
+
+
+class StrictProxyAsyncClient(httpx.AsyncClient):
+    """`httpx.AsyncClient` that strictly enforces configured proxy and never falls back direct."""
+
+    def __init__(self, *args: Any, configured_proxy_url: str = "", **kwargs: Any) -> None:
+        self._configured_proxy_url = str(configured_proxy_url or "").strip()
+        super().__init__(*args, **kwargs)
+
+    async def send(self, request: httpx.Request, **kwargs: Any) -> httpx.Response:
+        try:
+            return await super().send(request, **kwargs)
+        except (httpx.ProxyError, httpx.ConnectError, httpx.ConnectTimeout) as exc:
+            if self._configured_proxy_url:
+                wrapped = wrap_proxy_error(exc, self._configured_proxy_url)
+                logger.warning("%s", wrapped)
+                raise wrapped from exc
+            raise
+
+
 def redact_proxy_url(proxy_url: str) -> str:
     """Return a log-safe proxy URL with any embedded username/password masked."""
     raw = str(proxy_url or "").strip()
@@ -128,8 +163,13 @@ def build_httpx_client(
     respect_env_proxy: bool | None = None,
     **kwargs: Any,
 ) -> httpx.AsyncClient:
-    """Create an ``httpx.AsyncClient`` enforcing domestic proxy isolation."""
+    """Create an ``httpx.AsyncClient`` enforcing domestic proxy isolation & no silent direct fallback."""
     has_transport = kwargs.get("transport") is not None
+    eff_proxy, _ = _extract_proxy_settings(
+        config,
+        proxy_url=proxy_url,
+        respect_env_proxy=respect_env_proxy,
+    )
     proxy_kwargs = resolve_httpx_proxy_kwargs(
         config,
         proxy_url=proxy_url,
@@ -137,6 +177,8 @@ def build_httpx_client(
         has_custom_transport=has_transport,
     )
     merged = {**proxy_kwargs, **kwargs}
+    if eff_proxy:
+        return StrictProxyAsyncClient(configured_proxy_url=eff_proxy, **merged)
     return httpx.AsyncClient(**merged)
 
 

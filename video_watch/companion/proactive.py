@@ -1205,6 +1205,7 @@ class ProactiveBrowseOrchestrator:
         topic_synthesizer: Any | None = None,
         decision_client: Any | None = None,
         cover_proxy: Any | None = None,
+        risk_hub: Any | None = None,
         clock: Callable[[], float] | None = None,
         rng: random.Random | None = None,
     ) -> None:
@@ -1224,6 +1225,7 @@ class ProactiveBrowseOrchestrator:
         self.topic_synthesizer = topic_synthesizer
         self.decision_client: Any = decision_client
         self._cover_proxy: Any = cover_proxy
+        self.risk_hub: Any | None = risk_hub
         self._clock = clock or time.monotonic
         self._rng = rng
 
@@ -1232,6 +1234,7 @@ class ProactiveBrowseOrchestrator:
         self._task: asyncio.Task[None] | None = None
         self._stop_event = asyncio.Event()
         self._last_run_mono: float = 0.0
+        self._last_bili_comment_at_ts: float = 0.0
         self._last_status: str = "idle"
         self._interest_cursor: int = 0
         self._next_recheck_minutes: int | None = None
@@ -2544,6 +2547,249 @@ class ProactiveBrowseOrchestrator:
             logger.debug("LLM comment-at copy composition skipped (using grounded fallback): %s", exc)
         return fallback_body
 
+    _BILI_COMMENT_AT_LAST_TS_PREF_KEY = "bili_comment_at_last_ts_v1"
+    _DEFAULT_BILI_COMMENT_AT_MIN_INTERVAL_S = 1800.0
+
+    @staticmethod
+    async def _maybe_await_risk(value: Any) -> Any:
+        if inspect.isawaitable(value):
+            return await value
+        return value
+
+    def _resolve_bili_write_budget_limits(self) -> tuple[int, int]:
+        max_pm = 8
+        max_pd = 60
+        for holder in (
+            getattr(self.risk_hub, "config", None),
+            self.risk_hub,
+            getattr(self.watch_config, "bilibili_risk", None),
+            getattr(self.watch_config, "bili_risk", None),
+            self.watch_config,
+        ):
+            if holder is None:
+                continue
+            raw_pm = (
+                holder.get("write_max_per_minute")
+                if isinstance(holder, Mapping)
+                else getattr(holder, "write_max_per_minute", None)
+            )
+            if raw_pm is None and not isinstance(holder, Mapping):
+                raw_pm = getattr(holder, "bili_write_max_per_minute", None)
+            if raw_pm is not None and not isinstance(raw_pm, bool):
+                try:
+                    max_pm = max(1, int(raw_pm))
+                except (TypeError, ValueError):
+                    pass
+            raw_pd = (
+                holder.get("write_max_per_day")
+                if isinstance(holder, Mapping)
+                else getattr(holder, "write_max_per_day", None)
+            )
+            if raw_pd is None and not isinstance(holder, Mapping):
+                raw_pd = getattr(holder, "bili_write_max_per_day", None)
+            if raw_pd is not None and not isinstance(raw_pd, bool):
+                try:
+                    max_pd = parse_cap_int(raw_pd, 60, min_positive=0)
+                except (TypeError, ValueError):
+                    pass
+            if raw_pm is not None or raw_pd is not None:
+                break
+        return max_pm, max_pd
+
+    async def _check_risk_hub_emergency_read_only(self) -> tuple[bool, str]:
+        hub = getattr(self, "risk_hub", None)
+        if hub is None:
+            return False, ""
+        fn = getattr(hub, "is_emergency_read_only", None)
+        if not callable(fn):
+            return False, ""
+        try:
+            res = await self._maybe_await_risk(fn())
+            if isinstance(res, tuple) and len(res) >= 2:
+                return bool(res[0]), str(res[1] or "").strip()
+            return bool(res), ""
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.debug("proactive risk_hub.is_emergency_read_only skipped: %s", exc)
+            return False, ""
+
+    async def _check_risk_hub_cooling_down(self, channel: str = "comment_at") -> tuple[bool, float, str]:
+        hub = getattr(self, "risk_hub", None)
+        if hub is None:
+            return False, 0.0, ""
+        fn = getattr(hub, "is_cooling_down", None)
+        if not callable(fn):
+            return False, 0.0, ""
+        try:
+            try:
+                res = await self._maybe_await_risk(fn(channel))
+            except TypeError:
+                res = await self._maybe_await_risk(fn())
+            if isinstance(res, tuple) and len(res) >= 3:
+                return bool(res[0]), max(0.0, float(res[1] or 0.0)), str(res[2] or "").strip()
+            if isinstance(res, tuple) and len(res) == 2:
+                return bool(res[0]), max(0.0, float(res[1] or 0.0)), ""
+            return bool(res), 0.0, ""
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.debug("proactive risk_hub.is_cooling_down(%s) skipped: %s", channel, exc)
+            return False, 0.0, ""
+
+    def _bili_comment_at_min_interval_s(self) -> float:
+        raw = getattr(
+            self.proactive_config,
+            "bili_comment_at_min_interval_s",
+            self._DEFAULT_BILI_COMMENT_AT_MIN_INTERVAL_S,
+        )
+        try:
+            return max(0.0, float(raw))
+        except (TypeError, ValueError):
+            return self._DEFAULT_BILI_COMMENT_AT_MIN_INTERVAL_S
+
+    async def _load_last_bili_comment_at_ts(self) -> float:
+        last_ts = max(0.0, float(getattr(self, "_last_bili_comment_at_ts", 0.0) or 0.0))
+        getter = getattr(self.store, "get_ui_pref", None)
+        if callable(getter):
+            try:
+                raw = await self._maybe_await_risk(getter(self._BILI_COMMENT_AT_LAST_TS_PREF_KEY, "0"))
+                val = float(str(raw or "0").strip() or "0")
+                if math.isfinite(val) and val > last_ts:
+                    last_ts = val
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                pass
+        return last_ts
+
+    async def _save_last_bili_comment_at_ts(self, ts: float) -> None:
+        val = max(0.0, float(ts))
+        self._last_bili_comment_at_ts = val
+        setter = getattr(self.store, "set_ui_pref", None)
+        if callable(setter):
+            try:
+                await self._maybe_await_risk(setter(self._BILI_COMMENT_AT_LAST_TS_PREF_KEY, f"{val:.3f}"))
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                pass
+
+    async def _validate_outbound_comment_at_safe(self, text: str) -> tuple[bool, str, str]:
+        cleaned = str(text or "").strip()
+        hub = getattr(self, "risk_hub", None)
+        if hub is None:
+            return True, cleaned, ""
+        val_fn = getattr(hub, "validate_outbound_comment", None)
+        if not callable(val_fn):
+            return True, cleaned, ""
+
+        recent_texts: list[str] = []
+        list_fn = getattr(self.store, "list_recent_outbound_bili_comments", None)
+        if callable(list_fn):
+            try:
+                raw_recent = await self._maybe_await_risk(list_fn(limit=30, hours=24))
+                if isinstance(raw_recent, (list, tuple)):
+                    recent_texts = [str(x).strip() for x in raw_recent if str(x or "").strip()]
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.debug("proactive list_recent_outbound_bili_comments skipped: %s", exc)
+
+        try:
+            res = await self._maybe_await_risk(
+                val_fn(cleaned, recent_texts=recent_texts, max_chars=260)
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.debug("proactive validate_outbound_comment skipped (fail-open): %s", exc)
+            return True, cleaned, ""
+
+        if not isinstance(res, Mapping):
+            return True, cleaned, ""
+        allowed = bool(res.get("ok", res.get("allowed", True)))
+        out_text = str(
+            res.get("text")
+            if "text" in res
+            else (res.get("sanitized_text") or res.get("cleaned_text") or cleaned)
+        ).strip()
+        if not allowed or not out_text:
+            reason = str(res.get("reason") or res.get("error") or "outbound_rejected").strip()
+            return False, "", reason
+        return True, out_text, ""
+
+    async def _reserve_bili_write_slot_safe(self, channel: str = "comment_at") -> tuple[bool, int | None, str]:
+        reserve_fn = getattr(self.store, "reserve_bili_write_slot", None)
+        if not callable(reserve_fn):
+            return True, None, ""
+        max_pm, max_pd = self._resolve_bili_write_budget_limits()
+        try:
+            try:
+                res = await self._maybe_await_risk(
+                    reserve_fn(channel, max_per_minute=max_pm, max_per_day=max_pd)
+                )
+            except TypeError:
+                res = await self._maybe_await_risk(reserve_fn(channel))
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.debug("proactive reserve_bili_write_slot(%s) skipped (fail-open): %s", channel, exc)
+            return True, None, ""
+
+        if isinstance(res, tuple) and len(res) >= 3:
+            res_id = int(res[1]) if res[1] is not None else None
+            return bool(res[0]), res_id, str(res[2] or "").strip()
+        if isinstance(res, tuple) and len(res) == 2:
+            res_id = int(res[1]) if res[1] is not None else None
+            return bool(res[0]), res_id, ""
+        if isinstance(res, Mapping):
+            raw_id = res.get("reservation_id")
+            res_id = int(raw_id) if raw_id is not None else None
+            return bool(res.get("allowed", res.get("ok", True))), res_id, str(res.get("reason") or "")
+        return bool(res), None, ""
+
+    async def _refund_bili_write_slot_safe(self, reservation_id: int | None) -> None:
+        if reservation_id is None:
+            return
+        refund_fn = getattr(self.store, "refund_bili_write_slot", None)
+        if not callable(refund_fn):
+            return
+        try:
+            await self._maybe_await_risk(refund_fn(reservation_id))
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.debug("proactive refund_bili_write_slot(%s) skipped: %s", reservation_id, exc)
+
+    async def _report_bili_visibility_to_risk_hub(
+        self,
+        status: str,
+        *,
+        source: str = "bili_comment_at",
+        remote_state: int | None = None,
+        bvid: str = "",
+    ) -> None:
+        hub = getattr(self, "risk_hub", None)
+        if hub is None:
+            return
+        fn = getattr(hub, "record_visibility_outcome", None)
+        if not callable(fn):
+            return
+        try:
+            await self._maybe_await_risk(
+                fn(
+                    status,
+                    source=source,
+                    remote_state=remote_state,
+                    bvid=str(bvid or ""),
+                )
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.debug("proactive record_visibility_outcome(%s) skipped: %s", status, exc)
+
     def _get_comment_at_lock(self) -> asyncio.Lock:
         """Return the dedicated lock serializing Bilibili comment-@ checks and posts."""
         lock = getattr(self, "_comment_at_lock", None)
@@ -2561,6 +2807,7 @@ class ProactiveBrowseOrchestrator:
         comment_text: str = "",
         bypass_score_floor: bool = False,
         skip_duplicate_check: bool = False,
+        bypass_min_interval: bool = False,
         _lock_held: bool = False,
     ) -> dict[str, Any]:
         """Core single-attempt Bilibili comment `@` posting with dedup & pending_reconcile protection."""
@@ -2573,6 +2820,7 @@ class ProactiveBrowseOrchestrator:
                     comment_text=comment_text,
                     bypass_score_floor=bypass_score_floor,
                     skip_duplicate_check=skip_duplicate_check,
+                    bypass_min_interval=bypass_min_interval,
                     _lock_held=True,
                 )
         pcfg = self.proactive_config
@@ -2660,6 +2908,30 @@ class ProactiveBrowseOrchestrator:
                 )
             )
 
+        ro_active, ro_reason = await self._check_risk_hub_emergency_read_only()
+        if ro_active:
+            return _wrap(
+                ShareTargetOutcome(
+                    target_redacted=redact_identifier(owner_mid),
+                    channel="bili_comment_at",
+                    accepted=False,
+                    skipped=True,
+                    reason=f"emergency_read_only:{ro_reason or 'enabled'}",
+                )
+            )
+
+        cd_active, cd_rem_s, cd_reason = await self._check_risk_hub_cooling_down("comment_at")
+        if cd_active:
+            return _wrap(
+                ShareTargetOutcome(
+                    target_redacted=redact_identifier(owner_mid),
+                    channel="bili_comment_at",
+                    accepted=False,
+                    skipped=True,
+                    reason=f"risk_cooldown:{int(round(cd_rem_s))}s:{cd_reason or 'cooling_down'}",
+                )
+            )
+
         score = getattr(digest, "self_score", None)
         if not bypass_score_floor and (
             score is None or float(score) < float(pcfg.bili_comment_at_min_score)
@@ -2730,6 +3002,23 @@ class ProactiveBrowseOrchestrator:
                 except Exception as exc:
                     logger.debug("get_bili_comment_at_status check skipped: %s", exc)
 
+        if not bypass_min_interval:
+            min_interval_s = self._bili_comment_at_min_interval_s()
+            if min_interval_s > 0:
+                last_at_ts = await self._load_last_bili_comment_at_ts()
+                now_wall = self._wall_now()
+                if last_at_ts > 0 and (now_wall - last_at_ts) < min_interval_s:
+                    remain_s = max(1, int(math.ceil(min_interval_s - (now_wall - last_at_ts))))
+                    return _wrap(
+                        ShareTargetOutcome(
+                            target_redacted=redact_identifier(owner_mid),
+                            channel="bili_comment_at",
+                            accepted=False,
+                            skipped=True,
+                            reason=f"comment_at_cooldown:{remain_s}s",
+                        )
+                    )
+
         oid = int(getattr(media, "aid", 0) or 0) if media is not None else 0
         if oid <= 0 and self.bili_http_client is not None and base_bvid:
             try:
@@ -2755,6 +3044,21 @@ class ProactiveBrowseOrchestrator:
         note_body = " ".join(str(comment_text or "").split()).strip()
         if not note_body:
             note_body = await self._compose_bili_comment_at_text(digest, reason=reason)
+        out_ok, clean_body, out_reject_reason = await self._validate_outbound_comment_at_safe(
+            note_body
+        )
+        if not out_ok:
+            return _wrap(
+                ShareTargetOutcome(
+                    target_redacted=redact_identifier(owner_mid),
+                    channel="bili_comment_at",
+                    accepted=False,
+                    skipped=True,
+                    reason=f"outbound_guard:{out_reject_reason}",
+                ),
+                oid=oid,
+            )
+        note_body = clean_body
         try:
             final_msg, at_map = build_at_mention_payload(
                 note_body,
@@ -2772,6 +3076,22 @@ class ProactiveBrowseOrchestrator:
                 oid=oid,
             )
 
+        slot_ok, budget_reservation_id, slot_reason = await self._reserve_bili_write_slot_safe(
+            "comment_at"
+        )
+        if not slot_ok:
+            return _wrap(
+                ShareTargetOutcome(
+                    target_redacted=redact_identifier(owner_mid),
+                    channel="bili_comment_at",
+                    accepted=False,
+                    skipped=True,
+                    reason=f"write_budget:{slot_reason or 'exhausted'}",
+                ),
+                final_msg=final_msg,
+                oid=oid,
+            )
+
         res = await self.bili_comment_client.post_video_comment(
             oid=oid,
             message=final_msg,
@@ -2779,7 +3099,14 @@ class ProactiveBrowseOrchestrator:
             uri=_digest_canonical_url(digest),
             at_name_to_mid=at_map,
         )
-        if isinstance(res, Mapping) and res.get("uncertain") is True:
+        res_status_low = str(res.get("status") or "").strip().lower() if isinstance(res, Mapping) else ""
+        is_uncertain = isinstance(res, Mapping) and (
+            res.get("uncertain") is True
+            or res.get("result_unknown") is True
+            or res_status_low in ("uncertain", "timeout", "result_unknown")
+        )
+        if is_uncertain:
+            # NEVER refund write budget on uncertain post outcome!
             rec_fn = getattr(self.store, "record_bili_comment_at_pending_reconcile", None)
             if callable(rec_fn):
                 try:
@@ -2806,6 +3133,7 @@ class ProactiveBrowseOrchestrator:
             )
 
         if not isinstance(res, Mapping) or not res.get("ok"):
+            await self._refund_bili_write_slot_safe(budget_reservation_id)
             return _wrap(
                 ShareTargetOutcome(
                     target_redacted=redact_identifier(owner_mid),
@@ -2817,6 +3145,7 @@ class ProactiveBrowseOrchestrator:
                 oid=oid,
             )
 
+        await self._save_last_bili_comment_at_ts(self._wall_now())
         rpid = int(res.get("rpid") or 0)
         at_verified = bool(res.get("at_verified_in_response", False))
         clear_fn = getattr(self.store, "clear_bili_comment_at_pending_reconcile", None)
@@ -2826,10 +3155,87 @@ class ProactiveBrowseOrchestrator:
             except Exception:
                 pass
 
+        # T+0 Avalon state=17 / reply_invisible inspection (Issue #51 + P0 parity)
+        raw_reply_state = res.get("reply_state")
+        t0_reply_state: int | None = None
+        if raw_reply_state is not None and not isinstance(raw_reply_state, bool):
+            try:
+                t0_reply_state = int(raw_reply_state)
+            except (TypeError, ValueError):
+                t0_reply_state = None
+        t0_invisible = bool(res.get("reply_invisible", False))
+        t0_shadow_hidden = (
+            t0_reply_state == 17
+            or t0_invisible
+            or (t0_reply_state is not None and t0_reply_state not in (0, 11))
+        )
+        t0_under_review = (not t0_shadow_hidden) and (t0_reply_state == 11)
+
         verification_status = "posted"
+        if t0_shadow_hidden:
+            eff_state = t0_reply_state if t0_reply_state is not None else 17
+            verification_status = "shadow_hidden"
+            logger.warning(
+                "Bilibili proactive comment-@ flagged shadow_hidden at T+0 (rpid=%s, oid=%s, bvid=%s, state=%s, invisible=%s)",
+                rpid,
+                oid,
+                base_bvid or digest.media_id,
+                eff_state,
+                t0_invisible,
+            )
+            if rpid > 0:
+                upsert_fn = getattr(self.store, "upsert_comment_verification", None)
+                if callable(upsert_fn):
+                    try:
+                        await upsert_fn(
+                            {
+                                "rpid": rpid,
+                                "oid": oid,
+                                "reply_type": 1,
+                                "bvid": base_bvid or digest.media_id,
+                                "owner_mid": owner_mid,
+                                "at_verified": at_verified,
+                                "status": "shadow_hidden",
+                                "note": f"t0:reply_add(state={eff_state},invisible={int(t0_invisible)})",
+                            }
+                        )
+                    except Exception:
+                        pass
+            await self._report_bili_visibility_to_risk_hub(
+                "shadow_hidden",
+                source="bili_comment_at",
+                remote_state=eff_state,
+                bvid=base_bvid or digest.media_id,
+            )
+            return _wrap(
+                ShareTargetOutcome(
+                    target_redacted=redact_identifier(owner_mid),
+                    channel="bili_comment_at",
+                    accepted=False,
+                    skipped=False,
+                    reason=f"shadow_hidden:state={eff_state}:rpid={rpid}",
+                ),
+                rpid=rpid,
+                at_verified=at_verified,
+                final_msg=final_msg,
+                verification_status="shadow_hidden",
+                pending_reconcile=False,
+                oid=oid,
+            )
+
         if rpid > 0:
             # Persist the posted rpid synchronously BEFORE releasing `_comment_at_lock` so
             # back-to-back callers never race ahead of a scheduled background verifier task.
+            init_status = (
+                "under_review"
+                if t0_under_review
+                else ("pending" if pcfg.bili_comment_verify_enabled else "posted")
+            )
+            init_note = (
+                "t0:reply_add(state=11)"
+                if t0_under_review
+                else ("scheduled_verify" if pcfg.bili_comment_verify_enabled else "verify_disabled")
+            )
             upsert_fn = getattr(self.store, "upsert_comment_verification", None)
             if callable(upsert_fn):
                 try:
@@ -2841,8 +3247,8 @@ class ProactiveBrowseOrchestrator:
                             "bvid": base_bvid or digest.media_id,
                             "owner_mid": owner_mid,
                             "at_verified": at_verified,
-                            "status": "pending" if pcfg.bili_comment_verify_enabled else "posted",
-                            "note": "scheduled_verify" if pcfg.bili_comment_verify_enabled else "verify_disabled",
+                            "status": init_status,
+                            "note": init_note,
                         }
                     )
                 except Exception:
@@ -2863,7 +3269,14 @@ class ProactiveBrowseOrchestrator:
                     owner_mid=owner_mid,
                     at_verified=at_verified,
                 )
-                verification_status = "scheduled"
+                verification_status = "under_review" if t0_under_review else "scheduled"
+            elif t0_reply_state == 0:
+                await self._report_bili_visibility_to_risk_hub(
+                    "visible",
+                    source="bili_comment_at",
+                    remote_state=0,
+                    bvid=base_bvid or digest.media_id,
+                )
 
         return _wrap(
             ShareTargetOutcome(
@@ -3012,6 +3425,22 @@ class ProactiveBrowseOrchestrator:
                 status="disabled",
                 reason="未配置有效的主人 B 站 UID（bili_comment_at_owner_mid）或精确昵称（bili_comment_at_owner_name）",
             )
+
+        if not dry_run:
+            ro_active, ro_reason = await self._check_risk_hub_emergency_read_only()
+            if ro_active:
+                return _result(
+                    ok=False,
+                    status="emergency_read_only",
+                    reason=f"已开启 B 站紧急只读模式，已暂停评论区 @ 分享（{ro_reason or '只读保护中'}）",
+                )
+            cd_active, cd_rem_s, cd_reason = await self._check_risk_hub_cooling_down("comment_at")
+            if cd_active:
+                return _result(
+                    ok=False,
+                    status="risk_cooldown",
+                    reason=f"B 站账号风控冷却中（剩余约 {int(round(cd_rem_s))} 秒：{cd_reason or '请稍后再试'}）",
+                )
 
         # ---- Daily quotas: video_watch share limit + bili_comment_at limit (-1 unlimited) ----
         usage = await self.store.get_daily_usage()
@@ -3362,6 +3791,7 @@ class ProactiveBrowseOrchestrator:
             comment_text=body_text,
             bypass_score_floor=True,
             skip_duplicate_check=True,
+            bypass_min_interval=(self.risk_hub is None),
             _lock_held=True,
         )
         outcome: ShareTargetOutcome = detail["outcome"]
@@ -3379,6 +3809,23 @@ class ProactiveBrowseOrchestrator:
                 self_score=sc,
                 comment_text=final_text,
                 pending_reconcile=True,
+                candidates_checked=candidates_checked,
+                remaining_daily_quota=eff_remaining,
+            )
+
+        if str(detail.get("verification_status") or "") == "shadow_hidden":
+            return _result(
+                ok=False,
+                status="shadow_hidden",
+                reason="评论已提交但被系统隐藏（state=17 仅自己可见），对方看不到也不会收到通知",
+                bvid=base_bvid,
+                media_key=mkey,
+                title=title,
+                share_url=share_url,
+                self_score=sc,
+                comment_text=final_text,
+                rpid=int(detail.get("rpid") or 0),
+                verification_status="shadow_hidden",
                 candidates_checked=candidates_checked,
                 remaining_daily_quota=eff_remaining,
             )

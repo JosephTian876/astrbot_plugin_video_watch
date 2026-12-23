@@ -456,6 +456,18 @@ CREATE TABLE IF NOT EXISTS token_usage_daily_rollups (
 );
 CREATE INDEX IF NOT EXISTS idx_token_usage_rollups_day
     ON token_usage_daily_rollups (day_local DESC);
+
+CREATE TABLE IF NOT EXISTS bili_write_budget (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    channel TEXT NOT NULL,
+    day_local TEXT NOT NULL,
+    created_at REAL NOT NULL,
+    refunded INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_bili_write_budget_created
+    ON bili_write_budget (refunded, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_bili_write_budget_day
+    ON bili_write_budget (refunded, day_local);
 """
 
 _POST_MIGRATION_INDEX_SQL = """
@@ -479,6 +491,10 @@ CREATE INDEX IF NOT EXISTS idx_token_usage_events_scene_created
     ON token_usage_events (scene, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_token_usage_rollups_day
     ON token_usage_daily_rollups (day_local DESC);
+CREATE INDEX IF NOT EXISTS idx_bili_write_budget_created
+    ON bili_write_budget (refunded, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_bili_write_budget_day
+    ON bili_write_budget (refunded, day_local);
 """
 
 _VIDEOS_MIGRATION_COLUMNS: tuple[tuple[str, str], ...] = (
@@ -7199,3 +7215,194 @@ class WatchStore:
             "by_hour": by_hour,
             "recent": recent,
         }
+
+    # ------------------------------------------------------------------
+    # Bilibili Global Atomic Write Budget & Outbound Guard Queries
+    # ------------------------------------------------------------------
+
+    async def reserve_bili_write_slot(
+        self,
+        channel: str,
+        *,
+        max_per_minute: int = 8,
+        max_per_day: int = 60,
+        tz_name: str = "Asia/Shanghai",
+    ) -> tuple[bool, int | None, str]:
+        """Atomically reserve 1 global Bilibili write slot under minute & daily hard caps."""
+        now = float(self._clock())
+        day_local = datetime.fromtimestamp(now, tz=_local_tzinfo(tz_name)).strftime("%Y-%m-%d")
+        clean_ch = str(channel or "comment").strip().lower()[:48] or "comment"
+        min_cap = max(1, int(max_per_minute or 8))
+        day_cap = int(max_per_day)
+
+        async with self._lock:
+            conn = self._require_conn()
+            async with conn.execute(
+                """
+                SELECT COUNT(*) AS cnt
+                FROM bili_write_budget
+                WHERE refunded = 0 AND created_at >= ?
+                """,
+                (now - 60.0,),
+            ) as cur:
+                row_m = await cur.fetchone()
+                min_used = int(row_m["cnt"] or 0) if row_m is not None else 0
+            if min_used >= min_cap:
+                return False, None, f"minute_cap_reached:{min_used}/{min_cap}"
+
+            if not is_unlimited_cap(day_cap):
+                eff_day_cap = max(1, day_cap)
+                async with conn.execute(
+                    """
+                    SELECT COUNT(*) AS cnt
+                    FROM bili_write_budget
+                    WHERE refunded = 0 AND day_local = ?
+                    """,
+                    (day_local,),
+                ) as cur:
+                    row_d = await cur.fetchone()
+                    day_used = int(row_d["cnt"] or 0) if row_d is not None else 0
+                if day_used >= eff_day_cap:
+                    return False, None, f"day_cap_reached:{day_used}/{eff_day_cap}"
+
+            async with conn.execute(
+                """
+                INSERT INTO bili_write_budget (channel, day_local, created_at, refunded)
+                VALUES (?, ?, ?, 0)
+                """,
+                (clean_ch, day_local, now),
+            ) as cur:
+                res_id = int(cur.lastrowid or 0)
+            # Prune records older than 7 days to keep table compact
+            async with conn.execute(
+                "DELETE FROM bili_write_budget WHERE created_at < ?",
+                (now - 7.0 * 86_400.0,),
+            ):
+                pass
+            await conn.commit()
+        return True, res_id, ""
+
+    async def refund_bili_write_slot(self, reservation_id: int | None) -> bool:
+        """Refund a previously reserved write slot ONLY when non-delivery is confirmed."""
+        if reservation_id is None or isinstance(reservation_id, bool):
+            return False
+        try:
+            rid = int(reservation_id)
+        except (TypeError, ValueError):
+            return False
+        if rid <= 0:
+            return False
+        async with self._lock:
+            conn = self._require_conn()
+            async with conn.execute(
+                "UPDATE bili_write_budget SET refunded = 1 WHERE id = ? AND refunded = 0",
+                (rid,),
+            ) as cur:
+                changed = int(cur.rowcount or 0) > 0
+            await conn.commit()
+        return changed
+
+    async def get_bili_write_budget_snapshot(
+        self,
+        *,
+        max_per_minute: int = 8,
+        max_per_day: int = 60,
+        tz_name: str = "Asia/Shanghai",
+    ) -> dict[str, int]:
+        """Return current minute & daily Bilibili global write budget usage."""
+        now = float(self._clock())
+        day_local = datetime.fromtimestamp(now, tz=_local_tzinfo(tz_name)).strftime("%Y-%m-%d")
+        min_cap = max(1, int(max_per_minute or 8))
+        day_cap = -1 if is_unlimited_cap(int(max_per_day)) else max(1, int(max_per_day))
+        async with self._lock:
+            conn = self._require_conn()
+            async with conn.execute(
+                "SELECT COUNT(*) AS cnt FROM bili_write_budget WHERE refunded = 0 AND created_at >= ?",
+                (now - 60.0,),
+            ) as cur:
+                r_min = await cur.fetchone()
+                min_used = int(r_min["cnt"] or 0) if r_min is not None else 0
+            async with conn.execute(
+                "SELECT COUNT(*) AS cnt FROM bili_write_budget WHERE refunded = 0 AND day_local = ?",
+                (day_local,),
+            ) as cur:
+                r_day = await cur.fetchone()
+                day_used = int(r_day["cnt"] or 0) if r_day is not None else 0
+        return {
+            "minute_used": min_used,
+            "minute_limit": min_cap,
+            "day_used": day_used,
+            "day_limit": day_cap,
+        }
+
+    async def list_recent_outbound_bili_comments(
+        self,
+        *,
+        limit: int = 30,
+        hours: int = 24,
+    ) -> list[str]:
+        """Return recent non-empty outbound Bilibili reply texts for repetition detection."""
+        cutoff = float(self._clock()) - max(1, int(hours or 24)) * 3600.0
+        eff_limit = max(1, min(100, int(limit or 30)))
+        async with self._lock:
+            conn = self._require_conn()
+            async with conn.execute(
+                """
+                SELECT reply_text
+                FROM replied_comments
+                WHERE decision = 'reply'
+                  AND reply_text != ''
+                  AND created_at >= ?
+                ORDER BY created_at DESC, rpid DESC
+                LIMIT ?
+                """,
+                (cutoff, eff_limit),
+            ) as cur:
+                rows = await cur.fetchall()
+        return [str(r["reply_text"] or "").strip() for r in rows if str(r["reply_text"] or "").strip()]
+
+    async def count_bili_replies_for_target(
+        self,
+        *,
+        oid: int = 0,
+        user_mid: str | int = 0,
+        hours: int = 24,
+    ) -> dict[str, int]:
+        """Count recent Bilibili `decision='reply'` interactions per video (`oid`) and per user (`sender_mid`)."""
+        cutoff = float(self._clock()) - max(1, int(hours or 24)) * 3600.0
+        eff_oid = max(0, int(oid or 0))
+        eff_mid = str(user_mid or "").strip()
+        if eff_mid == "0":
+            eff_mid = ""
+
+        oid_count = 0
+        user_count = 0
+        async with self._lock:
+            conn = self._require_conn()
+            if eff_oid > 0:
+                async with conn.execute(
+                    """
+                    SELECT COUNT(*) AS cnt
+                    FROM replied_comments
+                    WHERE decision = 'reply'
+                      AND oid = ?
+                      AND created_at >= ?
+                    """,
+                    (eff_oid, cutoff),
+                ) as cur:
+                    r_oid = await cur.fetchone()
+                    oid_count = int(r_oid["cnt"] or 0) if r_oid is not None else 0
+            if eff_mid:
+                async with conn.execute(
+                    """
+                    SELECT COUNT(*) AS cnt
+                    FROM replied_comments
+                    WHERE decision = 'reply'
+                      AND sender_mid = ?
+                      AND created_at >= ?
+                    """,
+                    (eff_mid, cutoff),
+                ) as cur:
+                    r_usr = await cur.fetchone()
+                    user_count = int(r_usr["cnt"] or 0) if r_usr is not None else 0
+        return {"oid_count": oid_count, "user_count": user_count}

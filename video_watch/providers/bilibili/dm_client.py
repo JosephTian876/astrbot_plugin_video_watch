@@ -80,7 +80,7 @@ def _check_bili_dm_code(
         if wbi_signer is not None:
             wbi_signer.invalidate()
         raise RateLimitError(f"Bilibili DM WBI/risk control (code=-352): {message}")
-    if code in (-412, 21046, 21047):
+    if code in (-412, -509, 21046, 21047):
         raise RateLimitError(f"Bilibili DM rate limited (code={code}): {message}")
     if code == 21026:
         raise BilibiliTransportError("cannot_dm_self")
@@ -301,6 +301,8 @@ class BilibiliDmClient:
         http_client: BilibiliHttpClient | None = None,
         wbi_signer: WbiSigner | None = None,
         raw_http_client: httpx.AsyncClient | None = None,
+        risk_hub: Any | None = None,
+        store: Any | None = None,
     ) -> None:
         self.auth = auth
         self.config = config or WatchConfig()
@@ -311,6 +313,8 @@ class BilibiliDmClient:
         )
         self._client = raw_http_client
         self._owns_client = raw_http_client is None
+        self.risk_hub = risk_hub
+        self.store = store
         self._last_bubble_sent_at: float = 0.0
 
     def _get_client(self) -> httpx.AsyncClient:
@@ -332,6 +336,84 @@ class BilibiliDmClient:
     @property
     def is_ready(self) -> bool:
         return self.auth.is_logged_in()
+
+    def _record_hub_request(self, method: str, url: str) -> None:
+        hub = getattr(self, "risk_hub", None)
+        rec_fn = getattr(hub, "record_request", None) if hub is not None else None
+        if callable(rec_fn):
+            try:
+                rec_fn(method, url)
+            except Exception:
+                pass
+
+    def _capture_auth_cookies(self, resp: httpx.Response | None) -> None:
+        cap_fn = getattr(self.auth, "capture_response_cookies", None)
+        if callable(cap_fn):
+            try:
+                cap_fn(resp)
+            except Exception:
+                pass
+
+    async def _report_hub_risk(
+        self,
+        source: str,
+        code: int,
+        *,
+        detail: str = "",
+        channel: str = "",
+        is_write: bool = False,
+    ) -> None:
+        hub = getattr(self, "risk_hub", None)
+        rep_fn = getattr(hub, "record_risk_event", None) if hub is not None else None
+        if callable(rep_fn):
+            try:
+                await rep_fn(
+                    source,
+                    code,
+                    detail=detail,
+                    channel=channel,
+                    is_write=is_write,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                pass
+
+    def _report_hub_healthy(self) -> None:
+        hub = getattr(self, "risk_hub", None)
+        ok_fn = getattr(hub, "record_healthy_call", None) if hub is not None else None
+        if callable(ok_fn):
+            try:
+                ok_fn()
+            except Exception:
+                pass
+
+    def _write_budget_limits(self) -> tuple[int, int]:
+        hub = getattr(self, "risk_hub", None)
+        if hub is not None:
+            return (
+                max(1, int(getattr(hub, "write_max_per_minute", 8) or 8)),
+                int(getattr(hub, "write_max_per_day", 60)),
+            )
+        risk_cfg = getattr(self.config, "bilibili_risk", None)
+        if risk_cfg is not None:
+            return (
+                max(1, int(getattr(risk_cfg, "write_max_per_minute", 8) or 8)),
+                int(getattr(risk_cfg, "write_max_per_day", 60)),
+            )
+        return 8, 60
+
+    async def _refund_write_slot(self, slot_id: int) -> None:
+        if slot_id <= 0 or self.store is None:
+            return
+        fn = getattr(self.store, "refund_bili_write_slot", None)
+        if callable(fn):
+            try:
+                await fn(slot_id)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                pass
 
     async def _require_auth_headers(self) -> tuple[dict[str, str], dict[str, str]]:
         if not self.auth.is_logged_in():
@@ -426,6 +508,7 @@ class BilibiliDmClient:
         cap = max(1, min(50, int(limit)))
 
         client = self._get_client()
+        self._record_hub_request("GET", BILI_DM_GET_SESSIONS_URL)
         try:
             resp = await client.get(
                 BILI_DM_GET_SESSIONS_URL,
@@ -444,18 +527,30 @@ class BilibiliDmClient:
         except httpx.HTTPError as exc:
             raise BilibiliTransportError(f"get_sessions failed: {exc}") from exc
 
+        self._capture_auth_cookies(resp)
+
         if resp.status_code == 412:
+            await self._report_hub_risk(
+                "bili_dm:get_sessions", 412, detail="http_412", channel="dm_poll"
+            )
             raise RateLimitError("Bilibili DM get_sessions returned HTTP 412")
         if resp.status_code != 200:
             raise BilibiliTransportError(
                 f"Bilibili DM get_sessions returned HTTP {resp.status_code}"
             )
         payload = resp.json()
+        sess_code = int(payload.get("code", -1))
+        sess_msg = str(payload.get("message") or payload.get("msg") or "")
+        if sess_code in (-352, -412, -509, 21046, 21047, -101, -111):
+            await self._report_hub_risk(
+                "bili_dm:get_sessions", sess_code, detail=sess_msg, channel="dm_poll"
+            )
         _check_bili_dm_code(
-            int(payload.get("code", -1)),
-            str(payload.get("message") or payload.get("msg") or ""),
+            sess_code,
+            sess_msg,
             wbi_signer=self.wbi_signer,
         )
+        self._report_hub_healthy()
 
         data = payload.get("data") if isinstance(payload.get("data"), Mapping) else {}
         sessions = data.get("session_list") or []
@@ -522,6 +617,15 @@ class BilibiliDmClient:
         if peer_uid <= 0:
             raise InvalidMediaRefError(f"Invalid Bilibili talker_uid: {talker_uid!r}")
 
+        if self.risk_hub is not None:
+            cd_fn = getattr(self.risk_hub, "is_cooling_down", None)
+            if callable(cd_fn):
+                cooling, acct_rem, acct_reason = cd_fn("dm_poll")
+                if cooling:
+                    raise RateLimitError(
+                        f"Bilibili account risk bus cooling down before DM poll ({acct_rem}s remaining: {acct_reason})"
+                    )
+
         headers, _cookies = await self._require_auth_headers()
         self_mid = await self._ensure_self_mid()
         if not include_self and self_mid <= 0:
@@ -534,6 +638,7 @@ class BilibiliDmClient:
         client = self._get_client()
         last_exc: Exception | None = None
         for attempt in range(2):
+            self._record_hub_request("GET", BILI_DM_FETCH_MSGS_URL)
             try:
                 resp = await client.get(
                     BILI_DM_FETCH_MSGS_URL,
@@ -552,6 +657,8 @@ class BilibiliDmClient:
             except httpx.HTTPError as exc:
                 raise BilibiliTransportError(f"fetch_session_msgs failed: {exc}") from exc
 
+            self._capture_auth_cookies(resp)
+
             if resp.status_code == 412:
                 if attempt == 0:
                     try:
@@ -560,6 +667,9 @@ class BilibiliDmClient:
                     except Exception:
                         pass
                     continue
+                await self._report_hub_risk(
+                    "bili_dm:fetch_session_msgs", 412, detail="http_412", channel="dm_poll"
+                )
                 raise RateLimitError("Bilibili DM fetch_session_msgs returned HTTP 412")
             if resp.status_code != 200:
                 raise BilibiliTransportError(
@@ -568,6 +678,7 @@ class BilibiliDmClient:
 
             payload = resp.json()
             code = int(payload.get("code", -1))
+            msg_txt = str(payload.get("message") or payload.get("msg") or "")
             if code == -352 and attempt == 0:
                 self.wbi_signer.invalidate()
                 try:
@@ -576,11 +687,16 @@ class BilibiliDmClient:
                 except Exception:
                     pass
                 continue
+            if code in (-352, -412, -509, 21046, 21047, -101, -111):
+                await self._report_hub_risk(
+                    "bili_dm:fetch_session_msgs", code, detail=msg_txt, channel="dm_poll"
+                )
             _check_bili_dm_code(
                 code,
-                str(payload.get("message") or payload.get("msg") or ""),
+                msg_txt,
                 wbi_signer=self.wbi_signer,
             )
+            self._report_hub_healthy()
             break
         _ = last_exc
 
@@ -626,6 +742,22 @@ class BilibiliDmClient:
         if target_uid <= 0:
             raise InvalidMediaRefError(f"Invalid Bilibili receiver_uid: {receiver_uid!r}")
 
+        if self.risk_hub is not None:
+            ro_fn = getattr(self.risk_hub, "is_emergency_read_only", None)
+            if callable(ro_fn):
+                ro_on, ro_reason = ro_fn()
+                if ro_on:
+                    raise RateLimitError(
+                        f"Bilibili emergency read-only mode active; DM send blocked ({ro_reason})"
+                    )
+            cd_fn = getattr(self.risk_hub, "is_cooling_down", None)
+            if callable(cd_fn):
+                cooling, acct_rem, acct_reason = cd_fn("dm_send")
+                if cooling:
+                    raise RateLimitError(
+                        f"Bilibili account risk bus cooling down; DM send blocked ({acct_rem}s: {acct_reason})"
+                    )
+
         headers, cookies = await self._require_auth_headers()
         self_mid = await self._ensure_self_mid()
         if self_mid <= 0:
@@ -637,24 +769,52 @@ class BilibiliDmClient:
         if not csrf:
             raise AuthExpiredError("Cannot send Bilibili DM: missing bili_jct CSRF token.")
 
+        slot_id = 0
+        if self.store is not None:
+            reserve_fn = getattr(self.store, "reserve_bili_write_slot", None)
+            if callable(reserve_fn):
+                max_min, max_day = self._write_budget_limits()
+                res_slot = await reserve_fn(
+                    "dm_send",
+                    max_per_minute=max_min,
+                    max_per_day=max_day,
+                )
+                if isinstance(res_slot, tuple) and len(res_slot) >= 3:
+                    allowed, raw_rid, slot_reason = res_slot[0], res_slot[1], str(res_slot[2] or "")
+                    if not allowed:
+                        raise RateLimitError(
+                            f"Bilibili global write budget reached ({slot_reason or 'budget_exceeded'})"
+                        )
+                    slot_id = int(raw_rid or 0)
+                elif isinstance(res_slot, Mapping):
+                    if not res_slot.get("allowed"):
+                        raise RateLimitError(
+                            f"Bilibili global write budget reached ({res_slot.get('reason') or 'budget_exceeded'})"
+                        )
+                    slot_id = int(res_slot.get("slot_id") or res_slot.get("reservation_id") or 0)
+
         client = self._get_client()
         payload: Mapping[str, Any] = {}
         # CRITICAL: NEVER auto-retry send_msg on network timeout/ambiguity to avoid duplicate DMs.
         # Only on explicit pre-delivery JSON code=-352 (stale WBI key), refresh WBI once and resend.
         for attempt in range(2):
             dev_id = str(uuid.uuid4()).upper()
-            signed_query = await self.wbi_signer.sign(
-                {
-                    "w_sender_uid": self_mid,
-                    "w_receiver_id": target_uid,
-                    "w_dev_id": dev_id,
-                },
-                client,
-                headers=headers,
-                cookies=cookies,
-                force_refresh=(attempt > 0),
-                timeout_s=self.config.http_timeout_s,
-            )
+            try:
+                signed_query = await self.wbi_signer.sign(
+                    {
+                        "w_sender_uid": self_mid,
+                        "w_receiver_id": target_uid,
+                        "w_dev_id": dev_id,
+                    },
+                    client,
+                    headers=headers,
+                    cookies=cookies,
+                    force_refresh=(attempt > 0),
+                    timeout_s=self.config.http_timeout_s,
+                )
+            except Exception:
+                await self._refund_write_slot(slot_id)
+                raise
 
             form_data = {
                 "msg[sender_uid]": str(self_mid),
@@ -675,6 +835,7 @@ class BilibiliDmClient:
                 "csrf_token": csrf,
             }
 
+            self._record_hub_request("POST", BILI_DM_SEND_MSG_URL)
             try:
                 resp = await client.post(
                     BILI_DM_SEND_MSG_URL,
@@ -683,13 +844,32 @@ class BilibiliDmClient:
                     headers=headers,
                     timeout=self.config.http_timeout_s,
                 )
-            except httpx.HTTPError as exc:
+            except (
+                httpx.ConnectTimeout,
+                httpx.PoolTimeout,
+                httpx.ConnectError,
+                httpx.ProxyError,
+                httpx.LocalProtocolError,
+                httpx.UnsupportedProtocol,
+            ) as exc:
+                # Confirmed pre-delivery failure -> safe to refund write slot
+                await self._refund_write_slot(slot_id)
                 raise BilibiliTransportError(f"Bilibili send_msg failed (not retried): {exc}") from exc
+            except httpx.HTTPError as exc:
+                # Timeout / read stream error -> delivery uncertain, do NOT refund slot
+                raise BilibiliTransportError(f"Bilibili send_msg failed (not retried): {exc}") from exc
+
+            self._capture_auth_cookies(resp)
 
             if resp.status_code == 412:
                 self.wbi_signer.invalidate()
+                await self._refund_write_slot(slot_id)
+                await self._report_hub_risk(
+                    "bili_dm:send_msg", 412, detail="http_412", channel="dm_send", is_write=True
+                )
                 raise RateLimitError("Bilibili send_msg returned HTTP 412")
             if resp.status_code != 200:
+                await self._refund_write_slot(slot_id)
                 raise BilibiliTransportError(
                     f"Bilibili send_msg returned HTTP {resp.status_code}"
                 )
@@ -697,9 +877,11 @@ class BilibiliDmClient:
             try:
                 payload = resp.json()
             except ValueError as exc:
+                # HTTP 200 with unreadable JSON -> delivery uncertain, keep slot consumed
                 raise BilibiliTransportError("Bilibili send_msg returned invalid JSON") from exc
 
             code = int(payload.get("code", -1))
+            msg_txt = str(payload.get("message") or payload.get("msg") or "")
             if code == -352 and attempt == 0:
                 logger.warning(
                     "Bilibili send_msg got code=-352 (WBI stale/risk); refreshing WBI keys & retrying once."
@@ -712,11 +894,18 @@ class BilibiliDmClient:
                     pass
                 continue
 
+            if code != 0:
+                await self._refund_write_slot(slot_id)
+                if code in (-352, -412, -509, 21046, 21047, -101, -111):
+                    await self._report_hub_risk(
+                        "bili_dm:send_msg", code, detail=msg_txt, channel="dm_send", is_write=True
+                    )
             _check_bili_dm_code(
                 code,
-                str(payload.get("message") or payload.get("msg") or ""),
+                msg_txt,
                 wbi_signer=self.wbi_signer,
             )
+            self._report_hub_healthy()
             break
 
         data = payload.get("data") if isinstance(payload.get("data"), Mapping) else {}
@@ -759,6 +948,14 @@ class BilibiliDmClient:
         image_bytes_or_path: bytes | str | Path,
     ) -> int:
         """Upload image via `upload_bfs` (converting WEBP->PNG) and send as `msg_type=2`."""
+        if self.risk_hub is not None:
+            ro_fn = getattr(self.risk_hub, "is_emergency_read_only", None)
+            if callable(ro_fn):
+                ro_on, ro_reason = ro_fn()
+                if ro_on:
+                    raise RateLimitError(
+                        f"Bilibili emergency read-only mode active; DM image send blocked ({ro_reason})"
+                    )
         img_bytes, filename, mime_type, width, height, image_type = (
             convert_image_for_bili_dm(image_bytes_or_path)
         )
@@ -766,6 +963,7 @@ class BilibiliDmClient:
         csrf = self.auth.csrf
         client = self._get_client()
 
+        self._record_hub_request("POST", BILI_UPLOAD_BFS_URL)
         try:
             resp = await client.post(
                 BILI_UPLOAD_BFS_URL,
@@ -777,7 +975,12 @@ class BilibiliDmClient:
         except httpx.HTTPError as exc:
             raise BilibiliTransportError(f"Bilibili upload_bfs failed: {exc}") from exc
 
+        self._capture_auth_cookies(resp)
+
         if resp.status_code == 412:
+            await self._report_hub_risk(
+                "bili_dm:upload_bfs", 412, detail="http_412", channel="dm_send", is_write=True
+            )
             raise RateLimitError("Bilibili upload_bfs returned HTTP 412")
         if resp.status_code != 200:
             raise BilibiliTransportError(

@@ -68,7 +68,7 @@ _REFRESH_CSRF_RE = re.compile(
 BILI_DESKTOP_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) "
-    "Chrome/131.0.0.0 Safari/537.36"
+    "Chrome/136.0.0.0 Safari/537.36"
 )
 
 def _mask_uid(uid: Any) -> str:
@@ -234,6 +234,7 @@ class BilibiliAuthManager:
         # Fingerprints (kept even after logout!)
         self.buvid3: str = ""
         self.buvid4: str = ""
+        self.b_nut: str = ""
         self.buvid_fetched_at: float = 0.0
 
         # Auth secrets (persisted in bili_session.json ONLY)
@@ -290,6 +291,7 @@ class BilibiliAuthManager:
 
         self.buvid3 = str(raw.get("buvid3") or "").strip()
         self.buvid4 = str(raw.get("buvid4") or "").strip()
+        self.b_nut = str(raw.get("b_nut") or "").strip()
         try:
             self.buvid_fetched_at = float(raw.get("buvid_fetched_at") or 0.0)
         except (TypeError, ValueError):
@@ -325,6 +327,7 @@ class BilibiliAuthManager:
         payload = {
             "buvid3": self.buvid3,
             "buvid4": self.buvid4,
+            "b_nut": self.b_nut,
             "buvid_fetched_at": self.buvid_fetched_at,
             "SESSDATA": self._sessdata,
             "bili_jct": self._bili_jct,
@@ -433,6 +436,8 @@ class BilibiliAuthManager:
             out["buvid3"] = self.buvid3
         if self.buvid4:
             out["buvid4"] = self.buvid4
+        if self.b_nut:
+            out["b_nut"] = self.b_nut
         if include_auth and self.is_logged_in():
             out["SESSDATA"] = self._sessdata
             out["bili_jct"] = self._bili_jct
@@ -464,6 +469,48 @@ class BilibiliAuthManager:
     def has_refresh_token(self) -> bool:
         """Return True when a persisted `refresh_token` is available for silent rotation."""
         return bool(self._refresh_token)
+
+    def capture_response_cookies(self, resp: httpx.Response | None) -> bool:
+        """Capture and persist Bilibili `b_nut` fingerprint cookie from `Set-Cookie` headers."""
+        if resp is None:
+            return False
+        found_bnut = ""
+        raw_headers: list[str] = []
+        headers = getattr(resp, "headers", None)
+        if headers is not None:
+            get_list = getattr(headers, "get_list", None)
+            if callable(get_list):
+                raw_headers = list(get_list("set-cookie"))
+            else:
+                sc = headers.get("set-cookie")
+                if sc:
+                    raw_headers = [str(sc)]
+        for line in raw_headers:
+            m = _SET_COOKIE_PAIR_RE.match(str(line))
+            if not m:
+                continue
+            if m.group(1).strip() == "b_nut":
+                cand = m.group(2).strip()
+                if cand and len(cand) <= 128 and not any(ch in cand for ch in (";", "\r", "\n")):
+                    found_bnut = cand
+                    break
+        if not found_bnut:
+            try:
+                jar = getattr(resp, "cookies", None)
+                if jar is not None:
+                    cand = str(jar.get("b_nut") or "").strip()
+                    if cand and len(cand) <= 128 and not any(ch in cand for ch in (";", "\r", "\n")):
+                        found_bnut = cand
+            except Exception:
+                pass
+        if found_bnut and found_bnut != self.b_nut:
+            self.b_nut = found_bnut
+            try:
+                self._save_session()
+            except OSError as exc:
+                logger.debug("Failed to persist captured b_nut cookie: %s", exc)
+            return True
+        return False
 
     # ------------------------------------------------------------------
     # buvid3 / buvid4 Anti-412 Fingerprint Injection
@@ -504,6 +551,7 @@ class BilibiliAuthManager:
                     f"Failed to fetch Bilibili buvid fingerprint: {exc}"
                 ) from exc
 
+            self.capture_response_cookies(resp)
             if resp.status_code == 412:
                 raise RateLimitError("Bilibili /finger/spi returned HTTP 412")
             if resp.status_code != 200:
@@ -728,6 +776,7 @@ class BilibiliAuthManager:
         sid = (cookie_map.get("sid") or lower_lookup.get("sid") or "").strip()
         cand_buvid3 = (cookie_map.get("buvid3") or lower_lookup.get("buvid3") or "").strip()
         cand_buvid4 = (cookie_map.get("buvid4") or lower_lookup.get("buvid4") or "").strip()
+        cand_b_nut = (cookie_map.get("b_nut") or lower_lookup.get("b_nut") or "").strip()
         eff_refresh = str(refresh_token or "").strip() or extract_refresh_token(raw_cookie_str)
 
         if not cand_buvid3 and not self.buvid3:
@@ -739,10 +788,13 @@ class BilibiliAuthManager:
         cand_cookies: dict[str, str] = {}
         eff_b3 = cand_buvid3 or self.buvid3
         eff_b4 = cand_buvid4 or self.buvid4
+        eff_bnut = cand_b_nut or self.b_nut
         if eff_b3:
             cand_cookies["buvid3"] = eff_b3
         if eff_b4:
             cand_cookies["buvid4"] = eff_b4
+        if eff_bnut:
+            cand_cookies["b_nut"] = eff_bnut
         cand_cookies["SESSDATA"] = sessdata
         cand_cookies["bili_jct"] = bili_jct
         if dede_uid:
@@ -849,6 +901,9 @@ class BilibiliAuthManager:
             self.buvid_fetched_at = time.time()
         if cand_buvid4:
             self.buvid4 = cand_buvid4
+        if cand_b_nut:
+            self.b_nut = cand_b_nut
+        self.capture_response_cookies(resp)
         self._mid = new_mid
         self._uname = new_uname
         self._face = new_face
@@ -894,6 +949,7 @@ class BilibiliAuthManager:
         headers["Cookie"] = self.get_cookie_header(include_auth=True)
 
         resp = await client.get(BILI_NAV_URL, headers=headers, timeout=self.timeout_s)
+        self.capture_response_cookies(resp)
         if resp.status_code == 412:
             raise RateLimitError("Bilibili /nav returned HTTP 412")
         if resp.status_code != 200:

@@ -161,6 +161,7 @@ class CommentVisibilityVerifier:
         comment_client: Any,
         *,
         store: Any | None = None,
+        risk_hub: Any | None = None,
         checkpoint1_delay_s: float = 35.0,
         checkpoint2_delay_s: float = 600.0,
         max_inflight: int = 16,
@@ -169,6 +170,7 @@ class CommentVisibilityVerifier:
     ) -> None:
         self.comment_client = comment_client
         self.store = store
+        self.risk_hub = risk_hub
         self.checkpoint1_delay_s = max(0.0, float(checkpoint1_delay_s))
         self.checkpoint2_delay_s = max(self.checkpoint1_delay_s, float(checkpoint2_delay_s))
         self.max_inflight = max(1, int(max_inflight))
@@ -190,6 +192,42 @@ class CommentVisibilityVerifier:
             reverse=True,
         )
         return [rec.to_dict() for rec in ordered[: max(1, int(limit))]]
+
+    async def _notify_risk_hub_visibility(
+        self,
+        status: str,
+        *,
+        source: str,
+        remote_state: int | None = None,
+        bvid: str = "",
+        rpid: int = 0,
+    ) -> None:
+        if self.risk_hub is None:
+            return
+        if status not in ("visible", "shadow_hidden") and remote_state != 17:
+            return
+        fn = getattr(self.risk_hub, "record_visibility_outcome", None)
+        if not callable(fn):
+            return
+        kwargs: dict[str, Any] = {
+            "source": source,
+            "remote_state": remote_state,
+            "bvid": str(bvid or ""),
+        }
+        try:
+            params = inspect.signature(fn).parameters
+            if "rpid" in params or any(
+                p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+            ):
+                kwargs["rpid"] = max(0, int(rpid or 0))
+        except (TypeError, ValueError):
+            pass
+        try:
+            await fn(status, **kwargs)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.debug("Reporting visibility outcome to risk_hub failed (fail-open): %s", exc)
 
     async def _persist_record(self, rec: CommentVerificationRecord) -> None:
         self._records[rec.rpid] = rec
@@ -252,6 +290,9 @@ class CommentVisibilityVerifier:
                 updated_at=now,
             )
             await self._persist_record(rec)
+            await self._notify_risk_hub_visibility(
+                "visible", source="bili_comment_at", remote_state=0, bvid=bvid, rpid=int(rpid)
+            )
             return rec
 
         auth_res = await self.comment_client.check_comment_visibility(
@@ -282,6 +323,14 @@ class CommentVisibilityVerifier:
             updated_at=now,
         )
         await self._persist_record(rec)
+        final_state = (
+            _opt_int(auth_res.get("remote_state"))
+            if isinstance(auth_res, Mapping)
+            else None
+        )
+        await self._notify_risk_hub_visibility(
+            status, source="bili_comment_at", remote_state=final_state, bvid=bvid, rpid=int(rpid)
+        )
         return rec
 
     async def run_two_checkpoint_verification(
@@ -338,6 +387,9 @@ class CommentVisibilityVerifier:
             rec.note = "cp1_anonymous_visible"
             rec.updated_at = self._clock()
             await self._persist_record(rec)
+            await self._notify_risk_hub_visibility(
+                "visible", source="bili_comment_at", remote_state=0, bvid=bvid, rpid=int(rpid)
+            )
             return rec
 
         cp1_auth = await self.comment_client.check_comment_visibility(
@@ -380,6 +432,14 @@ class CommentVisibilityVerifier:
         rec.note = f"cp1:{cp1_status} -> cp2:{cp2_status}"
         rec.updated_at = self._clock()
         await self._persist_record(rec)
+        cp2_state = (
+            _opt_int(cp2_auth.get("remote_state"))
+            if isinstance(cp2_auth, Mapping)
+            else None
+        )
+        await self._notify_risk_hub_visibility(
+            cp2_status, source="bili_comment_at", remote_state=cp2_state, bvid=bvid, rpid=int(rpid)
+        )
 
         if cp2_status in ("shadow_hidden", "deleted_or_filtered"):
             logger.warning(
@@ -634,6 +694,7 @@ class CommentVisibilityVerifier:
         platform: str = "bilibili",
         check_anonymous: bool = True,
         persist: bool = True,
+        notify_risk_hub: bool = True,
     ) -> dict[str, Any]:
         """Immediately probe a `comment_interact` reply and persist ONLY to `replied_comments`.
 
@@ -703,6 +764,15 @@ class CommentVisibilityVerifier:
                 remote_state,
             )
 
+        if notify_risk_hub and str(platform or "bilibili").strip().lower() == "bilibili":
+            await self._notify_risk_hub_visibility(
+                status,
+                source="comment_interact",
+                remote_state=remote_state,
+                bvid=bvid,
+                rpid=target_rpid,
+            )
+
         return {
             "source_rpid": src_rpid,
             "posted_rpid": post_rpid,
@@ -770,6 +840,7 @@ class CommentVisibilityVerifier:
                 platform=platform,
                 check_anonymous=True,
                 persist=True,
+                notify_risk_hub=False,
             )
             cp1_status = str(cp1.get("visibility_status") or "")
             cp1_state = _opt_int(cp1.get("remote_state"))
@@ -778,6 +849,14 @@ class CommentVisibilityVerifier:
             if (cp1_status == "shadow_hidden" and cp1_state == 17) or (
                 cp1_status == "deleted_or_filtered" and cp1_code in (12006, 12022)
             ):
+                if str(platform or "bilibili").strip().lower() == "bilibili":
+                    await self._notify_risk_hub_visibility(
+                        cp1_status,
+                        source="comment_interact",
+                        remote_state=cp1_state,
+                        bvid=bvid,
+                        rpid=post_rpid,
+                    )
                 return cp1
 
             rem_d2 = max(0.0, d2 - d1)
@@ -793,6 +872,7 @@ class CommentVisibilityVerifier:
                 platform=platform,
                 check_anonymous=True,
                 persist=True,
+                notify_risk_hub=True,
             )
 
         task = asyncio.create_task(_runner())

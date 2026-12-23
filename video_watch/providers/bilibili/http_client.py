@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import html
 import math
+import random
 import re
 import time
 import urllib.parse
@@ -414,6 +415,10 @@ class EndpointRiskGate:
         else:
             self._states.pop(self._norm_group(group), None)
 
+    def clear_all(self) -> None:
+        """Clear all endpoint group cooldowns and strike counters."""
+        self.reset()
+
     def status(self) -> dict[str, dict[str, Any]]:
         out: dict[str, dict[str, Any]] = {}
         for key, st in self._states.items():
@@ -425,6 +430,10 @@ class EndpointRiskGate:
                 "last_cooldown_s": st.last_cooldown_s,
             }
         return out
+
+    def snapshot(self) -> dict[str, dict[str, Any]]:
+        """Return structured per-group cooldown snapshot for Dashboard/RiskHub."""
+        return self.status()
 
 
 def _extract_topical_2grams(text: str) -> set[str]:
@@ -955,6 +964,7 @@ class BilibiliHttpClient:
         wbi_signer: WbiSigner | None = None,
         http_client: httpx.AsyncClient | None = None,
         risk_gate: EndpointRiskGate | None = None,
+        risk_hub: Any | None = None,
     ) -> None:
         self.auth = auth
         self.config = config or WatchConfig()
@@ -964,6 +974,7 @@ class BilibiliHttpClient:
         self._cdn_client: httpx.AsyncClient | None = None
         self._owns_cdn_transport: bool = False
         self.risk_gate = risk_gate or EndpointRiskGate()
+        self.risk_hub = risk_hub
 
     def _get_client(self) -> httpx.AsyncClient:
         if self._client is None:
@@ -1067,6 +1078,68 @@ class BilibiliHttpClient:
         req.extensions["timeout"] = httpx.Timeout(timeout_s).as_dict()
         return req
 
+    def _record_hub_request(self, method: str, url: str) -> None:
+        hub = getattr(self, "risk_hub", None)
+        rec_fn = getattr(hub, "record_request", None) if hub is not None else None
+        if callable(rec_fn):
+            try:
+                rec_fn(method, url)
+            except Exception:
+                pass
+
+    def _capture_auth_cookies(self, resp: httpx.Response | None) -> None:
+        cap_fn = getattr(self.auth, "capture_response_cookies", None)
+        if callable(cap_fn):
+            try:
+                cap_fn(resp)
+            except Exception:
+                pass
+
+    async def _report_hub_risk(
+        self,
+        source: str,
+        code: int,
+        *,
+        detail: str = "",
+        channel: str = "",
+        is_write: bool = False,
+    ) -> None:
+        hub = getattr(self, "risk_hub", None)
+        rep_fn = getattr(hub, "record_risk_event", None) if hub is not None else None
+        if callable(rep_fn):
+            try:
+                await rep_fn(
+                    source,
+                    code,
+                    detail=detail,
+                    channel=channel,
+                    is_write=is_write,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                pass
+
+    def _report_hub_healthy(self) -> None:
+        hub = getattr(self, "risk_hub", None)
+        ok_fn = getattr(hub, "record_healthy_call", None) if hub is not None else None
+        if callable(ok_fn):
+            try:
+                ok_fn()
+            except Exception:
+                pass
+
+    async def _maybe_read_jitter(self, client: httpx.AsyncClient) -> None:
+        """Apply subtle 0.12~0.32s read micro-jitter in production (auto-skipped for injected/mock transports)."""
+        if not self._owns_client:
+            return
+        if not isinstance(client, httpx.AsyncClient):
+            return
+        transport = getattr(client, "_transport", None)
+        if isinstance(transport, httpx.MockTransport):
+            return
+        await asyncio.sleep(random.uniform(0.12, 0.32))
+
     async def _api_get(
         self,
         url: str,
@@ -1084,6 +1157,14 @@ class BilibiliHttpClient:
             raise RateLimitError(
                 f"Bilibili endpoint group '{group}' in risk cooldown ({rem_cd:.1f}s remaining)"
             )
+        if group in ("rcmd", "search", "space", "following") and self.risk_hub is not None:
+            cd_fn = getattr(self.risk_hub, "is_cooling_down", None)
+            if callable(cd_fn):
+                cooling, acct_rem, acct_reason = cd_fn(f"http_{group}")
+                if cooling:
+                    raise RateLimitError(
+                        f"Bilibili account risk bus cooling down for '{group}' ({acct_rem:.1f}s remaining: {acct_reason})"
+                    )
 
         client = self._get_client()
         await self.auth.ensure_buvid()
@@ -1106,6 +1187,8 @@ class BilibiliHttpClient:
                     timeout_s=self.config.http_timeout_s,
                 )
 
+            await self._maybe_read_jitter(client)
+            self._record_hub_request("GET", url)
             try:
                 resp = await client.get(
                     url,
@@ -1121,6 +1204,8 @@ class BilibiliHttpClient:
                     continue
                 raise last_err from exc
 
+            self._capture_auth_cookies(resp)
+
             if resp.status_code == 412:
                 self.wbi_signer.invalidate()
                 if attempt == 0:
@@ -1130,6 +1215,9 @@ class BilibiliHttpClient:
                         pass
                     continue
                 cd = self.risk_gate.record_risk_hit(group)
+                await self._report_hub_risk(
+                    f"bili_http:{group}", 412, detail="http_412", channel=f"http_{group}"
+                )
                 raise RateLimitError(
                     f"Bilibili HTTP 412 risk control on {url} (group={group}, cooldown={cd:.0f}s)"
                 )
@@ -1163,20 +1251,30 @@ class BilibiliHttpClient:
                         pass
                     continue
                 cd = self.risk_gate.record_risk_hit(group)
+                await self._report_hub_risk(
+                    f"bili_http:{group}", -352, detail=message, channel=f"http_{group}"
+                )
                 raise RateLimitError(
                     f"Bilibili WBI risk control (-352) on {url} (group={group}, cooldown={cd:.0f}s): {message}"
                 )
-            if code == -412:
+            if code in (-412, -509):
                 cd = self.risk_gate.record_risk_hit(group)
+                await self._report_hub_risk(
+                    f"bili_http:{group}", code, detail=message, channel=f"http_{group}"
+                )
                 raise RateLimitError(
-                    f"Bilibili risk control (-412) on {url} (group={group}, cooldown={cd:.0f}s): {message}"
+                    f"Bilibili risk control ({code}) on {url} (group={group}, cooldown={cd:.0f}s): {message}"
                 )
             if code == -101 and raise_on_auth_expired:
+                await self._report_hub_risk(
+                    f"bili_http:{group}", -101, detail=message, channel=f"http_{group}"
+                )
                 raise AuthExpiredError(f"Bilibili auth expired (-101): {message}")
             if code in (-404, 62002, 62004, 62012):
                 raise NotFoundError(f"Bilibili video unavailable (code={code}): {message}")
 
             self.risk_gate.record_success(group)
+            self._report_hub_healthy()
             return dict(payload)
 
         if last_err is not None:
@@ -1193,6 +1291,21 @@ class BilibiliHttpClient:
         referer: str | None = None,
     ) -> dict[str, Any]:
         group = risk_group or classify_endpoint_group(url)
+        if self.risk_hub is not None:
+            ro_fn = getattr(self.risk_hub, "is_emergency_read_only", None)
+            if callable(ro_fn):
+                ro_on, ro_reason = ro_fn()
+                if ro_on:
+                    raise RateLimitError(
+                        f"Bilibili emergency read-only mode blocked POST {group}: {ro_reason}"
+                    )
+            cd_fn = getattr(self.risk_hub, "is_cooling_down", None)
+            if callable(cd_fn):
+                cooling, acct_rem, acct_reason = cd_fn(f"http_{group}")
+                if cooling:
+                    raise RateLimitError(
+                        f"Bilibili account risk bus cooling down for POST '{group}' ({acct_rem:.1f}s remaining: {acct_reason})"
+                    )
         rem_cd = self.risk_gate.remaining_cooldown(group)
         if rem_cd > 0.0:
             raise RateLimitError(
@@ -1204,6 +1317,7 @@ class BilibiliHttpClient:
         cookies = self.auth.get_cookies_dict(include_auth=include_auth)
         headers = self._build_api_headers(cookies=cookies, referer=referer)
 
+        self._record_hub_request("POST", url)
         try:
             resp = await client.post(
                 url,
@@ -1216,8 +1330,13 @@ class BilibiliHttpClient:
                 f"Bilibili HTTP POST failed ({url}): {_format_error_detail(exc)}"
             ) from exc
 
+        self._capture_auth_cookies(resp)
+
         if resp.status_code == 412:
             cd = self.risk_gate.record_risk_hit(group)
+            await self._report_hub_risk(
+                f"bili_http:{group}", 412, detail="http_412", channel=f"http_{group}", is_write=True
+            )
             raise RateLimitError(
                 f"Bilibili HTTP 412 risk control on {url} (group={group}, cooldown={cd:.0f}s)"
             )
@@ -1232,13 +1351,22 @@ class BilibiliHttpClient:
             raise BilibiliTransportError(f"Bilibili returned non-object JSON on {url}")
 
         code = int(payload.get("code", 0) or 0)
-        if code in (-352, -412):
+        msg = str(payload.get("message") or payload.get("msg") or "")
+        if code in (-352, -412, -509):
             cd = self.risk_gate.record_risk_hit(group)
+            await self._report_hub_risk(
+                f"bili_http:{group}", code, detail=msg, channel=f"http_{group}", is_write=True
+            )
             raise RateLimitError(
                 f"Bilibili risk control ({code}) on {url} (group={group}, cooldown={cd:.0f}s)"
             )
+        if code in (-101, -111):
+            await self._report_hub_risk(
+                f"bili_http:{group}", code, detail=msg, channel=f"http_{group}", is_write=True
+            )
 
         self.risk_gate.record_success(group)
+        self._report_hub_healthy()
         return dict(payload)
 
     # ------------------------------------------------------------------

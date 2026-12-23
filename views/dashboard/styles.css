@@ -6530,12 +6530,214 @@ button.kpi-card:hover {
   flex-wrap: wrap;
 }
 
+/* ==========================================================================
+   Overview: Bilibili Risk Governance & Emergency Read-Only Card (6 themes)
+   ========================================================================== */
+
+.bili-risk-card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.bili-risk-card.is-emergency {
+  border-color: var(--danger-border);
+}
+.bili-risk-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.bili-risk-title-wrap {
+  display: flex;
+  align-items: flex-start;
+  gap: 11px;
+  min-width: 0;
+  flex: 1 1 320px;
+}
+.bili-risk-icon {
+  width: 36px;
+  height: 36px;
+  border-radius: var(--r-sm);
+  background: var(--bili-sky-soft);
+  border: 1px solid var(--info-border);
+  color: var(--bili-sky);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+.bili-risk-card.is-emergency .bili-risk-icon {
+  background: var(--danger-soft);
+  border-color: var(--danger-border);
+  color: var(--danger);
+}
+.bili-risk-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  flex-shrink: 0;
+}
+.bili-risk-alert-banner {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 9px 12px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--warn-border);
+  background: var(--warn-soft);
+  color: var(--warn-ink);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+.bili-risk-alert-banner.is-danger {
+  border-color: var(--danger-border);
+  background: var(--danger-soft);
+  color: var(--danger-ink);
+}
+.bili-risk-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+}
+.bili-risk-tile {
+  padding: 11px 12px;
+  border-radius: var(--r-md);
+  border: 1px solid var(--line);
+  background: var(--surface-muted);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+.bili-risk-tile-label {
+  font-size: 12px;
+  color: var(--muted);
+  font-weight: 600;
+}
+.bili-risk-tile-val {
+  font-size: 14.5px;
+  font-weight: 750;
+  color: var(--ink-strong);
+  line-height: 1.3;
+  overflow-wrap: anywhere;
+}
+.bili-risk-tile-sub {
+  font-size: 12px;
+  color: var(--muted);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.bili-risk-cooldown-chips {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.bili-risk-cd-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: var(--r-pill);
+  border: 1px solid var(--warn-border);
+  background: var(--warn-soft);
+  color: var(--warn-ink);
+  font-size: 12px;
+  font-weight: 600;
+}
+.bili-risk-endpoints {
+  border-radius: var(--r-sm);
+  border: 1px dashed var(--line-strong);
+  background: var(--surface-muted);
+  padding: 8px 12px;
+}
+.bili-risk-endpoints > summary {
+  cursor: pointer;
+  font-size: 12.5px;
+  font-weight: 650;
+  color: var(--ink-soft);
+  user-select: none;
+}
+.bili-risk-endpoints-list {
+  margin-top: 10px;
+  padding-top: 9px;
+  border-top: 1px solid var(--line);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.bili-risk-ep-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.bili-risk-ep-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  min-width: 0;
+}
+.bili-risk-ep-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.bili-risk-ep-method {
+  padding: 1px 6px;
+  border-radius: var(--r-xs);
+  border: 1px solid var(--info-border);
+  background: var(--info-soft);
+  color: var(--info);
+  font-size: 12px;
+  font-weight: 700;
+  flex-shrink: 0;
+}
+.bili-risk-ep-method.is-post {
+  border-color: var(--warn-border);
+  background: var(--warn-soft);
+  color: var(--warn-ink);
+}
+.bili-risk-ep-path {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  color: var(--ink-strong);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.bili-risk-ep-count {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--muted);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.bili-risk-ep-track {
+  width: 100%;
+  height: 5px;
+  border-radius: var(--r-pill);
+  background: var(--surface-sunken);
+  overflow: hidden;
+}
+.bili-risk-ep-fill {
+  height: 100%;
+  border-radius: var(--r-pill);
+  background: var(--info);
+}
+
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; scroll-behavior: auto !important; }
 }
 
 @media (max-width: 960px) {
-  .kpi-strip, .grid-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .kpi-strip, .grid-4, .bili-risk-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .grid-3, .provider-grid, .zone-score-grid, .wiz-theme-strip, .history-wall-grid, .interest-buckets-grid, .interest-draft-list { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .ci-bind-form, .wiz-live-facts { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .settings-subnav { grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -6547,7 +6749,7 @@ button.kpi-card:hover {
 @media (max-width: 760px) {
   .topbar-inner, .main-container { width: min(100% - 24px, 760px); }
   .wizard-shell { padding: 16px; }
-  .kpi-strip, .grid-2, .grid-3, .grid-4, .provider-grid, .provider-picker-card, .preset-grid, .history-grid, .history-wall-grid, .interest-buckets-grid, .interest-draft-list, .result-sections, .selftest-checks, .rg-grid, .wiz-judge-row, .watchlist-add-row, .watchlist-list, .zone-score-grid, .skipped-up-list, .scored-watch-list, .ci-history-list, .ci-bind-form, .guide-toggle-grid, .wiz-verify-grid, .topic-grid, .audit-split, .archive-controls, .wiz-ci-quick-row, .wiz-ci-bind-row, .wiz-eco-grid, .wiz-theme-strip, .settings-subnav, .settings-info-list, .companion-targets-grid, .usage-kpi-grid, .usage-comp-layout, .usage-recent-filters {
+  .kpi-strip, .grid-2, .grid-3, .grid-4, .bili-risk-grid, .provider-grid, .provider-picker-card, .preset-grid, .history-grid, .history-wall-grid, .interest-buckets-grid, .interest-draft-list, .result-sections, .selftest-checks, .rg-grid, .wiz-judge-row, .watchlist-add-row, .watchlist-list, .zone-score-grid, .skipped-up-list, .scored-watch-list, .ci-history-list, .ci-bind-form, .guide-toggle-grid, .wiz-verify-grid, .topic-grid, .audit-split, .archive-controls, .wiz-ci-quick-row, .wiz-ci-bind-row, .wiz-eco-grid, .wiz-theme-strip, .settings-subnav, .settings-info-list, .companion-targets-grid, .usage-kpi-grid, .usage-comp-layout, .usage-recent-filters {
     grid-template-columns: minmax(0, 1fr);
   }
   .wiz-live-facts { grid-template-columns: repeat(2, minmax(0, 1fr)); }

@@ -53,6 +53,7 @@ _SHARE_BLOCK_REASON_LABELS: dict[str, str] = {
     "unanswered_paused": "对方尚未回复上次主动消息，暂缓再次打扰",
     "proactive_denied": "陪伴插件当前未授权主动联系",
     "share_channel_unavailable": "当前主动分享渠道不可用",
+    "local_quiet_hours": "当前处于本地作息静默时段",
 }
 
 _MISLEADING_SHARE_QUOTA_RE = re.compile(
@@ -1234,6 +1235,7 @@ class RoleBrowseGate:
         context: Any | None = None,
         config: RoleGateConfig | Mapping[str, Any] | None = None,
         clock: Callable[[], float] | None = None,
+        risk_hub: Any | None = None,
     ) -> None:
         self.bridge = bridge
         self.context = context if context is not None else getattr(bridge, "context", None)
@@ -1243,6 +1245,7 @@ class RoleBrowseGate:
             else RoleGateConfig.from_plugin_config(config)
         )
         self._clock = clock or time.monotonic
+        self.risk_hub = risk_hub
         self.decision_client: Any | None = None
 
         self._cached_decision: RoleBrowseDecision | None = None
@@ -1278,6 +1281,34 @@ class RoleBrowseGate:
             return api is not None
         except Exception:
             return False
+
+    async def _check_standalone_local_quiet_hours(
+        self,
+        *,
+        now_utc: datetime | None = None,
+    ) -> tuple[bool, str]:
+        """Check configured local quiet hours ONLY for standalone mode (no private_companion)."""
+        hub = self.risk_hub
+        if hub is None:
+            return False, ""
+        fn = getattr(hub, "is_local_quiet_hours", None)
+        if not callable(fn):
+            return False, ""
+        try:
+            try:
+                res = fn(now=now_utc) if now_utc is not None else fn()
+            except TypeError:
+                res = fn()
+            if inspect.isawaitable(res):
+                res = await res
+            if isinstance(res, tuple) and len(res) >= 2:
+                return bool(res[0]), str(res[1] or "").strip()
+            return bool(res), ""
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.debug("Standalone local quiet hours check skipped (fail-open): %s", exc)
+            return False, ""
 
     def _next_error_backoff_minutes(self) -> int:
         idx = min(max(0, self._consecutive_errors - 1), len(_BACKOFF_SCHEDULE_MINUTES) - 1)
@@ -1791,6 +1822,21 @@ class RoleBrowseGate:
                     share_ok=share_ok,
                     share_block_reason=solo_block,
                 )
+            in_quiet, quiet_window = await self._check_standalone_local_quiet_hours(now_utc=now_utc)
+            if in_quiet:
+                win_note = f"（{quiet_window}）" if quiet_window else ""
+                decision = RoleBrowseDecision(
+                    allow_browse=False,
+                    allow_share=False,
+                    share_count_hint=0,
+                    reason=f"处于本地作息静默时段{win_note}，暂不主动刷片",
+                    suggested_recheck_minutes=max(self.config.min_recheck_minutes, 30),
+                    tier="tier0",
+                    evaluated_at=now_mono,
+                    share_block_reason="local_quiet_hours",
+                )
+                self._last_decision = decision
+                return decision
             decision = RoleBrowseDecision(
                 allow_browse=True,
                 allow_share=share_ok,
@@ -2211,6 +2257,19 @@ class RoleBrowseGate:
                     fp="",
                     pub_summary={},
                 )
+            in_quiet, quiet_window = await self._check_standalone_local_quiet_hours(now_utc=now_utc)
+            if in_quiet:
+                win_note = f"（{quiet_window}）" if quiet_window else ""
+                decision = RoleCommentDecision(
+                    allow_reply=False,
+                    reason=f"处于本地作息静默时段{win_note}，暂不自动回复评论区",
+                    suggested_recheck_minutes=max(self.config.min_recheck_minutes, 30),
+                    max_replies_this_round=0,
+                    tier="tier0",
+                    evaluated_at=now_mono,
+                )
+                self._last_comment_decision = decision
+                return decision
             decision = RoleCommentDecision(
                 allow_reply=True,
                 reason="未检测到 private_companion，按独立模式放行评论区互动",
