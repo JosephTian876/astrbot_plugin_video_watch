@@ -3665,6 +3665,7 @@ button.kpi-card:hover {
 .media-cap-guide-item {
   background: var(--surface);
   border-color: var(--line);
+  border-radius: var(--r-xs);
   padding: 10px 11px;
   gap: 6px;
   min-width: 0;

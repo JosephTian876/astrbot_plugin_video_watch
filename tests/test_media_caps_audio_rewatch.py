@@ -102,6 +102,7 @@ def test_schema_and_dashboard_clarify_three_tier_media_caps() -> None:
 
     html = (repo_root / "views" / "dashboard" / "index.html").read_text(encoding="utf-8")
     js = (repo_root / "views" / "dashboard" / "app.js").read_text(encoding="utf-8")
+    css = (repo_root / "views" / "dashboard" / "styles.css").read_text(encoding="utf-8")
     assert 'data-cfg="understanding.native_video_target_mb"' in html
     assert 'data-type="float"' in html
     assert "送模原生视频目标体积" in html
@@ -110,6 +111,7 @@ def test_schema_and_dashboard_clarify_three_tier_media_caps() -> None:
     assert "不会把整个文件直接发给大模型" in html
     assert "native_video_target_mb" in js
     assert "audio_cover_stt" in js and "audio_cover" in js
+    assert ".media-cap-guide-item {\n  background: var(--surface);\n  border-color: var(--line);\n  border-radius: var(--r-xs);" in css
 
 
 def test_native_video_target_mb_parsing_clamping_and_backward_compat(
