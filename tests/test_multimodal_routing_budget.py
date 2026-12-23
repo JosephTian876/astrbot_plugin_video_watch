@@ -315,7 +315,9 @@ async def test_negative_cache_skips_422_and_connect_error_nodes_and_recovers_aft
         video_unsupported_ttl_s=1800.0,
     )
 
-    # First video: tries gem_dead_net (ConnectError -> cooldown), oai_no_video (422 -> video_unsupported), oai_healthy (OK!)
+    # First video: tries gem_dead_net (ConnectError -> cooldown),
+    # oai_no_video (422 on video_url -> single fallback probe with image_url -> 422 -> video_unsupported),
+    # oai_healthy (OK!)
     d1 = await engine._try_tier1_native_video(
         _make_bili_media(),
         video_path=fake_mp4,
@@ -325,7 +327,7 @@ async def test_negative_cache_skips_422_and_connect_error_nodes_and_recovers_aft
         native_limit_s=120.0,
     )
     assert d1 is not None and d1.provider_id == "oai_healthy"
-    assert calls == ["gem_dead_net", "oai_no_video", "oai_healthy"]
+    assert calls == ["gem_dead_net", "oai_no_video", "oai_no_video", "oai_healthy"]
 
     # Second video 10s later: skips BOTH gem_dead_net and oai_no_video in 0ms!
     now[0] += 10.0
