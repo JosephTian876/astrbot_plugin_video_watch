@@ -605,7 +605,7 @@ class TestLongVideoCompressionBitrateMath:
         vf_expr = cmd[cmd.index("-vf") + 1]
 
         assert video_bps >= 24_000
-        assert bufsize == video_bps * 2
+        assert bufsize == video_bps
         assert audio_flag == expected_audio_kbps
         assert expected_fps in vf_expr
         assert captured_timeouts[0] >= 180.0
