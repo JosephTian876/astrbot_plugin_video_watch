@@ -61,7 +61,7 @@ def _make_plugin_and_api(
         ctx.core_cfg["platform"] = []
 
     class _PluginStub:
-        PLUGIN_VERSION = "1.5.2"
+        PLUGIN_VERSION = "1.5.3"
 
         def __init__(self) -> None:
             self.context = ctx

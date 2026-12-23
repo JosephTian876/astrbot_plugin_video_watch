@@ -9,7 +9,7 @@
   <p>
     <a href="https://github.com/AstrBotDevs/AstrBot"><img src="https://img.shields.io/badge/AstrBot-%3E%3D4.27.2-blue" alt="AstrBot"></a>
     <a href="https://www.python.org/"><img src="https://img.shields.io/badge/Python-3.10%2B-3776AB" alt="Python"></a>
-    <a href="./metadata.yaml"><img src="https://img.shields.io/badge/Version-1.5.2-f472b6" alt="Version"></a>
+    <a href="./metadata.yaml"><img src="https://img.shields.io/badge/Version-1.5.3-f472b6" alt="Version"></a>
     <a href="https://github.com/menglimi/astrbot_plugin_private_companion"><img src="https://img.shields.io/badge/Tailored%20for-private__companion-4a7c50" alt="Tailored for private_companion"></a>
     <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-green.svg" alt="License: MIT"></a>
   </p>
@@ -33,6 +33,12 @@
    - 内置「我会陪你刷视频」可视化面板直接对齐 `private_companion` 的 **6 套同款主题**：日间 **庭院 / 晨雾 / 暮色 / 高对比** 与夜间 **夜读 / 深林**（支持顶栏一键切换、跟随系统，并在 AstrBot 沙箱内通过服务端持久化保存），保持一致的温暖排版与零技术术语的引导式大白话配置体验。
 4. **未安装 `private_companion` 亦可优雅独立运行**
    - 如果你尚未安装 `private_companion`，插件的所有被动看片注入、8 个对话工具（含主动刷片、B 站评论区 `@` 主人、全文记忆检索与片段回看）、可视化控制台以及独立兜底主动分享模式均可完整流畅运行，零报错、零强制依赖。
+
+### `v1.5.3` 重点更新
+
+- **统一 B 站风控治理中枢（`BilibiliRiskHub`）与紧急只读保护**：构建跨模块共享账号冷却总线（SQLite 持久化 + 10s 突发合并窗防连环升档 + `-509`/`412`/`-412`/`-352`/`12015`/`-101` 阶梯退避）；新增全链路持久化「紧急只读模式」（冻结评论 / 私信 / 主动 `@` 写操作，保留看片与读取），支持连续 `state=17` 仅自己可见或命中 `12015` 验证码时自动暂停发评并去重私聊告警主人。
+- **自适应轮询、请求归因与全局原子写预算**：评论互动与私信轮询引入 8 档自适应下限梯子（撞限流自动升档、连续 6 小时平稳缓降）；内置近 5 分钟 Top-8 接口请求环形归因日志；落地 SQLite 事务级全局写动作双桶预算（每分钟 + 每日上限，支持 `-1` 无上限，确认失败才退额、结果不明不退额防超发）；并修复一键解除熔断漏清私信适配器冷却问题。
+- **出站内容防线、独立模式作息与代理/会话加固**：发评前自动剥离裸外链、拦截纯标点及近 24h 2-gram Dice 高重复文案，限制非主人单视频/单用户短时频次，并为主动 `@` 主人补齐 T+0 `state=17` 判别与 30 分钟冷却；新增独立模式本地作息静默时段、显式代理故障禁静默降级直连（凭据全脱敏）、`b_nut` 持久化、`Chrome/136` 会话头与读请求微抖动，以及总览「B 站风控治理与只读保护」卡片和高级 B 站 5 项风控配置。
 
 ### `v1.5.2` 重点更新
 
