@@ -109,6 +109,22 @@ def _parse_content_range(header_val: str | None) -> tuple[int, int, int] | None:
     return start, end, total
 
 
+def _cdn_stream_identity(url: str) -> tuple[str, str]:
+    """Return a stream identity key `(path, quality_hint)` that groups CDN mirrors of the same file."""
+    parsed = urllib.parse.urlsplit(url)
+    path = (parsed.path or "").strip()
+    if not path or path == "/":
+        return (url, "")
+    qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=False)
+    qn_hint = ""
+    for key in ("qn", "quality", "br", "bitrate"):
+        vals = qs.get(key)
+        if vals:
+            qn_hint = f"{key}={vals[0]}"
+            break
+    return (path, qn_hint)
+
+
 class _RangeFallbackSingleConnError(Exception):
     """Internal signal that a CDN node rejected Range requests and should degrade to single-conn."""
 
@@ -1698,7 +1714,15 @@ class BilibiliHttpClient:
 
         qn_order = get_bilibili_qn_order(getattr(self.config, "bilibili_preferred_qn", 32))
         pref_qn = qn_order[0]
+        budget_bytes = int(getattr(self.config, "max_download_bytes", 0) or 0)
+        found_within_budget = False
+        oversized_min_qn: int | None = None
+        oversized_est = 0
+        oversized_codec = ""
+
         for qn in qn_order:
+            if oversized_min_qn is not None and qn >= oversized_min_qn:
+                continue
             try:
                 payload = await self._api_get(
                     BILI_PLAYURL_WBI_URL,
@@ -1715,14 +1739,25 @@ class BilibiliHttpClient:
                     continue
                 data = payload.get("data") if isinstance(payload.get("data"), Mapping) else {}
                 urls, durl_size, durl_codec = _collect_durl_info(data.get("durl"))
-                if urls:
-                    if qn <= 32:
-                        lowbr_urls.extend(u for u in urls if u not in lowbr_urls)
-                    else:
-                        video_urls.extend(u for u in urls if u not in video_urls)
-                    estimated_bytes = durl_size
-                    video_codec = durl_codec or "avc"
-                    break
+                if not urls:
+                    continue
+                if budget_bytes > 0 and durl_size > budget_bytes:
+                    video_urls.extend(u for u in urls if u not in video_urls)
+                    oversized_min_qn = (
+                        qn if oversized_min_qn is None else min(oversized_min_qn, qn)
+                    )
+                    if oversized_est <= 0 or durl_size < oversized_est:
+                        oversized_est = durl_size
+                        oversized_codec = durl_codec or "avc"
+                    continue
+                if oversized_min_qn is not None or qn <= 32:
+                    lowbr_urls = [*(u for u in urls if u not in lowbr_urls), *lowbr_urls]
+                else:
+                    video_urls.extend(u for u in urls if u not in video_urls)
+                estimated_bytes = durl_size
+                video_codec = durl_codec or "avc"
+                found_within_budget = True
+                break
             except Exception as exc:
                 logger.debug(
                     "Bilibili playurl qn=%s failed for %s: %s",
@@ -1731,14 +1766,15 @@ class BilibiliHttpClient:
                     _format_error_detail(exc),
                 )
 
-        if not lowbr_urls and not video_urls:
+        if not found_within_budget:
+            dash_qn = 16 if oversized_min_qn is not None else pref_qn
             try:
                 payload = await self._api_get(
                     BILI_PLAYURL_WBI_URL,
                     params={
                         "bvid": bvid,
                         "cid": cid,
-                        "qn": pref_qn,
+                        "qn": dash_qn,
                         "fnval": 16,
                     },
                     signed=True,
@@ -1748,18 +1784,30 @@ class BilibiliHttpClient:
                     dash = data.get("dash")
                     if isinstance(dash, Mapping):
                         v_urls, a_urls, dash_est, dash_codec = _pick_compact_dash_tracks_with_meta(
-                            dash, duration_s=duration_s, preferred_qn=pref_qn
+                            dash, duration_s=duration_s, preferred_qn=dash_qn
                         )
-                        lowbr_urls.extend(v_urls)
-                        dash_audio_urls.extend(a_urls)
-                        estimated_bytes = dash_est
-                        video_codec = dash_codec
+                        prefer_dash = bool(v_urls) and (
+                            not video_urls
+                            or budget_bytes <= 0
+                            or dash_est <= 0
+                            or dash_est <= budget_bytes
+                            or (oversized_est > 0 and dash_est < oversized_est)
+                        )
+                        if prefer_dash:
+                            lowbr_urls = list(v_urls)
+                            video_urls = []
+                            dash_audio_urls = list(a_urls)
+                            estimated_bytes = dash_est
+                            video_codec = dash_codec
             except Exception as exc:
                 logger.debug(
                     "Bilibili DASH playurl fallback failed for %s: %s",
                     bvid,
                     _format_error_detail(exc),
                 )
+            if not lowbr_urls and video_urls and estimated_bytes <= 0:
+                estimated_bytes = oversized_est
+                video_codec = oversized_codec
 
         return lowbr_urls, video_urls, dash_audio_urls, estimated_bytes, video_codec
 
@@ -2290,8 +2338,13 @@ class BilibiliHttpClient:
             1, min(12, int(getattr(self.config, "download_concurrency", 4) or 4))
         )
         last_error: Exception | None = None
+        last_too_large: MediaTooLargeError | None = None
+        oversized_identities: set[tuple[str, str]] = set()
 
         for url in urls:
+            stream_id = _cdn_stream_identity(url)
+            if stream_id in oversized_identities:
+                continue
             try:
                 # Dedicated cookie-less CDN client prevents SESSDATA/bili_jct leaks even on 301/302 redirects.
                 if concurrency <= 1:
@@ -2312,13 +2365,16 @@ class BilibiliHttpClient:
                         concurrency=concurrency,
                     )
                 return dest_path, total
-            except MediaTooLargeError:
+            except MediaTooLargeError as exc:
                 dest_path.unlink(missing_ok=True)
-                raise
+                oversized_identities.add(stream_id)
+                last_too_large = exc
             except Exception as exc:
                 dest_path.unlink(missing_ok=True)
                 last_error = exc
 
+        if last_too_large is not None:
+            raise last_too_large
         raise MediaDownloadError(
             f"All Bilibili CDN download URLs failed: {_format_error_detail(last_error)}"
         ) from last_error
