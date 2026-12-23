@@ -55,6 +55,7 @@ from video_watch.providers.qq_miniapp import (
     extract_sendable_ark_payload,
     pre_sign_bili_miniapp_ark,
     send_qq_miniapp_ark,
+    validate_bili_miniapp_ark,
 )
 from video_watch.store import WatchStore
 
@@ -86,6 +87,8 @@ class _FakeOneBotClient:
                     "meta": {
                         "detail_1": {
                             "appid": "1109937557",
+                            "url": "m.q.qq.com/a/s/synthetic_valid_token",
+                            "scene": 0,
                             "qqdocurl": "https://www.bilibili.com/video/BV1GJ411x7h7",
                         }
                     },
@@ -406,6 +409,207 @@ async def test_pre_sign_and_send_bili_miniapp_ark() -> None:
     parsed_sent = json.loads(seg["data"]["data"])
     assert parsed_sent["app"] == "com.tencent.miniapp_01"
     assert "data" not in parsed_sent  # never double-wrapped!
+
+
+def test_validate_bili_miniapp_ark_accepts_healthy_and_rejects_broken_cards() -> None:
+    # Healthy signed card with scene=0 (Tencent AdaptShareInfo returns scene=0 on valid verType=3 cards!)
+    healthy_scene_zero = {
+        "app": "com.tencent.miniapp_01",
+        "ver": "1.0.0.19",
+        "meta": {
+            "detail_1": {
+                "appid": "1109937557",
+                "title": "哔哩哔哩",
+                "desc": "示例视频",
+                "url": "m.q.qq.com/a/s/synthetic_valid_001",
+                "scene": 0,
+                "qqdocurl": "https://www.bilibili.com/video/BV1GJ411x7h7",
+            }
+        },
+        "miniappShareOrigin": 3,
+    }
+    assert validate_bili_miniapp_ark(healthy_scene_zero) == (True, "ok")
+
+    # Healthy card with non-zero scene or omitted scene and valid qqdocurl/appid/url -> pass-through
+    healthy_napcat = {
+        "app": "com.tencent.miniapp_01",
+        "ver": "0.0.0.1",
+        "meta": {
+            "detail_1": {
+                "appid": "1109937557",
+                "title": "哔哩哔哩",
+                "desc": "示例视频",
+                "url": "m.q.qq.com/a/s/synthetic_valid_002",
+                "scene": 1036,
+                "qqdocurl": "https://www.bilibili.com/video/BV1GJ411x7h7",
+            }
+        },
+    }
+    assert validate_bili_miniapp_ark(healthy_napcat) == (True, "ok")
+
+    healthy_minimal = {
+        "app": "com.tencent.miniapp_01",
+        "meta": {
+            "detail_1": {
+                "appid": "1109937557",
+                "url": "m.q.qq.com/a/s/synthetic_valid_003",
+                "qqdocurl": "http://b23.tv/abc",
+            }
+        },
+    }
+    assert validate_bili_miniapp_ark(healthy_minimal) == (True, "ok")
+
+    # Broken card missing qqdocurl (unpatched adapter dropping webUrl/verType=3)
+    broken_missing_qqdocurl = {
+        "app": "com.tencent.miniapp_01",
+        "meta": {
+            "detail_1": {
+                "appid": "1109937557",
+                "title": "哔哩哔哩",
+                "url": "m.q.qq.com/a/s/synthetic",
+                "scene": 0,
+            }
+        },
+    }
+    ok1, reason1 = validate_bili_miniapp_ark(broken_missing_qqdocurl)
+    assert ok1 is False and reason1 == "miniapp_missing_qqdocurl"
+
+    # Broken card with blank qqdocurl
+    broken_blank_qqdocurl = {
+        "app": "com.tencent.miniapp_01",
+        "meta": {
+            "detail_1": {
+                "appid": "1109937557",
+                "url": "m.q.qq.com/a/s/synthetic",
+                "scene": 1036,
+                "qqdocurl": "   ",
+            }
+        },
+    }
+    assert validate_bili_miniapp_ark(broken_blank_qqdocurl) == (False, "miniapp_missing_qqdocurl")
+
+    # Broken card with non-http(s) qqdocurl
+    for bad_doc_url in ("javascript:alert(1)", "m.q.qq.com/a/s/no-scheme", "https://", "ftp://example.invalid/v"):
+        broken_invalid_qqdocurl = {
+            "app": "com.tencent.miniapp_01",
+            "meta": {
+                "detail_1": {
+                    "appid": "1109937557",
+                    "url": "m.q.qq.com/a/s/synthetic",
+                    "qqdocurl": bad_doc_url,
+                }
+            },
+        }
+        assert validate_bili_miniapp_ark(broken_invalid_qqdocurl) == (False, "miniapp_invalid_qqdocurl")
+
+    # Broken card missing appid
+    broken_missing_appid = {
+        "app": "com.tencent.miniapp_01",
+        "meta": {
+            "detail_1": {
+                "url": "m.q.qq.com/a/s/synthetic",
+                "qqdocurl": "https://www.bilibili.com/video/BV1GJ411x7h7",
+            }
+        },
+    }
+    assert validate_bili_miniapp_ark(broken_missing_appid) == (False, "miniapp_missing_appid")
+
+    # Broken card missing url
+    broken_missing_url = {
+        "app": "com.tencent.miniapp_01",
+        "meta": {
+            "detail_1": {
+                "appid": "1109937557",
+                "qqdocurl": "https://www.bilibili.com/video/BV1GJ411x7h7",
+            }
+        },
+    }
+    assert validate_bili_miniapp_ark(broken_missing_url) == (False, "miniapp_missing_url")
+
+    # Missing detail_1 block
+    assert validate_bili_miniapp_ark({"app": "com.tencent.miniapp_01", "meta": {}}) == (
+        False,
+        "miniapp_missing_detail",
+    )
+
+
+@pytest.mark.asyncio
+async def test_pre_sign_and_proactive_seamlessly_degrade_broken_miniapp_ark(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    broken_ark_response = {
+        "data": {
+            "app": "com.tencent.miniapp_01",
+            "ver": "0.0.0.1",
+            "meta": {
+                "detail_1": {
+                    "appid": "1109937557",
+                    "title": "哔哩哔哩",
+                    "desc": "示例视频",
+                    "url": "m.q.qq.com/a/s/synthetic_broken",
+                    "scene": 0,
+                }
+            },
+        }
+    }
+    bot = _FakeOneBotClient(ark_response=broken_ark_response)
+    ctx = _FakeQQContext(onebot_client=bot)
+
+    ark, reason = await pre_sign_bili_miniapp_ark(
+        ctx,
+        target_umo="default:FriendMessage:10001",
+        bvid="BV1GJ411x7h7",
+        title="示例视频",
+        pic_url="https://i0.hdslb.com/bfs/archive/test.jpg",
+    )
+    assert ark is None and reason == "miniapp_missing_qqdocurl"
+    assert [a for a, _ in bot.calls] == ["get_mini_app_ark"]
+
+    # End-to-end 1: smart_miniapp_video_link on short H.264 video degrades to compact MP4!
+    short_bili = _sample_bili_media()
+    short_bili.duration_ms = 60_000
+    short_bili.video_codec = "avc"
+    short_bili.cover_url = "https://i0.hdslb.com/bfs/archive/short.jpg"
+    bot_mp4 = _FakeOneBotClient(ark_response=broken_ark_response)
+    orch1, api1, ctx1, bh1, _dy1, _br1, store1 = await _build_orchestrator(
+        monkeypatch,
+        tmp_path / "broken_to_mp4",
+        bili_medias=[short_bili],
+        pcfg=ProactiveConfig(bilibili_qq_share_mode="smart_miniapp_video_link"),
+        onebot_client=bot_mp4,
+    )
+    try:
+        out1 = await orch1.deliver_cross_channel_share(_sample_digest("bilibili"), media=short_bili)
+        assert out1.accepted is True and out1.channel == "qq"
+        assert [c[0] for c in bot_mp4.calls] == ["get_mini_app_ark"]  # ZERO broken json cards sent!
+        assert len(ctx1.sent_messages) == 1  # degraded seamlessly to Tier 1 compact MP4!
+        assert len(bh1.downloaded_paths) == 1
+    finally:
+        await store1.close()
+
+    # End-to-end 2: smart_video_miniapp_link on long video degrades cleanly to plain URL!
+    long_bili = _sample_bili_media()
+    long_bili.duration_ms = 600_000
+    long_bili.cover_url = "https://i0.hdslb.com/bfs/archive/long.jpg"
+    bot_link = _FakeOneBotClient(ark_response=broken_ark_response)
+    orch2, api2, ctx2, bh2, _dy2, _br2, store2 = await _build_orchestrator(
+        monkeypatch,
+        tmp_path / "broken_to_link",
+        bili_medias=[long_bili],
+        pcfg=ProactiveConfig(bilibili_qq_share_mode="smart_video_miniapp_link"),
+        onebot_client=bot_link,
+    )
+    try:
+        digest_long = _sample_digest("bilibili")
+        digest_long.duration_s = 600.0
+        out2 = await orch2.deliver_cross_channel_share(digest_long, media=long_bili)
+        assert out2.accepted is True and out2.channel == "qq"
+        assert [c[0] for c in bot_link.calls] == ["get_mini_app_ark"]  # ZERO broken json cards sent!
+        assert ctx2.sent_messages == []
+        summary2 = api2.proactive.contact_calls[0]["intents"][0].thought.summary
+        assert "https://www.bilibili.com/video/BV1GJ411x7h7" in summary2
+    finally:
+        await store2.close()
 
 
 # ---------------------------------------------------------------------------
