@@ -2101,7 +2101,52 @@ class VideoWatchPlugin(Star):
         if dc is not None and not provider_id:
             provider_id = str(getattr(dc, "configured_provider_id", "") or "").strip()
 
-        provider_active = bool(provider_id and provider_id.lower() not in OFF_PROVIDER_SENTINELS)
+        explicitly_off = provider_id.lower() in OFF_PROVIDER_SENTINELS
+        effective_provider_id = ""
+        if explicitly_off:
+            provider_active = False
+        elif provider_id:
+            provider_active = True
+            effective_provider_id = provider_id
+        else:
+            provider_active = False
+            if dc is not None:
+                resolve_fn = getattr(dc, "resolve_provider", None)
+                inspect_fn = getattr(dc, "inspect_catalog", None)
+                if callable(resolve_fn):
+                    try:
+                        resolved = resolve_fn()
+                        if isinstance(resolved, tuple) and resolved:
+                            eff_id = str(resolved[0] or "").strip()
+                            eff_inst = resolved[1] if len(resolved) > 1 else None
+                            info = (
+                                resolved[2]
+                                if len(resolved) > 2 and isinstance(resolved[2], Mapping)
+                                else {}
+                            )
+                            if eff_id and (eff_inst is not None or bool(info.get("available", True))):
+                                effective_provider_id = eff_id
+                                provider_active = True
+                            elif bool(info.get("available")):
+                                effective_provider_id = str(
+                                    info.get("effective_decision_provider_id") or ""
+                                ).strip()
+                                provider_active = True
+                    except Exception:
+                        pass
+                if not provider_active and callable(inspect_fn):
+                    try:
+                        catalog = inspect_fn()
+                        if isinstance(catalog, Mapping):
+                            eff_id = str(
+                                catalog.get("effective_decision_provider_id") or ""
+                            ).strip()
+                            if bool(catalog.get("available")) or eff_id:
+                                effective_provider_id = eff_id
+                                provider_active = True
+                    except Exception:
+                        pass
+
         gate_mode = str(rg_cfg.get("gate_mode") or "auto").strip().lower()
         if gate_mode not in ("auto", "llm", "off"):
             gate_mode = "auto"
@@ -2111,6 +2156,7 @@ class VideoWatchPlugin(Star):
             "plugin_id": PLUGIN_NAME,
             "source": "live_snapshot",
             "decision_provider_id": provider_id,
+            "effective_decision_provider_id": effective_provider_id,
             "decision_enabled_scenes": enabled_scenes,
             "decision_available_scenes": list(ALL_DECISION_SCENES),
             "decision_enabled": bool(provider_active and enabled_scenes),
@@ -2359,12 +2405,10 @@ class VideoWatchPlugin(Star):
                 return f"片段精查失败：{exc}"
         else:
             async with async_media_workdir(self.watch_config.temp_dir or None) as workdir:
-                video_dst = workdir / f"rewatch_{platform}_{media.media_id}.mp4"
-
-                async def _do_rewatch_download() -> Path:
+                async def _do_rewatch_download(target_dir: Path) -> Path:
                     return await provider.download_video(
                         media,
-                        video_dst,
+                        target_dir / f"rewatch_{platform}_{media.media_id}.mp4",
                         max_bytes=rewatch_max_bytes,
                         prefer_lowbr=self.watch_config.prefer_lowbr,
                     )
@@ -2372,10 +2416,13 @@ class VideoWatchPlugin(Star):
                 try:
                     if media_cache is not None:
                         video_path, _cache_hit = await media_cache.get_or_fetch(
-                            cache_mkey, _do_rewatch_download, suffix=".mp4"
+                            cache_mkey,
+                            _do_rewatch_download,
+                            suffix=".mp4",
+                            fallback_dir=workdir,
                         )
                     else:
-                        video_path = await _do_rewatch_download()
+                        video_path = await _do_rewatch_download(workdir)
                 except Exception as exc:
                     logger.warning("[%s] rewatch_video_segment download failed: %s", PLUGIN_NAME, exc)
                     return f"下载视频流失败，无法回看 {s_sec}s-{e_sec}s 片段：{exc}"

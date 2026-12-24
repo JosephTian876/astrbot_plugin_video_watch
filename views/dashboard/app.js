@@ -2941,11 +2941,59 @@
     if (idx >= 0) state.previewSkinIndex = idx;
   }
 
+  function getFixedContainingBlockTop(el) {
+    let node = el ? el.parentElement : null;
+    while (node && node !== document.documentElement && node !== document.body) {
+      const cs = window.getComputedStyle(node);
+      const hasBackdrop = (cs.backdropFilter && cs.backdropFilter !== "none")
+        || (cs.webkitBackdropFilter && cs.webkitBackdropFilter !== "none");
+      const hasTransform = cs.transform && cs.transform !== "none";
+      const hasFilter = cs.filter && cs.filter !== "none";
+      const hasPerspective = cs.perspective && cs.perspective !== "none";
+      const hasContain = cs.contain && /\b(layout|paint|strict|content)\b/.test(cs.contain);
+      const hasWillChange = cs.willChange && /\b(transform|filter|backdrop-filter|perspective)\b/.test(cs.willChange);
+      if (hasBackdrop || hasTransform || hasFilter || hasPerspective || hasContain || hasWillChange) {
+        return node.getBoundingClientRect().top;
+      }
+      node = node.parentElement;
+    }
+    return 0;
+  }
+
+  function positionThemePopover() {
+    const pop = $("theme-popover");
+    if (!pop || pop.hidden) return;
+    if (window.getComputedStyle(pop).position !== "fixed") {
+      pop.style.removeProperty("--theme-popover-top");
+      pop.style.removeProperty("--theme-popover-max-height");
+      return;
+    }
+    const viewportH = window.innerHeight || document.documentElement.clientHeight || 640;
+    const topbar = document.querySelector(".topbar");
+    const trigger = $("btn-theme-menu");
+    const anchorBottom = topbar
+      ? topbar.getBoundingClientRect().bottom
+      : (trigger ? trigger.getBoundingClientRect().bottom : 64);
+    const minPopoverH = Math.min(180, Math.max(120, Math.floor(viewportH * 0.45)));
+    const maxAllowedTop = Math.max(8, viewportH - minPopoverH - 12);
+    const desiredViewportTop = Math.round(Math.max(8, Math.min(maxAllowedTop, anchorBottom + 6)));
+    const cbTop = getFixedContainingBlockTop(pop);
+    const cssTop = Math.max(0, Math.round(desiredViewportTop - cbTop));
+    const maxHeight = Math.max(120, Math.round(viewportH - desiredViewportTop - 12));
+    pop.style.setProperty("--theme-popover-top", `${cssTop}px`);
+    pop.style.setProperty("--theme-popover-max-height", `${maxHeight}px`);
+  }
+
   function setThemePopoverOpen(open) {
     const pop = $("theme-popover");
     const btn = $("btn-theme-menu");
     state.themeMenuOpen = Boolean(open);
-    if (pop) pop.hidden = !state.themeMenuOpen;
+    if (pop) {
+      pop.hidden = !state.themeMenuOpen;
+      if (state.themeMenuOpen) {
+        positionThemePopover();
+      }
+    }
     if (btn) btn.setAttribute("aria-expanded", state.themeMenuOpen ? "true" : "false");
   }
 
@@ -8700,22 +8748,7 @@
     $("cfg-browse-douyin").checked = platSet.has("douyin");
     $("cfg-browse-bilibili").checked = platSet.has("bilibili");
 
-    const zoneNames = getNested(cfg, "proactive.bili_zone_names", []);
-    const zoneList = Array.isArray(zoneNames) ? zoneNames.map((z) => String(z || "").trim()).filter(Boolean) : [];
-    const zoneSet = new Set(zoneList);
-    const presetZoneVals = new Set();
-    const zoneChipsWrap = $("bili-zone-chips");
-    if (zoneChipsWrap) {
-      zoneChipsWrap.querySelectorAll('input[type="checkbox"]').forEach((cb) => {
-        presetZoneVals.add(cb.value);
-        cb.checked = zoneSet.has(cb.value);
-      });
-    }
-    const customZonesInput = $("cfg-bili-zones-custom");
-    if (customZonesInput) {
-      const extraZones = zoneList.filter((z) => !presetZoneVals.has(z));
-      customZonesInput.value = extraZones.join(", ");
-    }
+    applyBiliZoneNamesToForm(getNested(cfg, "proactive.bili_zone_names", []));
 
     state.settingsCompanionTargets = normalizeCompanionTargetIdList(
       getNested(cfg, "companion.target_user_ids", [])
@@ -8859,6 +8892,27 @@
     return diff;
   }
 
+  function applyBiliZoneNamesToForm(zoneNames) {
+    const rawList = Array.isArray(zoneNames)
+      ? zoneNames.map((z) => String(z || "").trim()).filter(Boolean)
+      : parseListText(String(zoneNames || ""));
+    const zoneList = [...new Set(rawList)];
+    const zoneSet = new Set(zoneList);
+    const presetZoneVals = new Set();
+    const zoneChipsWrap = $("bili-zone-chips");
+    if (zoneChipsWrap) {
+      zoneChipsWrap.querySelectorAll('input[type="checkbox"]').forEach((cb) => {
+        presetZoneVals.add(cb.value);
+        cb.checked = zoneSet.has(cb.value);
+      });
+    }
+    const customZonesInput = $("cfg-bili-zones-custom");
+    if (customZonesInput) {
+      const extraZones = zoneList.filter((z) => !presetZoneVals.has(z));
+      customZonesInput.value = extraZones.join(", ");
+    }
+  }
+
   function syncTab05ControlFromConfig(path, value) {
     const form = $("settings-form");
     if (!form) return;
@@ -8870,6 +8924,9 @@
         el.value = Array.isArray(value) ? value.join("\n") : String(value ?? "");
       } else {
         el.value = value ?? "";
+      }
+      if (path === "decision.provider_id") {
+        updateDecisionAvailabilityAndCrossSlotHints(String(value || "").trim());
       }
       syncSettingsToggleRows();
       return;
@@ -8883,6 +8940,9 @@
       const bl = $("cfg-browse-bilibili");
       if (dy) dy.checked = plats.size === 0 || plats.has("douyin");
       if (bl) bl.checked = plats.size === 0 || plats.has("bilibili");
+      syncSettingsToggleRows();
+    } else if (path === "proactive.bili_zone_names") {
+      applyBiliZoneNamesToForm(value);
       syncSettingsToggleRows();
     } else if (path === "understanding.fallback_provider_ids" && Array.isArray(value)) {
       state.settingsFallbackProviders = [...value];
@@ -11324,6 +11384,12 @@
         setThemePopoverOpen(false);
       }
     });
+    window.addEventListener("resize", () => {
+      if (state.themeMenuOpen) positionThemePopover();
+    });
+    window.addEventListener("scroll", () => {
+      if (state.themeMenuOpen) positionThemePopover();
+    }, { passive: true });
 
     // Standalone preview quick cycler across all 6 themes
     $("btn-preview-theme").addEventListener("click", () => {

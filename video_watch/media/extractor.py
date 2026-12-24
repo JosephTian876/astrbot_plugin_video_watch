@@ -215,8 +215,12 @@ async def _terminate_process_tree(proc: Any) -> None:
         try:
             sigkill = getattr(signal, "SIGKILL", 9)
             pgid = os.getpgid(pid) if hasattr(os, "getpgid") else pid
-            os.killpg(pgid, sigkill)
-            killed_group = True
+            my_pgid = os.getpgrp() if hasattr(os, "getpgrp") else None
+            if my_pgid is not None and pgid == my_pgid:
+                killed_group = False
+            else:
+                os.killpg(pgid, sigkill)
+                killed_group = True
         except ProcessLookupError:
             killed_group = True
         except OSError:

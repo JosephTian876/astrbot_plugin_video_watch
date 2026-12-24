@@ -2829,6 +2829,9 @@ class VideoWatchWebAPI:
 
     async def api_room_media(self) -> dict[str, Any]:
         self._require_operator()
+        ensure = getattr(self.plugin, "_ensure_initialized", None)
+        if callable(ensure):
+            await ensure()
         body = await self._read_json_body()
         result = self.plugin.room_media.dashboard(
             body.get("action"),

@@ -22,6 +22,7 @@ def setup_room(tmp_path, name="A"):
     auth._sessdata = f"placeholder-{name}"
     auth._bili_jct = "placeholder"
     auth._mid = ord(name)
+    auth.buvid3, auth.buvid4, auth.buvid_fetched_at = "synthetic-b3", "synthetic-b4", 9_999_999_999.0
     uid = "00002468"
     scope = NS(kind=NS(value="private"), platform="qq", bot_id="bot-" + name,
                account_id="account-" + name, native_scope_id=uid)

@@ -6934,6 +6934,17 @@ button.kpi-card:hover {
   .usage-hero-grid, .usage-charts-grid { grid-template-columns: minmax(0, 1fr); }
   .usage-recent-filters { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .usage-more-grid, .usage-call-body { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .theme-popover {
+    position: fixed;
+    top: var(--theme-popover-top, 72px);
+    right: 12px;
+    left: auto;
+    width: min(352px, calc(100vw - 24px));
+    max-width: calc(100vw - 24px);
+    max-height: var(--theme-popover-max-height, calc(100dvh - 84px));
+    overflow-y: auto;
+    transform-origin: top right;
+  }
 }
 
 @media (max-width: 760px) {
@@ -6950,12 +6961,12 @@ button.kpi-card:hover {
   .history-search { width: 100%; }
   .theme-popover {
     position: fixed;
-    top: calc(100% + 6px);
+    top: var(--theme-popover-top, 72px);
     left: 12px;
     right: 12px;
     width: auto;
     max-width: calc(100vw - 24px);
-    max-height: calc(100dvh - 80px);
+    max-height: var(--theme-popover-max-height, calc(100dvh - 84px));
     overflow-y: auto;
     transform-origin: top center;
   }

@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import re
+from typing import Any
 from urllib.parse import urlsplit
 
 import httpx
@@ -81,25 +83,94 @@ def _selection(payload: object) -> dict | None:
     return {"code": 0, "data": clean}
 
 
-async def lookup_playback(auth, params: dict) -> dict | None:
+_RISK_API_CODES = frozenset({-352, -412, -509, -101, -111})
+
+
+async def _report_room_risk(risk_hub: Any | None, code: int, detail: str) -> None:
+    if risk_hub is None:
+        return
+    report_fn = getattr(risk_hub, "record_risk_event", None)
+    if not callable(report_fn):
+        return
+    try:
+        res = report_fn(
+            "bili_room_playback",
+            code,
+            detail=detail,
+            channel="room_playback",
+        )
+        if inspect.isawaitable(res):
+            await res
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        pass
+
+
+async def lookup_playback(
+    auth,
+    params: dict,
+    *,
+    risk_hub: Any | None = None,
+) -> dict | None:
     if not _valid_request(params):
         return None
+    is_logged_in = getattr(auth, "is_logged_in", None)
+    if callable(is_logged_in) and not is_logged_in():
+        return None
+    ensure_buvid = getattr(auth, "ensure_buvid", None)
+    if callable(ensure_buvid):
+        try:
+            buvid_res = ensure_buvid()
+            if inspect.isawaitable(buvid_res):
+                await asyncio.wait_for(buvid_res, timeout=4.0)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            pass
     # A short-lived client avoids sharing a cookie jar with any other account or transport.
     headers = auth.get_media_headers(include_auth=True)
     if not headers.get("Cookie"):
         return None
+    if risk_hub is not None:
+        record_req = getattr(risk_hub, "record_request", None)
+        if callable(record_req):
+            try:
+                record_req("GET", _PLAY_URL)
+            except Exception:
+                pass
     try:
         async with asyncio.timeout(12), build_httpx_client(
             auth.config, timeout=8, follow_redirects=False
         ) as client:
             async with client.stream("GET", _PLAY_URL, params=params, headers=headers) as response:
                 if response.status_code != 200:
+                    if response.status_code in (412, 429):
+                        await _report_room_risk(
+                            risk_hub,
+                            response.status_code,
+                            f"http_{response.status_code}",
+                        )
                     return None
                 body = bytearray()
                 async for chunk in response.aiter_bytes():
                     if len(body) + len(chunk) > 512 * 1024:
                         return None
                     body.extend(chunk)
-        return _selection(json.loads(body))
+        payload = json.loads(body)
+        if isinstance(payload, dict):
+            raw_code = payload.get("code")
+            if type(raw_code) is int and raw_code in _RISK_API_CODES:
+                await _report_room_risk(risk_hub, raw_code, f"api_code_{raw_code}")
+                return None
+        selected = _selection(payload)
+        if selected is not None and risk_hub is not None:
+            healthy_fn = getattr(risk_hub, "record_healthy_call", None)
+            if callable(healthy_fn):
+                try:
+                    healthy_fn()
+                except Exception:
+                    pass
+        return selected
     except (httpx.HTTPError, TimeoutError, ValueError, RecursionError):
         return None

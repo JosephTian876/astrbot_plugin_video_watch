@@ -4471,6 +4471,10 @@ class VideoUnderstandingEngine:
                     except Exception as exc:
                         if is_model_not_found_error(exc):
                             self._mark_provider_dead(pid)
+                        elif is_transient_connection_error(exc):
+                            self._record_provider_transient_failure(pid, immediate=True)
+                        elif is_transient_provider_error(exc):
+                            self._record_provider_transient_failure(pid, immediate=False)
                         logger.info("Audio-cover STT VLM failed on %s: %s", pid, exc)
                         continue
                     if not (text or "").strip():
@@ -5436,7 +5440,9 @@ class VideoUnderstandingEngine:
             eff_target_bytes,
             hard_encoded_cap_bytes=self._max_inline_video_encoded_bytes,
         )
-        allow_hevc_passthrough = routes[0][2] == "native_video_gemini"
+        allow_hevc_passthrough = bool(routes) and all(
+            r[2] == "native_video_gemini" for r in routes
+        )
         safe_stem = re.sub(r"[^A-Za-z0-9_-]", "_", media.media_id or "video")
         try:
             compressed_path = await compress_for_native_video(

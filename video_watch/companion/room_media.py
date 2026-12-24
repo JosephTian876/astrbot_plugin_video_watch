@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import inspect
 import json
 import os
 import secrets
@@ -353,7 +354,24 @@ class RoomMediaAccess:
         api = current()
         if api is None:
             return None
-        result = await lookup_playback(self.plugin.bili_auth, params)
+        risk_hub = getattr(self.plugin, "bili_risk_hub", None)
+        if risk_hub is not None:
+            try:
+                sig = inspect.signature(lookup_playback)
+                accepts_risk_hub = "risk_hub" in sig.parameters or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD
+                    for p in sig.parameters.values()
+                )
+            except (TypeError, ValueError):
+                accepts_risk_hub = False
+            if accepts_risk_hub:
+                result = await lookup_playback(
+                    self.plugin.bili_auth, params, risk_hub=risk_hub
+                )
+            else:
+                result = await lookup_playback(self.plugin.bili_auth, params)
+        else:
+            result = await lookup_playback(self.plugin.bili_auth, params)
         if current() is not api:
             return None
         return result

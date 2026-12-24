@@ -1671,10 +1671,10 @@ class VideoWatchService:
                         except (TypeError, ValueError):
                             pass
 
-                    async def _run_video_download() -> Path:
+                    async def _run_video_download(target_dir: Path) -> Path:
                         coro = dl_fn(
                             media,
-                            workdir / f"{_safe_thumb_prefix(mkey)}.mp4",
+                            target_dir / f"{_safe_thumb_prefix(mkey)}.mp4",
                             **dl_kwargs,
                         )
                         if download_timeout_override is not None and download_timeout_override > 0:
@@ -1686,10 +1686,13 @@ class VideoWatchService:
                     try:
                         if self.media_cache is not None:
                             local_video_path, _cache_hit = await self.media_cache.get_or_fetch(
-                                mkey, _run_video_download, suffix=".mp4"
+                                mkey,
+                                _run_video_download,
+                                suffix=".mp4",
+                                fallback_dir=workdir,
                             )
                         else:
-                            local_video_path = await _run_video_download()
+                            local_video_path = await _run_video_download(workdir)
                     except MediaTooLargeError as exc:
                         dl_exc_note = str(exc) or type(exc).__name__
                         audio_dl_fn = getattr(provider, "download_audio_only", None)
