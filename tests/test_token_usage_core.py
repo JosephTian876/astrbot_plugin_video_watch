@@ -606,7 +606,7 @@ async def test_web_api_token_usage_route_and_contract(tmp_path: Path) -> None:
 
         api = VideoWatchWebAPI(plugin, request_getter=_req_getter)
         specs = api.route_specs()
-        assert len(specs) == 43
+        assert len(specs) == 44
         matched = [s for s in specs if s[0] == f"{API_PREFIX}/token-usage"]
         assert len(matched) == 1
         assert matched[0][2] == ["GET"]

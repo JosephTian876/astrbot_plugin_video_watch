@@ -1221,6 +1221,7 @@
         },
       ],
       archivedCount: 0,
+      roomAccessGrants: {},
     };
 
     function mergeDeep(target, patch) {
@@ -2193,6 +2194,7 @@
         }
         if (clean === "auth/bilibili/logout") {
           mockState.biliLoggedIn = false;
+          mockState.roomAccessGrants = {};
           return { logged_out: true };
         }
         if (clean === "auth/douyin/logout") {
@@ -2575,6 +2577,64 @@
           mockState.biliRisk.account_backoff_streak = 0;
           mockState.biliRisk.shadow_hidden_streak = 0;
           return { cleared: true };
+        }
+        if (clean === "bilibili/room-access") {
+          const durationOptions = ["2h", "24h", "never"];
+          if (!mockState.biliLoggedIn) {
+            mockState.roomAccessGrants = {};
+            return { available: false, targets: [], duration_options: durationOptions };
+          }
+          const action = String(body.action || "list").trim();
+          const selector = String(body.selector || "").trim();
+          const demoTargets = mockCompanionTargets
+            .filter((t) => t.proactive_authorized)
+            .map((t, idx) => ({
+              selector: `mock-room-${t.id}`,
+              label: `${t.role_name || "演示角色"} · qq · 账号 …0001 · 私聊 …${String(t.id).slice(-4)} · demo0${idx + 1}`,
+            }));
+          const validSelectors = new Set(demoTargets.map((t) => t.selector));
+          const nowMs = Date.now();
+          for (const [key, grant] of Object.entries(mockState.roomAccessGrants)) {
+            if (!validSelectors.has(key) || (grant && !grant.never_expire && Number(grant.expires_at_ms || 0) <= nowMs)) {
+              delete mockState.roomAccessGrants[key];
+            }
+          }
+          if (action === "grant") {
+            if (!validSelectors.has(selector)) throw new Error("未找到对应的私聊窗口");
+            const rawDur = String(body.duration || "2h").trim();
+            const mode = durationOptions.includes(rawDur) ? rawDur : "2h";
+            const neverExpire = mode === "never";
+            const ttlSec = mode === "24h" ? 86400 : 7200;
+            mockState.roomAccessGrants[selector] = {
+              duration_mode: mode,
+              never_expire: neverExpire,
+              expires_at_ms: neverExpire ? null : nowMs + ttlSec * 1000,
+            };
+          } else if (action === "revoke") {
+            if (!validSelectors.has(selector)) throw new Error("未找到对应的私聊窗口");
+            delete mockState.roomAccessGrants[selector];
+          }
+          const targets = demoTargets.map((t) => {
+            const grant = mockState.roomAccessGrants[t.selector] || null;
+            const active = Boolean(grant);
+            const neverExpire = Boolean(grant && grant.never_expire);
+            const secondsLeft = (!grant || neverExpire)
+              ? 0
+              : Math.max(0, Math.ceil((Number(grant.expires_at_ms || 0) - Date.now()) / 1000));
+            return {
+              selector: t.selector,
+              active,
+              label: t.label,
+              seconds_left: secondsLeft,
+              duration_mode: grant ? grant.duration_mode : "",
+              never_expire: neverExpire,
+            };
+          });
+          return {
+            available: true,
+            targets,
+            duration_options: durationOptions,
+          };
         }
         if (clean === "ui/theme") {
           mockState.uiTheme = normalizeThemeChoice(body.theme);
@@ -6069,6 +6129,11 @@
       : "扫码可解锁高清视频、AI 字幕与热门刷片防风控，收看与分享全部在 QQ 内完成");
     $("btn-bili-login").textContent = bili.logged_in ? "切换扫码" : "扫码登录";
     $("btn-bili-logout").hidden = !bili.logged_in;
+    const roomOwner = bili.logged_in ? String(bili.uid || bili.nickname || "active") : "";
+    if (roomOwner !== currentRoomOwner) {
+      currentRoomOwner = roomOwner;
+      closeRoomAccess();
+    }
 
     const biliArBadge = $("bili-auto-refresh-badge");
     const biliArMeta = $("bili-auto-refresh-meta");
@@ -11117,6 +11182,121 @@
     loadTokenUsage(true);
   }
 
+  let roomAccessRequest = 0;
+  let currentRoomOwner = "";
+
+  function closeRoomAccess() {
+    roomAccessRequest += 1;
+    const toggle = $("room-access-toggle");
+    const panel = $("room-access-panel");
+    const list = $("room-access-list");
+    const stateEl = $("room-access-state");
+    if (toggle) {
+      toggle.setAttribute("aria-expanded", "false");
+      toggle.textContent = "管理";
+    }
+    if (panel) panel.hidden = true;
+    if (list) list.replaceChildren();
+    if (stateEl) stateEl.textContent = "";
+  }
+
+  const ROOM_ACCESS_GRANT_LABELS = {
+    "2h": "授权 2 小时",
+    "24h": "授权 24 小时",
+    "never": "长期授权",
+  };
+
+  function getSelectedRoomAccessDuration() {
+    const sel = $("room-access-duration");
+    const val = sel ? String(sel.value || "2h") : "2h";
+    return Object.prototype.hasOwnProperty.call(ROOM_ACCESS_GRANT_LABELS, val) ? val : "2h";
+  }
+
+  function formatRoomAccessRemaining(target) {
+    if (!target.active) return "";
+    if (target.never_expire || target.duration_mode === "never") {
+      return " · 长期有效（不自动过期）";
+    }
+    const minutes = Math.max(1, Math.ceil((Number(target.seconds_left) || 0) / 60));
+    if (minutes >= 120) {
+      return " · 剩余约 " + Math.ceil(minutes / 60) + " 小时";
+    }
+    return " · 剩余约 " + minutes + " 分钟";
+  }
+
+  function syncRoomAccessGrantButtons() {
+    const list = $("room-access-list");
+    if (!list) return;
+    const labelText = ROOM_ACCESS_GRANT_LABELS[getSelectedRoomAccessDuration()] || "授权 2 小时";
+    list.querySelectorAll('button[data-room-grant-btn="1"]').forEach((btn) => {
+      const targetLabel = btn.getAttribute("data-target-label") || "";
+      btn.textContent = labelText;
+      btn.setAttribute("aria-label", labelText + (targetLabel ? " · " + targetLabel : ""));
+    });
+  }
+
+  async function updateRoomAccess(action = "list", selector = "", focusIndex = -1) {
+    const request = ++roomAccessRequest;
+    const panel = $("room-access-panel");
+    const list = $("room-access-list");
+    const status = $("room-access-state");
+    const refresh = $("room-access-refresh");
+    const durationSel = $("room-access-duration");
+    const chosenDuration = getSelectedRoomAccessDuration();
+    panel.setAttribute("aria-busy", "true");
+    status.textContent = action === "list" ? "正在确认登录账号与私聊窗口…" : "正在更新授权…";
+    refresh.disabled = true;
+    if (durationSel) durationSel.disabled = true;
+    list.querySelectorAll("button").forEach((button) => { button.disabled = true; });
+    try {
+      const payload = action === "grant"
+        ? { action, selector, duration: chosenDuration }
+        : { action, selector };
+      const data = await apiPost("bilibili/room-access", payload);
+      if (request !== roomAccessRequest) return;
+      const targets = data.targets || [];
+      list.replaceChildren();
+      status.textContent = !data.available ? "请先登录 B 站账号。"
+        : !targets.length ? "未找到可用的私聊窗口。请确认陪伴插件已开启，并已选择对应账号和角色。"
+        : action === "grant" ? (chosenDuration === "never" ? "已开启长期有效授权，可随时撤销。" : "授权已开启，可随时撤销。")
+        : action === "revoke" ? "已撤销授权。"
+        : "请选择允许使用当前账号的窗口。";
+      const grantBtnLabel = ROOM_ACCESS_GRANT_LABELS[getSelectedRoomAccessDuration()] || "授权 2 小时";
+      targets.forEach((target, index) => {
+        const row = document.createElement("div");
+        row.className = "room-access-entry";
+        const label = document.createElement("span");
+        label.textContent = target.label + formatRoomAccessRemaining(target);
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = "btn btn-sm " + (target.active ? "btn-ghost" : "btn-bilibili");
+        button.textContent = target.active ? "撤销" : grantBtnLabel;
+        if (!target.active) {
+          button.setAttribute("data-room-grant-btn", "1");
+          button.setAttribute("data-target-label", target.label || "");
+        }
+        button.setAttribute("aria-label", button.textContent + " · " + target.label);
+        button.addEventListener("click", () => {
+          updateRoomAccess(target.active ? "revoke" : "grant", target.selector, index);
+        });
+        row.append(label, button);
+        list.append(row);
+      });
+      if (focusIndex >= 0) list.querySelectorAll("button")[focusIndex]?.focus({ preventScroll: true });
+    } catch {
+      if (request === roomAccessRequest) {
+        list.replaceChildren();
+        status.textContent = "账号、窗口或连接发生变化。请刷新后确认当前授权。";
+      }
+    } finally {
+      if (request === roomAccessRequest) {
+        panel.removeAttribute("aria-busy");
+        refresh.disabled = false;
+        if (durationSel) durationSel.disabled = false;
+      }
+    }
+  }
+
   function bindEvents() {
     window.addEventListener("beforeunload", (ev) => {
       if (!state.settingsDirty) return;
@@ -11166,6 +11346,18 @@
     });
     $("btn-dy-login").addEventListener("click", () => openQrModal("douyin"));
     $("btn-bili-login").addEventListener("click", () => openQrModal("bilibili"));
+    $("room-access-toggle")?.addEventListener("click", () => {
+      if (!$("room-access-panel").hidden) {
+        closeRoomAccess();
+        return;
+      }
+      $("room-access-panel").hidden = false;
+      $("room-access-toggle").setAttribute("aria-expanded", "true");
+      $("room-access-toggle").textContent = "收起";
+      updateRoomAccess();
+    });
+    $("room-access-refresh")?.addEventListener("click", () => updateRoomAccess());
+    $("room-access-duration")?.addEventListener("change", () => syncRoomAccessGrantButtons());
     $("btn-dy-logout").addEventListener("click", () => handleLogout("douyin"));
     $("btn-bili-logout").addEventListener("click", () => handleLogout("bilibili"));
 

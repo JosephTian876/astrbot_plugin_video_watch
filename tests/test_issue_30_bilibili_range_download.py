@@ -619,8 +619,8 @@ async def test_web_api_issue_30_31_config_validation_targets_and_qr_push_auth_fa
     req_holder: dict[str, Any] = {"req": _Req()}
     api = VideoWatchWebAPI(_Plugin(), request_getter=lambda: req_holder["req"])
 
-    # Exact 43 routes contract (42 + GET /token-usage)
-    assert len(api.route_specs()) == 43
+    # 43 upstream routes (42 + GET /token-usage) + 1 operator-only room-access route
+    assert len(api.route_specs()) == 44
 
     # api_friends surfaces proactive_authorized & is_core cleanly
     r_friends = await api.api_friends()

@@ -1,6 +1,6 @@
 """AstrBot built-in Dashboard Web API backend for astrbot_plugin_video_watch.
 
-Implements all 37 REST routes under `/astrbot_plugin_video_watch/<subpath>` matching the
+Implements all 44 REST routes under `/astrbot_plugin_video_watch/<subpath>` matching the
 AstrBot 4.29.4 PluginView iframe bridge (`window.AstrBotPluginView.apiGet/apiPost`) contract:
 - Every route verifies an authenticated AstrBot Dashboard operator (`request.username`).
 - Every route returns the standard JSON envelope `{"status": "ok"|"error", "message": ..., "data": ...}`.
@@ -914,7 +914,7 @@ def _extract_provider_info(prov: Any, *, active_id: str = "") -> dict[str, Any]:
 
 
 class VideoWatchWebAPI:
-    """Owns and registers all 43 Dashboard Web API routes for `astrbot_plugin_video_watch`."""
+    """Owns and registers all 44 Dashboard Web API routes for `astrbot_plugin_video_watch`."""
 
     def __init__(
         self,
@@ -947,6 +947,7 @@ class VideoWatchWebAPI:
             (f"{API_PREFIX}/auth/bilibili/qr/start", self.api_bili_qr_start, ["POST"], "Start Bilibili QR login"),
             (f"{API_PREFIX}/auth/bilibili/qr/poll", self.api_bili_qr_poll, ["GET"], "Poll Bilibili QR login"),
             (f"{API_PREFIX}/auth/bilibili/logout", self.api_bili_logout, ["POST"], "Logout Bilibili account"),
+            (f"{API_PREFIX}/bilibili/room-access", self.api_room_media, ["POST"], "Manage Watch Together private Bilibili room playback access"),
             (f"{API_PREFIX}/auth/bilibili/cookie", self.api_bili_cookie_import, ["POST"], "Import Bilibili credentials"),
             (f"{API_PREFIX}/auth/douyin/qr/start", self.api_douyin_qr_start, ["POST"], "Start Douyin QR login"),
             (f"{API_PREFIX}/auth/douyin/qr/poll", self.api_douyin_qr_poll, ["GET"], "Poll Douyin QR login"),
@@ -985,7 +986,7 @@ class VideoWatchWebAPI:
         ]
 
     def register(self) -> int:
-        """Register all 43 routes on `plugin.context.register_web_api()`."""
+        """Register all 44 routes on `plugin.context.register_web_api()`."""
         ctx = getattr(self.plugin, "context", None)
         register_fn = getattr(ctx, "register_web_api", None) if ctx is not None else None
         if not callable(register_fn):
@@ -2815,6 +2816,18 @@ class VideoWatchWebAPI:
         elif status == "expired":
             self._bili_qr_sessions.pop(session_id, None)
         return _ok(payload)
+
+    async def api_room_media(self) -> dict[str, Any]:
+        self._require_operator()
+        body = await self._read_json_body()
+        result = self.plugin.room_media.dashboard(
+            body.get("action"),
+            body.get("selector"),
+            body.get("duration"),
+        )
+        if result is None:
+            return _err("登录账号或窗口已变更，请刷新后再选择。", code="room_access_changed")
+        return _ok(result)
 
     async def api_bili_logout(self) -> dict[str, Any]:
         self._require_operator()

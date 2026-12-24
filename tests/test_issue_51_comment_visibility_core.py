@@ -646,7 +646,7 @@ async def test_main_injects_comment_verifier_and_api_recheck_visibility(
             )
 
         api = VideoWatchWebAPI(mock_plugin, request_getter=_req_getter)
-        assert len(api.route_specs()) == 43  # Route count strictly preserved!
+        assert len(api.route_specs()) == 44  # 43 upstream + 1 local room-access route
         wrapped = _wrap_handler(api.api_comment_interact_run)
 
         # Single rpid recheck -> state=17 shadow_hidden

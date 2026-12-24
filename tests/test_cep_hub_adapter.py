@@ -57,6 +57,28 @@ class _FakeCepAPI:
 
 
 class CepHubAdapterTests(unittest.IsolatedAsyncioTestCase):
+    async def test_guest_preview_has_no_persistent_login_or_late_result(self):
+        from video_watch.providers.bilibili.auth import BilibiliAuthManager
+
+        with patch.object(Path, "is_file", side_effect=AssertionError("unexpected login read")):
+            visitor = BilibiliAuthManager(None)
+        self.assertIsNone(visitor.session_path)
+        visitor._save_session()
+        self.assertFalse(visitor.is_logged_in())
+        bridge = NS(config={"prefer_private_companion": True})
+
+        async def fetch(ref, **_kwargs):
+            bridge.config["prefer_private_companion"] = False
+            return NS(video_urls=["https://example.test/public.mp4"])
+
+        adapter = CepMobileHubAdapter(
+            bridge, bili_http_client=NS(fetch_media=fetch), http_transport=None,
+        )
+        self.assertIsNone(await adapter.resolve_media_for_together("https://b23.tv/test"))
+        self.assertFalse(bridge.config["prefer_private_companion"])
+        await adapter.aclose()
+        self.assertIsNone(await adapter.resolve_media_for_together("https://b23.tv/test"))
+
     async def test_registers_resolves_b23_short_link_and_unregisters(self):
         api = _FakeCepAPI()
         bridge = NS(discover_api=lambda: (api, "sys_modules", "7.5.10"))
