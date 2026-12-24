@@ -8,6 +8,7 @@ import math
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -25,6 +26,12 @@ from astrbot.api import logger
 _PTS_TIME_RE = re.compile(r"pts_time:([0-9]+(?:\.[0-9]+)?)")
 
 DEFAULT_MAX_FFMPEG_CONCURRENCY: int = 2
+DEFAULT_INLINE_VIDEO_MAX_ENCODED_BYTES: int = 24 * 1024 * 1024
+_INLINE_VIDEO_TARGET_HEADROOM_RATIO: float = 1.25
+_H264_PASSTHROUGH_CODECS: frozenset[str] = frozenset(("h264", "avc1", ""))
+_HEVC_PASSTHROUGH_CODECS: frozenset[str] = frozenset(
+    ("h264", "avc1", "hevc", "h265", "hev1", "hvc1", "")
+)
 _ffmpeg_max_concurrency: int = DEFAULT_MAX_FFMPEG_CONCURRENCY
 _loop_ffmpeg_semaphores: weakref.WeakKeyDictionary[
     asyncio.AbstractEventLoop, tuple[int, asyncio.Semaphore]
@@ -160,6 +167,67 @@ async def async_media_workdir(
         await asyncio.to_thread(shutil.rmtree, work_path, True)
 
 
+async def _terminate_process_tree(proc: Any) -> None:
+    """Terminate a timed-out subprocess and its entire child process tree."""
+    pid = getattr(proc, "pid", None)
+    if sys.platform == "win32":
+        killed_tree = False
+        if isinstance(pid, int) and pid > 0:
+            try:
+                tk_kwargs: dict[str, Any] = {
+                    "stdout": asyncio.subprocess.DEVNULL,
+                    "stderr": asyncio.subprocess.DEVNULL,
+                }
+                flags = _subprocess_creationflags()
+                if flags:
+                    tk_kwargs["creationflags"] = flags
+                tk_proc = await asyncio.create_subprocess_exec(
+                    "taskkill",
+                    "/F",
+                    "/T",
+                    "/PID",
+                    str(pid),
+                    **tk_kwargs,
+                )
+                try:
+                    wait_fn = getattr(tk_proc, "wait", None)
+                    if callable(wait_fn):
+                        await asyncio.wait_for(wait_fn(), timeout=5.0)
+                    else:
+                        await asyncio.wait_for(tk_proc.communicate(), timeout=5.0)
+                    killed_tree = tk_proc.returncode == 0
+                except asyncio.TimeoutError:
+                    try:
+                        tk_proc.kill()
+                    except (ProcessLookupError, OSError):
+                        pass
+            except Exception:
+                killed_tree = False
+        if not killed_tree:
+            try:
+                proc.kill()
+            except (ProcessLookupError, OSError):
+                pass
+        return
+
+    killed_group = False
+    if isinstance(pid, int) and pid > 0 and hasattr(os, "killpg"):
+        try:
+            sigkill = getattr(signal, "SIGKILL", 9)
+            pgid = os.getpgid(pid) if hasattr(os, "getpgid") else pid
+            os.killpg(pgid, sigkill)
+            killed_group = True
+        except ProcessLookupError:
+            killed_group = True
+        except OSError:
+            killed_group = False
+    if not killed_group:
+        try:
+            proc.kill()
+        except (ProcessLookupError, OSError):
+            pass
+
+
 async def _run_subprocess(
     cmd: list[str],
     *,
@@ -171,9 +239,12 @@ async def _run_subprocess(
         "stdout": asyncio.subprocess.PIPE,
         "stderr": asyncio.subprocess.PIPE,
     }
-    flags = _subprocess_creationflags()
-    if flags:
-        spawn_kwargs["creationflags"] = flags
+    if sys.platform == "win32":
+        flags = _subprocess_creationflags()
+        if flags:
+            spawn_kwargs["creationflags"] = flags
+    else:
+        spawn_kwargs["start_new_session"] = True
 
     async with sem:
         proc = await asyncio.create_subprocess_exec(*cmd, **spawn_kwargs)
@@ -182,12 +253,9 @@ async def _run_subprocess(
                 proc.communicate(), timeout=timeout_s
             )
         except asyncio.TimeoutError as exc:
+            await _terminate_process_tree(proc)
             try:
-                proc.kill()
-            except ProcessLookupError:
-                pass
-            try:
-                await asyncio.wait_for(proc.communicate(), timeout=5.0)
+                await asyncio.wait_for(proc.communicate(), timeout=2.0)
             except Exception:
                 pass
             raise MediaExtractionError(
@@ -307,12 +375,38 @@ async def probe_video(
     return info
 
 
+def _resolve_pass2_fs_limit_bytes(
+    target_bytes: int,
+    *,
+    max_encoded_bytes: int | None = None,
+) -> int:
+    """Compute the Pass-2 safety `-fs` hard limit in raw bytes from the inline Base64 cap."""
+    if max_encoded_bytes is not None and max_encoded_bytes > 0:
+        eff_encoded_cap = int(max_encoded_bytes)
+    elif target_bytes > 0:
+        target_encoded = ((int(target_bytes) + 2) // 3) * 4
+        target_cap = int(target_encoded * _INLINE_VIDEO_TARGET_HEADROOM_RATIO)
+        eff_encoded_cap = min(
+            DEFAULT_INLINE_VIDEO_MAX_ENCODED_BYTES,
+            max(target_encoded, target_cap),
+        )
+    else:
+        eff_encoded_cap = DEFAULT_INLINE_VIDEO_MAX_ENCODED_BYTES
+    max_raw_for_cap = (eff_encoded_cap * 3) // 4
+    raw_fuse = int(max_raw_for_cap * 0.96)
+    if target_bytes > 0 and max_raw_for_cap >= int(target_bytes):
+        return max(int(target_bytes), raw_fuse)
+    return max(1, raw_fuse)
+
+
 async def compress_for_native_video(
     src_path: str | Path,
     dst_path: str | Path,
     *,
     target_bytes: int = 9_500_000,
     max_duration_s: float = 120.0,
+    max_encoded_bytes: int | None = None,
+    allow_hevc_passthrough: bool = False,
     ffmpeg_bin: str = "",
     ffprobe_bin: str = "",
     timeout_s: float = 90.0,
@@ -326,14 +420,20 @@ async def compress_for_native_video(
 
     probe = await probe_video(src, ffprobe_bin=ffprobe_bin)
     needs_trim = probe.duration_s > max_duration_s > 0
-    needs_shrink = probe.size_bytes > target_bytes > 0
-    is_mp4_h264 = src.suffix.lower() == ".mp4" and probe.video_codec in (
-        "h264",
-        "avc1",
-        "",
+    encoded_probe_bytes = ((max(0, probe.size_bytes) + 2) // 3) * 4
+    needs_shrink = (probe.size_bytes > target_bytes > 0) or (
+        max_encoded_bytes is not None
+        and max_encoded_bytes > 0
+        and encoded_probe_bytes > max_encoded_bytes
+    )
+    allowed_codecs = (
+        _HEVC_PASSTHROUGH_CODECS if allow_hevc_passthrough else _H264_PASSTHROUGH_CODECS
+    )
+    is_mp4_passthrough = (
+        src.suffix.lower() == ".mp4" and probe.video_codec.lower() in allowed_codecs
     )
 
-    if not needs_trim and not needs_shrink and is_mp4_h264:
+    if not needs_trim and not needs_shrink and is_mp4_passthrough:
         if src.resolve() != dst.resolve():
             await asyncio.to_thread(shutil.copy2, src, dst)
         return dst
@@ -379,6 +479,10 @@ async def compress_for_native_video(
         ]
         eff_timeout_s = float(timeout_s)
 
+    pass2_fs_limit = _resolve_pass2_fs_limit_bytes(
+        target_bytes,
+        max_encoded_bytes=max_encoded_bytes,
+    )
     last_stderr = ""
     best_valid: tuple[int, Path] | None = None
     temp_paths: list[Path] = []
@@ -424,7 +528,7 @@ async def compress_for_native_video(
                     "-maxrate",
                     f"{video_bps}",
                     "-bufsize",
-                    f"{video_bps * 2}",
+                    f"{video_bps}",
                     "-movflags",
                     "+faststart",
                 ]
@@ -433,6 +537,8 @@ async def compress_for_native_video(
                 cmd.extend(["-c:a", "aac", "-ac", "1", "-ar", audio_ar, "-b:a", audio_kbps])
             else:
                 cmd.append("-an")
+            if pass_idx == len(passes) and pass2_fs_limit > 0:
+                cmd.extend(["-fs", str(pass2_fs_limit)])
             cmd.append(str(pass_tmp))
 
             rc, _stdout, stderr = await _run_subprocess(cmd, timeout_s=eff_timeout_s)

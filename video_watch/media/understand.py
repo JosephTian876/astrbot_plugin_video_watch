@@ -4750,6 +4750,11 @@ class VideoUnderstandingEngine:
             if target_bytes_override is not None
             else int(self.config.native_video_target_bytes)
         )
+        eff_encoded_cap = resolve_inline_video_encoded_cap(
+            eff_target_bytes,
+            hard_encoded_cap_bytes=self._max_inline_video_encoded_bytes,
+        )
+        allow_hevc_passthrough = routes[0][2] == "native_video_gemini"
         safe_stem = re.sub(r"[^A-Za-z0-9_-]", "_", media.media_id or "video")
         try:
             compressed_path = await compress_for_native_video(
@@ -4757,6 +4762,8 @@ class VideoUnderstandingEngine:
                 workdir / f"{safe_stem}_native.mp4",
                 target_bytes=eff_target_bytes,
                 max_duration_s=native_limit_s,
+                max_encoded_bytes=eff_encoded_cap,
+                allow_hevc_passthrough=allow_hevc_passthrough,
                 ffmpeg_bin=self.config.ffmpeg_path,
                 ffprobe_bin=self.config.ffprobe_path,
             )
@@ -4772,10 +4779,6 @@ class VideoUnderstandingEngine:
         if not mp4_bytes:
             return None
         encoded_bytes = estimate_base64_encoded_bytes(len(mp4_bytes))
-        eff_encoded_cap = resolve_inline_video_encoded_cap(
-            eff_target_bytes,
-            hard_encoded_cap_bytes=self._max_inline_video_encoded_bytes,
-        )
         if encoded_bytes > eff_encoded_cap:
             logger.info(
                 "Tier 1 inline video too large for %s (raw=%.1f MiB, base64=%.1f MiB > cap=%.1f MiB); "
