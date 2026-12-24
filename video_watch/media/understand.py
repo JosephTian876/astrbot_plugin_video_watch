@@ -30,10 +30,11 @@ import math
 import re
 import socket
 import time
+from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urljoin, urlsplit, urlunsplit
 
 import httpx
@@ -171,6 +172,45 @@ _UNSUPPORTED_VIDEO_MARKERS: tuple[str, ...] = (
     "unprocessable entity",
 )
 
+OpenAIVideoWireFormat = Literal["video_url", "image_url"]
+OPENAI_VIDEO_WIRE_VIDEO_URL: OpenAIVideoWireFormat = "video_url"
+OPENAI_VIDEO_WIRE_IMAGE_URL: OpenAIVideoWireFormat = "image_url"
+DEFAULT_OPENAI_VIDEO_WIRE_CACHE_MAX_ENTRIES = 256
+
+_GEMINI_MODEL_FAMILY_RE = re.compile(
+    r"(?:^|[^a-z0-9])gemini(?:\d*(?:$|[^a-z0-9]))",
+    re.IGNORECASE,
+)
+
+_HTTP_STATUS_TEXT_RE = re.compile(
+    r"(?:(?:error\s*code|http|status(?:_code)?)\s*[:=]?\s*|^\s*)([45]\d{2})(?=$|[\s:,\-)])",
+    re.IGNORECASE,
+)
+
+_NON_RETRYABLE_WIRE_ERROR_MARKERS: tuple[str, ...] = (
+    "unauthorized", "invalid api key", "incorrect api key", "authentication",
+    "forbidden", "permission denied", "insufficient_quota", "insufficient quota",
+    "insufficient balance", "quota exceeded", "payment required", "billing",
+    "timeout", "context_length_exceeded", "maximum context length",
+)
+
+_OPENAI_VIDEO_WIRE_ERROR_MARKERS: tuple[str, ...] = (
+    "video_url", "image_url", "unknown variant", "invalid content type",
+    "unsupported content type", "unsupported mime", "invalid mime", "mime type",
+    "mime_type", "unsupported media", "invalid media", "invalid image",
+    "unsupported image", "cannot identify image", "video/mp4",
+    "does not support video", "unsupported format", "invalid format",
+    "input should be", "is not one of", "empty media", "no media",
+    "missing media", "empty video", "no video", "missing video",
+    "empty image", "no image", "missing image", "empty content",
+)
+
+_NON_MEDIA_PARAM_ERROR_MARKERS: tuple[str, ...] = (
+    "temperature", "max_tokens", "max_completion_tokens", "top_p",
+    "tool_choice", "tools", "frequency_penalty", "presence_penalty",
+    "reasoning_effort", "response_format", "seed",
+)
+
 _TRANSIENT_CONNECTION_MARKERS: tuple[str, ...] = (
     "all connection attempts failed",
     "connection refused",
@@ -238,7 +278,7 @@ _TRANSIENT_PROVIDER_ERROR_MARKERS: tuple[str, ...] = (
 
 _MULTIMODAL_NAME_RE = re.compile(
     r"(?:^|[^a-z0-9])(?:"
-    r"vl\d*|vision|omni|multimodal|gemini|"
+    r"vl\d*|vision|omni|multimodal|gemini\d*|"
     r"gpt-4o|gpt-4\.1|gpt-4\.5|gpt-5|"
     r"claude-3|claude-4|claude-(?:sonnet|opus|haiku)-4|"
     r"internvl|minicpm-v|llava|pixtral|cogvlm|"
@@ -479,13 +519,78 @@ def is_unsupported_media_error(err: Any) -> bool:
     return any(marker in text for marker in _UNSUPPORTED_MEDIA_MARKERS)
 
 
+def _extract_error_status_code_any(err: Any) -> int | None:
+    """Extract HTTP status code from exception attributes or standard error-message text."""
+    status = _extract_error_status_code(err)
+    if status is not None:
+        return status
+    m = _HTTP_STATUS_TEXT_RE.search(str(err or ""))
+    if m:
+        try:
+            return int(m.group(1))
+        except ValueError:
+            return None
+    return None
+
+
+def is_openai_video_wire_error(err: Any) -> bool:
+    """Return True iff `err` is a clear OpenAI-compat video wire/schema/MIME rejection.
+
+    Eligible for a single transparent retry with the alternate wire (`image_url` <-> `video_url`).
+    Excludes auth (401/403), quota (402), not-found (404), payload-too-large (413), rate-limit
+    (429), 5xx, timeouts, network errors, safety refusals, and non-media parameter errors.
+    """
+    if isinstance(
+        err,
+        (
+            asyncio.CancelledError, asyncio.TimeoutError, TimeoutError,
+            ConnectionError, httpx.TimeoutException, httpx.TransportError,
+            ValueError, TypeError, KeyError, AttributeError,
+        ),
+    ):
+        return False
+    if type(err).__name__.lower() in (
+        "authenticationerror", "permissiondeniederror", "ratelimiterror",
+        "apitimeouterror", "notfounderror", "internalservererror",
+    ):
+        return False
+    if (
+        is_model_not_found_error(err)
+        or is_transient_connection_error(err)
+        or is_transient_provider_error(err)
+    ):
+        return False
+
+    status = _extract_error_status_code_any(err)
+    if status is not None and status not in (400, 415, 422):
+        return False
+
+    text = str(err or "").lower()
+    if not text:
+        return False
+    if any(m in text for m in _CONTENT_SAFETY_ERROR_MARKERS):
+        return False
+    if any(m in text for m in _NON_RETRYABLE_WIRE_ERROR_MARKERS):
+        return False
+    if any(m in text for m in _OPENAI_VIDEO_WIRE_ERROR_MARKERS):
+        return True
+    if status in (400, 415, 422):
+        if any(p in text for p in _NON_MEDIA_PARAM_ERROR_MARKERS):
+            return False
+        if any(c in text for c in ("mime", "unsupported", "content_type", "content type", "multimodal", "media")):
+            return True
+    return False
+
+
 def is_unsupported_video_error(err: Any) -> bool:
-    """Detect HTTP 422 / schema / modality rejections for native video (`video_url` / `video/mp4`)."""
+    """Detect HTTP 422 / schema / modality rejections for native video (`video_url` / `image_url` / `video/mp4`)."""
     status = _extract_error_status_code(err)
     if status == 422:
         return True
     text = str(err or "").lower()
     if any(tok in text for tok in ("error code: 422", "http 422", "status 422", "status_code=422")):
+        return True
+    if is_openai_video_wire_error(err):
         return True
     return any(marker in text for marker in _UNSUPPORTED_VIDEO_MARKERS)
 
@@ -617,9 +722,24 @@ def _get_provider_model(provider: Any) -> str:
         except Exception:
             pass
     cfg = getattr(provider, "provider_config", None)
-    if isinstance(cfg, Mapping) and cfg.get("model"):
-        return str(cfg["model"])
-    return str(getattr(provider, "model_name", "") or "")
+    if isinstance(cfg, Mapping):
+        if cfg.get("model"):
+            return str(cfg["model"])
+        model_cfg = cfg.get("model_config")
+        if isinstance(model_cfg, Mapping) and model_cfg.get("model"):
+            return str(model_cfg["model"])
+    model_name = getattr(provider, "model_name", None)
+    if model_name:
+        return str(model_name)
+    meta_fn = getattr(provider, "meta", None)
+    if callable(meta_fn):
+        try:
+            meta_model = getattr(meta_fn(), "model", None)
+            if meta_model:
+                return str(meta_model)
+        except Exception:
+            pass
+    return ""
 
 
 def get_provider_modalities(provider: Any) -> set[str] | None:
@@ -697,10 +817,10 @@ def provider_supports_image(provider: Any) -> bool:
 
 
 def provider_supports_video(provider: Any) -> bool:
-    """Explicitly check whether a provider may receive native video (`video_url` / `video/mp4`)."""
+    """Explicitly check whether a provider may receive native video (`video_url` / `image_url` / `video/mp4`)."""
     explicit = _explicit_provider_flag(provider, "supports_video", "video")
-    if explicit is False:
-        return False
+    if explicit is not None:
+        return explicit
     modalities = get_provider_modalities(provider)
     if modalities is not None:
         if "video" in modalities:
@@ -745,7 +865,7 @@ def is_gemini_native_provider(provider: Any) -> bool:
 
 
 def is_openai_compat_video_provider(provider: Any) -> bool:
-    """Identify non-Gemini, non-Anthropic OpenAI-compat providers eligible for `video_url`."""
+    """Identify OpenAI-compat (non-Google-GenAI, non-Anthropic) providers eligible for native video."""
     if is_gemini_native_provider(provider):
         return False
     ptype = _get_provider_type(provider)
@@ -758,6 +878,60 @@ def is_openai_compat_video_provider(provider: Any) -> bool:
     chat = getattr(client, "chat", None)
     completions = getattr(chat, "completions", None)
     return completions is not None and hasattr(completions, "create")
+
+
+def is_gemini_family_model(model_name: str) -> bool:
+    """Return True when `model_name` identifies a Gemini-family model."""
+    cleaned = str(model_name or "").strip()
+    if not cleaned:
+        return False
+    return bool(_GEMINI_MODEL_FAMILY_RE.search(cleaned))
+
+
+def resolve_default_openai_video_wire(
+    provider: Any = None,
+    *,
+    model_name: str = "",
+    provider_id: str = "",
+) -> OpenAIVideoWireFormat:
+    """Select the initial OpenAI-compat video wire format before cache lookup.
+
+    - Gemini-family models hosted behind OpenAI-compat relays prefer `image_url`
+      carrying `data:video/mp4;base64,...` (standard for Gemini OpenAI gateways).
+    - All other OpenAI-compat video models (Qwen-VL, Doubao, GLM-4V, vLLM, SGLang,
+      non-Gemini OpenRouter, etc.) keep standard `video_url` as primary.
+    """
+    model = str(
+        model_name or (_get_provider_model(provider) if provider is not None else "") or ""
+    ).strip()
+    if model:
+        return (
+            OPENAI_VIDEO_WIRE_IMAGE_URL
+            if is_gemini_family_model(model)
+            else OPENAI_VIDEO_WIRE_VIDEO_URL
+        )
+    pid = str(
+        provider_id or (_get_provider_id(provider) if provider is not None else "") or ""
+    ).strip()
+    if pid and is_gemini_family_model(pid):
+        return OPENAI_VIDEO_WIRE_IMAGE_URL
+    return OPENAI_VIDEO_WIRE_VIDEO_URL
+
+
+def _alternate_openai_video_wire(wire: OpenAIVideoWireFormat) -> OpenAIVideoWireFormat:
+    return (
+        OPENAI_VIDEO_WIRE_VIDEO_URL
+        if wire == OPENAI_VIDEO_WIRE_IMAGE_URL
+        else OPENAI_VIDEO_WIRE_IMAGE_URL
+    )
+
+
+def _build_openai_video_media_part(
+    wire: OpenAIVideoWireFormat, data_uri: str
+) -> dict[str, Any]:
+    if wire == OPENAI_VIDEO_WIRE_IMAGE_URL:
+        return {"type": "image_url", "image_url": {"url": data_uri}}
+    return {"type": "video_url", "video_url": {"url": data_uri}}
 
 
 def _extract_llm_response_text(resp: Any) -> tuple[str, int]:
@@ -2598,6 +2772,7 @@ class VideoUnderstandingEngine:
         video_unsupported_ttl_s: float = DEFAULT_VIDEO_UNSUPPORTED_TTL_S,
         transient_failure_threshold: int = DEFAULT_TRANSIENT_FAILURE_THRESHOLD,
         max_inline_video_encoded_bytes: int = DEFAULT_INLINE_VIDEO_MAX_ENCODED_BYTES,
+        openai_video_wire_cache_max_entries: int = DEFAULT_OPENAI_VIDEO_WIRE_CACHE_MAX_ENTRIES,
     ) -> None:
         self.context = context
         self.config = config or WatchConfig()
@@ -2619,11 +2794,56 @@ class VideoUnderstandingEngine:
         self._max_inline_video_encoded_bytes = max(
             1, int(max_inline_video_encoded_bytes)
         )
+        self._openai_video_wire_cache_max_entries = max(
+            1, int(openai_video_wire_cache_max_entries)
+        )
         self._dead_providers: dict[str, float] = {}
         self.decision_client: Any = decision_client
         self._video_unsupported_providers: dict[str, float] = {}
         self._transient_cooldown_providers: dict[str, float] = {}
         self._transient_failure_counts: dict[str, int] = {}
+        self._openai_video_wire_cache: OrderedDict[
+            tuple[str, str], OpenAIVideoWireFormat
+        ] = OrderedDict()
+
+    @staticmethod
+    def _openai_video_wire_cache_key(
+        provider_id: str, model_name: str
+    ) -> tuple[str, str] | None:
+        pid = str(provider_id or "").strip()
+        model = str(model_name or "").strip().lower()
+        if not pid and not model:
+            return None
+        return (pid, model)
+
+    def _get_cached_openai_video_wire(
+        self, provider_id: str, model_name: str
+    ) -> OpenAIVideoWireFormat | None:
+        key = self._openai_video_wire_cache_key(provider_id, model_name)
+        if key is None:
+            return None
+        wire = self._openai_video_wire_cache.get(key)
+        if wire is not None:
+            self._openai_video_wire_cache.move_to_end(key)
+        return wire
+
+    def _set_cached_openai_video_wire(
+        self, provider_id: str, model_name: str, wire: OpenAIVideoWireFormat
+    ) -> None:
+        key = self._openai_video_wire_cache_key(provider_id, model_name)
+        if key is None:
+            return
+        self._openai_video_wire_cache[key] = wire
+        self._openai_video_wire_cache.move_to_end(key)
+        while len(self._openai_video_wire_cache) > self._openai_video_wire_cache_max_entries:
+            self._openai_video_wire_cache.popitem(last=False)
+
+    def _clear_cached_openai_video_wire(
+        self, provider_id: str, model_name: str
+    ) -> None:
+        key = self._openai_video_wire_cache_key(provider_id, model_name)
+        if key is not None:
+            self._openai_video_wire_cache.pop(key, None)
 
     def _is_provider_marked_dead(self, provider_id: str) -> bool:
         if not provider_id:
@@ -3119,101 +3339,169 @@ class VideoUnderstandingEngine:
             )
         b64 = base64.b64encode(mp4_bytes).decode("ascii")
         data_uri = f"data:video/mp4;base64,{b64}"
-        messages = [
-            {"role": "system", "content": system_prompt},
-            {
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": prompt},
-                    {"type": "video_url", "video_url": {"url": data_uri}},
-                ],
-            },
-        ]
 
         eff_timeout = (
             float(timeout_override_s)
             if timeout_override_s is not None
             else float(self.config.llm_timeout_s)
         )
-        call_meta = dict(usage_meta or {})
-        call_meta.setdefault("mode", "native_video_openai")
-        call_meta.setdefault("video_bytes", len(mp4_bytes))
-        t0 = time.perf_counter()
-        try:
-            resp = await asyncio.wait_for(
-                provider.client.chat.completions.create(
-                    model=model,
-                    messages=messages,
-                    max_tokens=eff_max_tokens,
-                    temperature=0.4,
-                    stream=False,
-                ),
-                timeout=eff_timeout,
+        base_meta = dict(usage_meta or {})
+        base_meta.setdefault("mode", "native_video_openai")
+        base_meta.setdefault("video_bytes", len(mp4_bytes))
+
+        cached_wire = self._get_cached_openai_video_wire(pid, model)
+        primary_wire = (
+            cached_wire
+            if cached_wire is not None
+            else resolve_default_openai_video_wire(
+                provider, model_name=model, provider_id=pid
             )
+        )
+        alt_wire = _alternate_openai_video_wire(primary_wire)
+        started_clock = self._clock()
+
+        async def _send_with_wire(
+            wire: OpenAIVideoWireFormat,
+            attempt_timeout_s: float,
+            *,
+            fallback_from: OpenAIVideoWireFormat | None = None,
+        ) -> tuple[str, int]:
+            messages = [
+                {"role": "system", "content": system_prompt},
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": prompt},
+                        _build_openai_video_media_part(wire, data_uri),
+                    ],
+                },
+            ]
+            call_meta = dict(base_meta)
+            call_meta["wire_format"] = wire
+            if fallback_from is not None:
+                call_meta["wire_fallback_from"] = fallback_from
+            t0 = time.perf_counter()
+            try:
+                resp = await asyncio.wait_for(
+                    provider.client.chat.completions.create(
+                        model=model,
+                        messages=messages,
+                        max_tokens=eff_max_tokens,
+                        temperature=0.4,
+                        stream=False,
+                    ),
+                    timeout=attempt_timeout_s,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                await record_llm_call(
+                    scene=usage_scene,
+                    call_kind="llm",
+                    provider_id=pid,
+                    model_name=model,
+                    latency_ms=int((time.perf_counter() - t0) * 1000),
+                    status="error",
+                    error_type=type(exc).__name__,
+                    platform=platform,
+                    media_key=media_key,
+                    meta=call_meta,
+                )
+                raise
+            latency_ms = int((time.perf_counter() - t0) * 1000)
+            choices = getattr(resp, "choices", None) or ()
+            if not choices:
+                await record_llm_call(
+                    scene=usage_scene,
+                    call_kind="llm",
+                    provider_id=pid,
+                    model_name=model,
+                    response=resp,
+                    latency_ms=latency_ms,
+                    status="error",
+                    error_type="EmptyChoices",
+                    platform=platform,
+                    media_key=media_key,
+                    meta=call_meta,
+                )
+                raise ValueError("OpenAI-compat video relay returned 0 choices")
+            msg = getattr(choices[0], "message", None)
+            text = str(getattr(msg, "content", "") or "").strip()
+            usage = getattr(resp, "usage", None)
+            tokens = int(getattr(usage, "total_tokens", 0) or 0) if usage else 0
+            if not text:
+                await record_llm_call(
+                    scene=usage_scene,
+                    call_kind="llm",
+                    provider_id=pid,
+                    model_name=model,
+                    response=resp,
+                    latency_ms=latency_ms,
+                    status="error",
+                    error_type="EmptyResponse",
+                    platform=platform,
+                    media_key=media_key,
+                    meta=call_meta,
+                )
+                raise ValueError("OpenAI-compat video relay returned empty text")
+            await record_llm_call(
+                scene=usage_scene,
+                call_kind="llm",
+                provider_id=pid,
+                model_name=model,
+                response=resp,
+                latency_ms=latency_ms,
+                status="ok",
+                platform=platform,
+                media_key=media_key,
+                meta=call_meta,
+            )
+            return text, tokens
+
+        try:
+            text, tokens = await _send_with_wire(primary_wire, eff_timeout)
         except asyncio.CancelledError:
             raise
-        except Exception as exc:
-            await record_llm_call(
-                scene=usage_scene,
-                call_kind="llm",
-                provider_id=pid,
-                model_name=model,
-                latency_ms=int((time.perf_counter() - t0) * 1000),
-                status="error",
-                error_type=type(exc).__name__,
-                platform=platform,
-                media_key=media_key,
-                meta=call_meta,
+        except Exception as primary_exc:
+            if not is_openai_video_wire_error(primary_exc):
+                raise
+            elapsed = max(0.0, self._clock() - started_clock)
+            remaining_timeout = eff_timeout - elapsed
+            if remaining_timeout <= 0.05:
+                logger.info(
+                    "OpenAI-compat video wire %s rejected on %s (%s), no timeout budget left (%.2fs/%.2fs).",
+                    primary_wire,
+                    pid or model or "unknown",
+                    type(primary_exc).__name__,
+                    elapsed,
+                    eff_timeout,
+                )
+                raise
+            logger.info(
+                "OpenAI-compat video wire %s rejected on %s (%s); retrying once with %s (remaining %.1fs).",
+                primary_wire,
+                pid or model or "unknown",
+                type(primary_exc).__name__,
+                alt_wire,
+                remaining_timeout,
             )
-            raise
-        latency_ms = int((time.perf_counter() - t0) * 1000)
-        choices = getattr(resp, "choices", None) or ()
-        if not choices:
-            await record_llm_call(
-                scene=usage_scene,
-                call_kind="llm",
-                provider_id=pid,
-                model_name=model,
-                response=resp,
-                latency_ms=latency_ms,
-                status="error",
-                error_type="EmptyChoices",
-                platform=platform,
-                media_key=media_key,
-                meta=call_meta,
-            )
-            raise ValueError("OpenAI-compat video relay returned 0 choices")
-        msg = getattr(choices[0], "message", None)
-        text = str(getattr(msg, "content", "") or "").strip()
-        usage = getattr(resp, "usage", None)
-        tokens = int(getattr(usage, "total_tokens", 0) or 0) if usage else 0
-        if not text:
-            await record_llm_call(
-                scene=usage_scene,
-                call_kind="llm",
-                provider_id=pid,
-                model_name=model,
-                response=resp,
-                latency_ms=latency_ms,
-                status="error",
-                error_type="EmptyResponse",
-                platform=platform,
-                media_key=media_key,
-                meta=call_meta,
-            )
-            raise ValueError("OpenAI-compat video relay returned empty text")
-        await record_llm_call(
-            scene=usage_scene,
-            call_kind="llm",
-            provider_id=pid,
-            model_name=model,
-            response=resp,
-            latency_ms=latency_ms,
-            status="ok",
-            platform=platform,
-            media_key=media_key,
-            meta=call_meta,
-        )
+            try:
+                text, tokens = await _send_with_wire(
+                    alt_wire,
+                    remaining_timeout,
+                    fallback_from=primary_wire,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                self._clear_cached_openai_video_wire(pid, model)
+                raise
+            if detect_vision_refusal(text, expect_visual=True) is None:
+                self._set_cached_openai_video_wire(pid, model, alt_wire)
+            return text, tokens
+
+        if detect_vision_refusal(text, expect_visual=True) is None:
+            self._set_cached_openai_video_wire(pid, model, primary_wire)
         return text, tokens
 
     async def _call_gemini_native_multimodal(
