@@ -9,7 +9,7 @@
   <p>
     <a href="https://github.com/AstrBotDevs/AstrBot"><img src="https://img.shields.io/badge/AstrBot-%3E%3D4.27.2-blue" alt="AstrBot"></a>
     <a href="https://www.python.org/"><img src="https://img.shields.io/badge/Python-3.10%2B-3776AB" alt="Python"></a>
-    <a href="./metadata.yaml"><img src="https://img.shields.io/badge/Version-1.5.3-f472b6" alt="Version"></a>
+    <a href="./metadata.yaml"><img src="https://img.shields.io/badge/Version-1.5.4-f472b6" alt="Version"></a>
     <a href="https://github.com/menglimi/astrbot_plugin_private_companion"><img src="https://img.shields.io/badge/Tailored%20for-private__companion-4a7c50" alt="Tailored for private_companion"></a>
     <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-green.svg" alt="License: MIT"></a>
   </p>
@@ -33,6 +33,12 @@
    - 内置「我会陪你刷视频」可视化面板直接对齐 `private_companion` 的 **6 套同款主题**：日间 **庭院 / 晨雾 / 暮色 / 高对比** 与夜间 **夜读 / 深林**（支持顶栏一键切换、跟随系统，并在 AstrBot 沙箱内通过服务端持久化保存），保持一致的温暖排版与零技术术语的引导式大白话配置体验。
 4. **未安装 `private_companion` 亦可优雅独立运行**
    - 如果你尚未安装 `private_companion`，插件的所有被动看片注入、8 个对话工具（含主动刷片、B 站评论区 `@` 主人、全文记忆检索与片段回看）、可视化控制台以及独立兜底主动分享模式均可完整流畅运行，零报错、零强制依赖。
+
+### `v1.5.4` 重点更新
+
+- **「一起看」B 站房内播放代理与 QQ 小程序 Ark 完整性校验（PR `#52` / Closes `#49`、PR `#53`）**：新增按私聊窗口 fail-closed 授权（2h / 24h / 长期，退登/换号/撤销即时失效）的 B 站「一起看」房内播放代理（Cookie 绝不出插件、仅白名单官方流域名、公共预览保持匿名，并联动 `ensure_buvid()` 与 `BilibiliRiskHub`）；B 站 QQ 小程序发送前新增 `com.tencent.miniapp_01` 结构完整性校验（放行合法 `scene=0`），残缺时自动降级短 MP4 或干净链接。
+- **控制台差量保存、对比度与并发加固（PR `#54`）**：Tab 05 支持差量保存与未保存离开提醒，历史记录防错序，视觉模型推荐收口单源口径，补齐 6 套主题 WCAG AA 对比度、移动端零溢出与脱离 `backdrop-filter` 的主题弹窗定位，并新增配置写锁与缩略图 I/O 离环。
+- **媒体下载预算降档、压制安全、OpenAI 视频协议自适应与 15 分钟回看缓存（PR `#55`–`#58`）**：支持按下载体积预算自动降档清晰度/DASH 回退与回看 `-1` 无上限修复；收紧 VBV 缓冲、新增 Pass-2 体积保险丝、Windows/POSIX 超时子进程树清理与纯 Gemini 路由 HEVC 零拷贝直通；OpenAI 兼容视频直传支持协议自适应与偏好缓存；新增 `understanding.native_video_target_mb` 三层体积上限、超限 B 站纯音轨+封面兜底与 `LocalMediaCache` 15 分钟回看缓存（带 `RLock` 线程安全与独立 `.staging` 取消隔离）。
 
 ### `v1.5.3` 重点更新
 
