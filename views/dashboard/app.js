@@ -3137,13 +3137,21 @@
     const item = document.createElement("div");
     item.className = `toast toast-${type}`;
     item.textContent = String(message || "");
-    container.appendChild(item);
-    window.setTimeout(() => {
+    item.title = "点击关闭提示";
+    let dismissed = false;
+    let timerId = null;
+    const dismiss = () => {
+      if (dismissed) return;
+      dismissed = true;
+      if (timerId !== null) window.clearTimeout(timerId);
       item.style.opacity = "0";
       item.style.transform = "translateY(6px)";
       item.style.transition = "opacity 0.2s, transform 0.2s";
       window.setTimeout(() => item.remove(), 220);
-    }, durationMs);
+    };
+    item.addEventListener("click", dismiss);
+    container.appendChild(item);
+    timerId = window.setTimeout(dismiss, durationMs);
   }
 
   function askConfirm(title, message, okText = "确认") {
@@ -3170,6 +3178,9 @@
   function switchTab(tabName) {
     if (!["overview", "wizard", "taste", "sandbox", "settings", "usage"].includes(tabName)) return;
     state.activeTab = tabName;
+    if (document.body) {
+      document.body.dataset.activeTab = tabName;
+    }
 
     document.querySelectorAll(".tab-btn").forEach((btn) => {
       const active = btn.dataset.tab === tabName;
@@ -12668,6 +12679,9 @@
   }
 
   async function boot() {
+    if (document.body) {
+      document.body.dataset.activeTab = state.activeTab || "overview";
+    }
     bindEvents();
     startThemeObserver();
     await initBridge();

@@ -567,7 +567,8 @@ def test_dashboard_v1_2_0_private_companion_style_and_features() -> None:
     assert "wiz-step3-consequence-list" in html
     assert html.count("打开后：") >= 20
     assert html.count("关闭后：") >= 15
-    assert "right: 20px; bottom: 92px;" in css
+    assert "right: 20px; bottom: 20px;" in css
+    assert 'body[data-active-tab="settings"] .toast-container { bottom: 92px; }' in css
     # Overview sequential section index pills 01, 02, 03, 04
     overview_html = html.split('id="panel-overview"', 1)[1].split('id="panel-wizard"', 1)[0]
     overview_pills = re.findall(r'class="section-index">(\d+)<', overview_html)

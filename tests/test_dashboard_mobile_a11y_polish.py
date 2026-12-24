@@ -95,6 +95,10 @@ def test_dashboard_touch_targets_toast_clearance_and_mem_toolbar() -> None:
         ".wiz-bind-pill-x",
         ".fallback-pill-x",
         "label.switch",
+        ".check-chip",
+        ".interest-draft-item",
+        '.check-chip input[type="checkbox"]',
+        '.interest-draft-item input[type="checkbox"]',
         ".zone-chip",
         ".usage-bar-col",
         ".settings-search-input-wrap .settings-search-input",
@@ -102,13 +106,23 @@ def test_dashboard_touch_targets_toast_clearance_and_mem_toolbar() -> None:
     ):
         assert token in coarse_block, f"Missing mobile touch target rule for {token}"
 
-    # 6. Toast container sits cleanly above sticky-save-bar on desktop and mobile
-    toast_rule = re.search(r"\.toast-container\s*\{([^}]+)\}", css)
+    # 6. Toast container stays low on non-settings tabs and elevates above sticky-save-bar on settings tab
+    js = (DASHBOARD_DIR / "app.js").read_text(encoding="utf-8")
+    assert "document.body.dataset.activeTab = tabName;" in js
+    assert 'document.body.dataset.activeTab = state.activeTab || "overview";' in js
+    assert 'item.addEventListener("click", dismiss);' in js
+
+    toast_rule = re.search(r"^\.toast-container\s*\{([^}]+)\}", css, flags=re.MULTILINE)
     assert toast_rule is not None
-    m_bottom = re.search(r"bottom:\s*(\d+)px", toast_rule.group(1))
-    assert m_bottom is not None and int(m_bottom.group(1)) >= 84
+    assert "bottom: 20px;" in toast_rule.group(1)
+    assert re.search(r'body\[data-active-tab="settings"\]\s+\.toast-container\s*\{[^}]*bottom:\s*92px', css)
+
     mobile_760 = css[css.rfind("@media (max-width: 760px)") :]
-    assert re.search(r"\.toast-container\s*\{[^}]*bottom:\s*1[1-9]\dpx", mobile_760)
+    assert re.search(r"\.toast-container\s*\{[^}]*bottom:\s*calc\(14px \+ env\(safe-area-inset-bottom, 0px\)\)", mobile_760)
+    assert re.search(
+        r'body\[data-active-tab="settings"\]\s+\.toast-container\s*\{[^}]*bottom:\s*calc\(124px \+ env\(safe-area-inset-bottom, 0px\)\)',
+        mobile_760,
+    )
 
     # 7. .mem-toolbar-note replaces inline style="flex:1"
     assert 'class="muted-text text-sm mem-toolbar-note"' in html
@@ -151,3 +165,68 @@ def test_dashboard_select_ergonomics_concentric_radii_and_header_cls() -> None:
     assert "justify-content: center;" in pill_rule.group(1)
     assert "@media (max-width: 480px)" in css
     assert 'id="btn-refresh-all"' in html and 'aria-label="刷新全部状态"' in html
+
+
+def test_dashboard_v9_mobile_polish_sibling_badges_search_fouc_and_topbar() -> None:
+    css = (DASHBOARD_DIR / "styles.css").read_text(encoding="utf-8")
+
+    # P1-1 Siblings: short-label badges never crush vertically; long-copy #bili-qq-mode-badge preserves wrapping
+    for cls in (
+        "standalone-badge",
+        "eyebrow",
+        "connection-pill",
+        "tab-count",
+        "platform-tag",
+        "mini-badge",
+        "chip",
+        "level-badge",
+        "wiz-readiness-chip",
+        "wiz-identity-chip",
+        "guide-state-badge",
+        "provider-count-pill",
+        "badge-active",
+        "score-pill",
+        "subtab-dirty-badge",
+        "toggle-state-pill",
+        "qr-mode-rec",
+        "pin-badge",
+        "version-badge",
+        "affinity-pill",
+        "cover-card-duration",
+        "usage-delta-badge",
+        "bili-risk-ep-method",
+    ):
+        m = re.search(rf"^\.{re.escape(cls)}\s*\{{([^}}]+)\}}", css, flags=re.MULTILINE)
+        assert m is not None, f"Missing CSS rule for .{cls}"
+        assert "white-space: nowrap;" in m.group(1), f".{cls} missing white-space: nowrap"
+        assert "flex-shrink: 0;" in m.group(1), f".{cls} missing flex-shrink: 0"
+    assert "#bili-qq-mode-badge { white-space: normal; flex-shrink: 1; max-width: 100%; }" in css
+
+    for head_cls in ("dm-strip", "rg-panel-head", "scan-card-top", "watchlist-item-head"):
+        m = re.search(rf"^\.{re.escape(head_cls)}\s*\{{([^}}]+)\}}", css, flags=re.MULTILINE)
+        assert m is not None and "flex-wrap: wrap;" in m.group(1), f".{head_cls} missing flex-wrap: wrap"
+
+    # P1-2: Settings & history search wrap cleanly on mobile without crushing inputs
+    srow = re.search(r"^\.settings-search-row\s*\{([^}]+)\}", css, flags=re.MULTILINE)
+    swrap = re.search(r"^\.settings-search-input-wrap\s*\{([^}]+)\}", css, flags=re.MULTILINE)
+    assert srow is not None and "flex-wrap: wrap;" in srow.group(1)
+    assert swrap is not None and "flex: 1 1 220px;" in swrap.group(1)
+    mobile_760 = css[css.rfind("@media (max-width: 760px)") :]
+    assert ".settings-search-input-wrap { flex: 1 1 100%; }" in mobile_760
+    assert ".history-search-group { flex-wrap: wrap; max-width: none; width: 100%; }" in mobile_760
+    assert ".history-search { flex: 1 1 100%; width: 100%; }" in mobile_760
+
+    # P2-2: CSP-clean dark system fallback prevents pre-JS dark-mode FOUC
+    fouc_match = re.search(
+        r"@media\s*\(prefers-color-scheme:\s*dark\)\s*\{\s*:root:not\(\[data-theme\]\)\s*\{([^}]+)\}",
+        css,
+    )
+    assert fouc_match is not None
+    assert "color-scheme: dark;" in fouc_match.group(1)
+    assert "--page: #15171f;" in fouc_match.group(1)
+    assert "--surface: #22252f;" in fouc_match.group(1)
+
+    # P2-3: Compact mobile sticky .topbar reclaims vertical viewport space
+    assert ".topbar-inner { padding: 8px 0 7px; gap: 7px; }" in mobile_760
+    assert ".brand-logo { width: 32px; height: 32px; }" in mobile_760
+    assert ".brand-subtitle { display: none; }" in mobile_760
