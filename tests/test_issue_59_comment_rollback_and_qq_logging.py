@@ -1295,9 +1295,31 @@ def test_webui_label_history_state_pills_and_six_theme_wcag_aa_contrast() -> Non
         assert results[5] == {"text": "已分享", "cls": "pill-success"}
         assert results[6] == {"text": "已看懂", "cls": "pill-info"}
 
-    # 3. Verify .pill-info & .pill-danger WCAG AA >= 4.5:1 across all 6 themes
-    assert ".pill-danger { background: var(--danger-soft); color: var(--danger-ink); }" in css
-    assert ".pill-info { background: var(--info-soft); color: var(--info); }" in css
+    # 3. Verify .pill-* borders, nowrap/no-shrink mobile protection, and WCAG AA >= 4.5:1 across all 6 themes
+    assert ".pill-success { background: var(--ok-soft); color: var(--ok-ink); border: 1px solid var(--ok-border); }" in css
+    assert ".pill-warning { background: var(--warn-soft); color: var(--warn-ink); border: 1px solid var(--warn-border); }" in css
+    assert ".pill-danger { background: var(--danger-soft); color: var(--danger-ink); border: 1px solid var(--danger-border); }" in css
+    assert ".pill-info { background: var(--info-soft); color: var(--info); border: 1px solid var(--info-border); }" in css
+
+    pill_rule = re.search(r"\.status-pill\s*\{([^}]+)\}", css)
+    assert pill_rule is not None
+    assert "white-space: nowrap;" in pill_rule.group(1)
+    assert "flex-shrink: 0;" in pill_rule.group(1)
+
+    hist_top = re.search(r"\.history-item-top\s*\{([^}]+)\}", css)
+    assert hist_top is not None
+    assert "align-items: flex-start;" in hist_top.group(1)
+    assert "flex-wrap: wrap;" in hist_top.group(1)
+    assert re.search(r"\.history-item-top\s*>\s*div\s*\{[^}]*min-width:\s*0;[^}]*flex:\s*1 1 180px;", css)
+
+    cover_top = re.search(r"\.cover-card-overlay-top\s*\{([^}]+)\}", css)
+    assert cover_top is not None
+    assert "align-items: flex-start;" in cover_top.group(1)
+    assert "flex-wrap: wrap;" in cover_top.group(1)
+    cover_left = re.search(r"\.cover-card-overlay-top-left\s*\{([^}]+)\}", css)
+    assert cover_left is not None
+    assert "min-width: 0;" in cover_left.group(1)
+    assert "flex: 1 1 auto;" in cover_left.group(1)
 
     def _extract_block(selector_marker: str) -> dict[str, str]:
         idx = css.index(selector_marker)
