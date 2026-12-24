@@ -95,7 +95,7 @@
               </div>
             </div>
 
-            <button id="btn-refresh-all" type="button" class="btn btn-ghost btn-sm" title="刷新全部状态">
+            <button id="btn-refresh-all" type="button" class="btn btn-ghost btn-sm" title="刷新全部状态" aria-label="刷新全部状态">
               <svg class="ico ico-refresh" viewBox="0 0 20 20" width="15" height="15" fill="none" aria-hidden="true">
                 <path d="M16.2 10A6.2 6.2 0 1 1 14.4 5.6L16.5 7.5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
                 <path d="M16.5 3.6V7.5H12.6" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
@@ -697,18 +697,18 @@
                   <label class="field">
                     <span class="field-label">看完后的喜好评价模型</span>
                     <select id="wiz-slot-taste" class="select">
-                      <option value="">随视频大脑按人格同轮输出（默认 · 0 额外调用）</option>
-                      <option value="__chat__">跟随 AstrBot 当前对话模型二次精评</option>
+                      <option value="">同轮随视频大脑评价（默认）</option>
+                      <option value="__chat__">跟随当前对话模型二次精评</option>
                     </select>
-                    <small class="field-hint">希望喜好打分更贴合日常聊天性格时再开二次精评。</small>
+                    <small class="field-hint">希望喜好打分更贴合日常聊天性格时再开二次精评（默认 0 额外调用）。</small>
                   </label>
                   <label class="field">
                     <span class="field-label">自主刷视频前的语义挑片模型</span>
                     <select id="wiz-slot-pick" class="select">
-                      <option value="">关闭 · 仅规则与分区初筛（默认 · 0 额外调用）</option>
-                      <option value="__chat__">跟随 AstrBot 当前对话模型按人格挑片</option>
+                      <option value="">关闭 · 仅规则初筛（默认）</option>
+                      <option value="__chat__">跟随当前对话模型按人格挑片</option>
                     </select>
-                    <small class="field-hint">挑一款轻量模型可让后台选片更精准贴合她的人设。</small>
+                    <small class="field-hint">挑一款轻量模型可让后台选片更精准贴合她的人设（默认 0 额外调用）。</small>
                   </label>
                 </div>
               </div>
@@ -886,9 +886,9 @@
                   <label class="field">
                     <span class="field-label">门禁模式</span>
                     <select id="wiz-rg-mode" class="select">
-                      <option value="auto">自动智能门禁（推荐：联动陪伴时自动启用）</option>
+                      <option value="auto">自动智能门禁（推荐）</option>
                       <option value="llm">始终调用模型判断</option>
-                      <option value="off">关闭状态门禁（仅按定时刷视频）</option>
+                      <option value="off">关闭门禁（仅按定时）</option>
                     </select>
                   </label>
                   <label class="field">
@@ -1014,9 +1014,9 @@
                   <label class="field">
                     <span class="field-label">谁 @ 她时允许回复</span>
                     <select id="wiz-ci-scope" class="select input-sm">
-                      <option value="whitelist">仅白名单（推荐：只回复绑定/指定熟人）</option>
-                      <option value="owner_only">仅主人（只回复指定主人 UID）</option>
-                      <option value="all">所有人（自动过滤广告，仅熟人带私聊记忆）</option>
+                      <option value="whitelist">仅白名单（推荐：仅熟人）</option>
+                      <option value="owner_only">仅主人（指定主人 UID）</option>
+                      <option value="all">所有人（过滤广告，熟人带记忆）</option>
                     </select>
                   </label>
                   <div class="wiz-ci-model-box">
@@ -1059,17 +1059,17 @@
                   <strong>手动微调各个通道怎么发</strong>
                   <button id="btn-save-wiz-channels" type="button" class="btn btn-secondary btn-xs">应用通道组合</button>
                 </div>
-                <div class="grid-3">
-                  <label class="field">
-                    <span class="field-label">B 站视频发到 QQ 策略</span>
-                    <select id="wiz-mode-bili-qq" class="select">
-                      <option value="smart_video_miniapp_link">智能三级：短视频直发 → 小程序卡片 → 链接（推荐）</option>
-                      <option value="smart_miniapp_video_link">小程序卡片优先：小程序卡片 → 短 MP4 → 链接</option>
-                      <option value="smart_video_or_link">短视频直发或纯净链接（跳过小程序卡片）</option>
-                      <option value="link_only">始终发纯净链接 + 角色消息</option>
-                      <option value="off">关闭 B 站自动发 QQ</option>
-                    </select>
-                  </label>
+                <label class="field">
+                  <span class="field-label">B 站视频发到 QQ 策略</span>
+                  <select id="wiz-mode-bili-qq" class="select">
+                    <option value="smart_video_miniapp_link">智能三级：视频 → 小程序 → 链接（推荐）</option>
+                    <option value="smart_miniapp_video_link">卡片优先：小程序 → 短视频 → 链接</option>
+                    <option value="smart_video_or_link">短视频直发或纯净链接（跳过卡片）</option>
+                    <option value="link_only">始终发纯净链接 + 角色消息</option>
+                    <option value="off">关闭 B 站自动发 QQ</option>
+                  </select>
+                </label>
+                <div class="grid-2">
                   <label class="field">
                     <span class="field-label">QQ 通用 / 抖音分享方式</span>
                     <select id="wiz-mode-qq" class="select">
@@ -1471,9 +1471,9 @@
               <label class="field">
                 <span class="field-label">允许互动范围</span>
                 <select id="ci-reply-scope" class="select">
-                  <option value="all">所有人（默认，自动过滤广告与引战）</option>
-                  <option value="owner_only">仅主人（只回复下方指定主人 UID）</option>
-                  <option value="whitelist">白名单（仅回复白名单 UID 列表）</option>
+                  <option value="all">所有人（默认，过滤广告与引战）</option>
+                  <option value="owner_only">仅主人（指定主人 UID）</option>
+                  <option value="whitelist">白名单（仅白名单 UID）</option>
                 </select>
               </label>
               <label class="field">
@@ -1501,7 +1501,7 @@
             <label class="field">
               <span class="field-label">回复所用模型</span>
               <select id="ci-reply-provider" class="select" data-cfg="comment_interact.reply_provider_id">
-                <option value="">自动跟随对应私聊的 AstrBot 对话模型（推荐）</option>
+                <option value="">自动跟随私聊对话模型（推荐）</option>
               </select>
               <small id="ci-reply-provider-hint" class="field-hint">留空将自动跟随已绑定私聊的 AstrBot 对话模型，未绑定用户则使用默认对话模型，绝不拿识图或后台模型硬回。</small>
             </label>
@@ -1753,7 +1753,7 @@
           <!-- 子面板 2：待刷新低质记忆 -->
           <div id="mem-pane-refresh" class="mem-pane" hidden>
             <div class="mem-toolbar">
-              <span class="muted-text text-sm" style="flex:1">仅筛选早期仅靠简介或低可信度理解的旧记录；重算失败时会自动保留原记忆，绝不覆盖损坏。</span>
+              <span class="muted-text text-sm mem-toolbar-note">仅筛选早期仅靠简介或低可信度理解的旧记录；重算失败时会自动保留原记忆，绝不覆盖损坏。</span>
               <button id="btn-refresh-candidates" type="button" class="btn btn-secondary btn-sm">扫描低质记忆</button>
             </div>
             <div id="refresh-candidates-list" class="mem-row-list">
@@ -1764,7 +1764,7 @@
           <!-- 子面板 3：被拦截记忆复核与门禁审计 -->
           <div id="mem-pane-rejected" class="mem-pane" hidden>
             <div class="mem-toolbar">
-              <span class="muted-text text-sm" style="flex:1">查看质量门禁与陪伴写回门禁的判定记录；若在设置中开启「保留被拦截摘要」，可在此一键恢复入库。</span>
+              <span class="muted-text text-sm mem-toolbar-note">查看质量门禁与陪伴写回门禁的判定记录；若在设置中开启「保留被拦截摘要」，可在此一键恢复入库。</span>
               <span id="collision-diag-summary" class="chip">重复冲突检查：0 组</span>
               <button id="btn-refresh-rejected" type="button" class="btn btn-secondary btn-sm">刷新拦截与审计</button>
             </div>
@@ -1955,7 +1955,7 @@
                 <label class="field llm-slot-card">
                   <span class="field-label">B 站评论区 @ 回复模型</span>
                   <select id="cfg-bili-reply-provider" class="select">
-                    <option value="">自动跟随对应私聊的 AstrBot 对话模型</option>
+                    <option value="">自动跟随私聊对话模型（推荐）</option>
                   </select>
                   <small id="cfg-bili-reply-provider-hint" class="field-hint">留空最省心：已绑定熟人自动沿用对应私聊的 AstrBot 对话模型，未绑定网友使用默认对话模型；与「03 口味、待看与 @ 互动」双向同步。</small>
                 </label>
@@ -1963,7 +1963,7 @@
                 <label class="field llm-slot-card">
                   <span class="field-label">向量语义检索模型（可选）</span>
                   <select id="cfg-embedding-provider" class="select" data-cfg="memory.embedding_provider_id">
-                    <option value="">自动使用 AstrBot 默认向量模型</option>
+                    <option value="">自动跟随默认向量模型</option>
                   </select>
                   <small id="embedding-availability-hint" class="field-hint">正在检测 AstrBot 已配置的文本向量模型…</small>
                 </label>
@@ -1975,8 +1975,8 @@
                   <span id="decision-provider-status-pill" class="mini-badge">检测中…</span>
                 </div>
                 <select id="cfg-decision-provider" class="select" data-cfg="decision.provider_id">
-                  <option value="">自动跟随 AstrBot 默认决策模型（推荐，未配置自动回退）</option>
-                  <option value="__off__">不启用决策模型（沿用原有模型与规则）</option>
+                  <option value="">自动跟随默认决策模型（推荐）</option>
+                  <option value="__off__">不启用（沿用原有模型与规则）</option>
                 </select>
                 <div class="decision-scenes-wrap" id="cfg-decision-scenes-wrap">
                   <span class="decision-scenes-label">启用加速场景（勾选即生效；未勾选或决策模型不可用时自动回退原有模型与规则）：</span>
@@ -2013,8 +2013,8 @@
                 <label class="field llm-slot-card">
                   <span class="field-label">① 看完后的口味偏好评价模型</span>
                   <select id="cfg-taste-provider" class="select" data-cfg="understanding.taste_provider_id">
-                    <option value="">随看视频模型同轮评价（默认，0 额外调用）</option>
-                    <option value="__chat__">跟随 AstrBot 当前对话模型二次精评</option>
+                    <option value="">同轮随视频大脑评价（默认）</option>
+                    <option value="__chat__">跟随当前对话模型二次精评</option>
                   </select>
                   <small class="field-hint">
                     <span class="hint-line hint-role"><em>作用</em>结合角色人格判断「超爱 / 喜欢 / 一般 / 不感冒」与喜欢理由</span>
@@ -2026,8 +2026,8 @@
                 <label class="field llm-slot-card">
                   <span class="field-label">② 自主刷视频前的语义挑片模型</span>
                   <select id="cfg-pick-provider" class="select" data-cfg="proactive.pick_provider_id">
-                    <option value="">关闭（仅规则初筛，默认 0 额外开销）</option>
-                    <option value="__chat__">跟随 AstrBot 当前对话模型按人格挑片</option>
+                    <option value="">关闭 · 仅规则初筛（默认）</option>
+                    <option value="__chat__">跟随当前对话模型按人格挑片</option>
                   </select>
                   <small class="field-hint">
                     <span class="hint-line hint-role"><em>作用</em>后台刷视频前从一批候选标题里挑出最合她胃口的那条</span>
@@ -2039,7 +2039,7 @@
                 <label class="field llm-slot-card">
                   <span class="field-label">③ 主动分享开场白文案模型</span>
                   <select id="cfg-share-copy-provider" class="select" data-cfg="proactive.share_copy_provider_id">
-                    <option value="">自动跟随 AstrBot 当前对话模型（推荐）</option>
+                    <option value="">自动跟随当前对话模型（推荐）</option>
                   </select>
                   <small class="field-hint">
                     <span class="hint-line hint-role"><em>作用</em>主动发 QQ 分享视频时，用自然口吻写安利开场白</span>
@@ -2050,7 +2050,7 @@
                 <label class="field llm-slot-card">
                   <span class="field-label">④ 跨视频主题知识汇总模型</span>
                   <select id="cfg-topic-provider" class="select" data-cfg="memory.topic_digest_provider_id">
-                    <option value="">自动跟随 AstrBot 默认对话模型（推荐）</option>
+                    <option value="">自动跟随默认对话模型（推荐）</option>
                   </select>
                   <small class="field-hint">
                     <span class="hint-line hint-role"><em>作用</em>把多条同主题看过的视频提炼成一张跨视频知识汇总卡</span>
@@ -3012,17 +3012,20 @@
                 </div>
               </div>
 
-              <div class="grid-4 settings-fields-row">
+              <div class="settings-fields-row">
                 <label class="field">
                   <span class="field-label">B 站视频发到 QQ 策略</span>
                   <select class="select" data-cfg="proactive.bilibili_qq_share_mode">
-                    <option value="smart_video_miniapp_link">智能三级：短视频直发 → 小程序卡片 → 链接（推荐）</option>
-                    <option value="smart_miniapp_video_link">小程序卡片优先：小程序卡片 → 短 MP4 → 链接</option>
-                    <option value="smart_video_or_link">短视频直发或纯净链接（跳过小程序卡片）</option>
+                    <option value="smart_video_miniapp_link">智能三级：视频 → 小程序 → 链接（推荐）</option>
+                    <option value="smart_miniapp_video_link">卡片优先：小程序 → 短视频 → 链接</option>
+                    <option value="smart_video_or_link">短视频直发或纯净链接（跳过卡片）</option>
                     <option value="link_only">始终发纯净链接 + 角色消息</option>
                     <option value="off">关闭 B 站自动发 QQ</option>
                   </select>
                 </label>
+              </div>
+
+              <div class="grid-3 settings-fields-row">
                 <label class="field">
                   <span class="field-label">QQ 直发视频时长上限</span>
                   <div class="input-unit-wrap">
@@ -3582,7 +3585,7 @@
                 </label>
               </div>
 
-              <div class="grid-4 settings-fields-row">
+              <div class="settings-fields-row">
                 <label class="field">
                   <span class="field-label">浏览器内核通道</span>
                   <select class="select" data-cfg="browser.channel">
@@ -3593,6 +3596,9 @@
                   </select>
                   <small class="field-hint">首选浏览器未安装时，会自动回退尝试本机其他 Chromium 浏览器。</small>
                 </label>
+              </div>
+
+              <div class="grid-3 settings-fields-row">
                 <label class="field">
                   <span class="field-label">浏览器闲置关闭</span>
                   <div class="input-unit-wrap">
