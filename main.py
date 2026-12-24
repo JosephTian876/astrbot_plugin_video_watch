@@ -53,7 +53,12 @@ if __package__:
         TopicDigestConfig,
         TopicDigestSynthesizer,
     )
-    from .video_watch.decision_client import AstrBotDecisionClient
+    from .video_watch.decision_client import (
+        ALL_DECISION_SCENES,
+        OFF_PROVIDER_SENTINELS,
+        VALID_DECISION_SCENES,
+        AstrBotDecisionClient,
+    )
     from .video_watch.media import (
         VideoUnderstandingEngine,
         async_media_workdir,
@@ -148,7 +153,12 @@ else:
         TopicDigestConfig,
         TopicDigestSynthesizer,
     )
-    from video_watch.decision_client import AstrBotDecisionClient
+    from video_watch.decision_client import (
+        ALL_DECISION_SCENES,
+        OFF_PROVIDER_SENTINELS,
+        VALID_DECISION_SCENES,
+        AstrBotDecisionClient,
+    )
     from video_watch.media import (
         VideoUnderstandingEngine,
         async_media_workdir,
@@ -1760,7 +1770,7 @@ class VideoWatchPlugin(Star):
     # Unified LLM Tools
     # ------------------------------------------------------------------
 
-    def _build_watch_tool_result(
+    async def _build_watch_tool_result(
         self,
         event: AstrMessageEvent,
         result: WatchResult,
@@ -1788,7 +1798,7 @@ class VideoWatchPlugin(Star):
                 contents: list[Any] = [TextContent(type="text", text=text)]
                 for thumb in result.thumb_paths[: min(2, self.reactive_config.max_chat_keyframes)]:
                     try:
-                        raw = thumb.read_bytes()
+                        raw = await asyncio.to_thread(thumb.read_bytes)
                         if raw:
                             contents.append(
                                 ImageContent(
@@ -1851,7 +1861,7 @@ class VideoWatchPlugin(Star):
                 source_channel="llm_tool",
                 collect_thumbs=True,
             )
-            return self._build_watch_tool_result(event, result)
+            return await self._build_watch_tool_result(event, result)
         except Exception as exc:
             logger.warning("[%s] video_watch tool failed: %s", PLUGIN_NAME, exc)
             return f"观看该视频作品失败：{exc}"
@@ -2044,6 +2054,119 @@ class VideoWatchPlugin(Star):
                     type(exc).__name__,
                 )
         return auth.get_media_headers(include_auth=True)
+
+    def laya_gate_status_snapshot(self) -> dict[str, Any]:
+        """Read-only duck-typed snapshot for ``private_companion`` Laya Control Center.
+
+        Strictly side-effect-free and secret-free; works even before full async boot.
+        """
+        raw_cfg = getattr(self, "config", None)
+        cfg_map = raw_cfg if isinstance(raw_cfg, Mapping) else {}
+        dec_cfg = cfg_map.get("decision") if isinstance(cfg_map.get("decision"), Mapping) else {}
+        rg_cfg = cfg_map.get("role_gate") if isinstance(cfg_map.get("role_gate"), Mapping) else {}
+
+        provider_id = str(dec_cfg.get("provider_id") or "").strip()
+        raw_scenes = dec_cfg.get("enabled_scenes")
+        if isinstance(raw_scenes, (list, tuple)):
+            seen: set[str] = set()
+            enabled_scenes: list[str] = []
+            for item in raw_scenes:
+                sc = str(item or "").strip().lower()
+                if sc in VALID_DECISION_SCENES and sc not in seen:
+                    seen.add(sc)
+                    enabled_scenes.append(sc)
+        else:
+            enabled_scenes = list(ALL_DECISION_SCENES)
+
+        dc = getattr(self, "decision_client", None)
+        if dc is not None and not provider_id:
+            provider_id = str(getattr(dc, "configured_provider_id", "") or "").strip()
+
+        provider_active = bool(provider_id and provider_id.lower() not in OFF_PROVIDER_SENTINELS)
+        gate_mode = str(rg_cfg.get("gate_mode") or "auto").strip().lower()
+        if gate_mode not in ("auto", "llm", "off"):
+            gate_mode = "auto"
+
+        return {
+            "detected": True,
+            "plugin_id": PLUGIN_NAME,
+            "source": "live_snapshot",
+            "decision_provider_id": provider_id,
+            "decision_enabled_scenes": enabled_scenes,
+            "decision_available_scenes": list(ALL_DECISION_SCENES),
+            "decision_enabled": bool(provider_active and enabled_scenes),
+            "role_gate_mode": gate_mode,
+            "allow_silent_browse": bool(rg_cfg.get("allow_silent_browse", True)),
+            "browse_only_when_shareable": bool(rg_cfg.get("browse_only_when_shareable", False)),
+            "config_path": "decision.provider_id",
+            "deep_link": "?config_path=decision.provider_id",
+        }
+
+    async def update_laya_gate_settings(self, updates: Mapping[str, Any]) -> dict[str, Any]:
+        """Safely update decision / role_gate Laya settings and return fresh status snapshot."""
+        req = dict(updates or {})
+
+        dec_patch: dict[str, Any] = {}
+        rg_patch: dict[str, Any] = {}
+
+        if "decision_provider_id" in req or "provider_id" in req:
+            raw_pid = req.get("decision_provider_id", req.get("provider_id"))
+            dec_patch["provider_id"] = str(raw_pid or "").strip()
+
+        if "decision_enabled_scenes" in req or "enabled_scenes" in req:
+            raw_scenes = req.get("decision_enabled_scenes", req.get("enabled_scenes"))
+            if isinstance(raw_scenes, (list, tuple)):
+                seen: set[str] = set()
+                cleaned: list[str] = []
+                for item in raw_scenes:
+                    sc = str(item or "").strip().lower()
+                    if sc in VALID_DECISION_SCENES and sc not in seen:
+                        seen.add(sc)
+                        cleaned.append(sc)
+                dec_patch["enabled_scenes"] = cleaned
+
+        if "role_gate_mode" in req or "gate_mode" in req:
+            raw_mode = str(req.get("role_gate_mode", req.get("gate_mode")) or "").strip().lower()
+            if raw_mode in ("auto", "llm", "off"):
+                rg_patch["gate_mode"] = raw_mode
+
+        if "allow_silent_browse" in req and isinstance(req["allow_silent_browse"], bool):
+            rg_patch["allow_silent_browse"] = req["allow_silent_browse"]
+
+        if "browse_only_when_shareable" in req and isinstance(req["browse_only_when_shareable"], bool):
+            rg_patch["browse_only_when_shareable"] = req["browse_only_when_shareable"]
+
+        patch: dict[str, dict[str, Any]] = {}
+        if dec_patch:
+            patch["decision"] = dec_patch
+        if rg_patch:
+            patch["role_gate"] = rg_patch
+
+        if patch:
+            web_api = getattr(self, "web_api", None)
+            apply_patch = getattr(web_api, "_apply_config_patch", None) if web_api is not None else None
+            if callable(apply_patch):
+                await apply_patch(patch)
+            else:
+                target_cfg = getattr(self, "config", None)
+                if not isinstance(target_cfg, Mapping):
+                    target_cfg = {}
+                    self.config = target_cfg
+                for sec_name, sec_clean in patch.items():
+                    existing = target_cfg.get(sec_name)
+                    if not isinstance(existing, dict):
+                        existing = {}
+                        target_cfg[sec_name] = existing
+                    existing.update(sec_clean)
+                saver = getattr(target_cfg, "save_config", None)
+                if callable(saver):
+                    await asyncio.to_thread(saver)
+                reloader = getattr(self, "apply_config_update", None)
+                if callable(reloader):
+                    res = reloader()
+                    if inspect.isawaitable(res):
+                        await res
+        return self.laya_gate_status_snapshot()
 
     @filter.llm_tool(name="rewatch_video_segment")
     async def rewatch_video_segment(

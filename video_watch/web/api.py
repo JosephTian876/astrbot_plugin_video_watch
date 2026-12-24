@@ -29,6 +29,10 @@ from uuid import uuid4
 from astrbot.api import logger
 
 from ..decision_client import inspect_decision_providers
+from ..media.understand import (
+    infer_provider_modalities,
+    provider_is_vision_recommended,
+)
 from ..models import (
     ALL_DECISION_SCENES,
     UNLIMITED_CAP,
@@ -173,26 +177,6 @@ PRESET_DEFINITIONS: dict[str, dict[str, Any]] = {
 _LEGACY_PRESET_ALIASES: dict[str, str] = {
     "dual_dm_companion": "card_dm_chat_qq",
 }
-
-_VISION_HINT_TOKENS: tuple[str, ...] = (
-    "gemini",
-    "gpt-4o",
-    "gpt-4.1",
-    "gpt-5",
-    "claude-3",
-    "claude-4",
-    "claude-sonnet",
-    "claude-opus",
-    "qwen-vl",
-    "qwen2-vl",
-    "qwen2.5-vl",
-    "glm-4v",
-    "glm-5",
-    "vl",
-    "vision",
-    "deepseek-v4",
-    "kimi",
-)
 
 
 def _format_provider_label(pid: Any, model: Any = "", *, include_plain_source: bool = False) -> str:
@@ -899,32 +883,8 @@ def _wrap_handler(handler: Callable[..., Any]) -> Callable[..., Any]:
 
 
 def _read_provider_modalities(prov: Any) -> list[str]:
-    """Best-effort inspect modalities supported by an AstrBot Provider instance."""
-    for attr in ("modalities", "supported_modalities"):
-        raw = getattr(prov, attr, None)
-        if isinstance(raw, (list, tuple, set)):
-            vals = [str(x).strip().lower() for x in raw if str(x).strip()]
-            if vals:
-                return vals
-    cfg = getattr(prov, "provider_config", None)
-    if isinstance(cfg, Mapping):
-        raw = cfg.get("modalities")
-        if isinstance(raw, (list, tuple, set)):
-            vals = [str(x).strip().lower() for x in raw if str(x).strip()]
-            if vals:
-                return vals
-    meta = prov.meta() if callable(getattr(prov, "meta", None)) else None
-    model_name = str(
-        (cfg.get("model_config", {}) if isinstance(cfg, Mapping) else {}).get("model", "")
-        or getattr(prov, "model_name", "")
-        or getattr(meta, "model", "")
-        or ""
-    ).lower()
-    if any(tok in model_name for tok in _VISION_HINT_TOKENS):
-        if "gemini" in model_name:
-            return ["text", "image", "video", "audio"]
-        return ["text", "image"]
-    return ["text"]
+    """Delegate modality inspection to `understand.infer_provider_modalities` (single source of truth)."""
+    return infer_provider_modalities(prov)
 
 
 def _extract_provider_info(prov: Any, *, active_id: str = "") -> dict[str, Any]:
@@ -942,11 +902,7 @@ def _extract_provider_info(prov: Any, *, active_id: str = "") -> dict[str, Any]:
         or ""
     ).strip()
     modalities = _read_provider_modalities(prov)
-    recommended = bool(
-        "video" in modalities
-        or "image" in modalities
-        or any(tok in model.lower() for tok in _VISION_HINT_TOKENS)
-    )
+    recommended = provider_is_vision_recommended(prov)
     return {
         "id": pid,
         "model": model,
@@ -968,6 +924,7 @@ class VideoWatchWebAPI:
     ) -> None:
         self.plugin = plugin
         self._request_getter = request_getter or _get_astrbot_web_request
+        self._config_lock = asyncio.Lock()
         self._registered_routes: list[tuple[str, object]] = []
         self._bili_qr_sessions: dict[str, dict[str, Any]] = {}
         self._douyin_qr_sessions: dict[str, dict[str, Any]] = {}
@@ -1144,7 +1101,12 @@ class VideoWatchWebAPI:
             merged[sec_name] = sec_out
         return merged
 
-    def _sync_douyin_platform_config(self, douyin_dm_cfg: Mapping[str, Any]) -> None:
+    def _sync_douyin_platform_config(
+        self,
+        douyin_dm_cfg: Mapping[str, Any],
+        *,
+        save_sync: bool = True,
+    ) -> Callable[[], Any] | None:
         """Sync `douyin_dm` settings to AstrBot's `platform` `douyin` entry and live adapter config."""
         watched = [
             str(x).strip()
@@ -1154,6 +1116,7 @@ class VideoWatchWebAPI:
         active_poll = _safe_int(douyin_dm_cfg.get("active_poll_seconds"), 4, lo=1, hi=300)
         idle_poll = _safe_int(douyin_dm_cfg.get("idle_poll_seconds"), 18, lo=2, hi=600)
 
+        pending_core_saver: Callable[[], Any] | None = None
         ctx = getattr(self.plugin, "context", None)
         get_cfg = getattr(ctx, "get_config", None) if ctx is not None else None
         if callable(get_cfg):
@@ -1171,7 +1134,10 @@ class VideoWatchWebAPI:
                     if changed:
                         save_core = getattr(core_cfg, "save_config", None)
                         if callable(save_core):
-                            save_core()
+                            if save_sync:
+                                save_core()
+                            else:
+                                pending_core_saver = save_core
             except Exception as exc:
                 logger.debug("Syncing douyin_dm to core platform config skipped: %s", exc)
 
@@ -1201,8 +1167,13 @@ class VideoWatchWebAPI:
                 inst_cfg["watched_conversations"] = list(watched)
                 inst_cfg["active_poll_seconds"] = active_poll
                 inst_cfg["idle_poll_seconds"] = idle_poll
+        return pending_core_saver
 
     async def _apply_config_patch(self, patch: Mapping[str, Any]) -> dict[str, Any]:
+        async with self._config_lock:
+            return await self._apply_config_patch_unlocked(patch)
+
+    async def _apply_config_patch_unlocked(self, patch: Mapping[str, Any]) -> dict[str, Any]:
         # Phase 1: strictly validate and coerce ALL incoming values BEFORE mutating plugin.config
         validated: dict[str, dict[str, Any]] = {}
         for sec_name, sec_patch in patch.items():
@@ -1235,11 +1206,15 @@ class VideoWatchWebAPI:
 
         saver = getattr(target_cfg, "save_config", None)
         if callable(saver):
-            saver()
+            await asyncio.to_thread(saver)
 
         if "douyin_dm" in validated:
             merged_now = self._build_full_config_view()
-            self._sync_douyin_platform_config(merged_now.get("douyin_dm", {}))
+            core_saver = self._sync_douyin_platform_config(
+                merged_now.get("douyin_dm", {}), save_sync=False
+            )
+            if callable(core_saver):
+                await asyncio.to_thread(core_saver)
 
         reloader = getattr(self.plugin, "apply_config_update", None)
         if callable(reloader):

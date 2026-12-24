@@ -753,6 +753,8 @@ def get_provider_modalities(provider: Any) -> set[str] | None:
     if raw is None:
         raw = getattr(provider, "modalities", None)
     if raw is None:
+        raw = getattr(provider, "supported_modalities", None)
+    if raw is None:
         meta_fn = getattr(provider, "meta", None)
         if callable(meta_fn):
             try:
@@ -840,6 +842,80 @@ def provider_supports_video(provider: Any) -> bool:
 def provider_supports_audio(provider: Any) -> bool:
     modalities = get_provider_modalities(provider)
     return modalities is None or "audio" in modalities
+
+
+_CANONICAL_MODALITY_ORDER: tuple[str, ...] = ("text", "image", "vision", "video", "audio")
+
+
+def infer_provider_modalities(provider: Any) -> list[str]:
+    """Single source of truth for provider modality detection across UI and runtime.
+
+    Prioritizes explicit host provider metadata (`modalities`, `supported_modalities`,
+    `supports_vision`/`supports_video`), and otherwise classifies model names using the
+    exact `_MULTIMODAL_NAME_RE` and `_TEXT_ONLY_MODEL_RE` rules enforced at runtime so
+    the dashboard never recommends pure-text models (such as `kimi-k2` or `deepseek-v4`)
+    that runtime video understanding rejects.
+    """
+    explicit_vision = _explicit_provider_flag(provider, "supports_vision", "vision")
+    explicit_video = _explicit_provider_flag(provider, "supports_video", "video")
+    declared = get_provider_modalities(provider)
+
+    if declared is not None:
+        mods = set(declared)
+        if explicit_vision is False:
+            mods.discard("image")
+            mods.discard("vision")
+            mods.discard("video")
+        elif explicit_vision is True:
+            mods.add("image")
+        if explicit_video is False:
+            mods.discard("video")
+        elif explicit_video is True:
+            mods.add("video")
+        if not mods:
+            mods.add("text")
+        ordered = [m for m in _CANONICAL_MODALITY_ORDER if m in mods]
+        ordered.extend(sorted(m for m in mods if m not in _CANONICAL_MODALITY_ORDER))
+        return ordered
+
+    if explicit_vision is False:
+        return ["text"]
+
+    model_name = _get_provider_model(provider).lower()
+    if is_known_text_only_model(provider):
+        return ["text"]
+
+    if is_gemini_native_provider(provider) or "gemini" in model_name:
+        mods_list = ["text", "image", "video", "audio"]
+        if explicit_video is False:
+            mods_list.remove("video")
+        return mods_list
+
+    if explicit_vision is True or (model_name and _MULTIMODAL_NAME_RE.search(model_name)):
+        mods_list = ["text", "image"]
+        if explicit_video is True or (
+            explicit_video is not False
+            and any(tok in model_name for tok in ("video", "omni"))
+        ):
+            mods_list.append("video")
+        return mods_list
+
+    return ["text"]
+
+
+def provider_is_vision_recommended(provider: Any) -> bool:
+    """Return True iff the provider is genuinely vision/multimodal-capable for video understanding."""
+    if _explicit_provider_flag(provider, "supports_vision", "vision") is False:
+        return False
+    modalities = infer_provider_modalities(provider)
+    if "video" in modalities or "image" in modalities or "vision" in modalities:
+        # Guard OpenAI-compat templates whose static `["text", "image"]` list masks a known
+        # pure-text model name (consistent with `provider_supports_video`).
+        model_name = _get_provider_model(provider)
+        if model_name and _is_known_text_only_name(model_name):
+            return False
+        return True
+    return False
 
 
 def is_gemini_native_provider(provider: Any) -> bool:
@@ -1696,20 +1772,9 @@ def _parse_taste_reason(raw: Any, *, max_chars: int = 120) -> str:
 _AFFINITY_EXACT_MAP: dict[str, str] = {
     "love": "love",
     "strongly_like": "love",
-    "adore": "love",
-    "favorite": "love",
     "like": "like",
-    "enjoy": "like",
-    "positive": "like",
     "neutral": "neutral",
-    "mid": "neutral",
-    "meh": "neutral",
-    "average": "neutral",
-    "ok": "neutral",
     "dislike": "dislike",
-    "hate": "dislike",
-    "skip": "dislike",
-    "negative": "dislike",
     "not_interested": "dislike",
 }
 _AFFINITY_DISLIKE_CN: tuple[str, ...] = (
@@ -1722,40 +1787,26 @@ _AFFINITY_DISLIKE_CN: tuple[str, ...] = (
     "不感兴趣",
     "讨厌",
     "反感",
-    "踩雷",
-    "不想看",
 )
 _AFFINITY_LOVE_CN: tuple[str, ...] = (
     "超爱",
     "超喜欢",
     "很喜欢",
     "非常喜欢",
-    "太喜欢",
     "特别喜欢",
-    "挚爱",
-    "心头好",
-    "强烈推荐",
     "最爱",
-    "真爱",
 )
 _AFFINITY_LIKE_CN: tuple[str, ...] = (
     "喜欢",
     "合胃口",
-    "挺好",
-    "还不错",
     "不错",
     "感兴趣",
-    "有兴趣",
 )
 _AFFINITY_NEUTRAL_CN: tuple[str, ...] = (
     "一般",
     "中立",
     "还行",
     "普通",
-    "还好",
-    "平平",
-    "中规中矩",
-    "无所谓",
 )
 
 
