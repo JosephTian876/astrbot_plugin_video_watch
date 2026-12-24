@@ -2189,10 +2189,15 @@ class VideoWatchPlugin(Star):
         async with async_media_workdir(self.watch_config.temp_dir or None) as workdir:
             video_dst = workdir / f"rewatch_{platform}_{media.media_id}.mp4"
             try:
+                rewatch_max_bytes = (
+                    -1
+                    if self.watch_config.max_download_bytes <= 0
+                    else max(self.watch_config.max_download_bytes, 40_000_000)
+                )
                 video_path = await provider.download_video(
                     media,
                     video_dst,
-                    max_bytes=max(self.watch_config.max_download_bytes, 40_000_000),
+                    max_bytes=rewatch_max_bytes,
                     prefer_lowbr=self.watch_config.prefer_lowbr,
                 )
             except Exception as exc:
