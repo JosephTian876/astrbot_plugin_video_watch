@@ -94,6 +94,29 @@ MAX_THOUGHT_SUMMARY_CHARS = 4000
 MAX_ROLE_INSTRUCTION_CHARS = 65536
 SOURCE_TTL_MINUTES = 10
 
+_PROACTIVE_POLICY_SKIP_TOKENS: tuple[str, ...] = (
+    "budget",
+    "quiet",
+    "denied",
+    "disabled",
+    "cooldown",
+    "preference",
+    "no_feasible",
+    "skipped",
+    "concurrency",
+    "lane_full",
+    "lane_busy",
+    "conversation_active",
+    "unanswered_paused",
+    "persona_review",
+)
+
+
+def _is_proactive_policy_skip(code: str | None) -> bool:
+    """Return True when a companion proactive rejection code represents a policy/lane skip."""
+    low = str(code or "").strip().lower()
+    return bool(low) and any(token in low for token in _PROACTIVE_POLICY_SKIP_TOKENS)
+
 
 def redact_identifier(raw: str | None) -> str:
     """Mask sensitive user IDs or UMO session tails for safe logs and status reports."""
@@ -2892,27 +2915,23 @@ class CompanionBridge:
 
                     if stop_code:
                         code_str = str(stop_code)
-                        is_policy_skip = any(
-                            token in code_str.lower()
-                            for token in (
-                                "budget",
-                                "quiet",
-                                "denied",
-                                "disabled",
-                                "cooldown",
-                                "preference",
-                                "skipped",
-                                "concurrency",
-                                "lane_full",
-                                "conversation_active",
-                                "unanswered_paused",
-                                "persona_review",
-                            )
-                        )
+                        is_policy_skip = _is_proactive_policy_skip(code_str)
                         if is_policy_skip:
                             skipped += 1
+                            logger.info(
+                                "Path 1A proactive share skipped for target %s: reason=%s task_id=%s",
+                                redacted,
+                                code_str,
+                                task_id or "-",
+                            )
                         else:
                             failed += 1
+                            logger.warning(
+                                "Path 1A proactive share rejected for target %s: reason=%s task_id=%s",
+                                redacted,
+                                code_str,
+                                task_id or "-",
+                            )
                         outcomes.append(
                             ShareTargetOutcome(
                                 target_redacted=redacted,
@@ -2928,14 +2947,21 @@ class CompanionBridge:
                         )
                     elif result_ref.startswith("pre-compose-skip:"):
                         gate_name = result_ref.split(":", 1)[1].strip() or "unknown"
+                        skip_reason = f"pre_compose_skip:{gate_name}"
                         skipped += 1
+                        logger.info(
+                            "Path 1A proactive share skipped for target %s: reason=%s task_id=%s",
+                            redacted,
+                            skip_reason,
+                            task_id or "-",
+                        )
                         outcomes.append(
                             ShareTargetOutcome(
                                 target_redacted=redacted,
                                 channel="private_companion",
                                 accepted=False,
                                 skipped=True,
-                                reason=f"pre_compose_skip:{gate_name}",
+                                reason=skip_reason,
                                 source_id=source_id,
                                 opportunity_id=opp_id,
                                 task_id=task_id,
@@ -2946,6 +2972,11 @@ class CompanionBridge:
                     elif result_ref.startswith("contact-skipped:"):
                         skipped_cid = result_ref.split(":", 1)[1].strip()
                         skipped += 1
+                        logger.info(
+                            "Path 1A proactive share skipped for target %s: reason=contact_skipped_by_companion task_id=%s",
+                            redacted,
+                            task_id or "-",
+                        )
                         outcomes.append(
                             ShareTargetOutcome(
                                 target_redacted=redacted,
@@ -2977,25 +3008,21 @@ class CompanionBridge:
                         )
                 else:
                     err_code = _extract_outcome_error(result)
-                    is_policy_skip = any(
-                        token in err_code.lower()
-                        for token in (
-                            "budget",
-                            "quiet",
-                            "denied",
-                            "disabled",
-                            "cooldown",
-                            "preference",
-                            "no_feasible",
-                            "conversation_active",
-                            "unanswered_paused",
-                            "persona_review",
-                        )
-                    )
+                    is_policy_skip = _is_proactive_policy_skip(err_code)
                     if is_policy_skip:
                         skipped += 1
+                        logger.info(
+                            "Path 1A proactive share skipped for target %s: reason=%s",
+                            redacted,
+                            err_code,
+                        )
                     else:
                         failed += 1
+                        logger.warning(
+                            "Path 1A proactive share failed for target %s: reason=%s",
+                            redacted,
+                            err_code,
+                        )
                     outcomes.append(
                         ShareTargetOutcome(
                             target_redacted=redacted,

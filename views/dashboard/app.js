@@ -466,8 +466,15 @@
     return "";
   }
 
-  function labelHistoryState(state) {
-    const raw = String(state || "").toLowerCase();
+  function labelHistoryState(state, verificationStatus) {
+    const raw = String(state || "").trim().toLowerCase();
+    const verify = String(verificationStatus || "").trim().toLowerCase();
+    if (raw === "shared" && (verify === "pending" || verify === "under_review")) {
+      return { text: "评论核验中", cls: "pill-info" };
+    }
+    if (raw === "watched" && (verify === "shadow_hidden" || verify === "deleted_or_filtered")) {
+      return { text: "评论被吞 · 未送达", cls: "pill-danger" };
+    }
     if (raw === "watched_silent" || raw.includes("silent")) return { text: "静默自刷", cls: "pill-info" };
     if (raw.includes("share") || raw === "sent") return { text: "已分享", cls: "pill-success" };
     if (raw.includes("watch") || raw.includes("digest") || raw.includes("done") || raw.includes("cache")) {
@@ -8197,7 +8204,7 @@
 
     const plat = item.platform === "douyin" ? "douyin" : "bilibili";
     const tagCls = plat === "douyin" ? "tag-douyin" : "tag-bilibili";
-    const stBadge = labelHistoryState(item.state);
+    const stBadge = labelHistoryState(item.state, item.comment_verification_status);
     const affBadge = renderPersonaAffinityBadge(item.persona_affinity);
     const hasScore = item.self_score !== null && item.self_score !== undefined && Number.isFinite(Number(item.self_score));
     const scoreNum = hasScore ? Number(item.self_score) : 0;
@@ -8286,7 +8293,7 @@
       container.innerHTML = filtered.map((item) => {
         const plat = item.platform === "douyin" ? "douyin" : "bilibili";
         const tagCls = plat === "douyin" ? "tag-douyin" : "tag-bilibili";
-        const stBadge = labelHistoryState(item.state);
+        const stBadge = labelHistoryState(item.state, item.comment_verification_status);
         const isFailed = String(item.state || "").toLowerCase() === "failed";
         const href = safeHttpUrl(item.share_url);
         const coverUrl = normalizeCoverUrl(item.cover_url);
@@ -8355,7 +8362,7 @@
     container.innerHTML = filtered.map((item) => {
       const plat = item.platform === "douyin" ? "douyin" : "bilibili";
       const tagCls = plat === "douyin" ? "tag-douyin" : "tag-bilibili";
-      const stBadge = labelHistoryState(item.state);
+      const stBadge = labelHistoryState(item.state, item.comment_verification_status);
       const isFailed = String(item.state || "").toLowerCase() === "failed";
       const href = safeHttpUrl(item.share_url);
       const dur = formatDuration(item.duration_s);

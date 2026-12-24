@@ -1244,6 +1244,142 @@ class ProactiveBrowseOrchestrator:
         self._rcmd_fresh_idx: int = 0
         self._last_archive_day: str = ""
         self._last_expiring_watchlist_nudges: list[dict[str, Any]] = []
+        self._pending_share_commit_event: asyncio.Event | None = None
+
+    def _current_usage_date(self) -> str:
+        """Return today's local usage date key aligned with `self.store._date_fn`."""
+        date_fn = getattr(self.store, "_date_fn", None)
+        if callable(date_fn):
+            try:
+                val = str(date_fn() or "").strip()
+                if val:
+                    return val
+            except Exception:
+                pass
+        return time.strftime("%Y-%m-%d", time.localtime(self._wall_now()))
+
+    @staticmethod
+    def _format_channel_outcomes_summary(outcomes: Sequence[ShareTargetOutcome]) -> str:
+        """Format compact per-channel delivery summary (no PII) for logs & diagnostics."""
+        parts: list[str] = []
+        seen: set[str] = set()
+        for item in outcomes or ():
+            ch = str(getattr(item, "channel", "") or "unknown").strip()
+            reason = str(getattr(item, "reason", "") or "").strip()[:120]
+            if getattr(item, "accepted", False):
+                entry = f"{ch}=ok" if (not reason or reason == "ok") else f"{ch}=ok({reason})"
+            elif getattr(item, "skipped", False):
+                entry = f"{ch}=skipped({reason or 'skipped'})"
+            else:
+                entry = f"{ch}=failed({reason or 'failed'})"
+            if entry not in seen:
+                seen.add(entry)
+                parts.append(entry)
+        return ", ".join(parts)
+
+    @staticmethod
+    def _extract_non_accepted_channel_issues(
+        share_outcome: ShareOutcome | None,
+    ) -> list[dict[str, str]]:
+        """Extract deduplicated non-accepted per-channel status & reason entries."""
+        if share_outcome is None:
+            return []
+        issues: list[dict[str, str]] = []
+        seen: set[tuple[str, str, str]] = set()
+        for item in getattr(share_outcome, "outcomes", ()) or ():
+            if getattr(item, "accepted", False):
+                continue
+            ch = str(getattr(item, "channel", "") or "unknown").strip()
+            st = "skipped" if getattr(item, "skipped", False) else "failed"
+            rsn = str(getattr(item, "reason", "") or st).strip()[:160]
+            sig = (ch, st, rsn)
+            if sig not in seen:
+                seen.add(sig)
+                issues.append({"channel": ch, "status": st, "reason": rsn})
+        if (
+            not issues
+            and not getattr(share_outcome, "accepted", False)
+            and str(getattr(share_outcome, "reason", "") or "").strip()
+        ):
+            st = "skipped" if getattr(share_outcome, "failed_count", 0) == 0 else "failed"
+            issues.append(
+                {
+                    "channel": str(getattr(share_outcome, "channel", "") or "unknown").strip(),
+                    "status": st,
+                    "reason": str(share_outcome.reason).strip()[:160],
+                }
+            )
+        return issues
+
+    @classmethod
+    def _summarize_run_result_channels(cls, result: BrowseRunResult) -> str:
+        """Build `channels=...` summary string whenever any enabled channel failed or skipped."""
+        share_out = getattr(result, "share_outcome", None)
+        if share_out is not None:
+            outcomes = getattr(share_out, "outcomes", None) or []
+            if any(not getattr(o, "accepted", False) for o in outcomes):
+                return cls._format_channel_outcomes_summary(outcomes)
+            if (
+                not getattr(share_out, "accepted", False)
+                and str(getattr(share_out, "channel", "") or "") not in ("", "none")
+            ):
+                st = "skipped" if getattr(share_out, "failed_count", 0) == 0 else "failed"
+                return f"{share_out.channel}={st}({share_out.reason or st})"
+        item_summaries: list[str] = []
+        for s_item in getattr(result, "session_items", ()) or ():
+            if not isinstance(s_item, Mapping):
+                continue
+            s_summary = str(s_item.get("channel_summary") or "").strip()
+            if s_summary and s_summary not in item_summaries:
+                item_summaries.append(s_summary)
+        return "; ".join(item_summaries)
+
+    @staticmethod
+    def _schedule_verifier_compat(
+        verifier: Any,
+        *,
+        oid: int,
+        rpid: int,
+        reply_type: int,
+        bvid: str,
+        owner_mid: str,
+        at_verified: bool,
+        media_key: str,
+        sole_comment_at_share: bool,
+        share_date: str,
+        ready_event: asyncio.Event | None,
+    ) -> Any:
+        """Invoke `verifier.schedule_verification` with optional Issue #59 kwargs safely."""
+        base_kwargs: dict[str, Any] = {
+            "oid": oid,
+            "rpid": rpid,
+            "reply_type": reply_type,
+            "bvid": bvid,
+            "owner_mid": owner_mid,
+            "at_verified": at_verified,
+        }
+        ext_kwargs: dict[str, Any] = {
+            "media_key": media_key,
+            "sole_comment_at_share": bool(sole_comment_at_share),
+            "share_date": share_date,
+        }
+        if ready_event is not None:
+            ext_kwargs["ready_event"] = ready_event
+        fn = verifier.schedule_verification
+        try:
+            params = inspect.signature(fn).parameters
+            has_varkw = any(
+                p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+            )
+            if has_varkw:
+                return fn(**base_kwargs, **ext_kwargs)
+            call_kwargs = dict(base_kwargs)
+            for k, v in ext_kwargs.items():
+                if k in params:
+                    call_kwargs[k] = v
+            return fn(**call_kwargs)
+        except (TypeError, ValueError):
+            return fn(**base_kwargs)
 
     def set_topic_synthesizer(self, synthesizer: Any | None) -> None:
         """Attach or replace the optional cross-video topic digest synthesizer."""
@@ -2086,15 +2222,28 @@ class ProactiveBrowseOrchestrator:
                     )
                     if not bool(getattr(result, "dry_run", False)):
                         self._apply_post_run_recheck_floor(result)
-                    logger.info(
-                        "Scheduled video browse finished: status=%s discovered=%d triaged=%d watched=%d shared=%d next_recheck=%sm",
-                        result.status,
-                        result.candidates_discovered,
-                        result.candidates_after_triage,
-                        result.watched_count,
-                        result.shared_count,
-                        self._next_recheck_minutes or self.proactive_config.interval_minutes,
-                    )
+                    ch_summary = self._summarize_run_result_channels(result)
+                    if ch_summary:
+                        logger.info(
+                            "Scheduled video browse finished: status=%s discovered=%d triaged=%d watched=%d shared=%d next_recheck=%sm channels=%s",
+                            result.status,
+                            result.candidates_discovered,
+                            result.candidates_after_triage,
+                            result.watched_count,
+                            result.shared_count,
+                            self._next_recheck_minutes or self.proactive_config.interval_minutes,
+                            ch_summary,
+                        )
+                    else:
+                        logger.info(
+                            "Scheduled video browse finished: status=%s discovered=%d triaged=%d watched=%d shared=%d next_recheck=%sm",
+                            result.status,
+                            result.candidates_discovered,
+                            result.candidates_after_triage,
+                            result.watched_count,
+                            result.shared_count,
+                            self._next_recheck_minutes or self.proactive_config.interval_minutes,
+                        )
                 except asyncio.CancelledError:
                     raise
                 except Exception:
@@ -2808,6 +2957,9 @@ class ProactiveBrowseOrchestrator:
         bypass_score_floor: bool = False,
         skip_duplicate_check: bool = False,
         bypass_min_interval: bool = False,
+        media_key: str = "",
+        sole_comment_at_share: bool = False,
+        share_date: str = "",
         _lock_held: bool = False,
     ) -> dict[str, Any]:
         """Core single-attempt Bilibili comment `@` posting with dedup & pending_reconcile protection."""
@@ -2821,10 +2973,18 @@ class ProactiveBrowseOrchestrator:
                     bypass_score_floor=bypass_score_floor,
                     skip_duplicate_check=skip_duplicate_check,
                     bypass_min_interval=bypass_min_interval,
+                    media_key=media_key,
+                    sole_comment_at_share=sole_comment_at_share,
+                    share_date=share_date,
                     _lock_held=True,
                 )
         pcfg = self.proactive_config
         base_bvid = _strip_page_suffix(digest.media_id or _digest_media_id(digest))
+        eff_media_key = (
+            str(media_key or getattr(digest, "media_key", "") or "").strip()
+            or (f"bilibili:{base_bvid}" if base_bvid else "")
+        )
+        eff_share_date = str(share_date or "").strip() or self._current_usage_date()
 
         def _wrap(
             outcome: ShareTargetOutcome,
@@ -3249,6 +3409,9 @@ class ProactiveBrowseOrchestrator:
                             "at_verified": at_verified,
                             "status": init_status,
                             "note": init_note,
+                            "media_key": eff_media_key,
+                            "sole_share": bool(sole_comment_at_share),
+                            "share_date": eff_share_date,
                         }
                     )
                 except Exception:
@@ -3259,15 +3422,21 @@ class ProactiveBrowseOrchestrator:
                     verifier = CommentVisibilityVerifier(
                         self.bili_comment_client,
                         store=self.store,
+                        risk_hub=self.risk_hub,
                     )
                     self.comment_verifier = verifier
-                verifier.schedule_verification(
+                self._schedule_verifier_compat(
+                    verifier,
                     oid=oid,
                     rpid=rpid,
                     reply_type=1,
                     bvid=base_bvid or digest.media_id,
                     owner_mid=owner_mid,
                     at_verified=at_verified,
+                    media_key=eff_media_key,
+                    sole_comment_at_share=bool(sole_comment_at_share),
+                    share_date=eff_share_date,
+                    ready_event=getattr(self, "_pending_share_commit_event", None),
                 )
                 verification_status = "under_review" if t0_under_review else "scheduled"
             elif t0_reply_state == 0:
@@ -3302,6 +3471,9 @@ class ProactiveBrowseOrchestrator:
         comment_text: str = "",
         bypass_score_floor: bool = False,
         skip_duplicate_check: bool = False,
+        media_key: str = "",
+        sole_comment_at_share: bool = False,
+        share_date: str = "",
     ) -> ShareTargetOutcome:
         """Optionally recommend a high-scoring Bilibili video by real `@` mention in its comment section.
 
@@ -3319,6 +3491,9 @@ class ProactiveBrowseOrchestrator:
             comment_text=comment_text,
             bypass_score_floor=bypass_score_floor,
             skip_duplicate_check=skip_duplicate_check,
+            media_key=media_key,
+            sole_comment_at_share=sole_comment_at_share,
+            share_date=share_date,
         )
         return detail["outcome"]
 
@@ -3786,16 +3961,45 @@ class ProactiveBrowseOrchestrator:
                 remaining_daily_quota=eff_remaining,
             )
 
-        detail = await self._execute_bili_comment_at(
-            digest,
-            comment_text=body_text,
-            bypass_score_floor=True,
-            skip_duplicate_check=True,
-            bypass_min_interval=(self.risk_hub is None),
-            _lock_held=True,
-        )
-        outcome: ShareTargetOutcome = detail["outcome"]
-        final_text = str(detail.get("comment_text") or preview_msg)
+        commit_ev = asyncio.Event()
+        self._pending_share_commit_event = commit_ev
+        try:
+            detail = await self._execute_bili_comment_at(
+                digest,
+                comment_text=body_text,
+                bypass_score_floor=True,
+                skip_duplicate_check=True,
+                bypass_min_interval=(self.risk_hub is None),
+                media_key=mkey or digest.media_key,
+                sole_comment_at_share=True,
+                share_date=self._current_usage_date(),
+                _lock_held=True,
+            )
+            outcome: ShareTargetOutcome = detail["outcome"]
+            final_text = str(detail.get("comment_text") or preview_msg)
+            is_accepted_post = (
+                outcome.accepted
+                and not (detail.get("pending_reconcile") or outcome.reason == "pending_reconcile")
+                and str(detail.get("verification_status") or "") != "shadow_hidden"
+            )
+            if is_accepted_post:
+                eff_author_id = self._resolve_author_id(digest=digest)
+                await self._safe_mark_shared(
+                    mkey or digest.media_key,
+                    platform="bilibili",
+                    digest=digest,
+                    content_hash=make_content_hash(
+                        digest.author_name,
+                        digest.title_or_desc,
+                        author_id=eff_author_id,
+                    ),
+                    author_id=eff_author_id,
+                )
+                await self.store.increment_usage(shares=1)
+        finally:
+            commit_ev.set()
+            if self._pending_share_commit_event is commit_ev:
+                self._pending_share_commit_event = None
 
         if detail.get("pending_reconcile") or outcome.reason == "pending_reconcile":
             return _result(
@@ -3845,19 +4049,6 @@ class ProactiveBrowseOrchestrator:
                 remaining_daily_quota=eff_remaining,
             )
 
-        eff_author_id = self._resolve_author_id(digest=digest)
-        await self._safe_mark_shared(
-            mkey or digest.media_key,
-            platform="bilibili",
-            digest=digest,
-            content_hash=make_content_hash(
-                digest.author_name,
-                digest.title_or_desc,
-                author_id=eff_author_id,
-            ),
-            author_id=eff_author_id,
-        )
-        await self.store.increment_usage(shares=1)
         await self._safe_record_watch_to_companion(digest, silent=False, shared=True)
 
         post_remaining = max(0, eff_remaining - 1) if eff_remaining is not None else None
@@ -4310,14 +4501,29 @@ class ProactiveBrowseOrchestrator:
             total_delivered += qq_out.delivered_count
             total_skipped += qq_out.skipped_count
             total_failed += qq_out.failed_count
-            combined_outcomes.extend(qq_out.outcomes)
+            if qq_out.outcomes:
+                combined_outcomes.extend(qq_out.outcomes)
+            elif not qq_out.accepted:
+                combined_outcomes.append(
+                    ShareTargetOutcome(
+                        target_redacted="qq",
+                        channel=f"qq:{qq_out.channel or 'unknown'}",
+                        accepted=False,
+                        skipped=qq_out.failed_count == 0,
+                        reason=qq_out_reason or "unknown",
+                    )
+                )
 
         if want_bili_comment_at:
+            sole_comment_at = total_delivered == 0
             at_outcome = await self.share_via_bili_comment_at(
                 digest,
                 media=media,
                 reason=reason,
                 bypass_score_floor=administrator_test,
+                media_key=digest.media_key,
+                sole_comment_at_share=sole_comment_at,
+                share_date=self._current_usage_date(),
             )
             if not at_outcome.skipped:
                 active_channels.append("bili_comment_at")
@@ -4330,6 +4536,29 @@ class ProactiveBrowseOrchestrator:
                 active_channels.append("bili_comment_at")
                 combined_outcomes.append(at_outcome)
                 total_skipped += 1
+
+        if any(not o.accepted for o in combined_outcomes) or total_skipped > 0 or total_failed > 0:
+            ch_summary = self._format_channel_outcomes_summary(combined_outcomes)
+            if total_failed > 0:
+                logger.warning(
+                    "Cross-channel share finished for %s (accepted=%s delivered=%d skipped=%d failed=%d): channels=%s",
+                    digest.media_key,
+                    total_delivered > 0,
+                    total_delivered,
+                    total_skipped,
+                    total_failed,
+                    ch_summary,
+                )
+            else:
+                logger.info(
+                    "Cross-channel share finished for %s (accepted=%s delivered=%d skipped=%d failed=%d): channels=%s",
+                    digest.media_key,
+                    total_delivered > 0,
+                    total_delivered,
+                    total_skipped,
+                    total_failed,
+                    ch_summary,
+                )
 
         channel_label = "+".join(active_channels) if active_channels else "none"
         if total_delivered > 0:
@@ -6503,11 +6732,32 @@ class ProactiveBrowseOrchestrator:
         persona_affinity = str(getattr(digest, "persona_affinity", "") or "").strip().lower()
         shared_channels: list[str] = []
         if share_outcome is not None and share_outcome.accepted:
-            ch_str = str(share_outcome.channel or "").strip()
-            if ch_str and ch_str != "none":
-                shared_channels = [
-                    p.strip() for p in ch_str.split("+") if p.strip() and p.strip() != "none"
-                ]
+            accepted_outcomes = [
+                o for o in (getattr(share_outcome, "outcomes", None) or ()) if getattr(o, "accepted", False)
+            ]
+            if accepted_outcomes:
+                for o in accepted_outcomes:
+                    raw_ch = str(getattr(o, "channel", "") or "").strip()
+                    if not raw_ch or raw_ch == "none":
+                        continue
+                    if raw_ch == "bili_comment_at":
+                        norm_ch = "bili_comment_at"
+                    elif raw_ch.startswith("qq:") or raw_ch.startswith("qq_") or raw_ch == "qq":
+                        norm_ch = "qq"
+                    elif raw_ch.startswith("douyin:") or raw_ch.startswith("douyin_") or raw_ch == "douyin":
+                        norm_ch = "douyin"
+                    elif raw_ch.startswith("bilibili:") or raw_ch.startswith("bilibili_") or raw_ch == "bilibili":
+                        norm_ch = "bilibili"
+                    else:
+                        norm_ch = raw_ch
+                    if norm_ch not in shared_channels:
+                        shared_channels.append(norm_ch)
+            else:
+                ch_str = str(share_outcome.channel or "").strip()
+                if ch_str and ch_str != "none":
+                    shared_channels = [
+                        p.strip() for p in ch_str.split("+") if p.strip() and p.strip() != "none"
+                    ]
         elif action == "shared" and channel and channel != "none":
             shared_channels = [
                 p.strip() for p in channel.split("+") if p.strip() and p.strip() != "none"
@@ -6526,6 +6776,20 @@ class ProactiveBrowseOrchestrator:
             )[:300],
             "shared_channels": shared_channels,
         }
+        if share_outcome is not None:
+            non_accepted = ProactiveBrowseOrchestrator._extract_non_accepted_channel_issues(
+                share_outcome
+            )
+            if non_accepted:
+                rec["channel_failures"] = non_accepted
+                rec["channel_summary"] = (
+                    ProactiveBrowseOrchestrator._format_channel_outcomes_summary(
+                        getattr(share_outcome, "outcomes", ()) or ()
+                    )
+                    or ", ".join(
+                        f"{it['channel']}={it['status']}({it['reason']})" for it in non_accepted
+                    )
+                )
         if channel:
             rec["channel"] = channel
         if reason:
@@ -6757,39 +7021,59 @@ class ProactiveBrowseOrchestrator:
         if wl_note:
             watchlist_context += f"（推荐备注：{wl_note[:100]}）"
 
-        share_out = await self.deliver_cross_channel_share(
-            digest,
-            media=media,
-            reason=watchlist_context,
-            channel_override=channel_override,
-            extra_share_note=watchlist_context,
-        )
-        if share_out.accepted:
-            eff_author_id = self._resolve_author_id(
-                cand=selected_cand,
+        commit_ev = asyncio.Event()
+        self._pending_share_commit_event = commit_ev
+        try:
+            share_out = await self.deliver_cross_channel_share(
+                digest,
                 media=media,
-                digest=digest,
+                reason=watchlist_context,
+                channel_override=channel_override,
+                extra_share_note=watchlist_context,
             )
-            await self._safe_mark_shared(
-                digest.media_key,
-                platform=digest.platform,
-                digest=digest,
-                content_hash=make_content_hash(
-                    digest.author_name,
-                    digest.title_or_desc,
+            if share_out.accepted:
+                eff_author_id = self._resolve_author_id(
+                    cand=selected_cand,
+                    media=media,
+                    digest=digest,
+                )
+                await self._safe_mark_shared(
+                    digest.media_key,
+                    platform=digest.platform,
+                    digest=digest,
+                    content_hash=make_content_hash(
+                        digest.author_name,
+                        digest.title_or_desc,
+                        author_id=eff_author_id,
+                    ),
                     author_id=eff_author_id,
-                ),
-                author_id=eff_author_id,
-            )
-            await self.store.increment_usage(shares=1)
+                )
+                await self.store.increment_usage(shares=1)
+        finally:
+            commit_ev.set()
+            if self._pending_share_commit_event is commit_ev:
+                self._pending_share_commit_event = None
+        if share_out.accepted:
             await self._safe_record_watch_to_companion(
                 digest, silent=False, shared=True, source_tag="watchlist", owner_recommended=True
             )
+            wl_non_acc = self._extract_non_accepted_channel_issues(share_out)
+            if wl_non_acc:
+                notes.append(
+                    "部分通道未送达："
+                    + "，".join(f"{it['channel']}={it['status']}({it['reason']})" for it in wl_non_acc)
+                )
             self._last_status = "shared"
         else:
             if self.proactive_config.allow_silent_browse:
                 await self._safe_record_watch_to_companion(
                     digest, silent=True, shared=False, source_tag="watchlist", owner_recommended=True
+                )
+            wl_non_acc = self._extract_non_accepted_channel_issues(share_out)
+            if wl_non_acc:
+                notes.append(
+                    "通道未送达："
+                    + "，".join(f"{it['channel']}={it['status']}({it['reason']})" for it in wl_non_acc)
                 )
             self._last_status = f"share_{share_out.reason}"
 
@@ -7732,31 +8016,49 @@ class ProactiveBrowseOrchestrator:
                     continue
 
                 share_reason = f"初筛评分 {cand_score}（{cand_reason}）"
-                share_out = await self.deliver_cross_channel_share(
-                    digest,
-                    media=media,
-                    reason=share_reason,
-                    channel_override=eff_channel,
-                )
-                if first_share_out is None:
-                    first_share_out = share_out
+                commit_ev = asyncio.Event()
+                self._pending_share_commit_event = commit_ev
+                try:
+                    share_out = await self.deliver_cross_channel_share(
+                        digest,
+                        media=media,
+                        reason=share_reason,
+                        channel_override=eff_channel,
+                    )
+                    if first_share_out is None:
+                        first_share_out = share_out
+
+                    if share_out.accepted:
+                        eff_author_id = self._resolve_author_id(cand=cand, media=media, digest=digest)
+                        await self._safe_mark_shared(
+                            cand.media_key,
+                            platform=cand.platform,
+                            digest=digest,
+                            content_hash=make_content_hash(
+                                digest.author_name,
+                                digest.title_or_desc,
+                                author_id=eff_author_id,
+                            ),
+                            author_id=eff_author_id,
+                        )
+                        await self.store.increment_usage(shares=1)
+                finally:
+                    commit_ev.set()
+                    if self._pending_share_commit_event is commit_ev:
+                        self._pending_share_commit_event = None
 
                 if share_out.accepted:
-                    eff_author_id = self._resolve_author_id(cand=cand, media=media, digest=digest)
-                    await self._safe_mark_shared(
-                        cand.media_key,
-                        platform=cand.platform,
-                        digest=digest,
-                        content_hash=make_content_hash(
-                            digest.author_name,
-                            digest.title_or_desc,
-                            author_id=eff_author_id,
-                        ),
-                        author_id=eff_author_id,
-                    )
-                    await self.store.increment_usage(shares=1)
                     shared_count += 1
                     await self._safe_record_watch_to_companion(digest, silent=False, shared=True)
+                    non_acc_issues = self._extract_non_accepted_channel_issues(share_out)
+                    if non_acc_issues:
+                        notes.append(
+                            f"视频 {cand.media_key} 部分通道未送达："
+                            + "，".join(
+                                f"{it['channel']}={it['status']}({it['reason']})"
+                                for it in non_acc_issues
+                            )
+                        )
                     session_items.append(
                         self._build_session_item(
                             digest,
@@ -7770,6 +8072,15 @@ class ProactiveBrowseOrchestrator:
                 else:
                     if self.proactive_config.allow_silent_browse:
                         await self._safe_record_watch_to_companion(digest, silent=True, shared=False)
+                    non_acc_issues = self._extract_non_accepted_channel_issues(share_out)
+                    if non_acc_issues:
+                        notes.append(
+                            f"视频 {cand.media_key} 通道未送达："
+                            + "，".join(
+                                f"{it['channel']}={it['status']}({it['reason']})"
+                                for it in non_acc_issues
+                            )
+                        )
                     session_items.append(
                         self._build_session_item(
                             digest,
@@ -8019,31 +8330,52 @@ class ProactiveBrowseOrchestrator:
             source_channel="manual_share",
             collect_thumbs=False,
         )
-        share_out = await self.deliver_cross_channel_share(
-            watch_res.digest,
-            media=watch_res.media,
-            reason="手动测试分享",
-            channel_override=channel_override,
-            administrator_test=administrator_test,
-        )
-        if share_out.accepted:
-            eff_author_id = self._resolve_author_id(
+        commit_ev = asyncio.Event()
+        self._pending_share_commit_event = commit_ev
+        try:
+            share_out = await self.deliver_cross_channel_share(
+                watch_res.digest,
                 media=watch_res.media,
-                digest=watch_res.digest,
+                reason="手动测试分享",
+                channel_override=channel_override,
+                administrator_test=administrator_test,
             )
-            await self._safe_mark_shared(
-                watch_res.digest.media_key,
-                platform=watch_res.digest.platform,
-                digest=watch_res.digest,
-                content_hash=make_content_hash(
-                    watch_res.digest.author_name,
-                    watch_res.digest.title_or_desc,
+            if share_out.accepted:
+                eff_author_id = self._resolve_author_id(
+                    media=watch_res.media,
+                    digest=watch_res.digest,
+                )
+                await self._safe_mark_shared(
+                    watch_res.digest.media_key,
+                    platform=watch_res.digest.platform,
+                    digest=watch_res.digest,
+                    content_hash=make_content_hash(
+                        watch_res.digest.author_name,
+                        watch_res.digest.title_or_desc,
+                        author_id=eff_author_id,
+                    ),
                     author_id=eff_author_id,
-                ),
-                author_id=eff_author_id,
-            )
-            await self.store.increment_usage(shares=1)
+                )
+                await self.store.increment_usage(shares=1)
+        finally:
+            commit_ev.set()
+            if self._pending_share_commit_event is commit_ev:
+                self._pending_share_commit_event = None
+
+        manual_notes: list[str] = []
+        manual_non_acc = self._extract_non_accepted_channel_issues(share_out)
+        if share_out.accepted:
             await self._safe_record_watch_to_companion(watch_res.digest, silent=False, shared=True)
+            if manual_non_acc:
+                manual_notes.append(
+                    "部分通道未送达："
+                    + "，".join(f"{it['channel']}={it['status']}({it['reason']})" for it in manual_non_acc)
+                )
+        elif manual_non_acc:
+            manual_notes.append(
+                "通道未送达："
+                + "，".join(f"{it['channel']}={it['status']}({it['reason']})" for it in manual_non_acc)
+            )
 
         return BrowseRunResult(
             status="shared" if share_out.accepted else f"share_{share_out.reason}",
@@ -8054,6 +8386,17 @@ class ProactiveBrowseOrchestrator:
             share_outcome=share_out,
             watched_count=1,
             shared_count=1 if share_out.accepted else 0,
+            session_items=[
+                self._build_session_item(
+                    watch_res.digest,
+                    action="shared" if share_out.accepted else f"share_{share_out.reason}",
+                    channel=share_out.channel,
+                    reason=share_out.reason,
+                    source_tag="manual_share",
+                    share_outcome=share_out,
+                )
+            ],
+            notes=manual_notes,
         )
 
     def status(self) -> dict[str, Any]:

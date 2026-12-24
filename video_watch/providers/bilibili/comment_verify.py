@@ -57,6 +57,10 @@ class CommentVerificationRecord:
     anon_found: bool = False
     auth_found: bool = False
     note: str = ""
+    media_key: str = ""
+    sole_share: bool = False
+    share_date: str = ""
+    rolled_back: bool = False
     created_at: float = 0.0
     updated_at: float = 0.0
 
@@ -333,6 +337,175 @@ class CommentVisibilityVerifier:
         )
         return rec
 
+    async def _reconcile_swallowed_comment_share(
+        self,
+        rec: CommentVerificationRecord,
+        *,
+        media_key: str = "",
+        sole_comment_at_share: bool = False,
+        share_date: str = "",
+    ) -> bool:
+        """Roll back `videos.state` and refund daily share quota when sole `bili_comment_at` was swallowed."""
+        if not sole_comment_at_share or rec.rolled_back or self.store is None:
+            return False
+        if rec.status not in ("shadow_hidden", "deleted_or_filtered"):
+            return False
+
+        eff_media_key = str(media_key or rec.media_key or "").strip()
+        if not eff_media_key and rec.bvid:
+            eff_media_key = f"bilibili:{rec.bvid}"
+        if not eff_media_key:
+            return False
+
+        unmark_fn = getattr(self.store, "unmark_shared", None)
+        if not callable(unmark_fn):
+            return False
+
+        # Atomic DB idempotency guard when supported by store (prevents double rollback across retries)
+        claim_fn = getattr(self.store, "mark_comment_verification_rolled_back", None)
+        if callable(claim_fn):
+            try:
+                claimed = await claim_fn(rec.rpid)
+                if not claimed:
+                    return False
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.debug(
+                    "mark_comment_verification_rolled_back failed for rpid=%s: %s",
+                    rec.rpid,
+                    exc,
+                )
+
+        try:
+            unmark_res = await unmark_fn(eff_media_key)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning(
+                "Rolling back swallowed bili_comment_at share failed for rpid=%s media_key=%s: %s",
+                rec.rpid,
+                eff_media_key,
+                exc,
+            )
+            return False
+
+        unmark_ok = True
+        prev_state = "shared"
+        new_state = "watched"
+        prev_shares = 1
+        new_shares = 0
+        unmark_reason = "ok"
+        if isinstance(unmark_res, Mapping):
+            if "rolled_back" in unmark_res:
+                unmark_ok = bool(unmark_res.get("rolled_back"))
+            prev_state = str(unmark_res.get("prev_state") or prev_state)
+            new_state = str(unmark_res.get("new_state") or new_state)
+            prev_shares = int(unmark_res.get("prev_share_count") or 0)
+            new_shares = int(unmark_res.get("new_share_count") or 0)
+            unmark_reason = str(unmark_res.get("reason") or "ok")
+        elif unmark_res is False:
+            unmark_ok = False
+            unmark_reason = "not_shared"
+
+        if not unmark_ok:
+            logger.info(
+                "Skipped rollback for swallowed bili_comment_at rpid=%s bvid=%s media_key=%s: reason=%s",
+                rec.rpid,
+                rec.bvid,
+                eff_media_key,
+                unmark_reason,
+            )
+            return False
+
+        eff_share_date = str(share_date or rec.share_date or "").strip()
+        refunded = False
+        refund_fn = getattr(self.store, "refund_usage", None)
+        if callable(refund_fn):
+            try:
+                await refund_fn(shares=1, date_str=eff_share_date or None)
+                refunded = True
+            except TypeError:
+                try:
+                    await refund_fn(shares=1)
+                    refunded = True
+                except Exception as exc:
+                    logger.debug("refund_usage fallback failed for rpid=%s: %s", rec.rpid, exc)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning(
+                    "Refunding share quota for swallowed bili_comment_at failed rpid=%s: %s",
+                    rec.rpid,
+                    exc,
+                )
+
+        rec.rolled_back = True
+        rec.updated_at = self._clock()
+        await self._persist_record(rec)
+        logger.warning(
+            "Rolled back sole bili_comment_at share for swallowed comment rpid=%s bvid=%s media_key=%s status=%s (state=%s->%s share_count=%d->%d quota_refunded=%s share_date=%s)",
+            rec.rpid,
+            rec.bvid,
+            eff_media_key,
+            rec.status,
+            prev_state,
+            new_state,
+            prev_shares,
+            new_shares,
+            refunded,
+            eff_share_date or "today",
+        )
+        return True
+
+    async def _record_terminal_visibility_alert(
+        self,
+        rec: CommentVerificationRecord,
+        *,
+        oid: int,
+        rpid: int,
+        bvid: str,
+        owner_mid: str,
+        remote_state: int | None,
+        media_key: str = "",
+        sole_comment_at_share: bool = False,
+        share_date: str = "",
+    ) -> None:
+        await self._notify_risk_hub_visibility(
+            rec.status,
+            source="bili_comment_at",
+            remote_state=remote_state,
+            bvid=bvid,
+            rpid=int(rpid),
+        )
+        if rec.status in ("shadow_hidden", "deleted_or_filtered"):
+            logger.warning(
+                "Bilibili comment visibility alert rpid=%s oid=%s bvid=%s status=%s (%s)",
+                rpid,
+                oid,
+                bvid,
+                rec.status,
+                rec.note,
+            )
+            audit_fn = getattr(self.store, "record_gate_audit", None) if self.store is not None else None
+            if callable(audit_fn):
+                try:
+                    await audit_fn(
+                        media_key=media_key or (f"bilibili:{bvid}" if bvid else f"bilibili:av{oid}"),
+                        gate="comment_visibility",
+                        decision=rec.status,
+                        reason=rec.note,
+                        inputs={"rpid": int(rpid), "oid": int(oid), "owner_mid": str(owner_mid or "")},
+                    )
+                except Exception:
+                    pass
+            await self._reconcile_swallowed_comment_share(
+                rec,
+                media_key=media_key,
+                sole_comment_at_share=sole_comment_at_share,
+                share_date=share_date,
+            )
+
     async def run_two_checkpoint_verification(
         self,
         *,
@@ -344,11 +517,26 @@ class CommentVisibilityVerifier:
         at_verified: bool = False,
         checkpoint1_delay_s: float | None = None,
         checkpoint2_delay_s: float | None = None,
+        media_key: str = "",
+        sole_comment_at_share: bool = False,
+        share_date: str = "",
+        ready_event: asyncio.Event | None = None,
     ) -> CommentVerificationRecord:
         """Execute Checkpoint 1 (short delay) and Checkpoint 2 (long delay) dual-view verification."""
+        if ready_event is not None:
+            await ready_event.wait()
         d1 = self.checkpoint1_delay_s if checkpoint1_delay_s is None else max(0.0, float(checkpoint1_delay_s))
         d2 = self.checkpoint2_delay_s if checkpoint2_delay_s is None else max(d1, float(checkpoint2_delay_s))
         created_at = self._clock()
+        eff_media_key = str(media_key or "").strip() or (f"bilibili:{bvid}" if bvid else "")
+        eff_share_date = str(share_date or "").strip()
+        if not eff_share_date and self.store is not None:
+            date_fn = getattr(self.store, "_date_fn", None)
+            if callable(date_fn):
+                try:
+                    eff_share_date = str(date_fn() or "").strip()
+                except Exception:
+                    eff_share_date = ""
         rec = CommentVerificationRecord(
             rpid=int(rpid),
             oid=int(oid),
@@ -357,6 +545,9 @@ class CommentVisibilityVerifier:
             owner_mid=str(owner_mid or ""),
             at_verified=bool(at_verified),
             status="pending",
+            media_key=eff_media_key,
+            sole_share=bool(sole_comment_at_share),
+            share_date=eff_share_date,
             created_at=created_at,
             updated_at=created_at,
         )
@@ -399,10 +590,62 @@ class CommentVisibilityVerifier:
             authenticated=True,
         )
         cp1_status = classify_dual_view_visibility(cp1_anon, cp1_auth)
+        cp1_state = (
+            _opt_int(cp1_auth.get("remote_state"))
+            if isinstance(cp1_auth, Mapping)
+            else None
+        )
+        cp1_root_state = (
+            _opt_int(cp1_auth.get("root_state"))
+            if isinstance(cp1_auth, Mapping)
+            else None
+        )
+        cp1_auth_code = (
+            _opt_int(cp1_auth.get("code"))
+            if isinstance(cp1_auth, Mapping)
+            else None
+        )
+        cp1_auth_inv = bool(
+            isinstance(cp1_auth, Mapping)
+            and cp1_auth.get("found")
+            and (cp1_auth.get("invisible") or cp1_auth.get("auth_invisible"))
+        )
         rec.checkpoint1_status = cp1_status
         rec.status = cp1_status
         rec.anon_found = bool(isinstance(cp1_anon, Mapping) and cp1_anon.get("found"))
         rec.auth_found = bool(isinstance(cp1_auth, Mapping) and cp1_auth.get("found"))
+
+        cp1_authoritative_terminal = (
+            (
+                cp1_status == "shadow_hidden"
+                and (cp1_state == 17 or cp1_root_state == 17 or cp1_auth_inv)
+            )
+            or (
+                cp1_status == "deleted_or_filtered"
+                and cp1_auth_code in (12006, 12022)
+            )
+        )
+        if cp1_authoritative_terminal:
+            rec.note = (
+                f"cp1:{cp1_status}(state={cp1_state})"
+                if cp1_state is not None
+                else f"cp1:{cp1_status}(code={cp1_auth_code})"
+            )
+            rec.updated_at = self._clock()
+            await self._persist_record(rec)
+            await self._record_terminal_visibility_alert(
+                rec,
+                oid=oid,
+                rpid=rpid,
+                bvid=bvid,
+                owner_mid=owner_mid,
+                remote_state=cp1_state,
+                media_key=eff_media_key,
+                sole_comment_at_share=sole_comment_at_share,
+                share_date=eff_share_date,
+            )
+            return rec
+
         rec.note = f"cp1:{cp1_status}; awaiting_cp2"
         rec.updated_at = self._clock()
         await self._persist_record(rec)
@@ -437,31 +680,17 @@ class CommentVisibilityVerifier:
             if isinstance(cp2_auth, Mapping)
             else None
         )
-        await self._notify_risk_hub_visibility(
-            cp2_status, source="bili_comment_at", remote_state=cp2_state, bvid=bvid, rpid=int(rpid)
+        await self._record_terminal_visibility_alert(
+            rec,
+            oid=oid,
+            rpid=rpid,
+            bvid=bvid,
+            owner_mid=owner_mid,
+            remote_state=cp2_state,
+            media_key=eff_media_key,
+            sole_comment_at_share=sole_comment_at_share,
+            share_date=eff_share_date,
         )
-
-        if cp2_status in ("shadow_hidden", "deleted_or_filtered"):
-            logger.warning(
-                "Bilibili comment visibility alert rpid=%s oid=%s bvid=%s status=%s (%s)",
-                rpid,
-                oid,
-                bvid,
-                cp2_status,
-                rec.note,
-            )
-            audit_fn = getattr(self.store, "record_gate_audit", None) if self.store is not None else None
-            if callable(audit_fn):
-                try:
-                    await audit_fn(
-                        media_key=f"bilibili:{bvid}" if bvid else f"bilibili:av{oid}",
-                        gate="comment_visibility",
-                        decision=cp2_status,
-                        reason=rec.note,
-                        inputs={"rpid": int(rpid), "oid": int(oid), "owner_mid": str(owner_mid or "")},
-                    )
-                except Exception:
-                    pass
         return rec
 
     def schedule_verification(
@@ -475,6 +704,10 @@ class CommentVisibilityVerifier:
         at_verified: bool = False,
         checkpoint1_delay_s: float | None = None,
         checkpoint2_delay_s: float | None = None,
+        media_key: str = "",
+        sole_comment_at_share: bool = False,
+        share_date: str = "",
+        ready_event: asyncio.Event | None = None,
     ) -> asyncio.Task[CommentVerificationRecord] | None:
         """Schedule two-checkpoint verification in the background with strong task tracking."""
         if self._closed or int(rpid) <= 0 or int(oid) <= 0:
@@ -497,6 +730,10 @@ class CommentVisibilityVerifier:
                 at_verified=at_verified,
                 checkpoint1_delay_s=checkpoint1_delay_s,
                 checkpoint2_delay_s=checkpoint2_delay_s,
+                media_key=media_key,
+                sole_comment_at_share=sole_comment_at_share,
+                share_date=share_date,
+                ready_event=ready_event,
             )
 
         task = asyncio.create_task(_runner())
