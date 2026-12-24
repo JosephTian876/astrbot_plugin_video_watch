@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+import sys
 import threading
 import types
 from pathlib import Path
@@ -171,6 +172,7 @@ async def test_apply_config_patch_serializes_concurrent_writes_and_offloads_save
 @pytest.mark.asyncio
 async def test_reactive_thumb_cache_and_main_tool_offload_disk_io_to_worker_thread(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     loop_tid = threading.get_ident()
     save_tids: list[int] = []
@@ -238,6 +240,32 @@ async def test_reactive_thumb_cache_and_main_tool_offload_disk_io_to_worker_thre
         assert get_tids and all(tid != loop_tid for tid in get_tids)
 
         # Verify main._build_watch_tool_result offloads thumb.read_bytes() via asyncio.to_thread
+        # Provide minimal mcp.types stubs so this test stays deterministic when optional `mcp` is absent.
+        class _StubTextContent:
+            def __init__(self, *, type: str, text: str) -> None:
+                self.type = type
+                self.text = text
+
+        class _StubImageContent:
+            def __init__(self, *, type: str, data: str, mimeType: str) -> None:
+                self.type = type
+                self.data = data
+                self.mimeType = mimeType
+
+        class _StubCallToolResult:
+            def __init__(self, *, content: list[Any]) -> None:
+                self.content = content
+
+        mcp_types_mod = types.ModuleType("mcp.types")
+        mcp_types_mod.CallToolResult = _StubCallToolResult  # type: ignore[attr-defined]
+        mcp_types_mod.ImageContent = _StubImageContent  # type: ignore[attr-defined]
+        mcp_types_mod.TextContent = _StubTextContent  # type: ignore[attr-defined]
+        mcp_pkg = types.ModuleType("mcp")
+        mcp_pkg.__path__ = []  # type: ignore[attr-defined]
+        mcp_pkg.types = mcp_types_mod  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, "mcp", mcp_pkg)
+        monkeypatch.setitem(sys.modules, "mcp.types", mcp_types_mod)
+
         read_tids: list[int] = []
         thumb_path = saved[0]
 
@@ -253,7 +281,10 @@ async def test_reactive_thumb_cache_and_main_tool_offload_disk_io_to_worker_thre
             None,  # type: ignore[arg-type]
             WatchResult(digest=digest, thumb_paths=[_TrackedPath()], from_cache=True),  # type: ignore[list-item]
         )
-        assert tool_out is not None
+        assert isinstance(tool_out, _StubCallToolResult)
+        assert len(tool_out.content) == 2
+        assert tool_out.content[0].type == "text"
+        assert tool_out.content[1].type == "image"
         assert read_tids and all(tid != loop_tid for tid in read_tids)
     finally:
         await store.close()
