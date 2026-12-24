@@ -2707,15 +2707,53 @@
                 </label>
               </div>
 
-              <div class="grid-3 settings-fields-row">
+              <div class="grid-2 settings-fields-row">
                 <label class="field">
-                  <span class="field-label">单视频体积上限</span>
+                  <span class="field-label">单视频最大下载体积（本地下载上限）</span>
                   <div class="input-unit-wrap">
-                    <input type="number" class="input" min="-1" max="200" data-cfg="extract.max_video_bytes_mb" data-type="int">
+                    <input type="number" class="input" min="-1" max="500" data-cfg="extract.max_video_bytes_mb" data-type="int">
                     <span class="input-unit">MB</span>
                   </div>
-                  <small class="field-hint">默认 25 MB；填 -1 代表不限下载体积。</small>
+                  <small class="field-hint">
+                    <span class="hint-line hint-role"><em>作用</em>仅控制本地下载上限（用于抽帧、音轨提取与转码），不会把整个文件直接发给大模型；超限时优先尝试仅下载纯音轨兜底</span>
+                    <span class="hint-line hint-def"><em>默认</em>50 MB（推荐 50–200 MB 防止超长录播久等）；填 -1 代表不限下载体积</span>
+                  </small>
                 </label>
+                <label class="field">
+                  <span class="field-label">送模原生视频目标体积（2.0~14.0）</span>
+                  <div class="input-unit-wrap">
+                    <input type="number" class="input" min="2" max="14" step="0.5" data-cfg="understanding.native_video_target_mb" data-type="float">
+                    <span class="input-unit">MB</span>
+                  </div>
+                  <small class="field-hint">
+                    <span class="hint-line hint-role"><em>作用</em>原生 MP4 直传前 FFmpeg 压缩的目标体积，仅影响发给大模型的请求体体积</span>
+                    <span class="hint-line hint-def"><em>默认</em>9.5 MB（Base64 编码后约 12.7 MB，稳妥落在 20 MB inline 安全线内）</span>
+                  </small>
+                </label>
+              </div>
+
+              <div class="media-cap-guide" role="note" aria-label="下载上限、送模目标与 QQ 分享上限分工说明">
+                <div class="media-cap-guide-head">
+                  <span class="media-cap-guide-badge">三层体积边界</span>
+                  <strong>下载上限 vs 送模目标 vs QQ 分享上限互不混用</strong>
+                </div>
+                <div class="settings-info-list media-cap-guide-grid">
+                  <div class="settings-info-item media-cap-guide-item">
+                    <span class="media-cap-tag is-download">① 本地下载上限</span>
+                    <small>仅限制本机拉流字节（抽帧、提音与转码），绝不整文件直发大模型；超限时自动改拉 B 站纯音轨 + 封面兜底。</small>
+                  </div>
+                  <div class="settings-info-item media-cap-guide-item">
+                    <span class="media-cap-tag is-model">② 送模原生目标</span>
+                    <small>仅限制原生 MP4 直传压缩目标（2.0–14.0 MB）；超过原生时长的长视频自动走关键帧 + 音轨/字幕。</small>
+                  </div>
+                  <div class="settings-info-item media-cap-guide-item">
+                    <span class="media-cap-tag is-qq">③ QQ 分享上限</span>
+                    <small>仅控制主动发 QQ 时直发 MP4 的体积门槛（默认 40 MB，在 B 站分享页调整）；超限自动改发小程序卡片或链接。</small>
+                  </div>
+                </div>
+              </div>
+
+              <div class="grid-2 settings-fields-row">
                 <label class="field">
                   <span class="field-label">单视频时长上限</span>
                   <div class="input-unit-wrap">

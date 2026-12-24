@@ -419,11 +419,15 @@ async def test_rewatch_video_segment_preserves_unlimited_cap_and_40mb_floor(
         assert recorded_max_bytes[-1] == -1
 
         # 2) Positive cap below 40MB (e.g. 25MB) keeps the 40MB floor
+        if getattr(plugin, "media_cache", None) is not None:
+            plugin.media_cache.cleanup()
         plugin.watch_config.max_download_bytes = 25_000_000
         await plugin.rewatch_video_segment(object(), "BV1REWATCH01", 0, 30, "确认画面")
         assert recorded_max_bytes[-1] == 40_000_000
 
         # 3) Positive cap above 40MB (e.g. 55MB) is preserved
+        if getattr(plugin, "media_cache", None) is not None:
+            plugin.media_cache.cleanup()
         plugin.watch_config.max_download_bytes = 55_000_000
         await plugin.rewatch_video_segment(object(), "BV1REWATCH01", 0, 30, "确认画面")
         assert recorded_max_bytes[-1] == 55_000_000

@@ -19,6 +19,11 @@ from .extractor import (
     plan_hybrid_timestamps,
     probe_video,
 )
+from .local_cache import (
+    DEFAULT_MEDIA_CACHE_MAX_BYTES,
+    DEFAULT_MEDIA_CACHE_TTL_SECONDS,
+    LocalMediaCache,
+)
 from .understand import (
     ANALYSIS_DEPTH_PRESETS,
     AnalysisDepthPreset,
@@ -39,7 +44,10 @@ __all__ = [
     "ANALYSIS_DEPTH_PRESETS",
     "AnalysisDepthPreset",
     "DEFAULT_MAX_FFMPEG_CONCURRENCY",
+    "DEFAULT_MEDIA_CACHE_MAX_BYTES",
+    "DEFAULT_MEDIA_CACHE_TTL_SECONDS",
     "FFmpegNotFoundError",
+    "LocalMediaCache",
     "MediaExtractionError",
     "VideoProbeInfo",
     "VideoUnderstandingEngine",

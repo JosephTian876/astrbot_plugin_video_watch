@@ -67,9 +67,9 @@
       },
       "max_video_bytes_mb": {
         "description": "单视频最大下载体积（MB）",
-        "hint": "超过该字节上限时中止下载并自动降级为字幕/元信息与评论理解；设为 -1 表示无上限。",
+        "hint": "仅控制本地下载上限（用于抽帧、音轨提取与转码），不会把整个文件直接发给大模型；超过上限时优先尝试仅下载纯音轨兜底，再降级为字幕/弹幕与封面解读；填 -1 不限制（推荐 50–200 MB 防止超长录播久等）。",
         "type": "int",
-        "default": 25
+        "default": 50
       },
       "max_duration_s": {
         "description": "单视频最大解析时长（秒）",
@@ -239,6 +239,12 @@
         "hint": "遇到中转站返回 Unsupported MIME type 时会自动无感降级到关键帧路径。",
         "type": "bool",
         "default": true
+      },
+      "native_video_target_mb": {
+        "description": "送模原生视频目标体积（MB）",
+        "hint": "控制原生 MP4 直传前 FFmpeg 压缩的目标体积（范围 2.0～14.0 MB，默认 9.5 MB，经 Base64 编码后约 12.7 MB，稳妥落在 20 MB inline 请求安全线内）；仅控制送模体积，不影响本地下载上限或 QQ 直发上限。",
+        "type": "float",
+        "default": 9.5
       },
       "try_native_audio": {
         "description": "尝试关键帧+音频联合理解",

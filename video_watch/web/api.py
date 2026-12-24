@@ -308,6 +308,7 @@ _CONFIG_NUMERIC_BOUNDS: dict[tuple[str, str], tuple[int | float | None, int | fl
     ("extract", "download_timeout_s"): (15, 600),
     ("extract", "http_timeout_s"): (5, 120),
     ("extract", "download_concurrency"): (1, 12),
+    ("understanding", "native_video_target_mb"): (2.0, 14.0),
     ("understanding", "long_video_threshold_s"): (30, 3600),
     ("comment_interact", "web_search_timeout_s"): (3, 25),
     ("comment_interact", "watch_video_timeout_s"): (15, 300),
@@ -2231,6 +2232,15 @@ class VideoWatchWebAPI:
                         hi=3600,
                     ),
                     "active_provider_id": active_provider_id,
+                    "native_video_target_mb": round(
+                        _safe_float(
+                            und.get("native_video_target_mb", 9.5),
+                            9.5,
+                            lo=2.0,
+                            hi=14.0,
+                        ),
+                        2,
+                    ),
                     "understanding_timeout_s": _safe_int(und.get("understanding_timeout_s", 60), 60, lo=5),
                     "stt_available": stt_info["available"],
                     "stt_provider_id": stt_info["effective_id"],

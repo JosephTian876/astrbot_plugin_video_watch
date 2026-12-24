@@ -40,8 +40,16 @@ from urllib.parse import urljoin, urlsplit, urlunsplit
 import httpx
 from astrbot.api import logger
 
-from ..models import VALID_AUDIO_STATUSES, AnalysisDepth, VideoDigest, VideoMedia, WatchConfig
+from ..models import (
+    VALID_AUDIO_STATUSES,
+    AnalysisDepth,
+    VideoDigest,
+    VideoMedia,
+    WatchConfig,
+    make_media_key,
+)
 from ..network import resolve_httpx_proxy_kwargs
+from ..providers.base import MediaTooLargeError
 from ..provider_guard import (
     host_chat_providers_ready,
     host_chat_providers_ready_async,
@@ -66,6 +74,7 @@ from .extractor import (
     extract_segment_for_inspection,
     probe_video,
 )
+from .local_cache import LocalMediaCache
 
 
 @dataclass(frozen=True, slots=True)
@@ -1558,6 +1567,32 @@ def _build_user_prompt(
             "请同时结合画面与听到的音频，在 visual_highlights 中以 [帧1]/[帧2] 标注画面细节，"
             "在 timeline 中结合帧时间与语音记录具体节点，并如实填写 audio_status（若听不到音频则必须填 \"inaudible\"）。"
         )
+    elif mode_hint == "audio_cover_fallback":
+        cover_clause = (
+            "同时附带了该作品的 1 张静态封面图，可结合封面可见画面补充视觉线索。"
+            if frame_count > 0
+            else "本次未附带动态视频帧或封面图。"
+        )
+        mode_rule = (
+            f"【纯音轨+封面降级模式】由于该{plat}完整视频超出本地下载体积上限，本次仅下载了完整音轨"
+            f"（未包含动态视频画面）。{cover_clause}"
+            "请重点结合实际听到的口播内容、人声对话、演奏/音乐与氛围，配合下方 [官方/AI字幕]、[精选弹幕] 与热评，"
+            "提炼准确的 summary、spoken_points、mood_and_bgm 与 timeline，"
+            "并如实填写 audio_status（若听不到有效音频则填 \"inaudible\"）；"
+            "**严禁编造未亲眼见过的动态视频镜头**（仅封面可见内容可记入 visual_highlights）。"
+        )
+    elif mode_hint == "audio_cover_stt_fallback":
+        cover_clause = (
+            "同时附带了该作品的 1 张静态封面图，可结合封面可见画面补充视觉线索。"
+            if frame_count > 0
+            else "本次未附带动态视频帧或封面图。"
+        )
+        mode_rule = (
+            f"【纯音轨 STT+封面降级模式】由于该{plat}完整视频超出本地下载体积上限，本次仅下载了音轨并完成语音转文字"
+            f"（未附带原始视频画面或原始音频，audio_status 必须填 \"inaudible\"）。{cover_clause}"
+            "请结合下方 [语音转写]、[官方/AI字幕]、[精选弹幕]、热评与可选封面图提炼 summary、spoken_points 与 timeline；"
+            "**严禁编造未亲眼见过的动态视频镜头**。"
+        )
     elif mode_hint in ("subtitles_danmaku_fallback", "cover_metadata_fallback"):
         cover_clause = (
             "同时附带了该作品的 1 张静态封面图，仅可基于封面可见画面补充视觉线索。"
@@ -1708,7 +1743,11 @@ def _parse_timeline(raw: Any) -> tuple[dict[str, Any], ...]:
 
 
 def _parse_audio_status(raw: Any, *, mode_used: str) -> str:
-    if mode_used in ("subtitles_danmaku_fallback", "cover_metadata_fallback"):
+    if mode_used in (
+        "subtitles_danmaku_fallback",
+        "cover_metadata_fallback",
+        "audio_cover_stt_fallback",
+    ):
         return "inaudible"
     val = str(raw or "").strip().lower()
     if val in VALID_AUDIO_STATUSES and val:
@@ -2491,6 +2530,8 @@ def parse_digest_response(
         "pure_ad_skipped",
         "subtitles_danmaku_fallback",
         "cover_metadata_fallback",
+        "audio_cover_fallback",
+        "audio_cover_stt_fallback",
     )
     if expect_visual and surrounding_prose:
         if detect_vision_refusal(cleaned, expect_visual=True) is not None:
@@ -2824,9 +2865,11 @@ class VideoUnderstandingEngine:
         transient_failure_threshold: int = DEFAULT_TRANSIENT_FAILURE_THRESHOLD,
         max_inline_video_encoded_bytes: int = DEFAULT_INLINE_VIDEO_MAX_ENCODED_BYTES,
         openai_video_wire_cache_max_entries: int = DEFAULT_OPENAI_VIDEO_WIRE_CACHE_MAX_ENTRIES,
+        media_cache: LocalMediaCache | None = None,
     ) -> None:
         self.context = context
         self.config = config or WatchConfig()
+        self.media_cache: LocalMediaCache | None = media_cache
         self._clock = clock or time.monotonic
         self._dead_provider_ttl_s = max(0.0, float(dead_provider_ttl_s))
         self._tier1_attempt_timeout_explicit = tier1_attempt_timeout_s is not None
@@ -3757,11 +3800,13 @@ class VideoUnderstandingEngine:
             raise ValueError(
                 f"Provider {pid} does not support image modality (text-only model)"
             )
-        all_local_images = bool(image_urls) and all(
+        has_local_media = (
+            bool(image_urls) or (audio_path is not None and audio_path.is_file())
+        ) and all(
             not str(u).startswith(("http://", "https://")) and Path(u).is_file()
             for u in image_urls
         )
-        if all_local_images and is_gemini_native_provider(prov):
+        if has_local_media and is_gemini_native_provider(prov):
             try:
                 return await self._call_gemini_native_multimodal(
                     prov,
@@ -4226,6 +4271,231 @@ class VideoUnderstandingEngine:
             logger.debug("Tier-3.5 cover download skipped (fail-open): %s", type(exc).__name__)
         return None
 
+    async def _try_audio_cover_fallback(
+        self,
+        media: VideoMedia,
+        *,
+        audio_path: Path,
+        workdir: Path,
+        preset: AnalysisDepthPreset,
+        max_output_tokens: int,
+        persona_taste_profile: str = "",
+        fallback_reason: str = "",
+    ) -> VideoDigest | None:
+        """DASH audio-only + cover fallback when full video exceeds `max_download_bytes`.
+
+        Tries native audio + cover VLM first, then STT transcription + cover VLM.
+        Returns `None` on failure so callers seamlessly fall back to Tier-3.5.
+        """
+        if not audio_path.is_file() or audio_path.stat().st_size <= 0:
+            return None
+
+        note_text = (
+            str(fallback_reason or "").strip()
+            or "完整视频超出本地下载体积上限，已自动切换为纯音轨 + 封面理解模式"
+        )
+        meta_highlight = f"[降级说明] {note_text}"
+
+        # Normalize raw DASH audio (.m4a/.m4s) into compact 16kHz mono 32kbps MP3 when FFmpeg works;
+        # otherwise keep the downloaded audio file directly so tests and minimal hosts stay resilient.
+        eff_audio_path = audio_path
+        try:
+            audio_max_dur = (
+                -1.0
+                if self.config.max_video_duration_s <= 0
+                else min(300.0, max(180.0, float(self.config.max_video_duration_s)))
+            )
+            converted = await extract_audio_track(
+                audio_path,
+                workdir / "audio_only_fallback.mp3",
+                max_duration_s=audio_max_dur,
+                ffmpeg_bin=self.config.ffmpeg_path,
+                ffprobe_bin=self.config.ffprobe_path,
+            )
+            if converted is not None and converted.is_file() and converted.stat().st_size > 0:
+                eff_audio_path = converted
+        except Exception as exc:
+            logger.debug(
+                "Audio-only fallback transcode skipped for %s (%s); using raw track.",
+                media.media_key,
+                exc,
+            )
+
+        cover_path = await self._download_cover_image_safe(
+            media.cover_url,
+            workdir=workdir,
+            platform=media.platform,
+        )
+        image_strs = [str(cover_path)] if cover_path is not None else []
+        fallback_tokens = min(max_output_tokens, 3072)
+
+        def _annotate_audio_cover_digest(d: VideoDigest) -> VideoDigest:
+            d.cover_url = media.cover_url
+            if not any("降级说明" in item or "纯音轨" in item for item in d.visual_highlights):
+                d.visual_highlights = [meta_highlight, *d.visual_highlights]
+            if not d.spoken_points and media.subtitles:
+                d.spoken_points = _sample_subtitles_uniform(media.subtitles, max_items=10)
+            if media.danmaku:
+                dm_items = _extract_purified_danmaku_items(media, max_items=5)
+                if dm_items and not any("[弹幕]" in c for c in d.notable_comments):
+                    d.notable_comments = [*d.notable_comments[:4], *dm_items]
+            return d
+
+        # Path 1: Native audio + cover image VLM
+        rescued_native: VideoDigest | None = None
+        if self.config.enable_native_audio:
+            audio_providers = self.select_vision_providers(require_audio=True)
+            if audio_providers:
+                prompt = _build_user_prompt(
+                    media,
+                    mode_hint="audio_cover_fallback",
+                    max_comments=max(4, preset.max_comments),
+                    frame_count=len(image_strs),
+                    enable_ad_filter=self.config.enable_ad_filter,
+                    persona_taste_profile=persona_taste_profile,
+                )
+                for pid, prov in audio_providers:
+                    try:
+                        text, tokens = await self._call_vlm_for_provider(
+                            pid,
+                            prov,
+                            prompt=prompt,
+                            image_urls=image_strs,
+                            audio_path=eff_audio_path,
+                            max_output_tokens=fallback_tokens,
+                            usage_scene="video_understand_fallback",
+                            platform=media.platform,
+                            media_key=media.media_key,
+                            usage_meta={
+                                "tier": "2.5_audio_cover",
+                                "depth": preset.name,
+                                "audio_only_fallback": True,
+                            },
+                        )
+                    except Exception as exc:
+                        if is_model_not_found_error(exc):
+                            self._mark_provider_dead(pid)
+                        elif is_unsupported_media_error(exc):
+                            logger.info(
+                                "Audio-cover native audio rejected by %s (%s); trying next/STT.",
+                                pid,
+                                exc,
+                            )
+                            continue
+                        elif is_transient_connection_error(exc):
+                            self._record_provider_transient_failure(pid, immediate=True)
+                        elif is_transient_provider_error(exc):
+                            self._record_provider_transient_failure(pid, immediate=False)
+                        logger.info("Audio-cover native audio failed on %s: %s", pid, exc)
+                        continue
+
+                    if not (text or "").strip():
+                        continue
+
+                    self._record_provider_success(pid)
+                    digest = parse_digest_response(
+                        text,
+                        media,
+                        mode_used="audio_cover_fallback",
+                        confidence="medium",
+                        analysis_depth=preset.name,
+                        provider_id=pid,
+                        tokens_est=tokens,
+                    )
+                    digest = _annotate_audio_cover_digest(digest)
+                    if (
+                        digest.audio_status == "inaudible"
+                        and not media.subtitles
+                        and self.config.use_stt_fallback
+                        and await self._resolve_stt_provider() is not None
+                    ):
+                        rescued_native = digest
+                        break
+                    return digest
+
+        # Path 2: STT transcription + cover image VLM
+        transcript = ""
+        if self.config.use_stt_fallback:
+            raw_transcript = await self._try_stt_transcribe(
+                eff_audio_path,
+                video_path=audio_path if media.duration_s > 180.0 else None,
+                duration_s=media.duration_s,
+                workdir=workdir,
+                platform=media.platform,
+                media_key=media.media_key,
+            )
+            if raw_transcript and self.config.enable_ad_filter:
+                stt_ad = filter_sponsored_segments(
+                    raw_transcript, title=media.title, desc=media.desc
+                )
+                if stt_ad.is_pure_ad:
+                    return _build_pure_ad_digest(
+                        media,
+                        analysis_depth=preset.name,
+                        reason=stt_ad.reason,
+                        matched_markers=stt_ad.matched_markers,
+                    )
+                transcript = stt_ad.text.strip()
+            else:
+                transcript = raw_transcript
+
+        if transcript:
+            providers = self.select_vision_providers(require_audio=False)
+            if providers:
+                stt_prompt = _build_user_prompt(
+                    media,
+                    mode_hint="audio_cover_stt_fallback",
+                    max_comments=max(4, preset.max_comments),
+                    transcript=transcript,
+                    frame_count=len(image_strs),
+                    enable_ad_filter=self.config.enable_ad_filter,
+                    persona_taste_profile=persona_taste_profile,
+                )
+                for pid, prov in providers:
+                    try:
+                        text, tokens = await self._call_vlm_for_provider(
+                            pid,
+                            prov,
+                            prompt=stt_prompt,
+                            image_urls=image_strs,
+                            max_output_tokens=fallback_tokens,
+                            usage_scene="video_understand_fallback",
+                            platform=media.platform,
+                            media_key=media.media_key,
+                            usage_meta={
+                                "tier": "2.5_audio_cover_stt",
+                                "depth": preset.name,
+                                "audio_only_fallback": True,
+                            },
+                        )
+                    except Exception as exc:
+                        if is_model_not_found_error(exc):
+                            self._mark_provider_dead(pid)
+                        logger.info("Audio-cover STT VLM failed on %s: %s", pid, exc)
+                        continue
+                    if not (text or "").strip():
+                        continue
+                    self._record_provider_success(pid)
+                    digest = parse_digest_response(
+                        text,
+                        media,
+                        mode_used="audio_cover_stt_fallback",
+                        confidence="medium",
+                        analysis_depth=preset.name,
+                        provider_id=pid,
+                        tokens_est=tokens,
+                    )
+                    digest.audio_status = "inaudible"
+                    digest.stt_status = "success"
+                    return _annotate_audio_cover_digest(digest)
+
+        if rescued_native is not None:
+            if not rescued_native.stt_status:
+                rescued_native.stt_status = "empty"
+            return rescued_native
+
+        return None
+
     async def _try_tier35_text_cover_fallback(
         self,
         media: VideoMedia,
@@ -4354,6 +4624,7 @@ class VideoUnderstandingEngine:
         *,
         transport: Any | None = None,
         local_video_path: str | Path | None = None,
+        local_audio_path: str | Path | None = None,
         local_image_paths: list[str | Path] | None = None,
         analysis_depth: AnalysisDepth | None = None,
         persona_taste_profile: str = "",
@@ -4409,11 +4680,35 @@ class VideoUnderstandingEngine:
 
         async with async_media_workdir(self.config.temp_dir or None) as workdir:
             video_path: Path | None = None
+            audio_fallback_path: Path | None = (
+                Path(local_audio_path)
+                if local_audio_path is not None and Path(local_audio_path).is_file()
+                else None
+            )
             dl_fail_reason = str(fallback_reason or "").strip()
             safe_stem = re.sub(r"[^A-Za-z0-9_-]", "_", media.media_id or "video")
+            cache_mkey = (
+                make_media_key(
+                    media.platform,
+                    media.media_id,
+                    page=max(1, int(getattr(media, "page_num", 1) or 1)),
+                )
+                if media.media_id
+                else media.media_key
+            )
             if local_video_path is not None and Path(local_video_path).is_file():
                 video_path = Path(local_video_path)
-            elif transport is not None and hasattr(transport, "download_video"):
+            elif self.media_cache is not None and audio_fallback_path is None:
+                cached_video = self.media_cache.get(cache_mkey)
+                if cached_video is not None:
+                    video_path = cached_video
+
+            if (
+                video_path is None
+                and audio_fallback_path is None
+                and transport is not None
+                and hasattr(transport, "download_video")
+            ):
                 try:
                     video_path = await transport.download_video(
                         media,
@@ -4421,6 +4716,37 @@ class VideoUnderstandingEngine:
                         max_bytes=self.config.max_download_bytes,
                         prefer_lowbr=self.config.prefer_lowbr,
                     )
+                    if video_path is not None and self.media_cache is not None:
+                        await self.media_cache.aput(cache_mkey, video_path)
+                except MediaTooLargeError as exc:
+                    dl_fail_reason = f"完整视频超出本地下载体积上限: {exc}"
+                    if hasattr(transport, "download_audio_only"):
+                        try:
+                            audio_fallback_path = await transport.download_audio_only(
+                                media,
+                                workdir / f"{safe_stem}_audio.m4a",
+                                max_bytes=self.config.max_download_bytes,
+                            )
+                            dl_fail_reason = (
+                                "完整视频超出本地下载体积上限，已自动切换为纯音轨 + 封面理解模式"
+                            )
+                            logger.info(
+                                "Full video exceeded download cap for %s (%s); switched to DASH audio-only + cover fallback.",
+                                media.media_key,
+                                exc,
+                            )
+                        except Exception as audio_exc:
+                            logger.warning(
+                                "DASH audio-only fallback failed for %s (%s); degrading to Tier-3.5 subtitles/danmaku/cover.",
+                                media.media_key,
+                                audio_exc,
+                            )
+                    else:
+                        logger.warning(
+                            "Video download exceeded cap for %s (%s); degrading to Tier-3.5 subtitles/danmaku/cover fallback.",
+                            media.media_key,
+                            exc,
+                        )
                 except Exception as exc:
                     logger.warning(
                         "Video download failed for %s (%s); degrading to Tier-3.5 subtitles/danmaku/cover fallback.",
@@ -4430,6 +4756,23 @@ class VideoUnderstandingEngine:
                     dl_fail_reason = f"视频下载失败: {exc}"
 
             if video_path is None:
+                if audio_fallback_path is not None:
+                    audio_digest = await self._try_audio_cover_fallback(
+                        media,
+                        audio_path=audio_fallback_path,
+                        workdir=workdir,
+                        preset=preset,
+                        max_output_tokens=max_out_tokens,
+                        persona_taste_profile=persona_taste_profile,
+                        fallback_reason=dl_fail_reason,
+                    )
+                    if audio_digest is not None:
+                        return await self._maybe_refine_taste(
+                            audio_digest,
+                            persona_taste_profile=persona_taste_profile,
+                            taste_provider_id=taste_provider_id,
+                            umo=umo,
+                        )
                 tier35_digest = await self._try_tier35_text_cover_fallback(
                     media,
                     workdir=workdir,
