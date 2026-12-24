@@ -17,6 +17,7 @@ import asyncio
 import json
 from collections.abc import Mapping
 from typing import Any
+from urllib.parse import urlparse
 
 from astrbot.api import logger
 
@@ -87,6 +88,45 @@ def build_bili_miniapp_request_params(
         "jumpUrl": f"pages/video/video?bvid={clean_bvid}",
         "webUrl": f"https://www.bilibili.com/video/{clean_bvid}",
     }
+
+
+def validate_bili_miniapp_ark(ark: Mapping[str, Any]) -> tuple[bool, str]:
+    """Validate structural completeness of a signed Bilibili QQ Mini-App Ark payload.
+
+    Because `build_bili_miniapp_request_params()` always sends `webUrl`, healthy OneBot
+    backends (such as NapCatQQ or protocol-complete adapters) return a signed
+    `com.tencent.miniapp_01` card with non-empty `meta.detail_1.appid`,
+    `meta.detail_1.url` (`m.q.qq.com/a/s/...`), and a valid `http(s)://`
+    `meta.detail_1.qqdocurl`. Tencent's `AdaptShareInfo` server routinely returns
+    `meta.detail_1.scene == 0` even on valid `verType=3` signed cards, so `scene == 0`
+    must not be rejected. Adapters that drop `webUrl` / `verType=3` produce cards
+    missing `qqdocurl` (or `appid` / `url`) that preview on desktop QQ but fail on
+    mobile QQ with "内测中 / 无法打开". Inspecting the signed Ark structure directly
+    degrades broken cards cleanly without hardcoding any adapter blocklist.
+    """
+    if not isinstance(ark, Mapping):
+        return False, "miniapp_invalid_ark_payload"
+    app_val = str(ark.get("app") or "").strip()
+    if not app_val:
+        return False, "miniapp_missing_app"
+    if app_val == "com.tencent.miniapp_01":
+        meta = ark.get("meta")
+        detail = meta.get("detail_1") if isinstance(meta, Mapping) else None
+        if not isinstance(detail, Mapping):
+            return False, "miniapp_missing_detail"
+        appid = str(detail.get("appid") or "").strip()
+        if not appid:
+            return False, "miniapp_missing_appid"
+        qqdocurl = str(detail.get("qqdocurl") or "").strip()
+        if not qqdocurl:
+            return False, "miniapp_missing_qqdocurl"
+        parsed_doc = urlparse(qqdocurl)
+        if parsed_doc.scheme.lower() not in ("http", "https") or not parsed_doc.netloc:
+            return False, "miniapp_invalid_qqdocurl"
+        url = str(detail.get("url") or "").strip()
+        if not url:
+            return False, "miniapp_missing_url"
+    return True, "ok"
 
 
 def extract_sendable_ark_payload(raw_response: Any) -> dict[str, Any] | None:
@@ -241,6 +281,17 @@ async def pre_sign_bili_miniapp_ark(
     if ark is None:
         logger.warning("NapCat get_mini_app_ark returned invalid/unsendable payload for %s", bvid)
         return None, "miniapp_invalid_ark_payload"
+
+    valid, val_reason = validate_bili_miniapp_ark(ark)
+    if not valid:
+        logger.warning(
+            "Signed Bilibili QQ mini-app Ark rejected (%s) for %s: OneBot backend likely "
+            "omitted webUrl/verType=3 (would fail on mobile QQ as '内测中/无法打开'); "
+            "falling back cleanly to MP4 / clean link.",
+            val_reason,
+            bvid,
+        )
+        return None, val_reason
 
     return ark, "ok"
 
