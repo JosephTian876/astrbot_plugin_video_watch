@@ -60,9 +60,15 @@ from ..decision_client import (
     BooleanQuestionSpec,
     ChoiceQuestionSpec,
     ScoreQuestionSpec,
+    extract_decision_provider_type,
+    is_gemini_decision_provider,
 )
 from ..usage_tracker import record_llm_call
-from .ad_filter import AdFilterResult, filter_sponsored_segments
+from .ad_filter import (
+    AdFilterResult,
+    filter_sponsored_segments,
+    filter_sponsored_segments_async,
+)
 from .danmaku_filter import purify_danmaku
 from .extractor import (
     MediaExtractionError,
@@ -1478,7 +1484,7 @@ def _build_metadata_context(
 
     if media.subtitles:
         sub_lines = list(media.subtitles)
-        if enable_ad_filter:
+        if enable_ad_filter and not isinstance(media.subtitles, _GD2VettedLines):
             sub_ad = filter_sponsored_segments(
                 sub_lines, title=media.title, desc=media.desc
             )
@@ -1490,7 +1496,7 @@ def _build_metadata_context(
 
     if transcript.strip():
         clean_transcript = transcript.strip()
-        if enable_ad_filter:
+        if enable_ad_filter and not isinstance(transcript, _GD2VettedText):
             tr_ad = filter_sponsored_segments(
                 clean_transcript, title=media.title, desc=media.desc
             )
@@ -2097,14 +2103,27 @@ _AFFINITY_CN_LABELS: dict[str, str] = {
 }
 
 
+_TASTE_DECISION_LEGACY_MAX_FRAMES = 2
+_TASTE_DECISION_GD2_MAX_FRAMES = 5
+_TASTE_DECISION_GD2_IMAGE_RESOLUTION = "low"
+
+
+class _GD2VettedLines(list[str]):
+    """Marker `list[str]` subclass for subtitles already vetted by GD2 semantic ad_filter."""
+
+
+class _GD2VettedText(str):
+    """Marker `str` subclass for transcripts already vetted by GD2 semantic ad_filter."""
+
+
 async def _load_existing_frame_bytes(
     paths: Sequence[str | Path] | None,
     *,
-    max_frames: int = 2,
+    max_frames: int = _TASTE_DECISION_LEGACY_MAX_FRAMES,
     max_bytes_each: int = 2 * 1024 * 1024,
 ) -> list[bytes]:
     """Read up to `max_frames` already-extracted local frame files off-loop (zero extra ffmpeg)."""
-    if not paths:
+    if not paths or max_frames <= 0:
         return []
     valid = [Path(p) for p in paths if p and Path(p).is_file()]
     if not valid:
@@ -2112,8 +2131,20 @@ async def _load_existing_frame_bytes(
     chosen: list[Path]
     if len(valid) <= max_frames:
         chosen = valid
+    elif max_frames == 1:
+        chosen = [valid[0]]
+    elif max_frames == 2:
+        chosen = [valid[0], valid[len(valid) // 2]]
     else:
-        chosen = [valid[0], valid[len(valid) // 2]][:max_frames]
+        n_valid = len(valid)
+        step = (n_valid - 1) / float(max_frames - 1)
+        seen_idx: set[int] = set()
+        chosen = []
+        for i in range(max_frames):
+            idx = min(n_valid - 1, max(0, int(round(i * step))))
+            if idx not in seen_idx:
+                seen_idx.add(idx)
+                chosen.append(valid[idx])
 
     def _read_sync() -> list[bytes]:
         out: list[bytes] = []
@@ -2174,16 +2205,37 @@ async def calibrate_digest_with_decision_client(
         state["persona_taste_profile"] = clean_persona[:600]
 
     frame_images: list[bytes] = []
+    use_gd2_mm = False
     if keyframe_paths:
         inspect_fn = getattr(decision_client, "inspect_catalog", None)
         supports_mm = False
+        eff_prov: Any = None
+        eff_ptype = ""
         if callable(inspect_fn):
             try:
-                supports_mm = bool(inspect_fn().get("effective_decision_supports_multimodal", False))
+                cat = inspect_fn()
+                supports_mm = bool(cat.get("effective_decision_supports_multimodal", False))
+                eff_prov = cat.get("effective_provider_inst")
+                eff_id = str(cat.get("effective_decision_provider_id") or "")
+                if eff_prov is not None:
+                    eff_ptype = extract_decision_provider_type(eff_prov)
+                else:
+                    for item in cat.get("decision_providers") or ():
+                        if isinstance(item, Mapping) and str(item.get("id") or "") == eff_id:
+                            eff_ptype = str(item.get("type") or "")
+                            break
             except Exception:
                 supports_mm = False
         if supports_mm:
-            frame_images = await _load_existing_frame_bytes(keyframe_paths, max_frames=2)
+            use_gd2_mm = is_gemini_decision_provider(eff_prov, eff_ptype)
+            target_frames = (
+                _TASTE_DECISION_GD2_MAX_FRAMES
+                if use_gd2_mm
+                else _TASTE_DECISION_LEGACY_MAX_FRAMES
+            )
+            frame_images = await _load_existing_frame_bytes(
+                keyframe_paths, max_frames=target_frames
+            )
 
     questions = {
         "persona_affinity": ChoiceQuestionSpec(
@@ -2213,13 +2265,28 @@ async def calibrate_digest_with_decision_client(
         ),
     }
 
-    batch_res = await decision_client.ask_batch(
-        scene="taste_and_gate",
-        state=state,
-        questions=questions,
-        images=frame_images or None,
-        timeout_s=max(2.0, float(timeout_s)),
-    )
+    ask_kwargs: dict[str, Any] = {
+        "scene": "taste_and_gate",
+        "state": state,
+        "questions": questions,
+        "images": frame_images or None,
+        "timeout_s": max(2.0, float(timeout_s)),
+    }
+    if frame_images:
+        try:
+            ask_sig = inspect.signature(decision_client.ask_batch)
+            ask_params = ask_sig.parameters
+            has_varkw = any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in ask_params.values()
+            )
+            if "image_resolution" in ask_params or has_varkw:
+                ask_kwargs["image_resolution"] = _TASTE_DECISION_GD2_IMAGE_RESOLUTION
+            if "max_images" in ask_params or has_varkw:
+                ask_kwargs["max_images"] = len(frame_images)
+        except (TypeError, ValueError):
+            pass
+
+    batch_res = await decision_client.ask_batch(**ask_kwargs)
     if batch_res is None:
         return None
 
@@ -4647,10 +4714,11 @@ class VideoUnderstandingEngine:
 
         # Pre-check pure-ad videos via subtitles + title/desc before spending media/LLM quota.
         if self.config.enable_ad_filter:
-            pre_ad: AdFilterResult = filter_sponsored_segments(
+            pre_ad: AdFilterResult = await filter_sponsored_segments_async(
                 media.subtitles,
                 title=media.title,
                 desc=media.desc,
+                decision_client=getattr(self, "decision_client", None),
             )
             if pre_ad.is_pure_ad:
                 logger.info(
@@ -4664,6 +4732,8 @@ class VideoUnderstandingEngine:
                     reason=pre_ad.reason,
                     matched_markers=pre_ad.matched_markers,
                 )
+            if pre_ad.source == "gd2" and media.subtitles and isinstance(media, VideoMedia):
+                media = replace(media, subtitles=_GD2VettedLines(pre_ad.lines))
 
         if media.media_type == "note":
             note_digest = await self._understand_note(
@@ -5735,7 +5805,11 @@ class VideoUnderstandingEngine:
 
         # Skip redundant STT when valid subtitles already have substantial content (>= 60 chars).
         effective_subs = list(media.subtitles or ())
-        if effective_subs and self.config.enable_ad_filter:
+        if (
+            effective_subs
+            and self.config.enable_ad_filter
+            and not isinstance(media.subtitles, _GD2VettedLines)
+        ):
             sub_ad = filter_sponsored_segments(
                 effective_subs, title=media.title, desc=media.desc
             )
@@ -5764,8 +5838,11 @@ class VideoUnderstandingEngine:
                 media_key=media.media_key,
             )
             if raw_transcript and self.config.enable_ad_filter:
-                stt_ad = filter_sponsored_segments(
-                    raw_transcript, title=media.title, desc=media.desc
+                stt_ad = await filter_sponsored_segments_async(
+                    raw_transcript,
+                    title=media.title,
+                    desc=media.desc,
+                    decision_client=getattr(self, "decision_client", None),
                 )
                 if stt_ad.is_pure_ad:
                     logger.info(
@@ -5779,7 +5856,12 @@ class VideoUnderstandingEngine:
                         reason=stt_ad.reason,
                         matched_markers=stt_ad.matched_markers,
                     )
-                transcript = stt_ad.text.strip()
+                cleaned_tr = stt_ad.text.strip()
+                transcript = (
+                    _GD2VettedText(cleaned_tr)
+                    if stt_ad.source == "gd2" and cleaned_tr
+                    else cleaned_tr
+                )
             else:
                 transcript = raw_transcript
             if transcript:

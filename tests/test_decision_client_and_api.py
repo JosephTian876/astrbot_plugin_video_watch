@@ -176,7 +176,13 @@ def test_decision_client_has_zero_laya_port_and_zero_toplevel_astrbot_decision_i
 
 
 @pytest.mark.asyncio
-async def test_legacy_astrbot_without_decision_types_fails_open_without_get_provider_by_id() -> None:
+async def test_legacy_astrbot_without_decision_types_fails_open_without_get_provider_by_id(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import video_watch.decision_client as decision_client_mod
+
+    monkeypatch.setattr(decision_client_mod, "load_decision_runtime_types", lambda: None)
+
     def _forbid_sync_lookup(_pid: str) -> Any:
         raise AssertionError("NEVER call synchronous context.get_provider_by_id()!")
 
@@ -371,8 +377,11 @@ async def test_ask_batch_portable_questions_multimodal_scaling_and_non_multimoda
     sent = gemini_prov.calls[0]
     assert sent["request_max_retries"] == 1
     assert isinstance(sent["state"], list) and len(sent["state"]) == 2
-    assert "inline_data" in sent["state"][1]
-    decoded_img_bytes = base64.b64decode(sent["state"][1]["inline_data"]["data"])
+    assert sent["state"][0]["type"] == "text"
+    assert sent["state"][1]["type"] == "image"
+    assert sent["state"][1]["resolution"] == "low"
+    assert "inline_data" not in sent["state"][1]
+    decoded_img_bytes = base64.b64decode(sent["state"][1]["data"])
     with Image.open(io.BytesIO(decoded_img_bytes)) as scaled:
         assert min(scaled.size) <= 512
 

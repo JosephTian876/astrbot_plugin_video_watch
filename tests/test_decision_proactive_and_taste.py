@@ -356,7 +356,11 @@ async def test_multimodal_cover_prescreen_skips_clickbait_and_fails_open_on_ssrf
 
         def _mm_handler(questions: dict[str, Any], state: Any, _r: Any) -> dict[str, Any]:
             if "is_ad_or_clickbait" in questions:
-                assert isinstance(state, list) and "inline_data" in state[1]
+                assert isinstance(state, list) and len(state) >= 2
+                assert state[0].get("type") == "text"
+                assert state[1].get("type") == "image"
+                assert state[1].get("resolution") == "low"
+                assert "inline_data" not in state[1]
                 txt = state[0]["text"]
                 if "BV1BADCV001" in txt or "带货广告" in txt:
                     return {

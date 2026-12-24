@@ -2,9 +2,20 @@
 
 from __future__ import annotations
 
-import re
-from collections.abc import Sequence
+import asyncio
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+import inspect
+import re
+from typing import Any
+
+from astrbot.api import logger
+
+from ..decision_client import (
+    BooleanQuestionSpec,
+    extract_decision_provider_type,
+    is_gemini_decision_provider,
+)
 
 # Leading timestamp pattern on subtitle lines like "[01:23] ..."
 _TS_PREFIX_RE = re.compile(r"^\s*\[\d{1,2}:\d{2}(?::\d{2})?\]\s*")
@@ -100,6 +111,7 @@ class AdFilterResult:
     is_pure_ad: bool = False
     matched_markers: list[str] = field(default_factory=list)
     reason: str = ""
+    source: str = "regex"
 
 
 def _subsplit_long_chunk(chunk: str, *, max_chunk_chars: int = _LONG_CHUNK_SUBSPLIT_CHARS) -> list[str]:
@@ -440,4 +452,292 @@ def filter_sponsored_segments(
         is_pure_ad=False,
         matched_markers=unique_markers,
         reason="sponsored_segment_stripped" if removed_lines else "",
+    )
+
+
+# ---------------------------------------------------------------------------
+# Gemini Decision 2 (GD2) 1-Pass Batched Semantic Ad-Read Classifier
+# ---------------------------------------------------------------------------
+
+_GD2_AD_SEGMENT_THRESHOLD = 0.75
+_GD2_AD_FILTER_TIMEOUT_S = 10.0
+_GD2_UNMERGED_MAX_LINES = 48
+_GD2_MERGED_TARGET_CHARS = 160
+_GD2_MAX_TRANSCRIPT_CHARS = 120_000
+
+
+def _build_transcript_segments(
+    bodies: Sequence[str],
+    *,
+    unmerged_max_lines: int = _GD2_UNMERGED_MAX_LINES,
+    merged_target_chars: int = _GD2_MERGED_TARGET_CHARS,
+) -> list[tuple[int, int, str]]:
+    """Group transcript lines into `(start_idx, end_idx, text)` segments for 1-pass GD2 batching.
+
+    - Short/medium transcripts (`<= unmerged_max_lines`) preserve 1-to-1 line granularity.
+    - Longer transcripts merge contiguous short lines into ~`merged_target_chars` semantic windows
+      so full videos typically fit in a single `<=128`-question GD2 call.
+    """
+    n = len(bodies)
+    if n == 0:
+        return []
+    if n <= max(1, int(unmerged_max_lines)):
+        return [(i, i + 1, bodies[i]) for i in range(n)]
+
+    segments: list[tuple[int, int, str]] = []
+    start = 0
+    buf: list[str] = []
+    buf_chars = 0
+    target = max(40, int(merged_target_chars))
+    for idx, body in enumerate(bodies):
+        blen = len(body)
+        if buf and (buf_chars + blen > target):
+            segments.append((start, idx, " ".join(buf)))
+            start = idx
+            buf = [body]
+            buf_chars = blen
+        else:
+            buf.append(body)
+            buf_chars += blen
+    if buf:
+        segments.append((start, n, " ".join(buf)))
+    return segments
+
+
+def _should_use_gd2_ad_filter(decision_client: Any, scene: str) -> bool:
+    """Return True when `decision_client` can serve a 1-pass GD2 transcript ad-read batch."""
+    if decision_client is None or not callable(getattr(decision_client, "ask_batch", None)):
+        return False
+    avail_fn = getattr(decision_client, "is_available_for", None)
+    if callable(avail_fn):
+        try:
+            if not avail_fn(scene):
+                return False
+        except Exception:
+            return False
+
+    inspect_fn = getattr(decision_client, "inspect_catalog", None)
+    if callable(inspect_fn):
+        try:
+            cat = inspect_fn()
+            if not isinstance(cat, Mapping):
+                return False
+            eff_prov = cat.get("effective_provider_inst")
+            eff_id = str(cat.get("effective_decision_provider_id") or "")
+            eff_ptype = extract_decision_provider_type(eff_prov) if eff_prov is not None else ""
+            if not eff_ptype and eff_id:
+                for item in cat.get("decision_providers") or ():
+                    if isinstance(item, Mapping) and str(item.get("id") or "") == eff_id:
+                        eff_ptype = str(item.get("type") or "")
+                        break
+            if eff_prov is not None or eff_ptype:
+                return is_gemini_decision_provider(eff_prov, eff_ptype)
+            if not cat.get("available", False):
+                return False
+        except Exception:
+            return False
+    return True
+
+
+def _ask_batch_accepts_kwarg(ask_batch_fn: Any, kwarg: str) -> bool:
+    try:
+        sig = inspect.signature(ask_batch_fn)
+    except (TypeError, ValueError):
+        return False
+    params = sig.parameters
+    return kwarg in params or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+    )
+
+
+async def filter_sponsored_segments_async(
+    text_or_lines: str | Sequence[str] | None,
+    *,
+    title: str = "",
+    desc: str = "",
+    decision_client: Any = None,
+    scene: str = "taste_and_gate",
+    pure_ad_ratio: float = _PURE_AD_RATIO_THRESHOLD,
+    max_span_chars: int = _MAX_AD_SPAN_CHARS,
+    ad_prob_threshold: float = _GD2_AD_SEGMENT_THRESHOLD,
+    timeout_s: float = _GD2_AD_FILTER_TIMEOUT_S,
+    unmerged_max_lines: int = _GD2_UNMERGED_MAX_LINES,
+    merged_target_chars: int = _GD2_MERGED_TARGET_CHARS,
+) -> AdFilterResult:
+    """Semantic 1-pass batched GD2 ad-read classifier with seamless regex fallback.
+
+    - Sends the full video transcript in one shared-prefix GD2 `noul` batch
+      (`seg_0_is_ad..seg_k_is_ad`, transparently chunked at `<=128` by `decision_client`).
+    - Respects topic exemptions (`广告`/`营销`/`推广`/`测评`) and empty-transcript metadata checks
+      with zero decision calls.
+    - Cleanly falls back to `filter_sponsored_segments` when no GD2 decision provider is active,
+      the scene is disabled, or the batch fails / times out.
+    """
+    is_single_line_str = isinstance(text_or_lines, str) and "\n" not in text_or_lines.strip()
+    original_lines = _split_input_lines(text_or_lines)
+    original_text = (
+        text_or_lines if isinstance(text_or_lines, str) else "\n".join(original_lines)
+    )
+
+    exempt_kw = _is_exempt_topic_title(title)
+    if exempt_kw:
+        return AdFilterResult(
+            text=original_text,
+            lines=list(original_lines),
+            original_lines=original_lines,
+            removed_lines=[],
+            removed_count=0,
+            total_count=len(original_lines),
+            removed_ratio=0.0,
+            is_pure_ad=False,
+            matched_markers=[],
+            reason=f"topic_exempt:{exempt_kw}",
+            source="topic_exempt",
+        )
+
+    if not original_lines or not _should_use_gd2_ad_filter(decision_client, scene):
+        return filter_sponsored_segments(
+            text_or_lines,
+            title=title,
+            desc=desc,
+            pure_ad_ratio=pure_ad_ratio,
+            max_span_chars=max_span_chars,
+        )
+
+    bodies = [_strip_ts(line) for line in original_lines]
+    segments = _build_transcript_segments(
+        bodies,
+        unmerged_max_lines=unmerged_max_lines,
+        merged_target_chars=merged_target_chars,
+    )
+    if not segments:
+        return filter_sponsored_segments(
+            text_or_lines,
+            title=title,
+            desc=desc,
+            pure_ad_ratio=pure_ad_ratio,
+            max_span_chars=max_span_chars,
+        )
+
+    transcript_text = "\n".join(
+        f"[seg_{idx}] {seg_text}" for idx, (_s, _e, seg_text) in enumerate(segments)
+    )
+    if len(transcript_text) > _GD2_MAX_TRANSCRIPT_CHARS:
+        transcript_text = transcript_text[:_GD2_MAX_TRANSCRIPT_CHARS]
+
+    state: dict[str, Any] = {
+        "title": str(title or "").strip()[:200],
+        "desc": str(desc or "").strip()[:400],
+        "segment_count": len(segments),
+        "transcript": transcript_text,
+    }
+    questions = {
+        f"seg_{idx}_is_ad": BooleanQuestionSpec(
+            f"结合完整视频主题与前后文，判断转录片段 [seg_{idx}] 是否属于商业赞助口播、"
+            "恰饭插播广告、品牌推广/带货引导或引流促销段落；"
+            "true=商业广告/赞助口播/带货推广，false=正常视频正文内容、客观测评科普或常规互动"
+        )
+        for idx in range(len(segments))
+    }
+
+    ask_kwargs: dict[str, Any] = {
+        "scene": scene,
+        "state": state,
+        "questions": questions,
+        "timeout_s": max(1.0, float(timeout_s)),
+    }
+    if _ask_batch_accepts_kwarg(decision_client.ask_batch, "require_fast"):
+        ask_kwargs["require_fast"] = True
+
+    try:
+        batch_res = await decision_client.ask_batch(**ask_kwargs)
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        logger.debug("GD2 ad_filter batch failed; falling back to regex filter: %s", exc)
+        batch_res = None
+
+    if batch_res is None:
+        return filter_sponsored_segments(
+            text_or_lines,
+            title=title,
+            desc=desc,
+            pure_ad_ratio=pure_ad_ratio,
+            max_span_chars=max_span_chars,
+        )
+
+    n = len(original_lines)
+    eff_threshold = max(0.05, min(0.99, float(ad_prob_threshold)))
+    flagged: list[bool] = [False] * n
+    answered_segments = 0
+    for idx, (start, end, _seg_text) in enumerate(segments):
+        prob = batch_res.bool_prob(f"seg_{idx}_is_ad")
+        if prob is None:
+            continue
+        answered_segments += 1
+        if prob >= eff_threshold:
+            for line_i in range(start, end):
+                flagged[line_i] = True
+
+    if answered_segments == 0:
+        return filter_sponsored_segments(
+            text_or_lines,
+            title=title,
+            desc=desc,
+            pure_ad_ratio=pure_ad_ratio,
+            max_span_chars=max_span_chars,
+        )
+
+    meta_combined = f"{title or ''}\n{desc or ''}".strip()
+    meta_pure_hits: list[str] = []
+    if meta_combined:
+        for name, pat in _PURE_AD_META_PATTERNS:
+            if pat.search(meta_combined):
+                meta_pure_hits.append(name)
+
+    total_chars = sum(max(1, len(b)) for b in bodies)
+    removed_chars = sum(max(1, len(bodies[i])) for i in range(n) if flagged[i])
+    removed_ratio = (removed_chars / total_chars) if total_chars > 0 else 0.0
+
+    is_pure_ad = False
+    reason = ""
+    if removed_ratio >= pure_ad_ratio:
+        is_pure_ad = True
+        reason = f"gd2_ad_ratio_exceeded:{removed_ratio:.2f}>={pure_ad_ratio:.2f}"
+    elif meta_pure_hits and removed_ratio >= 0.30:
+        is_pure_ad = True
+        reason = f"gd2_pure_ad_declared:{meta_pure_hits[0]}"
+
+    removed_lines = [original_lines[i] for i in range(n) if flagged[i]]
+    kept_lines = [original_lines[i] for i in range(n) if not flagged[i]]
+    markers: list[str] = ["gd2_semantic_ad"] if removed_lines else []
+    if is_pure_ad:
+        markers = list(dict.fromkeys([*markers, *meta_pure_hits]))
+        return AdFilterResult(
+            text=original_text,
+            lines=list(original_lines),
+            original_lines=original_lines,
+            removed_lines=removed_lines,
+            removed_count=len(removed_lines),
+            total_count=n,
+            removed_ratio=round(removed_ratio, 4),
+            is_pure_ad=True,
+            matched_markers=markers,
+            reason=reason,
+            source="gd2",
+        )
+
+    cleaned_text = "".join(kept_lines) if is_single_line_str else "\n".join(kept_lines)
+    return AdFilterResult(
+        text=cleaned_text,
+        lines=kept_lines,
+        original_lines=original_lines,
+        removed_lines=removed_lines,
+        removed_count=len(removed_lines),
+        total_count=n,
+        removed_ratio=round(removed_ratio, 4),
+        is_pure_ad=False,
+        matched_markers=markers,
+        reason="gd2_sponsored_segment_stripped" if removed_lines else "",
+        source="gd2",
     )

@@ -36,12 +36,21 @@ _FAST_DECISION_TYPES: frozenset[str] = frozenset(
 _SYSTEM_ONE_DECISION_TYPES: frozenset[str] = frozenset(
     {"system_one_decision", "system_one", "laya", "jev"}
 )
+_GEMINI_DECISION_TYPES: frozenset[str] = frozenset(
+    {"gemini_decision", "gemini-decision"}
+)
 _SYSTEM_ONE_MAX_QUESTIONS = 16
+_GEMINI_DECISION_MAX_QUESTIONS = 128
 _SAFE_KEY_RE = re.compile(r"\A[A-Za-z0-9_-]{1,64}\Z")
 
 _DEFAULT_TIMEOUT_S = 12.0
 _DEFAULT_MAX_IMAGE_EDGE = 512
 _DEFAULT_MAX_IMAGE_LONG_EDGE = 1024
+_DEFAULT_MAX_IMAGES = 6
+_DEFAULT_IMAGE_RESOLUTION = "low"
+_VALID_IMAGE_RESOLUTIONS: frozenset[str] = frozenset(
+    {"low", "medium", "high", "ultra_high"}
+)
 _DEFAULT_BREAKER_FAILURES = 3
 _DEFAULT_BREAKER_COOLDOWN_S = 60.0
 _FLOAT32_SUM_REL_TOL = 2e-2
@@ -373,6 +382,84 @@ def _is_system_one_provider(prov: Any, ptype: str = "") -> bool:
     )
 
 
+def is_gemini_decision_provider(prov: Any, ptype: str = "") -> bool:
+    """Return True when the provider targets Google's Gemini Decision API (`gemini_decision`)."""
+    if prov is None and not ptype:
+        return False
+    if prov is not None and is_paid_decision_provider(prov):
+        return False
+    if _is_system_one_provider(prov, ptype):
+        return False
+    pt = str(ptype or extract_decision_provider_type(prov) or "").strip().lower()
+    cls_name = type(prov).__name__.lower() if prov is not None else ""
+    model_name = extract_decision_provider_model(prov).lower() if prov is not None else ""
+    if pt in _GEMINI_DECISION_TYPES:
+        return True
+    return any(
+        tok in pt or tok in cls_name or tok in model_name
+        for tok in ("gemini_decision", "gemini-decision")
+    )
+
+
+def _resolve_provider_max_questions(prov: Any) -> int | None:
+    """Read an optional positive `max_questions` limit advertised by a DecisionProvider."""
+    if prov is None:
+        return None
+    val = getattr(prov, "max_questions", None)
+    if isinstance(val, int) and not isinstance(val, bool) and val > 0:
+        return val
+    p_cfg = getattr(prov, "provider_config", None)
+    if isinstance(p_cfg, Mapping):
+        cfg_val = p_cfg.get("max_questions")
+        if isinstance(cfg_val, int) and not isinstance(cfg_val, bool) and cfg_val > 0:
+            return cfg_val
+    return None
+
+
+def _resolve_max_chunk(prov: Any, ptype: str = "", total_questions: int = 0) -> int:
+    """Resolve the safe per-request question chunk cap for `prov`."""
+    if _is_system_one_provider(prov, ptype):
+        return _SYSTEM_ONE_MAX_QUESTIONS
+    if is_gemini_decision_provider(prov, ptype):
+        advertised = _resolve_provider_max_questions(prov)
+        if advertised is not None:
+            return min(advertised, _GEMINI_DECISION_MAX_QUESTIONS)
+        return _GEMINI_DECISION_MAX_QUESTIONS
+    advertised = _resolve_provider_max_questions(prov)
+    if advertised is not None:
+        return advertised
+    return max(1, int(total_questions))
+
+
+def _normalize_image_resolution(resolution: str | None) -> str:
+    """Normalize Google `DecisionInputContent` image resolution (`low` default = 256 tok/img)."""
+    cleaned = str(resolution or _DEFAULT_IMAGE_RESOLUTION).strip().lower()
+    if cleaned in _VALID_IMAGE_RESOLUTIONS:
+        return cleaned
+    return _DEFAULT_IMAGE_RESOLUTION
+
+
+def _inspect_ask_kwargs(fn: Callable[..., Any]) -> dict[str, bool]:
+    """Inspect supported optional kwargs on `DecisionService.ask` / `DecisionProvider.ask`."""
+    flags = {
+        "request_max_retries": False,
+        "images": False,
+        "image_resolution": False,
+        "provider_id": False,
+    }
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return flags
+    params = sig.parameters
+    has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    flags["request_max_retries"] = "request_max_retries" in params or has_var_kw
+    flags["images"] = "images" in params
+    flags["image_resolution"] = "image_resolution" in params
+    flags["provider_id"] = "provider_id" in params
+    return flags
+
+
 def format_decision_display_label(provider_type: str, provider_id: str) -> str:
     """Format decision provider label following AstrBot `<type>/<id>` channel convention."""
     ptype = str(provider_type or "").strip()
@@ -573,7 +660,7 @@ def _encode_scaled_images(
     *,
     max_short_edge: int = _DEFAULT_MAX_IMAGE_EDGE,
     max_long_edge: int = _DEFAULT_MAX_IMAGE_LONG_EDGE,
-    max_images: int = 4,
+    max_images: int = _DEFAULT_MAX_IMAGES,
 ) -> list[tuple[str, str]]:
     """Resize raw image bytes so short edge <= 512px via Pillow and return `(mime, base64)` pairs."""
     if not images:
@@ -1354,6 +1441,8 @@ class AstrBotDecisionClient:
         timeout_s: float = _DEFAULT_TIMEOUT_S,
         require_fast: bool = False,
         max_image_edge: int = _DEFAULT_MAX_IMAGE_EDGE,
+        image_resolution: str = _DEFAULT_IMAGE_RESOLUTION,
+        max_images: int = _DEFAULT_MAX_IMAGES,
     ) -> DecisionBatchResult | None:
         """Execute a portable multi-question decision batch on AstrBot's `DecisionProvider`.
 
@@ -1440,33 +1529,63 @@ class AstrBotDecisionClient:
             breaker.release_cancelled(was_probe=is_probe)
             return None
 
+        eff_resolution = _normalize_image_resolution(image_resolution)
         supports_mm = bool(info.get("effective_decision_supports_multimodal", False))
         used_images = False
+        image_blocks: list[dict[str, Any]] = []
         payload: Any = state
         if images and supports_mm:
-            encoded = _encode_scaled_images(images, max_short_edge=max_image_edge)
+            encoded = _encode_scaled_images(
+                images,
+                max_short_edge=max_image_edge,
+                max_images=max_images,
+            )
             if encoded:
                 state_text = (
                     state
                     if isinstance(state, str)
                     else json.dumps(state, ensure_ascii=False, separators=(",", ":"), default=str)
                 )
-                blocks: list[dict[str, Any]] = [{"text": state_text.strip() or "{}"}]
-                for mime, b64 in encoded:
-                    blocks.append({"inline_data": {"mime_type": mime, "data": b64}})
-                payload = blocks
+                image_blocks = [
+                    {
+                        "type": "image",
+                        "mime_type": mime,
+                        "data": b64,
+                        "resolution": eff_resolution,
+                    }
+                    for mime, b64 in encoded
+                ]
+                payload = [
+                    {"type": "text", "text": state_text.strip() or "{}"},
+                    *image_blocks,
+                ]
                 used_images = True
 
-        # Check whether `provider.ask` accepts `request_max_retries`
+        # Inspect whether AstrBot's `DecisionService.ask` or `provider.ask` natively accepts
+        # `images=` / `image_resolution=` / `request_max_retries=`, falling back seamlessly to
+        # passing official `DecisionInputContent` blocks in `state` for legacy AstrBot cores.
+        is_mock_provider = any(p is provider for p in self._mock_providers)
+        decision_service = (
+            getattr(self.context, "decision", None)
+            if (self.context is not None and not is_mock_provider)
+            else None
+        )
+        service_ask = (
+            getattr(decision_service, "ask", None)
+            if decision_service is not None
+            else None
+        )
+        service_flags = _inspect_ask_kwargs(service_ask) if callable(service_ask) else {}
+        use_decision_service = bool(
+            used_images
+            and callable(service_ask)
+            and service_flags.get("images")
+            and service_flags.get("provider_id")
+        )
+
         ask_fn = provider.ask
-        pass_retries = False
-        try:
-            sig = inspect.signature(ask_fn)
-            pass_retries = "request_max_retries" in sig.parameters or any(
-                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-            )
-        except (TypeError, ValueError):
-            pass_retries = False
+        provider_flags = _inspect_ask_kwargs(ask_fn)
+        pass_retries = bool(provider_flags.get("request_max_retries"))
 
         eff_timeout = max(0.5, float(timeout_s))
         started = time.monotonic()
@@ -1480,15 +1599,11 @@ class AstrBotDecisionClient:
         is_fast = is_fast_decision_provider(provider)
         is_paid = is_paid_decision_provider(provider)
 
-        # SystemOne / JEV endpoints enforce a hard server-side cap of 16 questions per HTTP request
-        # (returning HTTP 422 JEV_INVALID_REQUEST when len(questions) >= 17). Transparently chunk
-        # larger batches (e.g., 25-question `candidate_triage` or 20-question `digest_refresh`)
-        # into <=16-question slices sharing the same state payload and merge answers cleanly.
-        max_chunk = (
-            _SYSTEM_ONE_MAX_QUESTIONS
-            if _is_system_one_provider(provider, ptype)
-            else len(q_map)
-        )
+        # Enforce provider-specific per-request question caps:
+        # - SystemOne / JEV: hard cap 16 questions/request (HTTP 422 on >=17).
+        # - Gemini Decision: safety cap 128 questions/request (prevents HTTP 400 on relays
+        #   such as hajimi.165201.xyz that enforce <=128 questions per request).
+        max_chunk = _resolve_max_chunk(provider, ptype, total_questions=len(q_map))
         if max_chunk > 0 and len(q_map) > max_chunk:
             q_items = list(q_map.items())
             chunks = [
@@ -1502,9 +1617,40 @@ class AstrBotDecisionClient:
             "chunks": len(chunks),
             "questions": len(q_map),
             "has_images": used_images,
+            "image_count": len(image_blocks),
             "fast": is_fast,
             "paid": is_paid,
         }
+
+        async def _invoke_chunk(chunk_questions: dict[str, Any]) -> Any:
+            if use_decision_service and callable(service_ask):
+                svc_kwargs: dict[str, Any] = {
+                    "provider_id": eff_id,
+                    "images": image_blocks,
+                }
+                if service_flags.get("image_resolution"):
+                    svc_kwargs["image_resolution"] = eff_resolution
+                if service_flags.get("request_max_retries"):
+                    svc_kwargs["request_max_retries"] = 1
+                try:
+                    return await service_ask(chunk_questions, state, **svc_kwargs)
+                except TypeError:
+                    pass
+
+            if used_images and provider_flags.get("images"):
+                prov_kwargs: dict[str, Any] = {"images": image_blocks}
+                if provider_flags.get("image_resolution"):
+                    prov_kwargs["image_resolution"] = eff_resolution
+                if pass_retries:
+                    prov_kwargs["request_max_retries"] = 1
+                try:
+                    return await ask_fn(chunk_questions, state, **prov_kwargs)
+                except TypeError:
+                    pass
+
+            if pass_retries:
+                return await ask_fn(chunk_questions, payload, request_max_retries=1)
+            return await ask_fn(chunk_questions, payload)
 
         async def _record_decision(*, status: str, error_type: str = "") -> None:
             await record_llm_call(
@@ -1542,12 +1688,9 @@ class AstrBotDecisionClient:
             }
 
             try:
-                coro = (
-                    ask_fn(chunk_q_map, payload, request_max_retries=1)
-                    if pass_retries
-                    else ask_fn(chunk_q_map, payload)
+                raw_answers = await asyncio.wait_for(
+                    _invoke_chunk(chunk_q_map), timeout=chunk_timeout
                 )
-                raw_answers = await asyncio.wait_for(coro, timeout=chunk_timeout)
             except asyncio.CancelledError:
                 breaker.release_cancelled(was_probe=is_probe)
                 raise
@@ -1638,6 +1781,7 @@ __all__ = [
     "format_decision_display_label",
     "inspect_decision_providers",
     "is_fast_decision_provider",
+    "is_gemini_decision_provider",
     "is_paid_decision_provider",
     "load_decision_runtime_types",
     "provider_supports_multimodal",
