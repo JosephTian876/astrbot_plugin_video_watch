@@ -1490,6 +1490,15 @@ class VideoWatchPlugin(Star):
             self.reactive.reactive_config = self.reactive_config
             self.reactive.bridge = self.bridge  # type: ignore[attr-defined]
             self.reactive.topic_synthesizer = self.topic_synthesizer  # type: ignore[attr-defined]
+            if (
+                self.reactive_config.ignore_groups
+                or not self.reactive_config.enable
+                or not self.reactive_config.auto_inject_on_link
+            ):
+                pending_cache = getattr(self.reactive, "pending_group_cards", None)
+                clear_fn = getattr(pending_cache, "clear", None)
+                if callable(clear_fn):
+                    clear_fn()
         if self.proactive is not None:
             self.proactive.watch_config = self.watch_config
             self.proactive.proactive_config = self.proactive_config
@@ -1727,7 +1736,8 @@ class VideoWatchPlugin(Star):
         enabled, auto_inject, ignore_groups = self._reactive_card_hydration_flags()
         if not enabled or not auto_inject:
             return
-        if ignore_groups and _is_group_message_event(event):
+        is_group = _is_group_message_event(event)
+        if ignore_groups and is_group:
             return
         if str(getattr(event, "message_str", "") or "").strip():
             return
@@ -1777,6 +1787,22 @@ class VideoWatchPlugin(Star):
                 msg_list.append(_make_plain_component(hydrated_text))
 
         _set_event_flag(event, "_vw_card_hydrated", True)
+        if is_group and self.reactive is not None:
+            record_fn = getattr(self.reactive, "record_pending_group_card", None)
+            if callable(record_fn):
+                recorded = record_fn(
+                    event,
+                    refs=refs,
+                    card_title=clean_title,
+                    hydrated_text=hydrated_text,
+                )
+                if recorded is not None:
+                    logger.debug(
+                        "[%s] Cached pending group video card (%s:%s) for follow-up",
+                        PLUGIN_NAME,
+                        primary.platform,
+                        primary.media_id or "shortlink",
+                    )
         logger.debug(
             "[%s] Hydrated pure video share card (%s:%s) into event.message_str",
             PLUGIN_NAME,
