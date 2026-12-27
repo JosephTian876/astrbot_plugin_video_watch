@@ -30,6 +30,7 @@ from ..media.embedding import (
     build_digest_embedding_text,
     embed_text_fail_open,
 )
+from ..media.understand import format_exc_brief
 from ..provider_guard import host_chat_providers_ready
 from ..models import (
     VALID_ANALYSIS_DEPTHS,
@@ -488,7 +489,12 @@ class ThumbnailLruCache:
                 if dst.is_file() and dst.stat().st_size > 0:
                     saved.append(dst)
             except Exception as exc:
-                logger.debug("Failed to cache thumbnail %s for %s: %s", src, media_key, exc)
+                logger.debug(
+                    "Failed to cache thumbnail %s for %s: %s",
+                    src,
+                    media_key,
+                    format_exc_brief(exc),
+                )
                 dst.unlink(missing_ok=True)
         self.prune()
         return saved
@@ -1126,7 +1132,10 @@ class VideoWatchService:
                     if isinstance(info, Mapping):
                         eff_profile = str(info.get("profile_text") or "").strip()
                 except Exception as exc:
-                    logger.debug("Fail-open persona taste profile lookup skipped: %s", exc)
+                    logger.debug(
+                        "Fail-open persona taste profile lookup skipped: %s",
+                        format_exc_brief(exc),
+                    )
 
         raw_slot = (
             str(taste_provider_id or "").strip()
@@ -1145,7 +1154,10 @@ class VideoWatchService:
                     )
                     eff_taste_pid = str(pid or "").strip()
                 except Exception as exc:
-                    logger.debug("Fail-open taste_provider_id resolution skipped: %s", exc)
+                    logger.debug(
+                        "Fail-open taste_provider_id resolution skipped: %s",
+                        format_exc_brief(exc),
+                    )
                     eff_taste_pid = ""
             else:
                 eff_taste_pid = raw_slot
@@ -1164,6 +1176,7 @@ class VideoWatchService:
         taste_provider_id: str = "",
         umo: str = "",
         fallback_reason: str = "",
+        watch_budget_s: float | None = None,
     ) -> VideoDigest:
         fn = self.understand_engine.understand
         kwargs: dict[str, Any] = {"analysis_depth": analysis_depth}
@@ -1188,6 +1201,12 @@ class VideoWatchService:
                 kwargs["umo"] = umo
             if fallback_reason and (has_varkw or "fallback_reason" in sig.parameters):
                 kwargs["fallback_reason"] = fallback_reason
+            if (
+                watch_budget_s is not None
+                and float(watch_budget_s) > 0
+                and (has_varkw or "watch_budget_s" in sig.parameters)
+            ):
+                kwargs["watch_budget_s"] = float(watch_budget_s)
         except (TypeError, ValueError):
             pass
         return await fn(media, **kwargs)
@@ -1257,7 +1276,11 @@ class VideoWatchService:
                 return False
             return bool(await save_fn(media_key, vec, platform=platform))
         except Exception as exc:
-            logger.debug("Fail-open digest embedding skipped for %s: %s", media_key, exc)
+            logger.debug(
+                "Fail-open digest embedding skipped for %s: %s",
+                media_key,
+                format_exc_brief(exc),
+            )
             return False
 
     async def _maybe_trigger_topic_digest(self) -> dict[str, Any] | None:
@@ -1271,7 +1294,10 @@ class VideoWatchService:
         try:
             return await fn()
         except Exception as exc:
-            logger.debug("Fail-open topic digest trigger skipped: %s", exc)
+            logger.debug(
+                "Fail-open topic digest trigger skipped: %s",
+                format_exc_brief(exc),
+            )
             return None
 
     def _now_ts(self) -> float:
@@ -1555,7 +1581,11 @@ class VideoWatchService:
                         self.thumb_cache.save_images, mkey, kf_paths, limit=max_thumbs
                     )
             except Exception as exc:
-                logger.debug("Chat keyframe thumbnail extraction skipped for %s: %s", mkey, exc)
+                logger.debug(
+                    "Chat keyframe thumbnail extraction skipped for %s: %s",
+                    mkey,
+                    format_exc_brief(exc),
+                )
 
         # Lightweight cover image fallback (works for both Douyin & Bilibili)
         if media.cover_url:
@@ -1579,7 +1609,11 @@ class VideoWatchService:
                         self.thumb_cache.save_images, mkey, [cover_dst], limit=1
                     )
             except Exception as exc:
-                logger.debug("Cover thumbnail download skipped for %s: %s", mkey, exc)
+                logger.debug(
+                    "Cover thumbnail download skipped for %s: %s",
+                    mkey,
+                    format_exc_brief(exc),
+                )
 
         return []
 
@@ -1593,8 +1627,10 @@ class VideoWatchService:
         taste_provider_id: str = "",
         umo: str = "",
         download_timeout_override: float | None = None,
+        watch_budget_s: float | None = None,
     ) -> tuple[VideoDigest, list[Path]]:
         """Download media/note assets into a temp workdir, run multimodal understanding, and cache thumbs."""
+        dl_started = time.monotonic()
         mkey = _scoped_media_key_for_media(media)
         provider = self._provider_for_platform(media.platform)
         eff_profile, eff_taste_pid = await self._resolve_persona_taste_and_provider(
@@ -1602,6 +1638,16 @@ class VideoWatchService:
             taste_provider_id=taste_provider_id,
             umo=umo,
         )
+
+        def _remaining_understand_budget() -> float | None:
+            if watch_budget_s is None or float(watch_budget_s) <= 0:
+                return None
+            total_b = float(watch_budget_s)
+            after_dl = max(0.0, total_b - max(0.0, time.monotonic() - dl_started))
+            post_reserve = min(8.0, after_dl * 0.08)
+            floor_s = min(total_b, 10.0)
+            return max(floor_s, after_dl - post_reserve)
+
         thumbs: list[Path] = []
         async with async_media_workdir(self.watch_config.temp_dir or None) as workdir:
             local_video_path: Path | None = None
@@ -1626,7 +1672,11 @@ class VideoWatchService:
                             max_images=eff_max_images,
                         )
                     except Exception as exc:
-                        logger.warning("Note image download failed for %s: %s", mkey, exc)
+                        logger.warning(
+                            "Note image download failed for %s: %s",
+                            mkey,
+                            format_exc_brief(exc),
+                        )
                 digest = await self._call_understand_engine(
                     media,
                     transport=provider,
@@ -1635,6 +1685,7 @@ class VideoWatchService:
                     persona_taste_profile=eff_profile,
                     taste_provider_id=eff_taste_pid,
                     umo=umo,
+                    watch_budget_s=_remaining_understand_budget(),
                 )
             else:
                 eff_max_bytes = (
@@ -1727,19 +1778,19 @@ class VideoWatchService:
                                 logger.info(
                                     "Video download exceeded cap for %s (%s); switched to DASH audio-only + cover fallback.",
                                     mkey,
-                                    exc,
+                                    format_exc_brief(exc),
                                 )
                             except Exception as audio_exc:
                                 logger.warning(
                                     "DASH audio-only fallback failed for %s (%s); falling back to Tier-3.5 subtitles/danmaku/cover.",
                                     mkey,
-                                    audio_exc,
+                                    format_exc_brief(audio_exc),
                                 )
                         else:
                             logger.warning(
                                 "Video download exceeded cap for %s (%s); falling back to Tier-3.5 subtitles/danmaku/cover.",
                                 mkey,
-                                exc,
+                                format_exc_brief(exc),
                             )
                     except asyncio.TimeoutError:
                         dl_exc_note = f"视频下载超时（>{float(download_timeout_override or 0):.0f}s）"
@@ -1749,12 +1800,13 @@ class VideoWatchService:
                             float(download_timeout_override or 0),
                         )
                     except Exception as exc:
-                        dl_exc_note = str(exc) or type(exc).__name__
+                        dl_exc_note = format_exc_brief(exc)
                         logger.warning(
                             "Video download failed for %s (%s); falling back to Tier-3.5 subtitles/danmaku/cover.",
                             mkey,
-                            exc,
+                            dl_exc_note,
                         )
+                eff_understand_budget = _remaining_understand_budget()
                 if local_video_path is not None:
                     digest = await self._call_understand_engine(
                         media,
@@ -1763,6 +1815,7 @@ class VideoWatchService:
                         persona_taste_profile=eff_profile,
                         taste_provider_id=eff_taste_pid,
                         umo=umo,
+                        watch_budget_s=eff_understand_budget,
                     )
                 elif local_audio_path is not None:
                     try:
@@ -1776,12 +1829,13 @@ class VideoWatchService:
                             taste_provider_id=eff_taste_pid,
                             umo=umo,
                             fallback_reason=dl_exc_note,
+                            watch_budget_s=eff_understand_budget,
                         )
                     except Exception as exc:
                         logger.debug(
                             "Audio-only fallback engine call failed for %s (%s); using metadata_only.",
                             mkey,
-                            exc,
+                            format_exc_brief(exc),
                         )
                         digest = build_metadata_only_digest(
                             media,
@@ -1805,12 +1859,13 @@ class VideoWatchService:
                             taste_provider_id=eff_taste_pid,
                             umo=umo,
                             fallback_reason=fallback_reason,
+                            watch_budget_s=eff_understand_budget,
                         )
                     except Exception as exc:
                         logger.debug(
                             "Tier-3.5 fallback engine call failed for %s (%s); using metadata_only.",
                             mkey,
-                            exc,
+                            format_exc_brief(exc),
                         )
                         digest = build_metadata_only_digest(
                             media,
@@ -1841,6 +1896,7 @@ class VideoWatchService:
         umo: str = "",
         bill_to_watch_limit: bool | None = None,
         download_timeout_override: float | None = None,
+        watch_budget_s: float | None = None,
     ) -> WatchResult:
         """Understand an already-fetched Douyin or Bilibili VideoMedia with SQLite caching.
 
@@ -1883,6 +1939,7 @@ class VideoWatchService:
             taste_provider_id=taste_provider_id,
             umo=umo,
             download_timeout_override=download_timeout_override,
+            watch_budget_s=watch_budget_s,
         )
 
         if media.platform == "bilibili":
@@ -2016,7 +2073,11 @@ class VideoWatchService:
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            logger.debug("reactive record_watch_taste skipped for %s: %s", media_key, exc)
+            logger.debug(
+                "reactive record_watch_taste skipped for %s: %s",
+                media_key,
+                format_exc_brief(exc),
+            )
 
     async def refresh_digest(
         self,
@@ -2128,7 +2189,11 @@ class VideoWatchService:
                 collect_thumbs=False,
             )
         except Exception as exc:
-            logger.warning("refresh_digest failed for %s (old digest preserved): %s", mkey, exc)
+            logger.warning(
+                "refresh_digest failed for %s (old digest preserved): %s",
+                mkey,
+                format_exc_brief(exc),
+            )
             return {
                 "ok": False,
                 "skipped": False,
@@ -2304,8 +2369,10 @@ class VideoWatchService:
         umo: str = "",
         bill_to_watch_limit: bool | None = None,
         download_timeout_override: float | None = None,
+        watch_budget_s: float | None = None,
     ) -> WatchResult:
         """Resolve any Douyin or Bilibili URL / share text / BV / av / aweme_id and watch it."""
+        ref_started = time.monotonic()
         resolved = await self._parse_and_resolve_ref(ref_or_text, source_channel=source_channel)
 
         mkey = _scoped_media_key_for_ref(resolved)
@@ -2347,6 +2414,11 @@ class VideoWatchService:
                 include_comments=want_comments,
                 comment_count=self.reactive_config.comments_count if want_comments else 0,
             )
+            media_budget_s: float | None = None
+            if watch_budget_s is not None and float(watch_budget_s) > 0:
+                total_b = float(watch_budget_s)
+                rem_after_fetch = total_b - max(0.0, time.monotonic() - ref_started)
+                media_budget_s = max(min(total_b, 10.0), rem_after_fetch)
             result = await self.watch_media(
                 media,
                 depth=depth,
@@ -2358,6 +2430,7 @@ class VideoWatchService:
                 umo=umo,
                 bill_to_watch_limit=bill_to_watch_limit,
                 download_timeout_override=download_timeout_override,
+                watch_budget_s=media_budget_s,
             )
             result.ref = resolved
             return result
@@ -2465,13 +2538,23 @@ class VideoWatchService:
                                     )
                                 )
                                 continue
+                        watch_kwargs: dict[str, Any] = {
+                            "source_channel": "reactive",
+                            "collect_thumbs": True,
+                            "umo": "" if scope_key == "default" else scope_key,
+                        }
+                        try:
+                            wsig = inspect.signature(self.watch_ref)
+                            has_wvarkw = any(
+                                p.kind == inspect.Parameter.VAR_KEYWORD
+                                for p in wsig.parameters.values()
+                            )
+                            if has_wvarkw or "watch_budget_s" in wsig.parameters:
+                                watch_kwargs["watch_budget_s"] = remaining
+                        except (TypeError, ValueError):
+                            pass
                         watch_res = await asyncio.wait_for(
-                            self.watch_ref(
-                                ref,
-                                source_channel="reactive",
-                                collect_thumbs=True,
-                                umo="" if scope_key == "default" else scope_key,
-                            ),
+                            self.watch_ref(ref, **watch_kwargs),
                             timeout=remaining,
                         )
                         resolved_key = watch_res.digest.media_key or make_media_key(
@@ -2496,7 +2579,7 @@ class VideoWatchService:
                         logger.warning(
                             "Video reactive watch failed for %s: %s",
                             ref.raw_url,
-                            exc,
+                            format_exc_brief(exc),
                         )
                         failures.append((ref, _humanize_watch_failure_reason(exc)))
                         continue
@@ -2695,10 +2778,16 @@ class VideoWatchService:
                 try:
                     rows = await list_fn(limit=15)
                 except Exception as exc:
-                    logger.debug("W1 recent browse lookup skipped: %s", exc)
+                    logger.debug(
+                        "W1 recent browse lookup skipped: %s",
+                        format_exc_brief(exc),
+                    )
                     rows = []
             except Exception as exc:
-                logger.debug("W1 recent browse lookup skipped: %s", exc)
+                logger.debug(
+                    "W1 recent browse lookup skipped: %s",
+                    format_exc_brief(exc),
+                )
                 rows = []
             for row in rows:
                 if not isinstance(row, Mapping):
@@ -2746,7 +2835,10 @@ class VideoWatchService:
                     min_age_seconds=fresh_window_s,
                 )
             except Exception as exc:
-                logger.debug("W1 relevance watch lookup skipped: %s", exc)
+                logger.debug(
+                    "W1 relevance watch lookup skipped: %s",
+                    format_exc_brief(exc),
+                )
                 relevant = []
             for item in relevant:
                 if isinstance(item, Mapping) and _row_is_worth_companion_memory(item):

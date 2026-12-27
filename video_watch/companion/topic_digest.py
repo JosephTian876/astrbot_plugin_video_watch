@@ -1051,7 +1051,7 @@ class TopicDigestSynthesizer:
                 "Topic digest synthesis failed for topic=%r (%d videos, fail-open): %s",
                 cleaned_topic,
                 len(norm_items),
-                exc,
+                f"{type(exc).__name__}: {exc}" if str(exc).strip() else type(exc).__name__,
             )
             return {
                 "ok": False,
@@ -1232,7 +1232,10 @@ class TopicDigestSynthesizer:
                     "errors": errors,
                 }
             except Exception as exc:
-                logger.debug("TopicDigestSynthesizer.run_once failed (fail-open): %s", exc)
+                logger.debug(
+                    "TopicDigestSynthesizer.run_once failed (fail-open): %s",
+                    f"{type(exc).__name__}: {exc}" if str(exc).strip() else type(exc).__name__,
+                )
                 return {
                     "ok": False,
                     "status": "error",
@@ -1280,7 +1283,10 @@ class TopicDigestSynthesizer:
             self._last_trigger_ts = max(self._last_trigger_ts, now_ts, float(self._clock()))
             return result
         except Exception as exc:
-            logger.debug("maybe_trigger_on_new_watch failed (fail-open): %s", exc)
+            logger.debug(
+                "maybe_trigger_on_new_watch failed (fail-open): %s",
+                f"{type(exc).__name__}: {exc}" if str(exc).strip() else type(exc).__name__,
+            )
             return None
 
 
