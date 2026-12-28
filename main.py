@@ -1493,6 +1493,10 @@ class VideoWatchPlugin(Star):
                 self.reactive_config.ignore_groups
                 or not self.reactive_config.enable
                 or not self.reactive_config.auto_inject_on_link
+                or (
+                    self.watch_config is not None
+                    and not bool(getattr(self.watch_config, "enabled", True))
+                )
             ):
                 pending_cache = getattr(self.reactive, "pending_group_cards", None)
                 clear_fn = getattr(pending_cache, "clear", None)

@@ -2452,7 +2452,7 @@ class ProactiveBrowseOrchestrator:
         - Bilibili videos NEVER trigger Douyin DM unless `channel_override == "douyin"`.
         - Bilibili videos default to QQ via `bilibili_qq_share_mode` (or `qq_share_mode`).
         - `channel_override == "bilibili"` routes solely to Bilibili comment-`@` sharing
-          (`enable_bili_comment_at_share` in `_deliver_cross_channel_share`); Bilibili DM is retired.
+          (`enable_bili_comment_at_share` in `deliver_cross_channel_share`); Bilibili DM is retired.
         """
         pcfg = self.proactive_config
         eff = (channel_override or "all").strip().lower()

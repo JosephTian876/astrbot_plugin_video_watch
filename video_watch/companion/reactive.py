@@ -618,9 +618,13 @@ class PendingGroupCardCache:
         if not plat or not grp:
             return None, ""
 
+        clean_reply_ids: list[str] = []
         for raw_rid in reply_ids:
             rid = _clean_id_value(raw_rid)
-            seq = self._message_idx.get((plat, grp, rid)) if rid else None
+            if not rid:
+                continue
+            clean_reply_ids.append(rid)
+            seq = self._message_idx.get((plat, grp, rid))
             if seq is not None:
                 entry = self._remove_seq(seq)
                 if entry is not None and entry.expires_mono > now:
@@ -629,6 +633,16 @@ class PendingGroupCardCache:
         sender = _clean_id_value(sender_id)
         seq = self._sender_idx.get((plat, grp, sender)) if sender else None
         if seq is not None:
+            candidate = self._entries.get(seq)
+            if candidate is None or candidate.expires_mono <= now:
+                self._remove_seq(seq)
+                return None, ""
+            if (
+                clean_reply_ids
+                and candidate.message_id
+                and candidate.message_id not in clean_reply_ids
+            ):
+                return None, ""
             entry = self._remove_seq(seq)
             if entry is not None and entry.expires_mono > now:
                 return entry, "sender"
@@ -1358,6 +1372,8 @@ class VideoWatchService:
     def _consume_pending_group_card_for_event(
         self, event: Any
     ) -> tuple[PendingGroupCardEntry | None, str]:
+        if self.watch_config is not None and not bool(getattr(self.watch_config, "enabled", True)):
+            return None, ""
         group_scope = _extract_event_group_scope(event)
         if not group_scope:
             return None, ""
@@ -2929,6 +2945,8 @@ class VideoWatchService:
     async def handle_llm_request(self, event: Any, req: Any) -> list[WatchResult]:
         """`@filter.on_llm_request(priority=100000)` hook: watch Douyin & Bilibili refs and inject W1 hint."""
         if not self.reactive_config.enable:
+            return []
+        if self.watch_config is not None and not bool(getattr(self.watch_config, "enabled", True)):
             return []
         if event is None or req is None:
             return []
