@@ -9,7 +9,7 @@
   <p>
     <a href="https://github.com/AstrBotDevs/AstrBot"><img src="https://img.shields.io/badge/AstrBot-%3E%3D4.27.2-blue" alt="AstrBot"></a>
     <a href="https://www.python.org/"><img src="https://img.shields.io/badge/Python-3.10%2B-3776AB" alt="Python"></a>
-    <a href="./metadata.yaml"><img src="https://img.shields.io/badge/Version-1.5.6-f472b6" alt="Version"></a>
+    <a href="./metadata.yaml"><img src="https://img.shields.io/badge/Version-1.5.7-f472b6" alt="Version"></a>
     <a href="https://github.com/menglimi/astrbot_plugin_private_companion"><img src="https://img.shields.io/badge/Tailored%20for-private__companion-4a7c50" alt="Tailored for private_companion"></a>
     <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-green.svg" alt="License: MIT"></a>
   </p>
@@ -33,6 +33,12 @@
    - 内置「我会陪你刷视频」可视化面板直接对齐 `private_companion` 的 **6 套同款主题**：日间 **庭院 / 晨雾 / 暮色 / 高对比** 与夜间 **夜读 / 深林**（支持顶栏一键切换、跟随系统，并在 AstrBot 沙箱内通过服务端持久化保存），保持一致的温暖排版与零技术术语的引导式大白话配置体验。
 4. **未安装 `private_companion` 亦可优雅独立运行**
    - 如果你尚未安装 `private_companion`，插件的所有被动看片注入、8 个对话工具（含主动刷片、B 站评论区 `@` 主人、全文记忆检索与片段回看）、可视化控制台以及独立兜底主动分享模式均可完整流畅运行，零报错、零强制依赖。
+
+### `v1.5.7` 重点更新
+
+- **群聊单独发视频分享卡片短时缓存与后续 `@` 提问自动观看（PR `#69` / Closes `#68`）**：在群聊里单独转发 QQ 小程序 / JSON / XML 视频卡片时，由 `PendingGroupCardCache` 按 `(platform, group_scope, sender_id)` 与 `message_id` 双索引安全暂存（180s TTL / 256 容量上限、单次原子消费、跨群与私聊严格隔离），紧接着 `@` 机器人提问即可自动观看；同时加固显式引用无关消息时绝不误拉旧卡片，以及总开关 `enabled=False` 时清空缓存并阻断消费。
+- **Tier-1 回退总预算解耦、整次看片截止时间透传与单次超时源局部降权（PR `#70`）**：解耦长视频 Tier-1 尝试超时与总预算（消除首跳 120s 吞光总预算致次路 0s 饿死），将整次看片 `monotonic` 截止时间贯穿至各理解阶段并放宽超时配置上限至 `600s / 1200s`；单次看片内遇超时源立即在本条视频 Tier-2/3 局部后置降权（零污染全局配置），并修复空消息 `TimeoutError` 日志留白。
+- **范围 A 清理已退役 B 站私信分享死分支（PR `#67` / Closes `#60`）**：清除 `proactive.py` / `models.py` 中走不到的旧版 B 站私信分享字段、死调度分支与报错残留，保留 `channel_override == "bilibili"` 给 B 站评论区 `@` 分享及旧配置静默兼容，并在底层退役模块补齐 `RETIRED / DEPRECATED` 说明注释。
 
 ### `v1.5.6` 重点更新
 

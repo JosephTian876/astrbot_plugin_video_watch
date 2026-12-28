@@ -1,7 +1,7 @@
 name: astrbot_plugin_video_watch
 display_name: 我会陪你刷视频
 author: mofei-114
-version: 1.5.6
+version: 1.5.7
 repo: https://github.com/mofei-114/astrbot_plugin_video_watch
 astrbot_version: ">=4.27.2"
 category: media
@@ -11,7 +11,8 @@ links:
 short_desc: 深度为 private_companion 私人陪伴插件量身定制的抖音 + B 站双平台多模态视频陪伴扩展，支持人格化喜好评价、B 站 @ 白名单绑定、智能模型分工与 QQ 智能分享
 desc: 「我会陪你刷视频」是深度为 astrbot_plugin_private_companion 私人陪伴插件量身定制的抖音 + B 站双平台视频陪伴扩展（未安装陪伴插件时亦可独立运行）。以 private_companion 角色状态与作息节奏为主控（RoleBrowseGate 决定刷片与 B 站评论区回 @ 时机），严守 W1/W2/W3 记忆分层隔离与每日写回上限，内置与 private_companion 同款 6 套主题（庭院/晨雾/暮色/夜读/深林/高对比，服务端持久化）的引导式控制台；v1.3.1 新增 B 站 @ 陪伴白名单绑定与对话主模型回复、统一智能模型分工（视觉/品味复评/评论回复/挑片/分享文案/主题汇总）、人格化视频喜好评价，并延续 SQLite FTS5 记忆检索（search_watched）、跨视频主题整理与双门禁审计恢复。
 description: |
-  我会陪你刷视频（astrbot_plugin_video_watch v1.5.6）—— 深度为 astrbot_plugin_private_companion 私人陪伴插件量身定制的抖音 + 哔哩哔哩（B站）双平台多模态视频陪伴扩展（未安装时亦可优雅独立运行）。
+  我会陪你刷视频（astrbot_plugin_video_watch v1.5.7）—— 深度为 astrbot_plugin_private_companion 私人陪伴插件量身定制的抖音 + 哔哩哔哩（B站）双平台多模态视频陪伴扩展（未安装时亦可优雅独立运行）。
+  - 群聊待看卡片缓存、Tier-1 预算解耦降权与退役分支清理（v1.5.7，PR #67/#69/#70，Closes #60/#68）：群聊单独转发 QQ 视频卡片后支持后续 @ 提问自动观看（180s TTL / 双索引隔离 / 单次原子消费，并加固显式引用异消息隔离与总开关阻断）；解耦 Tier-1 回退总预算、透传整次看片单调截止时间、单次看片内超时源局部降权并将超时上限提升至 600s/1200s；按范围 A 清理已退役 B 站私信分享死分支并保持旧配置静默兼容。
   - 用量 model_key 去重自愈与显式点名评论放行修复（v1.5.6，PR #65 / Issue #64 / #66）：修复 split_model_identity 渠道后缀重复拼接并在 SQLite 启动阶段幂等自愈老库 token_usage_events / token_usage_daily_rollups 历史脏行；video_comment_at_owner 显式指定视频且未传 min_score>0 时放行配置自评门槛（严守全部 9 道既有护栏），Pass-1 提示词始终输出自评分，交互看片有分即落 watch_taste（零双写），并补齐 _maybe_refine_taste / decision_client 脱敏 INFO/WARN 诊断。
   - 吞评回滚、Gemini Decision 多模态语义去广与移动端体验抛光（v1.5.5，PR #61–#63 / Issue #59）：B 站主动评论 @ 唯一分享通道被吞评时自动原子回滚已分享状态与当日配额（同轮 QQ 已送达绝不误回滚，/history 与 /history/search 核验徽标一致），QQ 通道策略跳过输出清晰脱敏 INFO 日志；Gemini Decision 升级官方多模态协议、128 题分片、5 帧关键帧品味采样与单次 fail-open 语义广告过滤；控制台补齐全 6 主题对比度、暗色首帧防闪烁、移动端 44px 触控热区、Toast 防遮挡与极窄屏头栏抛光。
   - 「一起看」房内播放代理、控制台差量保存与媒体全链路升级（v1.5.4，PR #52–#58 / Issue #49）：新增私聊窗口 fail-closed 授权的 B 站「一起看」房内播放代理（零 Cookie 透出、公共预览匿名）；QQ 小程序 Ark 结构校验与残缺自动降级；控制台设置差量保存、6 主题对比度与移动端零溢出/弹窗定位加固；媒体下载预算降档清晰度/DASH、VBV 1× 与 Pass-2 保险丝、双平台超时子进程树清理、纯 Gemini HEVC 零拷贝直通、OpenAI 视频直传协议自适应、三层体积上限与超限 B 站纯音轨兜底及 15 分钟回看缓存。
@@ -28,9 +29,10 @@ description: |
   - 长期观看记忆与知识整理：SQLite FTS5 中文全文检索 + 可选宿主 Embedding 向量检索（search_watched）、跨视频主题整理（topic_digest）、双门禁审计与误杀一键恢复、低质摘要刷新、重要度评分/置顶/冷归档。
   - 多源有机发现、待看备忘录与 QQ 智能三级分享：融合 B 站首页推荐、常看 UP 新作、中文分区与抖音发现流，save_to_watchlist 支持永不过期与临期提醒；B 站视频默认直接分享到 QQ，按「短小 H.264 MP4 → QQ 小程序卡片 → 纯净链接」智能降级，并可选抖音私信陪伴。
 help: |
-  v1.5.6 更新要点：
-  - Token 用量 model_key 去重与老库幂等自愈（PR #65 / Issue #64）：去重 provider/model 末尾重复模型名，启动时自动合并历史脏行零丢数。
-  - 显式点名视频评论放行与评分诊断修复（Issue #66）：主人显式指定 video 且未传 min_score>0 时放行自评门槛（严守全部 9 道既有安全护栏），Pass-1 提示词始终输出 self_score、交互看片有分即落 watch_taste（零双写），补齐脱敏 INFO/WARN 原因日志。
+  v1.5.7 更新要点：
+  - 群聊单独发视频卡片后续 @ 自动观看（PR #69 / Issue #68）：按群+发送者/消息 ID 双索引 180s 暂存（单次原子消费、严防跨群与显式引用异消息误触、总开关关闭即清缓存）。
+  - Tier-1 回退总预算解耦与同次看片降权（PR #70）：避免首跳耗时饿死次路回退，透传整次看片单调截止时间，单次超时源局部后置零污染全局，并放宽超时上限至 600s/1200s。
+  - 退役 B 站私信分享死分支清理（PR #67 / Issue #60）：清除不可达私信分享分支，保留 B 站评论区 @ 分享与老配置静默兼容。
 
   推荐直接在 AstrBot 后台侧边栏打开内置的「我会陪你刷视频」可视化页面（提供与 private_companion 同款的庭院/晨雾/暮色/夜读/深林/高对比 6 套主题），三步向导完成扫码登录、模型点选、长期记忆检索与角色状态门禁试测！
 
