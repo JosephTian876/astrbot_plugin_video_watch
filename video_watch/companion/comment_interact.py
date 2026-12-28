@@ -1698,6 +1698,8 @@ class BilibiliCommentInteractor:
             )
             if has_varkw or "download_timeout_override" in sig.parameters:
                 kwargs["download_timeout_override"] = dl_s
+            if has_varkw or "watch_budget_s" in sig.parameters:
+                kwargs["watch_budget_s"] = total_s
         except (TypeError, ValueError):
             pass
         return await asyncio.wait_for(watch_fn(target, **kwargs), timeout=total_s)

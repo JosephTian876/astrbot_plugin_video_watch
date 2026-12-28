@@ -1734,7 +1734,7 @@ class WatchConfig:
                 _safe_int(cfg.get("max_output_tokens"), defaults.max_output_tokens),
             ),
             llm_timeout_s=min(
-                300.0,
+                600.0,
                 max(5.0, _safe_float(cfg.get("llm_timeout_s"), defaults.llm_timeout_s)),
             ),
             digest_cache_ttl_s=_safe_int(

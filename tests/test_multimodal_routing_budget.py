@@ -642,7 +642,7 @@ async def test_tier1_default_primary_hop_gets_30s_and_timeout_override_without_p
     assert observed == [36.0, 9.0]
 
     # 4. Larger timeout_override_s (> total_budget_s) with empty preferred_provider_id
-    #    expands budget to 55.0s and applies to first hop cleanly.
+    #    expands budget with fallback reserve so hop #0 gets 55.0s AND hop #1 still runs (never starved at 0s).
     observed.clear()
     eng_override_large = VideoUnderstandingEngine(
         _FakeContext([p_gem, p_oai1]),
@@ -661,7 +661,7 @@ async def test_tier1_default_primary_hop_gets_30s_and_timeout_override_without_p
         timeout_override_s=55.0,
     )
     assert res4 is None
-    assert observed == [55.0]
+    assert observed == [55.0, 20.0]
 
 
 @pytest.mark.asyncio

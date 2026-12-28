@@ -491,7 +491,7 @@ def build_watch_config(
         "fallback_provider_ids": und.get("fallback_provider_ids") or [],
         "thinking_mode": str(und.get("thinking_mode") or "inherit").strip().lower(),
         "max_output_tokens": max(2048, _int(und, "max_output_tokens", 4096, lo=2048)),
-        "llm_timeout_s": float(min(300, _int(und, "understanding_timeout_s", 60, lo=10))),
+        "llm_timeout_s": float(min(600, _int(und, "understanding_timeout_s", 60, lo=10))),
         "digest_cache_ttl_s": cache_ttl_hours * 3600,
         "daily_watch_soft_cap": daily_watch_limit,
         "daily_watch_hard_cap": (

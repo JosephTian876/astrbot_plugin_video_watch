@@ -2651,7 +2651,7 @@
                 <label class="field">
                   <span class="field-label">单次视频理解总超时</span>
                   <div class="input-unit-wrap">
-                    <input type="number" class="input" min="10" max="300" data-cfg="understanding.understanding_timeout_s" data-type="int">
+                    <input type="number" class="input" min="10" max="600" data-cfg="understanding.understanding_timeout_s" data-type="int">
                     <span class="input-unit">秒</span>
                   </div>
                   <small class="field-hint">全部模型请求统一走非流式，由该项控制单次看视频总超时。</small>
@@ -2659,7 +2659,7 @@
                 <label class="field">
                   <span class="field-label">对话内看视频超时</span>
                   <div class="input-unit-wrap">
-                    <input type="number" class="input" min="10" max="180" data-cfg="reactive.request_timeout_s" data-type="int">
+                    <input type="number" class="input" min="10" max="1200" data-cfg="reactive.request_timeout_s" data-type="int">
                     <span class="input-unit">秒</span>
                   </div>
                   <small class="field-hint">你发链接后等待解析的最长时间，避免对话卡死。</small>

@@ -100,7 +100,11 @@ async def _resolve_embedding_providers(
                 found = await _maybe_await(get_by_id(wanted_id), timeout_s=timeout_s)
                 _add(found)
             except Exception as exc:
-                logger.debug("Embedding provider lookup by id=%r failed: %s", wanted_id, exc)
+                logger.debug(
+                    "Embedding provider lookup by id=%r failed: %s",
+                    wanted_id,
+                    f"{type(exc).__name__}: {exc}" if str(exc).strip() else type(exc).__name__,
+                )
 
     # 2. Current/using embedding provider accessor (if exposed by host or facade)
     for attr in ("get_using_embedding_provider_async", "get_using_embedding_provider"):
@@ -110,7 +114,11 @@ async def _resolve_embedding_providers(
                 found = await _maybe_await(fn(), timeout_s=timeout_s)
                 _add(found)
             except Exception as exc:
-                logger.debug("Embedding provider probe %s failed: %s", attr, exc)
+                logger.debug(
+                    "Embedding provider probe %s failed: %s",
+                    attr,
+                    f"{type(exc).__name__}: {exc}" if str(exc).strip() else type(exc).__name__,
+                )
 
     # 3. Standard AstrBot host Context API: get_all_embedding_providers()
     get_all = getattr(context, "get_all_embedding_providers", None)
@@ -119,7 +127,10 @@ async def _resolve_embedding_providers(
             all_provs = await _maybe_await(get_all(), timeout_s=timeout_s)
             _add_many(all_provs)
         except Exception as exc:
-            logger.debug("get_all_embedding_providers() failed: %s", exc)
+            logger.debug(
+                "get_all_embedding_providers() failed: %s",
+                f"{type(exc).__name__}: {exc}" if str(exc).strip() else type(exc).__name__,
+            )
 
     # 4. Fallback to provider_manager.embedding_provider_insts
     pm = getattr(context, "provider_manager", None)
@@ -127,7 +138,10 @@ async def _resolve_embedding_providers(
         try:
             _add_many(getattr(pm, "embedding_provider_insts", None))
         except Exception as exc:
-            logger.debug("provider_manager.embedding_provider_insts probe failed: %s", exc)
+            logger.debug(
+                "provider_manager.embedding_provider_insts probe failed: %s",
+                f"{type(exc).__name__}: {exc}" if str(exc).strip() else type(exc).__name__,
+            )
 
     # 5. Final fallback: context itself directly implements embedding methods (e.g., direct adapter)
     if not candidates and _has_embedding_callable(context):
@@ -303,13 +317,16 @@ async def embed_text_fail_open(
                 logger.debug(
                     "Embedding provider %s failed (fail-open): %s",
                     type(provider).__name__,
-                    exc,
+                    f"{type(exc).__name__}: {exc}" if str(exc).strip() else type(exc).__name__,
                 )
         return None
     except asyncio.CancelledError:
         raise
     except Exception as exc:
-        logger.debug("embed_text_fail_open unexpected failure (fail-open): %s", exc)
+        logger.debug(
+            "embed_text_fail_open unexpected failure (fail-open): %s",
+            f"{type(exc).__name__}: {exc}" if str(exc).strip() else type(exc).__name__,
+        )
         return None
 
 

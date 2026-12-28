@@ -320,6 +320,11 @@ _TEXT_ONLY_MODEL_RE = re.compile(
 DEFAULT_TIER1_ATTEMPT_TIMEOUT_S = 20.0
 DEFAULT_TIER1_PRIMARY_TIMEOUT_S = 60.0
 DEFAULT_TIER1_TOTAL_BUDGET_S = 90.0
+DEFAULT_TIER1_SHORT_VIABLE_HOP_S = 30.0
+DEFAULT_TIER1_LONG_VIABLE_HOP_S = 60.0
+DEFAULT_TIER1_LONG_REACTIVE_HOP_CAP_S = 90.0
+DEFAULT_TIER1_SHORT_MIN_FALLBACK_S = 15.0
+DEFAULT_TIER1_LONG_MIN_FALLBACK_S = 30.0
 DEFAULT_TRANSIENT_COOLDOWN_TTL_S = 180.0
 DEFAULT_VIDEO_UNSUPPORTED_TTL_S = 1800.0
 DEFAULT_TRANSIENT_FAILURE_THRESHOLD = 2
@@ -669,6 +674,112 @@ def is_transient_provider_error(err: Any) -> bool:
     ):
         return True
     return any(marker in text for marker in _TRANSIENT_PROVIDER_ERROR_MARKERS)
+
+
+def format_exc_brief(exc: BaseException) -> str:
+    """Format an exception with non-empty type name fallback (avoids blank `TimeoutError` logs)."""
+    cls_name = type(exc).__name__
+    text = str(exc).strip()
+    if not text:
+        return cls_name
+    if text.lower().startswith(cls_name.lower()):
+        return text
+    return f"{cls_name}: {text}"
+
+
+def _should_demote_for_watch(exc: BaseException) -> bool:
+    """Return True when a timeout or transient error should demote a provider for later tiers of the same watch."""
+    if is_unsupported_video_error(exc) or is_unsupported_media_error(exc):
+        return False
+    return bool(
+        isinstance(exc, (asyncio.TimeoutError, TimeoutError))
+        or is_transient_connection_error(exc)
+        or is_transient_provider_error(exc)
+    )
+
+
+def _demote_providers_to_tail(
+    providers: list[tuple[str, Any]],
+    demoted_ids: Sequence[str] | set[str] | None,
+) -> list[tuple[str, Any]]:
+    """Move providers that timed out or failed earlier in the same watch to the tail, preserving order."""
+    if not providers or not demoted_ids:
+        return providers
+    demoted_set = {str(pid).strip() for pid in demoted_ids if str(pid).strip()}
+    if not demoted_set:
+        return providers
+    healthy = [item for item in providers if item[0] not in demoted_set]
+    demoted = [item for item in providers if item[0] in demoted_set]
+    if not healthy or not demoted:
+        return providers
+    return [*healthy, *demoted]
+
+
+def _compute_tier1_watch_budget(
+    *,
+    remaining_watch_s: float,
+    base_tier1_budget_s: float,
+    hop_ceiling_s: float,
+    is_long_video: bool,
+    route_count: int,
+) -> float:
+    """Allocate Tier 1 budget inside a caller watch budget while preserving a viable Tier 2/3 runway."""
+    rem = max(0.05, float(remaining_watch_s))
+    ceiling = max(0.05, float(hop_ceiling_s))
+    min_viable = min(
+        ceiling,
+        DEFAULT_TIER1_LONG_VIABLE_HOP_S
+        if is_long_video
+        else DEFAULT_TIER1_SHORT_VIABLE_HOP_S,
+    )
+    if is_long_video:
+        extra_hops = max(0, min(int(route_count) - 1, 2))
+        max_tier1 = max(
+            float(base_tier1_budget_s),
+            ceiling + DEFAULT_TIER1_LONG_VIABLE_HOP_S * extra_hops,
+        )
+        max_tier2_reserve = min(ceiling, 120.0)
+        tier2_ratio = 0.45
+    else:
+        max_tier1 = float(base_tier1_budget_s)
+        max_tier2_reserve = min(ceiling, 45.0)
+        tier2_ratio = 0.40
+
+    if rem >= 2.0 * min_viable:
+        tier2_reserve = max(min_viable, min(max_tier2_reserve, rem * tier2_ratio))
+        return max(min_viable, min(max_tier1, rem - tier2_reserve))
+    # Tight budget (< 2 * min_viable): never slice Hop #0 into a starved sliver.
+    if rem > min_viable:
+        return min(max_tier1, min_viable)
+    return min(max_tier1, rem)
+
+
+def _compute_tier23_hop_timeout(
+    *,
+    base_timeout_s: float,
+    remaining_watch_s: float | None,
+    is_long_video: bool,
+    remaining_routes: int,
+) -> float:
+    """Size a Tier 2/3 provider timeout within remaining watch budget without starving a viable attempt."""
+    base = max(0.05, float(base_timeout_s))
+    if remaining_watch_s is None:
+        return base
+    rem = float(remaining_watch_s)
+    viable = min(
+        base,
+        DEFAULT_TIER1_LONG_VIABLE_HOP_S
+        if is_long_video
+        else DEFAULT_TIER1_SHORT_VIABLE_HOP_S,
+    )
+    min_floor = min(base, 25.0 if is_long_video else 15.0)
+    if rem < min_floor:
+        # Outer reactive deadline already passed (e.g. shielded background task finishing for next turn):
+        # keep a viable timeout floor so background caching succeeds cleanly instead of failing immediately.
+        return min(base, max(min_floor, viable))
+    if remaining_routes > 1 and rem >= 2.0 * viable:
+        return min(base, rem - viable)
+    return min(base, rem)
 
 
 def detect_vision_refusal(text: str, *, expect_visual: bool = True) -> str | None:
@@ -2549,7 +2660,7 @@ async def refine_digest_taste_with_llm(
         logger.debug(
             "Optional second-pass taste refinement failed for %s (fail-open): %s",
             digest.media_key,
-            exc,
+            format_exc_brief(exc),
         )
         return digest
 
@@ -3918,7 +4029,7 @@ class VideoUnderstandingEngine:
                 logger.info(
                     "Direct Gemini multimodal call failed on %s (%s); falling back to AstrBot llm_generate.",
                     pid,
-                    exc,
+                    format_exc_brief(exc),
                 )
 
         return await self._call_astrbot_vlm(
@@ -4058,7 +4169,7 @@ class VideoUnderstandingEngine:
                     logger.debug(
                         "Configured STT provider %s lookup failed: %s",
                         configured_stt_id,
-                        exc,
+                        format_exc_brief(exc),
                     )
             if stt_prov is None:
                 pm = getattr(self.context, "provider_manager", None)
@@ -4139,7 +4250,10 @@ class VideoUnderstandingEngine:
                     ffprobe_bin=self.config.ffprobe_path,
                 )
             except Exception as exc:
-                logger.debug("Long-video STT window extraction skipped: %s", exc)
+                logger.debug(
+                    "Long-video STT window extraction skipped: %s",
+                    format_exc_brief(exc),
+                )
                 windows = []
 
             if windows:
@@ -4168,7 +4282,10 @@ class VideoUnderstandingEngine:
                     except Exception as exc:
                         err_type = type(exc).__name__
                         logger.debug(
-                            "Windowed STT failed for %s..%s: %s", w_start, w_end, exc
+                            "Windowed STT failed for %s..%s: %s",
+                            w_start,
+                            w_end,
+                            format_exc_brief(exc),
                         )
                 joined = "\n".join(chunks)
                 await record_llm_call(
@@ -4240,7 +4357,7 @@ class VideoUnderstandingEngine:
                     "audio_bytes": audio_bytes,
                 },
             )
-            logger.debug("AstrBot STT fallback failed: %s", exc)
+            logger.debug("AstrBot STT fallback failed: %s", format_exc_brief(exc))
             return ""
 
     # ------------------------------------------------------------------
@@ -4364,7 +4481,7 @@ class VideoUnderstandingEngine:
         try:
             current_url = await _validate_public_cover_url(raw)
         except ValueError as exc:
-            logger.debug("Tier-3.5 cover URL rejected (%s)", exc)
+            logger.debug("Tier-3.5 cover URL rejected (%s)", format_exc_brief(exc))
             return None
 
         headers = {
@@ -4463,7 +4580,7 @@ class VideoUnderstandingEngine:
             logger.debug(
                 "Audio-only fallback transcode skipped for %s (%s); using raw track.",
                 media.media_key,
-                exc,
+                format_exc_brief(exc),
             )
 
         cover_path = await self._download_cover_image_safe(
@@ -4488,6 +4605,7 @@ class VideoUnderstandingEngine:
 
         # Path 1: Native audio + cover image VLM
         rescued_native: VideoDigest | None = None
+        audio_cover_demoted: list[str] = []
         if self.config.enable_native_audio:
             audio_providers = self.select_vision_providers(require_audio=True)
             if audio_providers:
@@ -4524,14 +4642,20 @@ class VideoUnderstandingEngine:
                             logger.info(
                                 "Audio-cover native audio rejected by %s (%s); trying next/STT.",
                                 pid,
-                                exc,
+                                format_exc_brief(exc),
                             )
                             continue
                         elif is_transient_connection_error(exc):
                             self._record_provider_transient_failure(pid, immediate=True)
                         elif is_transient_provider_error(exc):
                             self._record_provider_transient_failure(pid, immediate=False)
-                        logger.info("Audio-cover native audio failed on %s: %s", pid, exc)
+                        if _should_demote_for_watch(exc) and pid and pid not in audio_cover_demoted:
+                            audio_cover_demoted.append(pid)
+                        logger.info(
+                            "Audio-cover native audio failed on %s: %s",
+                            pid,
+                            format_exc_brief(exc),
+                        )
                         continue
 
                     if not (text or "").strip():
@@ -4593,7 +4717,10 @@ class VideoUnderstandingEngine:
                 transcript = raw_transcript
 
         if transcript:
-            providers = self.select_vision_providers(require_audio=False)
+            providers = _demote_providers_to_tail(
+                self.select_vision_providers(require_audio=False),
+                audio_cover_demoted,
+            )
             if providers:
                 stt_prompt = _build_user_prompt(
                     media,
@@ -4628,7 +4755,11 @@ class VideoUnderstandingEngine:
                             self._record_provider_transient_failure(pid, immediate=True)
                         elif is_transient_provider_error(exc):
                             self._record_provider_transient_failure(pid, immediate=False)
-                        logger.info("Audio-cover STT VLM failed on %s: %s", pid, exc)
+                        logger.info(
+                            "Audio-cover STT VLM failed on %s: %s",
+                            pid,
+                            format_exc_brief(exc),
+                        )
                         continue
                     if not (text or "").strip():
                         continue
@@ -4740,10 +4871,18 @@ class VideoUnderstandingEngine:
                         )
                         active_images = []
                     except Exception as exc2:
-                        logger.info("Tier-3.5 text-only retry failed on %s: %s", pid, exc2)
+                        logger.info(
+                            "Tier-3.5 text-only retry failed on %s: %s",
+                            pid,
+                            format_exc_brief(exc2),
+                        )
                         continue
                 else:
-                    logger.info("Tier-3.5 fallback provider %s failed: %s", pid, exc)
+                    logger.info(
+                        "Tier-3.5 fallback provider %s failed: %s",
+                        pid,
+                        format_exc_brief(exc),
+                    )
                     continue
 
             if not (text or "").strip():
@@ -4788,8 +4927,14 @@ class VideoUnderstandingEngine:
         taste_provider_id: str = "",
         umo: str = "",
         fallback_reason: str = "",
+        watch_budget_s: float | None = None,
     ) -> VideoDigest:
         """Analyze a Douyin or Bilibili video or photo-carousel note via the 4-tier cascade."""
+        watch_deadline: float | None = (
+            self._clock() + float(watch_budget_s)
+            if watch_budget_s is not None and float(watch_budget_s) > 0
+            else None
+        )
         depth: AnalysisDepth = analysis_depth or self.config.analysis_depth
         if depth not in ANALYSIS_DEPTH_PRESETS:
             depth = "standard"
@@ -4893,27 +5038,28 @@ class VideoUnderstandingEngine:
                             logger.info(
                                 "Full video exceeded download cap for %s (%s); switched to DASH audio-only + cover fallback.",
                                 media.media_key,
-                                exc,
+                                format_exc_brief(exc),
                             )
                         except Exception as audio_exc:
                             logger.warning(
                                 "DASH audio-only fallback failed for %s (%s); degrading to Tier-3.5 subtitles/danmaku/cover.",
                                 media.media_key,
-                                audio_exc,
+                                format_exc_brief(audio_exc),
                             )
                     else:
                         logger.warning(
                             "Video download exceeded cap for %s (%s); degrading to Tier-3.5 subtitles/danmaku/cover fallback.",
                             media.media_key,
-                            exc,
+                            format_exc_brief(exc),
                         )
                 except Exception as exc:
+                    err_brief = format_exc_brief(exc)
                     logger.warning(
                         "Video download failed for %s (%s); degrading to Tier-3.5 subtitles/danmaku/cover fallback.",
                         media.media_key,
-                        exc,
+                        err_brief,
                     )
-                    dl_fail_reason = f"视频下载失败: {exc}"
+                    dl_fail_reason = f"视频下载失败: {err_brief}"
 
             if video_path is None:
                 if audio_fallback_path is not None:
@@ -4969,6 +5115,7 @@ class VideoUnderstandingEngine:
                     duration_s = 0.0
 
             rescued_fallback: VideoDigest | None = None
+            watch_demoted_pids: list[str] = []
 
             # Dedicated Long-Video Channel routing (ideal for per-request multimodal models)
             lv_pid = str(getattr(self.config, "long_video_provider_id", "") or "").strip()
@@ -5022,6 +5169,8 @@ class VideoUnderstandingEngine:
                     timeout_override_s=route_timeout_override_s,
                     target_bytes_override=native_target_bytes_override,
                     is_long_video=is_long_video_route,
+                    watch_deadline=watch_deadline,
+                    demoted_provider_ids=watch_demoted_pids,
                 )
                 if native_digest is not None:
                     if (
@@ -5077,13 +5226,14 @@ class VideoUnderstandingEngine:
                         taste_provider_id=taste_provider_id,
                         umo=umo,
                     )
+                err_brief = format_exc_brief(exc)
                 logger.warning(
                     "Keyframe extraction failed for %s (%s); degrading to metadata_only.",
                     media.media_key,
-                    exc,
+                    err_brief,
                 )
                 return build_metadata_only_digest(
-                    media, analysis_depth=depth, reason=f"抽帧失败: {exc}"
+                    media, analysis_depth=depth, reason=f"抽帧失败: {err_brief}"
                 )
 
             audio_path: Path | None = None
@@ -5104,7 +5254,9 @@ class VideoUnderstandingEngine:
                     )
                 except Exception as exc:
                     logger.debug(
-                        "Audio track extraction skipped for %s: %s", media.media_key, exc
+                        "Audio track extraction skipped for %s: %s",
+                        media.media_key,
+                        format_exc_brief(exc),
                     )
                     audio_path = None
 
@@ -5126,6 +5278,8 @@ class VideoUnderstandingEngine:
                     preferred_provider_id=route_preferred_pid,
                     timeout_override_s=route_timeout_override_s,
                     is_long_video=is_long_video_route,
+                    watch_deadline=watch_deadline,
+                    demoted_provider_ids=watch_demoted_pids,
                 )
                 if tier2_digest is not None:
                     if (
@@ -5164,6 +5318,8 @@ class VideoUnderstandingEngine:
                 preferred_provider_id=route_preferred_pid,
                 timeout_override_s=route_timeout_override_s,
                 is_long_video=is_long_video_route,
+                watch_deadline=watch_deadline,
+                demoted_provider_ids=watch_demoted_pids,
             )
             if tier3_digest is not None:
                 if (
@@ -5293,7 +5449,7 @@ class VideoUnderstandingEngine:
             except Exception as exc:
                 return {
                     "finding": "uncertain",
-                    "evidence": f"切片提取失败：{exc}",
+                    "evidence": f"切片提取失败：{format_exc_brief(exc)}",
                     "moments": [],
                     "start_s": int(round(clamped_start)),
                     "end_s": int(round(clamped_end)),
@@ -5302,6 +5458,7 @@ class VideoUnderstandingEngine:
                 }
 
             # Route 1: Native non-streaming video (Gemini / OpenAI-compat)
+            seg_demoted_pids: list[str] = []
             mp4_bytes = await asyncio.to_thread(seg_path.read_bytes)
             seg_encoded_cap = resolve_inline_video_encoded_cap(
                 8_000_000,
@@ -5318,6 +5475,10 @@ class VideoUnderstandingEngine:
                 seg_total_budget = self._tier1_total_budget_s
                 seg_single_route_cap = min(
                     float(self.config.llm_timeout_s), seg_total_budget
+                )
+                seg_min_viable = min(
+                    float(self.config.llm_timeout_s),
+                    DEFAULT_TIER1_SHORT_VIABLE_HOP_S,
                 )
                 seg_explicit_primary_ids = {
                     pid
@@ -5358,11 +5519,20 @@ class VideoUnderstandingEngine:
                         and not self._tier1_attempt_timeout_explicit
                         and pid in seg_explicit_primary_ids
                     ):
-                        attempt_timeout = (
+                        desired = (
                             min(seg_primary_hop_cap, remaining)
                             if remaining > 0
                             else seg_primary_hop_cap
                         )
+                        if (
+                            idx < len(seg_routes) - 1
+                            and remaining >= seg_min_viable + seg_per_attempt
+                        ):
+                            desired = min(
+                                desired,
+                                max(seg_min_viable, remaining - seg_per_attempt),
+                            )
+                        attempt_timeout = desired
                     else:
                         attempt_timeout = (
                             min(seg_per_attempt, remaining)
@@ -5398,7 +5568,14 @@ class VideoUnderstandingEngine:
                             )
                     except Exception as exc:
                         self._handle_tier1_provider_error(pid, exc)
-                        logger.info("Segment inspection (%s) failed on %s: %s", mode_name, pid, exc)
+                        if _should_demote_for_watch(exc) and pid and pid not in seg_demoted_pids:
+                            seg_demoted_pids.append(pid)
+                        logger.info(
+                            "Segment inspection (%s) failed on %s: %s",
+                            mode_name,
+                            pid,
+                            format_exc_brief(exc),
+                        )
                         continue
 
                     if detect_vision_refusal(text, expect_visual=True) is not None:
@@ -5428,7 +5605,7 @@ class VideoUnderstandingEngine:
             except Exception as exc:
                 return {
                     "finding": "uncertain",
-                    "evidence": f"片段抽帧失败：{exc}",
+                    "evidence": f"片段抽帧失败：{format_exc_brief(exc)}",
                     "moments": [],
                     "start_s": int(round(clamped_start)),
                     "end_s": int(round(clamped_end)),
@@ -5436,7 +5613,11 @@ class VideoUnderstandingEngine:
                     "provider_id": "",
                 }
 
-            for pid, prov in self.select_vision_providers(require_audio=False):
+            seg_vision_providers = _demote_providers_to_tail(
+                self.select_vision_providers(require_audio=False),
+                seg_demoted_pids,
+            )
+            for pid, prov in seg_vision_providers:
                 try:
                     text, _tokens = await self._call_vlm_for_provider(
                         pid,
@@ -5453,7 +5634,11 @@ class VideoUnderstandingEngine:
                 except Exception as exc:
                     if is_model_not_found_error(exc):
                         self._mark_provider_dead(pid)
-                    logger.info("Segment frames inspection failed on %s: %s", pid, exc)
+                    logger.info(
+                        "Segment frames inspection failed on %s: %s",
+                        pid,
+                        format_exc_brief(exc),
+                    )
                     continue
                 if detect_vision_refusal(text, expect_visual=True) is not None:
                     continue
@@ -5508,7 +5693,9 @@ class VideoUnderstandingEngine:
                     image_strs = [str(p) for p in downloaded]
                 except Exception as exc:
                     logger.warning(
-                        "Note image download failed for %s: %s", media.media_key, exc
+                        "Note image download failed for %s: %s",
+                        media.media_key,
+                        format_exc_brief(exc),
                     )
             elif media.image_urls:
                 image_strs = (
@@ -5546,7 +5733,11 @@ class VideoUnderstandingEngine:
                 except Exception as exc:
                     if is_model_not_found_error(exc):
                         self._mark_provider_dead(pid)
-                    logger.info("Note VLM provider %s failed: %s", pid, exc)
+                    logger.info(
+                        "Note VLM provider %s failed: %s",
+                        pid,
+                        format_exc_brief(exc),
+                    )
                     continue
                 refusal = detect_vision_refusal(text, expect_visual=True)
                 if refusal is not None:
@@ -5580,6 +5771,8 @@ class VideoUnderstandingEngine:
         timeout_override_s: float | None = None,
         target_bytes_override: int | None = None,
         is_long_video: bool = False,
+        watch_deadline: float | None = None,
+        demoted_provider_ids: list[str] | None = None,
     ) -> VideoDigest | None:
         routes = self.select_native_video_providers(
             preferred_provider_id=preferred_provider_id
@@ -5616,7 +5809,7 @@ class VideoUnderstandingEngine:
             logger.info(
                 "Tier 1 video compression skipped for %s (%s); cascading to Tier 2.",
                 media.media_key,
-                exc,
+                format_exc_brief(exc),
             )
             return None
 
@@ -5646,12 +5839,6 @@ class VideoUnderstandingEngine:
         per_attempt_cap = min(
             float(self.config.llm_timeout_s), self._tier1_attempt_timeout_s
         )
-        total_budget_s = (
-            max(self._tier1_total_budget_s, float(timeout_override_s))
-            if timeout_override_s is not None
-            else self._tier1_total_budget_s
-        )
-        single_route_cap = min(float(self.config.llm_timeout_s), total_budget_s)
         clean_pref = str(preferred_provider_id or "").strip()
         explicit_primary_ids = {
             pid
@@ -5662,6 +5849,63 @@ class VideoUnderstandingEngine:
             )
             if pid
         }
+        hop_ceiling_s = (
+            float(timeout_override_s)
+            if timeout_override_s is not None
+            else float(self.config.llm_timeout_s)
+        )
+        min_viable_hop_s = min(
+            hop_ceiling_s,
+            DEFAULT_TIER1_LONG_VIABLE_HOP_S
+            if is_long_video
+            else DEFAULT_TIER1_SHORT_VIABLE_HOP_S,
+        )
+        constrained = watch_deadline is not None
+        if constrained:
+            rem_watch = float(watch_deadline) - tier1_started
+            if rem_watch <= 0.0:
+                # Outer reactive deadline already passed (e.g. shielded background task):
+                # keep a viable Hop #0 budget rather than starving at 0.05s.
+                total_budget_s = min(self._tier1_total_budget_s, min_viable_hop_s)
+            else:
+                total_budget_s = _compute_tier1_watch_budget(
+                    remaining_watch_s=rem_watch,
+                    base_tier1_budget_s=self._tier1_total_budget_s,
+                    hop_ceiling_s=hop_ceiling_s,
+                    is_long_video=is_long_video,
+                    route_count=len(routes),
+                )
+            min_fallback_s = min(
+                hop_ceiling_s,
+                DEFAULT_TIER1_LONG_MIN_FALLBACK_S
+                if is_long_video
+                else DEFAULT_TIER1_SHORT_MIN_FALLBACK_S,
+            )
+            if self._tier1_attempt_timeout_explicit:
+                min_fallback_s = min(min_fallback_s, per_attempt_cap)
+        else:
+            total_budget_s = self._tier1_total_budget_s
+            min_fallback_s = min(2.0, per_attempt_cap)
+            if timeout_override_s is not None:
+                override_s = float(timeout_override_s)
+                if len(routes) == 1:
+                    total_budget_s = max(total_budget_s, override_s)
+                elif override_s > total_budget_s - min(2.0, per_attempt_cap):
+                    # Decouple total Tier 1 budget from Hop #0's timeout_override_s so
+                    # backup routes #1..N genuinely get a viable attempt instead of 0.0s!
+                    backup_reserve_s = (
+                        min(float(self.config.llm_timeout_s), DEFAULT_TIER1_PRIMARY_TIMEOUT_S)
+                        if (is_long_video and not self._tier1_attempt_timeout_explicit)
+                        else per_attempt_cap
+                    )
+                    total_budget_s = max(total_budget_s, override_s + backup_reserve_s)
+                else:
+                    total_budget_s = max(total_budget_s, override_s)
+
+        single_route_cap = min(
+            max(float(self.config.llm_timeout_s), float(timeout_override_s or 0.0)),
+            total_budget_s,
+        )
         primary_hop_cap = (
             min(
                 float(self.config.llm_timeout_s),
@@ -5671,11 +5915,19 @@ class VideoUnderstandingEngine:
             if not self._tier1_attempt_timeout_explicit
             else per_attempt_cap
         )
+        backup_hop_cap = (
+            min(
+                float(self.config.llm_timeout_s),
+                DEFAULT_TIER1_PRIMARY_TIMEOUT_S,
+            )
+            if (is_long_video and not self._tier1_attempt_timeout_explicit)
+            else per_attempt_cap
+        )
 
         for idx, (pid, prov, mode_name) in enumerate(routes):
             elapsed = 0.0 if idx == 0 else max(0.0, self._clock() - tier1_started)
             remaining = total_budget_s - elapsed
-            if idx > 0 and remaining < min(2.0, per_attempt_cap):
+            if idx > 0 and remaining < min_fallback_s:
                 logger.info(
                     "Tier 1 cascade budget exhausted (%.1fs/%.1fs); skipping remaining %d route(s) and cascading to Tier 2/3.",
                     elapsed,
@@ -5683,32 +5935,66 @@ class VideoUnderstandingEngine:
                     len(routes) - idx,
                 )
                 break
-            if timeout_override_s is not None and (not clean_pref or pid == clean_pref):
-                attempt_timeout = (
-                    min(float(timeout_override_s), remaining)
-                    if remaining > 0
-                    else float(timeout_override_s)
-                )
-            elif len(routes) == 1:
+            has_backups = idx < len(routes) - 1
+            if len(routes) == 1:
                 attempt_timeout = (
                     min(single_route_cap, remaining)
                     if remaining > 0
                     else single_route_cap
                 )
+            elif timeout_override_s is not None and (not clean_pref or pid == clean_pref):
+                override_s = float(timeout_override_s)
+                if constrained and is_long_video and has_backups:
+                    healthy_primary = min(override_s, DEFAULT_TIER1_LONG_REACTIVE_HOP_CAP_S)
+                    if remaining >= healthy_primary + min_fallback_s:
+                        reserve = (
+                            min_viable_hop_s
+                            if remaining >= healthy_primary + min_viable_hop_s
+                            else min_fallback_s
+                        )
+                        desired = min(override_s, max(healthy_primary, remaining - reserve))
+                    else:
+                        desired = min(healthy_primary, remaining)
+                elif constrained and has_backups:
+                    if remaining >= min_viable_hop_s + min_fallback_s:
+                        desired = min(
+                            override_s,
+                            max(min_viable_hop_s, remaining - min_fallback_s),
+                        )
+                    else:
+                        desired = min(override_s, remaining)
+                else:
+                    desired = min(override_s, remaining) if remaining > 0 else override_s
+                attempt_timeout = desired if desired > 0 else override_s
             elif (
                 idx == 0
                 and not self._tier1_attempt_timeout_explicit
                 and pid in explicit_primary_ids
             ):
-                attempt_timeout = (
+                desired = (
                     min(primary_hop_cap, remaining)
                     if remaining > 0
                     else primary_hop_cap
                 )
+                if has_backups and remaining >= min_viable_hop_s + per_attempt_cap:
+                    desired = min(
+                        desired,
+                        max(min_viable_hop_s, remaining - per_attempt_cap),
+                    )
+                attempt_timeout = desired
             else:
-                attempt_timeout = (
-                    min(per_attempt_cap, remaining) if remaining > 0 else per_attempt_cap
-                )
+                if constrained and has_backups and backup_hop_cap > per_attempt_cap:
+                    if remaining >= min_viable_hop_s + min_fallback_s:
+                        desired = min(backup_hop_cap, remaining - min_fallback_s)
+                    else:
+                        desired = min(backup_hop_cap, remaining)
+                else:
+                    desired = (
+                        min(backup_hop_cap, remaining)
+                        if remaining > 0
+                        else backup_hop_cap
+                    )
+                attempt_timeout = desired
 
             tier1_scene = (
                 "video_understand_long"
@@ -5750,8 +6036,14 @@ class VideoUnderstandingEngine:
                     )
             except Exception as exc:
                 self._handle_tier1_provider_error(pid, exc)
+                if demoted_provider_ids is not None and _should_demote_for_watch(exc):
+                    if pid and pid not in demoted_provider_ids:
+                        demoted_provider_ids.append(pid)
                 logger.info(
-                    "Tier 1 (%s) failed on %s: %s (cascading)", mode_name, pid, exc
+                    "Tier 1 (%s) failed on %s: %s (cascading)",
+                    mode_name,
+                    pid,
+                    format_exc_brief(exc),
                 )
                 continue
 
@@ -5789,15 +6081,30 @@ class VideoUnderstandingEngine:
         preferred_provider_id: str = "",
         timeout_override_s: float | None = None,
         is_long_video: bool = False,
+        watch_deadline: float | None = None,
+        demoted_provider_ids: list[str] | None = None,
     ) -> VideoDigest | None:
-        providers = self.select_vision_providers(
+        raw_providers = self.select_vision_providers(
             require_audio=True,
             preferred_provider_id=preferred_provider_id,
         )
-        if not providers:
+        if not raw_providers:
             return None
+        providers = _demote_providers_to_tail(raw_providers, demoted_provider_ids)
+        if providers[0][0] != raw_providers[0][0]:
+            logger.info(
+                "Tier 2 demoted %d provider(s) that failed/timed out earlier in this watch (%s); trying %s first.",
+                len(demoted_provider_ids or ()),
+                ", ".join(demoted_provider_ids or ()),
+                providers[0][0],
+            )
 
         clean_pref = str(preferred_provider_id or "").strip()
+        base_timeout_s = (
+            float(timeout_override_s)
+            if timeout_override_s is not None
+            else float(self.config.llm_timeout_s)
+        )
         prompt = _build_user_prompt(
             media,
             mode_hint="keyframes_audio",
@@ -5807,7 +6114,15 @@ class VideoUnderstandingEngine:
             enable_ad_filter=self.config.enable_ad_filter,
             persona_taste_profile=persona_taste_profile,
         )
-        for pid, prov in providers:
+        for idx, (pid, prov) in enumerate(providers):
+            eff_timeout_override: float | None = timeout_override_s
+            if watch_deadline is not None:
+                eff_timeout_override = _compute_tier23_hop_timeout(
+                    base_timeout_s=base_timeout_s,
+                    remaining_watch_s=watch_deadline - self._clock(),
+                    is_long_video=is_long_video,
+                    remaining_routes=len(providers) - idx,
+                )
             tier2_scene = (
                 "video_understand_long"
                 if (is_long_video and clean_pref and pid == clean_pref)
@@ -5821,7 +6136,7 @@ class VideoUnderstandingEngine:
                     image_urls=frame_strs,
                     audio_path=audio_path,
                     max_output_tokens=max_output_tokens,
-                    timeout_override_s=timeout_override_s,
+                    timeout_override_s=eff_timeout_override,
                     usage_scene=tier2_scene,
                     platform=media.platform,
                     media_key=media.media_key,
@@ -5838,14 +6153,21 @@ class VideoUnderstandingEngine:
                     logger.info(
                         "Tier 2 audio rejected by %s (%s); cascading to Tier 3 JPEG-only.",
                         pid,
-                        exc,
+                        format_exc_brief(exc),
                     )
                     continue
                 elif is_transient_connection_error(exc):
                     self._record_provider_transient_failure(pid, immediate=True)
                 elif is_transient_provider_error(exc):
                     self._record_provider_transient_failure(pid, immediate=False)
-                logger.info("Tier 2 keyframes+audio failed on %s: %s", pid, exc)
+                if demoted_provider_ids is not None and _should_demote_for_watch(exc):
+                    if pid and pid not in demoted_provider_ids:
+                        demoted_provider_ids.append(pid)
+                logger.info(
+                    "Tier 2 keyframes+audio failed on %s: %s",
+                    pid,
+                    format_exc_brief(exc),
+                )
                 continue
 
             refusal = detect_vision_refusal(text, expect_visual=True)
@@ -5881,13 +6203,23 @@ class VideoUnderstandingEngine:
         preferred_provider_id: str = "",
         timeout_override_s: float | None = None,
         is_long_video: bool = False,
+        watch_deadline: float | None = None,
+        demoted_provider_ids: list[str] | None = None,
     ) -> VideoDigest | None:
-        providers = self.select_vision_providers(
+        raw_providers = self.select_vision_providers(
             require_audio=False,
             preferred_provider_id=preferred_provider_id,
         )
-        if not providers:
+        if not raw_providers:
             return None
+        providers = _demote_providers_to_tail(raw_providers, demoted_provider_ids)
+        if providers[0][0] != raw_providers[0][0]:
+            logger.info(
+                "Tier 3 demoted %d provider(s) that failed/timed out earlier in this watch (%s); trying %s first.",
+                len(demoted_provider_ids or ()),
+                ", ".join(demoted_provider_ids or ()),
+                providers[0][0],
+            )
 
         # Skip redundant STT when valid subtitles already have substantial content (>= 60 chars).
         effective_subs = list(media.subtitles or ())
@@ -5983,7 +6315,20 @@ class VideoUnderstandingEngine:
         )
 
         clean_pref = str(preferred_provider_id or "").strip()
-        for pid, prov in providers:
+        base_timeout_s = (
+            float(timeout_override_s)
+            if timeout_override_s is not None
+            else float(self.config.llm_timeout_s)
+        )
+        for idx, (pid, prov) in enumerate(providers):
+            eff_timeout_override: float | None = timeout_override_s
+            if watch_deadline is not None:
+                eff_timeout_override = _compute_tier23_hop_timeout(
+                    base_timeout_s=base_timeout_s,
+                    remaining_watch_s=watch_deadline - self._clock(),
+                    is_long_video=is_long_video,
+                    remaining_routes=len(providers) - idx,
+                )
             tier3_scene = (
                 "video_understand_long"
                 if (is_long_video and clean_pref and pid == clean_pref)
@@ -5996,7 +6341,7 @@ class VideoUnderstandingEngine:
                     prompt=prompt,
                     image_urls=frame_strs,
                     max_output_tokens=max_output_tokens,
-                    timeout_override_s=timeout_override_s,
+                    timeout_override_s=eff_timeout_override,
                     usage_scene=tier3_scene,
                     platform=media.platform,
                     media_key=media.media_key,
@@ -6014,7 +6359,15 @@ class VideoUnderstandingEngine:
                     self._record_provider_transient_failure(pid, immediate=True)
                 elif is_transient_provider_error(exc):
                     self._record_provider_transient_failure(pid, immediate=False)
-                logger.info("Tier 3 (%s) failed on %s: %s", mode_used, pid, exc)
+                if demoted_provider_ids is not None and _should_demote_for_watch(exc):
+                    if pid and pid not in demoted_provider_ids:
+                        demoted_provider_ids.append(pid)
+                logger.info(
+                    "Tier 3 (%s) failed on %s: %s",
+                    mode_used,
+                    pid,
+                    format_exc_brief(exc),
+                )
                 continue
 
             refusal = detect_vision_refusal(text, expect_visual=True)
