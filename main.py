@@ -236,6 +236,153 @@ else:
 # and sharing happen directly in QQ while BilibiliAuthManager + BilibiliHttpClient stay active.
 _ = _douyin_adapter_module
 
+_RECENT_QUERY_PUNCT_RE = re.compile(
+    r"[\s,，.。!！?？~～、；;：:\"'“”‘’()（）【】\[\]<>《》·…—\-_*]+"
+)
+_RECENT_QUERY_EN_EXACT: frozenset[str] = frozenset(
+    {
+        "recent",
+        "recently",
+        "latest",
+        "today",
+        "all",
+        "history",
+        "watched",
+        "recent videos",
+        "recent watched",
+        "recently watched",
+        "recently watched videos",
+        "latest videos",
+        "latest watched",
+        "today videos",
+        "today watched",
+        "watch history",
+        "watched history",
+        "all watched",
+    }
+)
+_RECENT_QUERY_ZH_EXACT: frozenset[str] = frozenset(
+    {
+        "最近",
+        "近期",
+        "刚刚",
+        "刚才",
+        "今天",
+        "今日",
+        "昨天",
+        "昨日",
+        "最新",
+        "全部",
+        "所有",
+        "历史",
+        "历史记录",
+        "观看记录",
+        "观看历史",
+        "看片记录",
+        "已看",
+        "已看记录",
+        "已看视频",
+        "看过",
+        "看过的",
+        "看过的视频",
+        "看过的内容",
+        "最近记录",
+        "近期记录",
+        "最近视频",
+        "近期视频",
+        "最新视频",
+        "最近已看",
+        "近期已看",
+        "最近看过",
+        "最近看过的",
+        "最近看过的视频",
+        "近期看过",
+        "近期看过的",
+        "近期看过的视频",
+        "今天看过",
+        "今天看过的",
+        "今天看过的视频",
+        "刚刚看过",
+        "刚才看过",
+        "刚看的",
+        "刚看的视频",
+        "刚刚看的",
+        "刚刚看的视频",
+        "刚才看的",
+        "刚才看的视频",
+        "刚刷到的",
+        "刚刷到的视频",
+        "最近刷的",
+        "最近刷的视频",
+        "最近刷到的",
+        "最近刷到的视频",
+        "今天刷的",
+        "今天刷到的",
+        "今天刷到的视频",
+        "最新看过",
+        "最新看过的",
+        "最新看过的视频",
+    }
+)
+_RECENT_QUERY_ZH_RE = re.compile(
+    r"^(?:你|我|咱|咱们)?"
+    r"(?:最近|近期|刚刚|刚才|今天|今日|昨天|昨日|最新|这阵子|这两天)?"
+    r"(?:都|又|还)?"
+    r"(?:刷|看|逛)"
+    r"(?:了|到|到了|过|完|着)?"
+    r"(?:一些|一点|点|些)?"
+    r"(?:啥|什么|哪些|哪个)"
+    r"(?:好玩|有趣|有意思|新鲜|好看)?"
+    r"(?:的)?"
+    r"(?:视频|片|片子|内容|东西|作品|动态)?"
+    r"(?:了|呀|啊|呢|吗|嘛|吧|哈)?$"
+)
+
+
+def _is_recent_recency_query(query: str) -> bool:
+    """Return True ONLY when `query` is empty or a pure generic recency phrase.
+
+    Strictly avoids hijacking topical queries that merely contain a time word
+    (e.g. "最近很火的猫咪", "今天做的甜品", "recent minecraft").
+    """
+    raw = str(query or "").strip()
+    if not raw:
+        return True
+    norm_en = _RECENT_QUERY_PUNCT_RE.sub(" ", raw).strip().lower()
+    if not norm_en:
+        return True
+    if norm_en in _RECENT_QUERY_EN_EXACT:
+        return True
+    norm_zh = _RECENT_QUERY_PUNCT_RE.sub("", raw)
+    if not norm_zh:
+        return True
+    if norm_zh in _RECENT_QUERY_ZH_EXACT:
+        return True
+    return bool(_RECENT_QUERY_ZH_RE.fullmatch(norm_zh))
+
+
+def _is_bili_risk_exception(exc: BaseException) -> bool:
+    """Return True when `exc` indicates Bilibili rate-limit, risk cooldown, captcha, or emergency read-only."""
+    if isinstance(exc, (RateLimitError, CaptchaError)):
+        return True
+    msg = str(exc or "").lower()
+    return any(
+        marker in msg
+        for marker in (
+            "rate limit",
+            "risk control",
+            "risk cooldown",
+            "risk bus cooling down",
+            "emergency read-only",
+            "风控冷却",
+            "紧急只读",
+            "http 412",
+            "(-352)",
+            "(-412)",
+            "(-509)",
+        )
+    )
+
 
 def _load_douyin_comment_classes() -> tuple[Any, Any]:
     """Defensively import Issue #22 `DouyinCommentClient` + `DouyinCommentInteractor` (fail-open)."""
@@ -1935,7 +2082,10 @@ class VideoWatchPlugin(Star):
         platform: str = "all",
         limit: int = 10,
     ) -> str:
-        """获取当前抖音实时热搜榜与/或哔哩哔哩（B站）热门榜（纯 HTTP 极速拉取，不依赖浏览器）。
+        """获取当前抖音实时热搜榜与/或哔哩哔哩（B站）全站热门榜（纯 HTTP 极速拉取，不依赖浏览器）。
+
+        仅在用户明确询问「全站热榜 / 热点榜单 / 热搜话题」时使用；严禁拿全站热榜冒充自己刚刷到的视频。
+        被问「最近刷到啥了 / 今天看了什么」等回忆自己看过的视频时，请调用 search_watched(query="")。
 
         Args:
             platform(string): 平台范围，可选 all（双平台）、douyin（仅抖音）、bilibili（仅B站）
@@ -1952,10 +2102,12 @@ class VideoWatchPlugin(Star):
         platform: str = "all",
         limit: int = 5,
     ) -> str:
-        """浏览抖音推荐流、B 站热门榜或按关键词跨平台搜索视频候选列表（B站纯 HTTP，抖音按需用隐身浏览器且受熔断保护）。
+        """浏览抖音推荐流、B 站候选视频或按关键词跨平台搜索视频候选列表（B站纯 HTTP，抖音按需用隐身浏览器且受熔断保护）。
+
+        当开启 bili_following_only（B站仅刷关注 UP 主）且无关键词浏览 B 站时，会优先拉取关注 UP 主最新动态视频，仅在关注列表暂无新片时才自动兜底全站热门榜。
 
         Args:
-            keyword(string): 可选搜索关键词；留空时拉取推荐流或热门榜
+            keyword(string): 可选搜索关键词；留空时抖音拉取推荐流，B 站按配置优先拉取关注 UP 动态（开启只刷关注时）或热门榜
             platform(string): 平台范围，可选 all（双平台）、douyin（仅抖音）、bilibili（仅B站）
             limit(number): 返回的最大候选视频数（1 到 15，默认 5）
         """
@@ -2632,27 +2784,67 @@ class VideoWatchPlugin(Star):
         scored.sort(key=lambda pair: (pair[0], float(pair[1].get("updated_at") or 0.0)), reverse=True)
         return [td for _, td in scored[: max(1, int(limit))]]
 
+    @staticmethod
+    def _format_watched_memory_items(
+        items: list[dict[str, Any]],
+        *,
+        header: str,
+    ) -> str:
+        lines = [header]
+        for idx, item in enumerate(items, start=1):
+            plat_cn = "B站" if item.get("platform") == "bilibili" else "抖音"
+            title = (
+                " ".join(str(item.get("title") or "").split()).strip()
+                or str(item.get("media_id") or "")
+            )
+            author = str(item.get("author_name") or item.get("author") or "").strip()
+            meta_bits: list[str] = [plat_cn]
+            if author:
+                meta_bits.append(f"@{author}")
+            self_score = item.get("self_score")
+            if self_score is not None:
+                try:
+                    meta_bits.append(f"{float(self_score):.1f}分")
+                except (TypeError, ValueError):
+                    pass
+            if item.get("pinned"):
+                meta_bits.append("已置顶")
+            lines.append(f"{idx}. [{' | '.join(meta_bits)}] 《{title[:90]}》")
+            summary = " ".join(str(item.get("summary") or "").split()).strip()
+            impression = " ".join(str(item.get("impression") or "").split()).strip()
+            if summary:
+                lines.append(f"   摘要：{summary[:180]}")
+            elif impression:
+                lines.append(f"   印象：{impression[:180]}")
+            taste_reason = " ".join(str(item.get("taste_reason") or "").split()).strip()
+            if taste_reason:
+                lines.append(f"   喜欢/印象理由：{taste_reason[:120]}")
+            ref_bits = [str(item.get("media_key") or "")]
+            share_url = str(item.get("share_url") or "").strip()
+            if share_url:
+                ref_bits.append(share_url)
+            lines.append("   参考：" + " | ".join(b for b in ref_bits if b))
+        return "\n".join(lines)
+
     @filter.llm_tool(name="search_watched")
     async def search_watched(
         self,
         event: AstrMessageEvent,
-        query: str,
+        query: str = "",
         platform: str = "all",
         top_k: int = 5,
     ) -> str:
         """从本地长期观看记忆（SQLite FTS5 全文索引、可选语义向量与跨视频主题整理）中检索以前看过的抖音或 B 站视频。
 
+        被问「最近刷到啥了 / 今天看了什么 / 刚刚看过哪些视频」等无具体关键词的泛问时，直接传 query=""（或省略）按时间倒序回溯自己真实看过的记录；带具体主题词、UP主或画面印象时走关键词检索。
+
         Args:
-            query(string): 要检索的关键词、主题、UP主昵称或视频里的画面/内容印象
+            query(string): 可选；留空（""）或纯近期泛问时按时间倒序列出最近真实看过的视频，填具体主题词/UP主/画面印象时走关键词检索
             platform(string): 平台筛选，可选 all（双平台）、bilibili（仅B站）、douyin（仅抖音）
             top_k(number): 最多返回的相关视频条数（1 到 15，默认 5）
         """
         await self._ensure_initialized()
         assert self.store is not None
-
-        cleaned_q = " ".join(str(query or "").split()).strip()
-        if not cleaned_q:
-            return "请提供要检索的关键词、主题、UP主或视频内容印象。"
 
         plat = str(platform or "all").strip().lower()
         if plat not in ("all", "bilibili", "douyin"):
@@ -2661,6 +2853,23 @@ class VideoWatchPlugin(Star):
             k = max(1, min(15, int(top_k or 5)))
         except (TypeError, ValueError):
             k = 5
+
+        cleaned_q = " ".join(str(query or "").split()).strip()
+        if _is_recent_recency_query(cleaned_q):
+            recent_hits = await self.store.list_history(
+                platform=None if plat == "all" else plat,
+                limit=k,
+                order_by="recent",
+                states=("watched", "shared"),
+                require_content=True,
+            )
+            if not recent_hits:
+                plat_label = {"bilibili": "B站", "douyin": "抖音"}.get(plat, "")
+                return f"最近暂时还没有真实看过的{plat_label}视频记录。"
+            return self._format_watched_memory_items(
+                recent_hits,
+                header=f"【最近看过的视频记录（按时间倒序，共 {len(recent_hits)} 条）】",
+            )
 
         use_embedding = bool(
             self.watch_config is not None and self.watch_config.enable_embedding_search
@@ -2700,38 +2909,12 @@ class VideoWatchPlugin(Star):
 
         sections: list[str] = []
         if hits:
-            lines = [f"【已看视频记忆检索：{cleaned_q}（命中 {len(hits)} 条）】"]
-            for idx, item in enumerate(hits, start=1):
-                plat_cn = "B站" if item.get("platform") == "bilibili" else "抖音"
-                title = " ".join(str(item.get("title") or "").split()).strip() or item.get("media_id", "")
-                author = str(item.get("author_name") or "").strip()
-                meta_bits: list[str] = [plat_cn]
-                if author:
-                    meta_bits.append(f"@{author}")
-                self_score = item.get("self_score")
-                if self_score is not None:
-                    try:
-                        meta_bits.append(f"{float(self_score):.1f}分")
-                    except (TypeError, ValueError):
-                        pass
-                if item.get("pinned"):
-                    meta_bits.append("已置顶")
-                lines.append(f"{idx}. [{' | '.join(meta_bits)}] 《{title[:90]}》")
-                summary = " ".join(str(item.get("summary") or "").split()).strip()
-                impression = " ".join(str(item.get("impression") or "").split()).strip()
-                if summary:
-                    lines.append(f"   摘要：{summary[:180]}")
-                elif impression:
-                    lines.append(f"   印象：{impression[:180]}")
-                taste_reason = " ".join(str(item.get("taste_reason") or "").split()).strip()
-                if taste_reason:
-                    lines.append(f"   喜欢/印象理由：{taste_reason[:120]}")
-                ref_bits = [str(item.get("media_key") or "")]
-                share_url = str(item.get("share_url") or "").strip()
-                if share_url:
-                    ref_bits.append(share_url)
-                lines.append("   参考：" + " | ".join(b for b in ref_bits if b))
-            sections.append("\n".join(lines))
+            sections.append(
+                self._format_watched_memory_items(
+                    hits,
+                    header=f"【已看视频记忆检索：{cleaned_q}（命中 {len(hits)} 条）】",
+                )
+            )
 
         if matched_topics:
             t_lines = ["【相关跨视频主题整理】"]
@@ -3048,6 +3231,43 @@ class VideoWatchPlugin(Star):
                 if cleaned_kw:
                     bili_cands = await self.bili_http_client.search_videos(cleaned_kw, limit=n)
                     header = f"【B站搜索候选：{cleaned_kw}】"
+                elif bool(getattr(self.proactive_config, "bili_following_only", False)):
+                    follow_cands: list[Any] = []
+                    follow_failed = False
+                    fetch_following = getattr(
+                        self.bili_http_client, "fetch_following_videos", None
+                    )
+                    if callable(fetch_following):
+                        try:
+                            follow_cands = list(
+                                await fetch_following(max_age_days=7, limit=n) or ()
+                            )
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as follow_exc:
+                            if _is_bili_risk_exception(follow_exc):
+                                raise
+                            follow_failed = True
+                            logger.warning(
+                                "[%s] video_browse B站关注UP动态拉取异常，将自动兜底热门榜：%s",
+                                PLUGIN_NAME,
+                                follow_exc,
+                            )
+                    if follow_cands:
+                        bili_cands = follow_cands[:n]
+                        header = "【B站关注UP主最新视频候选】"
+                    else:
+                        if not follow_failed:
+                            logger.warning(
+                                "[%s] video_browse B站关注列表暂无新片（或未登录），已自动兜底热门榜。",
+                                PLUGIN_NAME,
+                            )
+                        bili_cands = await self.bili_http_client.fetch_popular(limit=n)
+                        header = (
+                            "【B站热门视频候选（关注动态拉取异常，已自动兜底）】"
+                            if follow_failed
+                            else "【B站热门视频候选（关注列表暂无新片，已自动兜底）】"
+                        )
                 else:
                     bili_cands = await self.bili_http_client.fetch_popular(limit=n)
                     header = "【B站热门视频候选】"
@@ -3058,6 +3278,8 @@ class VideoWatchPlugin(Star):
                         title = (c.title or c.desc or "（无标题）").replace("\n", " ")[:85]
                         lines.append(f"{idx}. [{dur}] @{c.author_name}：{title} | {c.share_url}")
                     sections.append("\n".join(lines))
+            except asyncio.CancelledError:
+                raise
             except RateLimitError as exc:
                 await self.store.open_circuit(
                     CIRCUIT_BILI_RATE_LIMIT,
@@ -3066,7 +3288,15 @@ class VideoWatchPlugin(Star):
                 )
                 sections.append(f"【B站】触发风控冷却：{exc}")
             except Exception as exc:
-                sections.append(f"【B站】浏览暂不可用：{exc}")
+                if _is_bili_risk_exception(exc):
+                    await self.store.open_circuit(
+                        CIRCUIT_BILI_RATE_LIMIT,
+                        str(exc),
+                        cooldown_seconds=min(1800, self.proactive_config.captcha_cooldown_s),
+                    )
+                    sections.append(f"【B站】触发风控冷却：{exc}")
+                else:
+                    sections.append(f"【B站】浏览暂不可用：{exc}")
 
         if plat in ("all", "douyin"):
             if self.browser_transport is None or self.watch_config is None or not self.watch_config.browser_enabled:

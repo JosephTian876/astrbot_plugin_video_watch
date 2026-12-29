@@ -2239,33 +2239,66 @@ class WatchStore:
         self,
         *,
         state: str | None = None,
+        states: Sequence[str] | None = None,
         platform: str | None = None,
         limit: int = 50,
+        offset: int = 0,
         order_by: Literal["ranked", "recent"] = "ranked",
+        require_digest: bool = False,
     ) -> list[dict[str, Any]]:
         async with self._lock:
             conn = self._require_conn()
             clauses: list[str] = []
             params: list[Any] = []
+            eff_states: list[str] | None = None
+            if states is not None:
+                eff_states = []
+                for raw_s in states:
+                    s_clean = str(raw_s or "").strip().lower()
+                    if s_clean not in VALID_VIDEO_STATES:
+                        raise ValueError(f"Invalid video state: {raw_s!r}")
+                    if s_clean not in eff_states:
+                        eff_states.append(s_clean)
             if state is not None:
                 if state not in VALID_VIDEO_STATES:
                     raise ValueError(f"Invalid video state: {state!r}")
-                clauses.append("state = ?")
-                params.append(state)
+                if eff_states is not None:
+                    eff_states = [s for s in eff_states if s == state]
+                else:
+                    eff_states = [state]
+            if eff_states is not None:
+                if not eff_states:
+                    return []
+                if len(eff_states) == 1:
+                    clauses.append("state = ?")
+                    params.append(eff_states[0])
+                else:
+                    placeholders = ",".join("?" for _ in eff_states)
+                    clauses.append(f"state IN ({placeholders})")
+                    params.extend(eff_states)
             if platform is not None and platform != "all":
                 if platform not in VALID_PLATFORMS:
                     raise ValueError(f"Invalid platform: {platform!r}")
                 clauses.append("platform = ?")
                 params.append(platform)
+            if require_digest:
+                clauses.append("digest_json IS NOT NULL AND TRIM(digest_json) != ''")
             where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
             order_sql = (
-                "ORDER BY updated_at DESC"
+                "ORDER BY updated_at DESC, rowid DESC"
                 if str(order_by or "ranked").strip().lower() == "recent"
-                else "ORDER BY pinned DESC, importance DESC, updated_at DESC"
+                else "ORDER BY pinned DESC, importance DESC, updated_at DESC, rowid DESC"
             )
-            params.append(max(1, int(limit)))
+            eff_limit = max(1, int(limit))
+            eff_offset = max(0, int(offset))
+            if eff_offset > 0:
+                params.extend((eff_limit, eff_offset))
+                limit_sql = "LIMIT ? OFFSET ?"
+            else:
+                params.append(eff_limit)
+                limit_sql = "LIMIT ?"
             async with conn.execute(
-                f"SELECT * FROM videos {where} {order_sql} LIMIT ?",
+                f"SELECT * FROM videos {where} {order_sql} {limit_sql}",
                 tuple(params),
             ) as cur:
                 rows = await cur.fetchall()
@@ -2292,148 +2325,183 @@ class WatchStore:
         limit: int = 30,
         order_by: Literal["recent", "ranked"] = "recent",
         state: str | None = None,
+        states: Sequence[str] | None = None,
         affinity: str | None = None,
         source: str | None = None,
         min_score: float | None = None,
         max_score: float | None = None,
+        require_content: bool = False,
     ) -> list[dict[str, Any]]:
         """Return enriched Visual Dashboard history cards (supports cover wall & filters)."""
         eff_order: Literal["ranked", "recent"] = (
             "ranked" if str(order_by or "recent").strip().lower() == "ranked" else "recent"
         )
-        has_post_filter = any(
-            x is not None and str(x).strip() != ""
-            for x in (state, affinity, source, min_score, max_score)
-        )
-        fetch_limit = min(1000, max(limit * 4, 200)) if has_post_filter else limit
+        target_limit = max(1, int(limit))
         state_filter = (
             str(state).strip().lower()
-            if state and str(state).strip().lower() in ("discovered", "watched", "shared", "skipped", "failed")
+            if state and str(state).strip().lower() in VALID_VIDEO_STATES
             else None
         )
-        rows = await self.list_videos(
-            platform=platform,
-            state=state_filter,  # type: ignore[arg-type]
-            limit=fetch_limit,
-            order_by=eff_order,
+        states_filter: tuple[str, ...] | None = None
+        if states is not None:
+            cleaned_states: list[str] = []
+            for raw_s in states:
+                s_low = str(raw_s or "").strip().lower()
+                if s_low in VALID_VIDEO_STATES and s_low not in cleaned_states:
+                    cleaned_states.append(s_low)
+            states_filter = tuple(cleaned_states)
+            if not states_filter:
+                return []
+
+        has_post_filter = bool(require_content) or any(
+            x is not None and str(x).strip() != ""
+            for x in (affinity, source, min_score, max_score)
         )
+        batch_size = min(500, max(target_limit * 4, 100)) if has_post_filter else target_limit
+        max_scan_rows = 5000 if has_post_filter else target_limit
         eff_aff = normalize_persona_affinity(affinity) if affinity else ""
         eff_src = str(source or "").strip().lower()
         items: list[dict[str, Any]] = []
-        for row in rows:
-            summary = ""
-            impression = ""
-            taste_reason = ""
-            persona_affinity = ""
-            tname = ""
-            duration_s = 0.0
-            timeline: list[dict[str, Any]] = []
-            visual_highlights: list[str] = []
-            spoken_points: list[str] = []
-            tags: list[str] = []
-            self_score: float | None = None
-            author = str(row.get("author_name") or "")
-            title = str(row.get("title") or row.get("desc") or "")
-            share_url = str(row.get("share_url") or "")
-            mode_used = str(row.get("mode_used") or "")
-            cover_url = str(row.get("cover_url") or "")
-            source_channel = str(row.get("source_channel") or "")
-            digest_raw = row.get("digest_json")
-            if digest_raw:
-                try:
-                    d_obj = json.loads(str(digest_raw))
-                    if isinstance(d_obj, dict):
-                        summary = str(d_obj.get("summary") or "")
-                        impression = str(d_obj.get("impression") or "")
-                        taste_reason = str(d_obj.get("taste_reason") or "")
-                        persona_affinity = normalize_persona_affinity(d_obj.get("persona_affinity"))
-                        tname = str(d_obj.get("tname") or "")
-                        if isinstance(d_obj.get("timeline"), list):
-                            timeline = [e for e in d_obj["timeline"][:10] if isinstance(e, dict)]
-                        if isinstance(d_obj.get("visual_highlights"), list):
-                            visual_highlights = [str(v) for v in d_obj["visual_highlights"][:8] if str(v).strip()]
-                        if isinstance(d_obj.get("spoken_points"), list):
-                            spoken_points = [str(v) for v in d_obj["spoken_points"][:8] if str(v).strip()]
-                        if isinstance(d_obj.get("tags"), list):
-                            tags = [str(v) for v in d_obj["tags"][:8] if str(v).strip()]
-                        if d_obj.get("self_score") is not None:
-                            try:
-                                self_score = float(d_obj["self_score"])
-                            except (TypeError, ValueError):
-                                self_score = None
-                        if d_obj.get("duration_s") is not None:
-                            try:
-                                dur_val = float(d_obj["duration_s"])
-                                if dur_val > 0 and dur_val == dur_val:
-                                    duration_s = round(dur_val, 1)
-                            except (TypeError, ValueError):
-                                duration_s = 0.0
-                        author = author or str(d_obj.get("author_name") or "")
-                        title = title or str(d_obj.get("title_or_desc") or "")
-                        share_url = share_url or str(d_obj.get("share_url") or "")
-                        mode_used = mode_used or str(d_obj.get("mode_used") or "")
-                        cover_url = cover_url or str(d_obj.get("cover_url") or "")
-                        source_channel = source_channel or str(d_obj.get("source_tag") or "")
-                except json.JSONDecodeError:
-                    pass
+        offset = 0
+        scanned = 0
 
-            if eff_aff and persona_affinity != eff_aff:
-                continue
-            if eff_src and eff_src != "all":
-                src_low = source_channel.lower()
-                if eff_src == "fav":
-                    if "fav" not in src_low:
-                        continue
-                elif eff_src not in src_low:
-                    continue
-            if min_score is not None:
-                if self_score is None or self_score < float(min_score):
-                    continue
-            if max_score is not None:
-                if self_score is None or self_score > float(max_score):
-                    continue
-
-            items.append(
-                {
-                    "media_key": str(row["media_key"]),
-                    "platform": str(row["platform"]),
-                    "media_id": str(row["media_id"]),
-                    "title": title,
-                    "author": author,
-                    "duration_s": duration_s,
-                    "summary": summary,
-                    "impression": impression,
-                    "self_score": self_score,
-                    "taste_reason": taste_reason,
-                    "persona_affinity": persona_affinity,
-                    "cover_url": normalize_cover_url(cover_url),
-                    "source_channel": source_channel,
-                    "tname": tname,
-                    "timeline": timeline,
-                    "visual_highlights": visual_highlights,
-                    "spoken_points": spoken_points,
-                    "tags": tags,
-                    "state": str(row["state"]),
-                    "mode_used": mode_used,
-                    "share_url": share_url,
-                    "importance": float(row.get("importance") or 0.0),
-                    "pinned": bool(row.get("pinned") or 0),
-                    "share_count": int(row.get("share_count") or 0),
-                    "digest_version": int(row.get("digest_version") or 1),
-                    "digest_checked_at": (
-                        float(row["digest_checked_at"])
-                        if row.get("digest_checked_at") is not None
-                        else None
-                    ),
-                    "last_error": str(row.get("last_error") or ""),
-                    "comment_verification_status": "",
-                    "comment_verification_rpid": 0,
-                    "comment_verification_sole_share": False,
-                    "created_at": float(row["created_at"]),
-                    "updated_at": float(row["updated_at"]),
-                }
+        while len(items) < target_limit and scanned < max_scan_rows:
+            rows = await self.list_videos(
+                platform=platform,
+                state=state_filter,  # type: ignore[arg-type]
+                states=states_filter,
+                limit=batch_size,
+                offset=offset,
+                order_by=eff_order,
+                require_digest=bool(require_content),
             )
-            if len(items) >= max(1, int(limit)):
+            if not rows:
+                break
+            scanned += len(rows)
+            offset += len(rows)
+            for row in rows:
+                summary = ""
+                impression = ""
+                taste_reason = ""
+                persona_affinity = ""
+                tname = ""
+                duration_s = 0.0
+                timeline: list[dict[str, Any]] = []
+                visual_highlights: list[str] = []
+                spoken_points: list[str] = []
+                tags: list[str] = []
+                self_score: float | None = None
+                is_pure_ad = False
+                author = str(row.get("author_name") or "")
+                title = str(row.get("title") or row.get("desc") or "")
+                share_url = str(row.get("share_url") or "")
+                mode_used = str(row.get("mode_used") or "")
+                cover_url = str(row.get("cover_url") or "")
+                source_channel = str(row.get("source_channel") or "")
+                digest_raw = row.get("digest_json")
+                if digest_raw:
+                    try:
+                        d_obj = json.loads(str(digest_raw))
+                        if isinstance(d_obj, dict):
+                            is_pure_ad = bool(d_obj.get("is_pure_ad"))
+                            summary = str(d_obj.get("summary") or "")
+                            impression = str(d_obj.get("impression") or "")
+                            taste_reason = str(d_obj.get("taste_reason") or "")
+                            persona_affinity = normalize_persona_affinity(d_obj.get("persona_affinity"))
+                            tname = str(d_obj.get("tname") or "")
+                            if isinstance(d_obj.get("timeline"), list):
+                                timeline = [e for e in d_obj["timeline"][:10] if isinstance(e, dict)]
+                            if isinstance(d_obj.get("visual_highlights"), list):
+                                visual_highlights = [str(v) for v in d_obj["visual_highlights"][:8] if str(v).strip()]
+                            if isinstance(d_obj.get("spoken_points"), list):
+                                spoken_points = [str(v) for v in d_obj["spoken_points"][:8] if str(v).strip()]
+                            if isinstance(d_obj.get("tags"), list):
+                                tags = [str(v) for v in d_obj["tags"][:8] if str(v).strip()]
+                            if d_obj.get("self_score") is not None:
+                                try:
+                                    self_score = float(d_obj["self_score"])
+                                except (TypeError, ValueError):
+                                    self_score = None
+                            if d_obj.get("duration_s") is not None:
+                                try:
+                                    dur_val = float(d_obj["duration_s"])
+                                    if dur_val > 0 and dur_val == dur_val:
+                                        duration_s = round(dur_val, 1)
+                                except (TypeError, ValueError):
+                                    duration_s = 0.0
+                            author = author or str(d_obj.get("author_name") or "")
+                            title = title or str(d_obj.get("title_or_desc") or "")
+                            share_url = share_url or str(d_obj.get("share_url") or "")
+                            mode_used = mode_used or str(d_obj.get("mode_used") or "")
+                            cover_url = cover_url or str(d_obj.get("cover_url") or "")
+                            source_channel = source_channel or str(d_obj.get("source_tag") or "")
+                    except json.JSONDecodeError:
+                        pass
+
+                if require_content:
+                    if is_pure_ad or mode_used == "pure_ad_skipped":
+                        continue
+                    if not (summary.strip() or impression.strip()):
+                        continue
+                if eff_aff and persona_affinity != eff_aff:
+                    continue
+                if eff_src and eff_src != "all":
+                    src_low = source_channel.lower()
+                    if eff_src == "fav":
+                        if "fav" not in src_low:
+                            continue
+                    elif eff_src not in src_low:
+                        continue
+                if min_score is not None:
+                    if self_score is None or self_score < float(min_score):
+                        continue
+                if max_score is not None:
+                    if self_score is None or self_score > float(max_score):
+                        continue
+
+                items.append(
+                    {
+                        "media_key": str(row["media_key"]),
+                        "platform": str(row["platform"]),
+                        "media_id": str(row["media_id"]),
+                        "title": title,
+                        "author": author,
+                        "duration_s": duration_s,
+                        "summary": summary,
+                        "impression": impression,
+                        "self_score": self_score,
+                        "taste_reason": taste_reason,
+                        "persona_affinity": persona_affinity,
+                        "cover_url": normalize_cover_url(cover_url),
+                        "source_channel": source_channel,
+                        "tname": tname,
+                        "timeline": timeline,
+                        "visual_highlights": visual_highlights,
+                        "spoken_points": spoken_points,
+                        "tags": tags,
+                        "state": str(row["state"]),
+                        "mode_used": mode_used,
+                        "share_url": share_url,
+                        "importance": float(row.get("importance") or 0.0),
+                        "pinned": bool(row.get("pinned") or 0),
+                        "share_count": int(row.get("share_count") or 0),
+                        "digest_version": int(row.get("digest_version") or 1),
+                        "digest_checked_at": (
+                            float(row["digest_checked_at"])
+                            if row.get("digest_checked_at") is not None
+                            else None
+                        ),
+                        "last_error": str(row.get("last_error") or ""),
+                        "comment_verification_status": "",
+                        "comment_verification_rpid": 0,
+                        "comment_verification_sole_share": False,
+                        "created_at": float(row["created_at"]),
+                        "updated_at": float(row["updated_at"]),
+                    }
+                )
+                if len(items) >= target_limit:
+                    break
+            if not has_post_filter or len(rows) < batch_size:
                 break
         if items:
             async with self._lock:

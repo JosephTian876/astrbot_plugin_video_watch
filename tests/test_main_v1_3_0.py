@@ -321,9 +321,11 @@ async def test_search_watched_tool_fts5_topic_digest_and_embedding_fail_open(
 
         ev = _DummyEvent()
 
-        # Empty query guard
+        # Empty/whitespace query now lists genuinely watched recent videos in reverse chronological order (Issue #72)
         empty_res = await plugin.search_watched(ev, "   ")
-        assert "请提供要检索的关键词" in empty_res
+        assert "最近看过的视频记录" in empty_res
+        assert "深空星云光学成像记录" in empty_res
+        assert "手工榫卯木工家具制作全流程" in empty_res
 
         # Chinese FTS5 match + matching topic_digest enrichment
         res_wood = await plugin.search_watched(ev, "手工榫卯", platform="all", top_k=5)
