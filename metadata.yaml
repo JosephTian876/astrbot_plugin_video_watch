@@ -1,7 +1,7 @@
 name: astrbot_plugin_video_watch
 display_name: 我会陪你刷视频
 author: mofei-114
-version: 1.5.8
+version: 1.5.9
 repo: https://github.com/mofei-114/astrbot_plugin_video_watch
 astrbot_version: ">=4.27.2"
 category: media
@@ -11,7 +11,8 @@ links:
 short_desc: 深度为 private_companion 私人陪伴插件量身定制的抖音 + B 站双平台多模态视频陪伴扩展，支持人格化喜好评价、B 站 @ 白名单绑定、智能模型分工与 QQ 智能分享
 desc: 「我会陪你刷视频」是深度为 astrbot_plugin_private_companion 私人陪伴插件量身定制的抖音 + B 站双平台视频陪伴扩展（未安装陪伴插件时亦可独立运行）。以 private_companion 角色状态与作息节奏为主控（RoleBrowseGate 决定刷片与 B 站评论区回 @ 时机），严守 W1/W2/W3 记忆分层隔离与每日写回上限，内置与 private_companion 同款 6 套主题（庭院/晨雾/暮色/夜读/深林/高对比，服务端持久化）的引导式控制台；v1.3.1 新增 B 站 @ 陪伴白名单绑定与对话主模型回复、统一智能模型分工（视觉/品味复评/评论回复/挑片/分享文案/主题汇总）、人格化视频喜好评价，并延续 SQLite FTS5 记忆检索（search_watched）、跨视频主题整理与双门禁审计恢复。
 description: |
-  我会陪你刷视频（astrbot_plugin_video_watch v1.5.8）—— 深度为 astrbot_plugin_private_companion 私人陪伴插件量身定制的抖音 + 哔哩哔哩（B站）双平台多模态视频陪伴扩展（未安装时亦可优雅独立运行）。
+  我会陪你刷视频（astrbot_plugin_video_watch v1.5.9）—— 深度为 astrbot_plugin_private_companion 私人陪伴插件量身定制的抖音 + 哔哩哔哩（B站）双平台多模态视频陪伴扩展（未安装时亦可优雅独立运行）。
+  - 近期真实已看回溯与关注优先浏览（v1.5.9，Closes #72）：search_watched 支持空/纯泛近期词按时间倒序回溯真实已看/已分享记录（SQL 下推过滤 + 分批扫描防 skipped 饥饿，精确全串匹配不劫持带主题词的 FTS5 检索）并明确三工具边界；开启 bili_following_only 且无关键词浏览 B 站时 video_browse 优先拉取关注 UP 近 7 天动态（不足条数不混陌生热门，严格透传风控/取消异常，仅空列表或非风控异常自动兜底热门榜）。
   - B 站多账号指纹隔离与物理真实看片心跳（v1.5.8，Closes #71）：导入登录按白名单保留用户真实会话扩展字段（绝不伪造、严禁进入匿名头/CDN/日志），跨号切换自动清空旧指纹与 Cookie Jar 而同号重登保留 buvid，ensure_buvid 匿名 fail-open 补抓服务端真实 b_nut 并以无状态请求杜绝匿名/扫码端点泄漏登录态；将看片心跳拆分为开看 report_watch_start 与看完 report_watch_finish，严格按真实单调耗时约束 played_time 上界并全面接入主动刷片路径。
   - 群聊待看卡片缓存、Tier-1 预算解耦降权与退役分支清理（v1.5.7，PR #67/#69/#70，Closes #60/#68）：群聊单独转发 QQ 视频卡片后支持后续 @ 提问自动观看（180s TTL / 双索引隔离 / 单次原子消费，并加固显式引用异消息隔离与总开关阻断）；解耦 Tier-1 回退总预算、透传整次看片单调截止时间、单次看片内超时源局部降权并将超时上限提升至 600s/1200s；按范围 A 清理已退役 B 站私信分享死分支并保持旧配置静默兼容。
   - 用量 model_key 去重自愈与显式点名评论放行修复（v1.5.6，PR #65 / Issue #64 / #66）：修复 split_model_identity 渠道后缀重复拼接并在 SQLite 启动阶段幂等自愈老库 token_usage_events / token_usage_daily_rollups 历史脏行；video_comment_at_owner 显式指定视频且未传 min_score>0 时放行配置自评门槛（严守全部 9 道既有护栏），Pass-1 提示词始终输出自评分，交互看片有分即落 watch_taste（零双写），并补齐 _maybe_refine_taste / decision_client 脱敏 INFO/WARN 诊断。
@@ -30,9 +31,9 @@ description: |
   - 长期观看记忆与知识整理：SQLite FTS5 中文全文检索 + 可选宿主 Embedding 向量检索（search_watched）、跨视频主题整理（topic_digest）、双门禁审计与误杀一键恢复、低质摘要刷新、重要度评分/置顶/冷归档。
   - 多源有机发现、待看备忘录与 QQ 智能三级分享：融合 B 站首页推荐、常看 UP 新作、中文分区与抖音发现流，save_to_watchlist 支持永不过期与临期提醒；B 站视频默认直接分享到 QQ，按「短小 H.264 MP4 → QQ 小程序卡片 → 纯净链接」智能降级，并可选抖音私信陪伴。
 help: |
-  v1.5.8 更新要点：
-  - B 站多账号指纹与会话卫生隔离（Issue #71）：跨号切换自动清空旧指纹与 Cookie Jar（同号重登保留 buvid 防 412），ensure_buvid 匿名 fail-open 补抓服务端真实 b_nut，无状态请求严防登录态泄漏至匿名/扫码/核验端点。
-  - 物理真实看片心跳拆分（Issue #71）：拆分为开看 report_watch_start + 看完 report_watch_finish，严格受真实单调观看耗时约束，消除 0ms 连续双 POST 假心跳。
+  v1.5.9 更新要点：
+  - search_watched 近期真实已看回溯（Issue #72）：支持空/纯泛近期词按时间倒序查真实已看/已分享记录（SQL 下推 + 分批防 skipped 饥饿，绝不劫持带主题词的 FTS5 检索），明确 search_watched / video_hot / video_browse 工具边界。
+  - bili_following_only 关注优先浏览（Issue #72）：无关键词浏览 B 站优先拉取关注 UP 近 7 天动态（不足条数不补陌生片），严格透传风控/验证码/取消异常，仅空列表或非风控瞬时异常自动兜底热门榜。
 
   推荐直接在 AstrBot 后台侧边栏打开内置的「我会陪你刷视频」可视化页面（提供与 private_companion 同款的庭院/晨雾/暮色/夜读/深林/高对比 6 套主题），三步向导完成扫码登录、模型点选、长期记忆检索与角色状态门禁试测！
 
