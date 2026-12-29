@@ -1404,13 +1404,25 @@ async def test_bili_discovery_referer_cdn_isolation_risk_gate_and_heartbeat(
         assert "SESSDATA" not in cdn_cookie and "bili_jct" not in cdn_cookie
         assert "cookie" not in {k.lower() for k in captured_cdn_headers[0]}
 
-        # 7. Two-step opt-in heartbeat (start + progressed) & fail-open when blocked
+        # 7. Physically bounded opt-in heartbeat (start + finish) & fail-open when blocked
         ok_hb = await bili.report_watch_heartbeat(30001, 40001, 100.0, bvid="BV1Rcmd0001C")
         assert ok_hb is True
-        assert len(heartbeat_forms) == 2
+        assert len(heartbeat_forms) == 1
         assert "played_time=0" in heartbeat_forms[0] and "play_type=1" in heartbeat_forms[0]
+
+        ok_fin = await bili.report_watch_finish(
+            30001, 40001, duration_s=100, elapsed_s=120.0, bvid="BV1Rcmd0001C"
+        )
+        assert ok_fin is True
+        assert len(heartbeat_forms) == 2
         assert "played_time=85" in heartbeat_forms[1] and "play_type=0" in heartbeat_forms[1]
 
         # Fail-open when history group is in cooldown
         bili.risk_gate.record_risk_hit("history")
         assert await bili.report_watch_heartbeat(30001, 40001, 100.0, bvid="BV1Rcmd0001C") is False
+        assert (
+            await bili.report_watch_finish(
+                30001, 40001, duration_s=100, elapsed_s=120.0, bvid="BV1Rcmd0001C"
+            )
+            is False
+        )

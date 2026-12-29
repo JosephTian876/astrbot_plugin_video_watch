@@ -3337,64 +3337,153 @@ class BilibiliHttpClient:
                         return candidates
         return candidates
 
-    async def report_watch_heartbeat(
+    def _build_watch_heartbeat_context(
         self,
         aid: int,
         cid: int,
-        duration_s: float,
+        *,
+        bvid: str = "",
+    ) -> tuple[str, dict[str, Any]] | None:
+        if not self.auth.is_logged_in() or not self.auth.csrf:
+            return None
+        try:
+            aid_i = int(aid)
+            cid_i = int(cid)
+        except (TypeError, ValueError):
+            return None
+        if aid_i <= 0 or cid_i <= 0:
+            return None
+        if self.risk_gate.is_blocked("history"):
+            return None
+
+        clean_bvid = str(bvid or "").strip()
+        valid_bvid = clean_bvid if (clean_bvid and is_valid_bvid(clean_bvid)) else ""
+        referer = (
+            f"https://www.bilibili.com/video/{valid_bvid}"
+            if valid_bvid
+            else f"https://www.bilibili.com/video/av{aid_i}"
+        )
+        base_form: dict[str, Any] = {
+            "aid": aid_i,
+            "cid": cid_i,
+            "csrf": self.auth.csrf,
+        }
+        if valid_bvid:
+            base_form["bvid"] = valid_bvid
+        return referer, base_form
+
+    async def report_watch_start(
+        self,
+        aid: int,
+        cid: int,
         *,
         bvid: str = "",
     ) -> bool:
-        """Opt-in two-step Bilibili watch progress heartbeat (fail-open, never raises)."""
-        if not self.auth.is_logged_in() or not self.auth.csrf:
+        """Report genuine start-of-play heartbeat (`played_time=0`, `play_type=1`); fail-open."""
+        ctx = self._build_watch_heartbeat_context(aid, cid, bvid=bvid)
+        if ctx is None:
             return False
-        if aid <= 0 or cid <= 0:
-            return False
-        if self.risk_gate.is_blocked("history"):
-            return False
-
-        referer = (
-            f"https://www.bilibili.com/video/{bvid}"
-            if bvid and is_valid_bvid(bvid)
-            else f"https://www.bilibili.com/video/av{aid}"
-        )
-        base_form: dict[str, Any] = {
-            "aid": int(aid),
-            "cid": int(cid),
-            "csrf": self.auth.csrf,
-        }
-        if bvid and is_valid_bvid(bvid):
-            base_form["bvid"] = bvid
-
-        end_played = max(1, int(round(max(0.0, float(duration_s)) * 0.85)))
+        referer, base_form = ctx
         try:
-            # Step 1: start-of-play heartbeat
-            p1 = await self._api_post(
+            payload = await self._api_post(
                 BILI_HEARTBEAT_URL,
                 data={**base_form, "played_time": 0, "play_type": 1},
                 include_auth=True,
                 risk_group="history",
                 referer=referer,
             )
-            if int(p1.get("code", -1)) != 0:
-                return False
-            # Step 2: progressed watch heartbeat
-            p2 = await self._api_post(
-                BILI_HEARTBEAT_URL,
-                data={**base_form, "played_time": end_played, "play_type": 0},
-                include_auth=True,
-                risk_group="history",
-                referer=referer,
-            )
-            return int(p2.get("code", -1)) == 0
+            return int(payload.get("code", -1)) == 0
+        except asyncio.CancelledError:
+            raise
         except Exception as exc:
             logger.debug(
-                "Bilibili watch heartbeat skipped softly for aid=%s cid=%s: %s",
+                "Bilibili watch start heartbeat skipped softly for aid=%s cid=%s: %s",
                 aid,
                 cid,
                 _format_error_detail(exc),
             )
             return False
+
+    async def report_watch_finish(
+        self,
+        aid: int,
+        cid: int,
+        *,
+        duration_s: int | float = 0,
+        elapsed_s: float = 0.0,
+        bvid: str = "",
+    ) -> bool:
+        """Report physically bounded end-of-watch heartbeat (`played_time <= max(1, int(elapsed_s))`)."""
+        try:
+            eff_elapsed = float(elapsed_s)
+        except (TypeError, ValueError):
+            return False
+        if not math.isfinite(eff_elapsed) or eff_elapsed <= 0.0:
+            return False
+
+        try:
+            eff_duration = float(duration_s or 0.0)
+        except (TypeError, ValueError):
+            eff_duration = 0.0
+        if not math.isfinite(eff_duration) or eff_duration < 0.0:
+            eff_duration = 0.0
+
+        cap_by_elapsed = max(1, int(eff_elapsed))
+        if eff_duration > 0.0:
+            played_time = min(cap_by_elapsed, max(1, int(eff_duration * 0.85)))
+        else:
+            played_time = cap_by_elapsed
+
+        ctx = self._build_watch_heartbeat_context(aid, cid, bvid=bvid)
+        if ctx is None:
+            return False
+        referer, base_form = ctx
+        try:
+            payload = await self._api_post(
+                BILI_HEARTBEAT_URL,
+                data={**base_form, "played_time": played_time, "play_type": 0},
+                include_auth=True,
+                risk_group="history",
+                referer=referer,
+            )
+            return int(payload.get("code", -1)) == 0
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.debug(
+                "Bilibili watch finish heartbeat skipped softly for aid=%s cid=%s: %s",
+                aid,
+                cid,
+                _format_error_detail(exc),
+            )
+            return False
+
+    async def report_watch_heartbeat(
+        self,
+        aid: int,
+        cid: int,
+        duration_s: float = 0.0,
+        *,
+        bvid: str = "",
+        elapsed_s: float | None = None,
+        duration: float | None = None,
+    ) -> bool:
+        """Backward-compatible opt-in watch heartbeat wrapper (fail-open, never raises).
+
+        - When `elapsed_s` is provided, reports physically bounded `report_watch_finish()`.
+        - When `elapsed_s` is omitted, reports only `report_watch_start()` (never emits
+          a synthetic 0ms `0 -> 0.85 * duration` jump).
+        """
+        eff_duration = duration if duration is not None else duration_s
+        if elapsed_s is not None:
+            return await self.report_watch_finish(
+                aid,
+                cid,
+                duration_s=eff_duration,
+                elapsed_s=elapsed_s,
+                bvid=bvid,
+            )
+        return await self.report_watch_start(aid, cid, bvid=bvid)
 
     async def search_videos(
         self,

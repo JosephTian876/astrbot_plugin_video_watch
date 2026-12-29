@@ -14,6 +14,7 @@ Key live-verified behaviors:
 from __future__ import annotations
 
 import asyncio
+import copy
 import io
 import json
 import os
@@ -36,6 +37,7 @@ from ..cookie_import import (
     extract_refresh_token,
 )
 
+BILI_HOME_URL = "https://www.bilibili.com/"
 BILI_SPI_URL = "https://api.bilibili.com/x/frontend/finger/spi"
 BILI_QR_GENERATE_URL = (
     "https://passport.bilibili.com/x/passport-login/web/qrcode/generate"
@@ -88,6 +90,7 @@ BILI_DEFAULT_HEADERS: dict[str, str] = {
 
 QR_TTL_SECONDS = 180.0
 BUVID_TTL_SECONDS = 7 * 86_400.0
+_B_NUT_PROBE_TIMEOUT_S = 6.0
 
 _AUTH_COOKIE_KEYS: tuple[str, ...] = (
     "SESSDATA",
@@ -96,7 +99,30 @@ _AUTH_COOKIE_KEYS: tuple[str, ...] = (
     "DedeUserID__ckMd5",
     "sid",
 )
+# Whitelist of real browser session cookies preserved ONLY when explicitly provided via
+# `import_cookies()` (never synthesized/forged, never sent on anonymous/CDN/guest requests).
+_IMPORT_EXTRA_COOKIE_KEYS: tuple[str, ...] = (
+    "bili_ticket",
+    "bili_ticket_expires",
+    "_uuid",
+    "b_lsid",
+    "buvid_fp",
+    "rpdid",
+)
+_IMPORT_EXTRA_COOKIE_KEY_LOOKUP: dict[str, str] = {
+    k.lower(): k for k in _IMPORT_EXTRA_COOKIE_KEYS
+}
 _SET_COOKIE_PAIR_RE = re.compile(r"^\s*([^=;\s]+)=([^;]*)")
+
+
+def _sanitize_cookie_value(raw: Any, *, max_len: int = 2048) -> str:
+    """Return a header-safe cookie value or empty string when invalid."""
+    val = str(raw or "").strip()
+    if not val or len(val) > max_len:
+        return ""
+    if any(ch in val for ch in (";", "\r", "\n", "\x00")):
+        return ""
+    return val
 
 
 def render_qr_png_bytes(url: str) -> bytes:
@@ -246,9 +272,11 @@ class BilibiliAuthManager:
         self._dede_user_id_ckmd5: str = ""
         self._sid: str = ""
         self._refresh_token: str = ""
+        self._extra_cookies: dict[str, str] = {}
 
         # Safe account profile metadata
         self._mid: int = 0
+        self._last_account_mid: int = 0
         self._uname: str = ""
         self._face: str = ""
         self._level: int = 0
@@ -312,6 +340,24 @@ class BilibiliAuthManager:
             self._mid = 0
         if self._mid <= 0 and self._dede_user_id.isdigit():
             self._mid = int(self._dede_user_id)
+        try:
+            self._last_account_mid = max(0, int(raw.get("last_account_mid") or 0))
+        except (TypeError, ValueError):
+            self._last_account_mid = 0
+        if self._last_account_mid <= 0 and self._mid > 0:
+            self._last_account_mid = self._mid
+
+        self._extra_cookies = {}
+        raw_extra = raw.get("extra_cookies")
+        if self.is_logged_in() and isinstance(raw_extra, Mapping):
+            for k, v in raw_extra.items():
+                canon = _IMPORT_EXTRA_COOKIE_KEY_LOOKUP.get(str(k or "").strip().lower())
+                if not canon:
+                    continue
+                clean_val = _sanitize_cookie_value(v)
+                if clean_val:
+                    self._extra_cookies[canon] = clean_val
+
         self._uname = str(raw.get("uname") or "").strip()
         self._face = str(raw.get("face") or "").strip()
         try:
@@ -339,7 +385,9 @@ class BilibiliAuthManager:
             "DedeUserID__ckMd5": self._dede_user_id_ckmd5,
             "sid": self._sid,
             "refresh_token": self._refresh_token,
+            "extra_cookies": dict(self._extra_cookies),
             "mid": self._mid,
+            "last_account_mid": self._last_account_mid,
             "uname": self._uname,
             "face": self._face,
             "level": self._level,
@@ -451,11 +499,23 @@ class BilibiliAuthManager:
                 out["DedeUserID__ckMd5"] = self._dede_user_id_ckmd5
             if self._sid:
                 out["sid"] = self._sid
+            for key in _IMPORT_EXTRA_COOKIE_KEYS:
+                val = self._extra_cookies.get(key, "")
+                if val and key not in out:
+                    out[key] = val
         return out
 
     def get_cookie_header(self, *, include_auth: bool = True) -> str:
         cookies = self.get_cookies_dict(include_auth=include_auth)
         return "; ".join(f"{k}={v}" for k, v in cookies.items())
+
+    def cookie_header(self) -> str:
+        """Return Cookie header for authenticated Bilibili API calls (deduplicated)."""
+        return self.get_cookie_header(include_auth=True)
+
+    def anonymous_cookie_header(self) -> str:
+        """Return Cookie header for anonymous Bilibili requests (never includes auth or extra_cookies)."""
+        return self.get_cookie_header(include_auth=False)
 
     def get_media_headers(self, *, include_auth: bool = True) -> dict[str, str]:
         """Return safe read-only HTTP headers for Bilibili media/API resolution (no refresh_token)."""
@@ -543,7 +603,8 @@ class BilibiliAuthManager:
 
             client = self._get_client()
             try:
-                resp = await client.get(
+                resp = await self._send_stateless_get(
+                    client,
                     BILI_SPI_URL,
                     headers=dict(BILI_DEFAULT_HEADERS),
                     timeout=self.timeout_s,
@@ -582,7 +643,145 @@ class BilibiliAuthManager:
             if self.buvid3:
                 self.buvid_fetched_at = time.time()
                 self._save_session()
+                if not self.b_nut:
+                    await self._probe_homepage_b_nut(client)
             return self.buvid3, self.buvid4
+
+    async def _probe_homepage_b_nut(self, client: httpx.AsyncClient) -> bool:
+        """Best-effort fail-open probe to capture server-issued `Set-Cookie: b_nut` from bilibili.com."""
+        if self.b_nut:
+            return False
+        headers = dict(BILI_DEFAULT_HEADERS)
+        headers["Accept"] = (
+            "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+        )
+        anon_cookie = self.get_cookie_header(include_auth=False)
+        if anon_cookie:
+            headers["Cookie"] = anon_cookie
+        try:
+            resp = await self._send_stateless_get(
+                client,
+                BILI_HOME_URL,
+                headers=headers,
+                timeout=min(_B_NUT_PROBE_TIMEOUT_S, self.timeout_s),
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.debug(
+                "Non-fatal Bilibili homepage b_nut probe skipped: %s",
+                type(exc).__name__,
+            )
+            return False
+        return self.capture_response_cookies(resp)
+
+    @staticmethod
+    def _is_different_account(
+        new_mid: int,
+        *,
+        prev_mid: int,
+        prev_last_mid: int,
+    ) -> bool:
+        """Return True when `new_mid` represents a different account than `prev_mid` or `prev_last_mid`."""
+        if new_mid <= 0:
+            return False
+        if prev_mid > 0 and new_mid != prev_mid:
+            return True
+        if prev_last_mid > 0 and new_mid != prev_last_mid:
+            return True
+        return False
+
+    @staticmethod
+    def _snapshot_http_cookie_jar(client: Any) -> list[Any] | None:
+        """Snapshot httpx client cookie jar entries without touching internal locks."""
+        cookies = getattr(client, "cookies", None)
+        jar = getattr(cookies, "jar", None)
+        if jar is None:
+            return None
+        try:
+            return [copy.copy(ck) for ck in jar]
+        except Exception:
+            return None
+
+    @staticmethod
+    def _restore_http_cookie_jar(client: Any, snapshot: list[Any] | None) -> None:
+        """Restore a previously captured httpx cookie jar snapshot."""
+        if snapshot is None:
+            return
+        cookies = getattr(client, "cookies", None)
+        jar = getattr(cookies, "jar", None)
+        if jar is None:
+            return
+        try:
+            jar.clear()
+            for ck in snapshot:
+                jar.set_cookie(ck)
+        except Exception:
+            pass
+
+    async def _send_stateless_get(
+        self,
+        client: httpx.AsyncClient,
+        url: str,
+        *,
+        headers: Mapping[str, str],
+        params: Mapping[str, Any] | None = None,
+        timeout: float,
+        preserve_cookie_jar: bool = True,
+    ) -> httpx.Response:
+        """Send a GET whose wire `Cookie` header comes strictly from `headers` (never reads `client.cookies`).
+
+        Also preserves `client.cookies` across the call when `preserve_cookie_jar=True`
+        (unless `self.login_generation` rotates concurrently), so anonymous/verification
+        responses never pollute the client's shared cookie jar.
+        """
+        gen_before = self.login_generation
+        jar_snapshot = (
+            self._snapshot_http_cookie_jar(client) if preserve_cookie_jar else None
+        )
+        send_fn = getattr(client, "send", None)
+        try:
+            if callable(send_fn):
+                req = httpx.Request(
+                    "GET",
+                    url,
+                    params=params,
+                    headers=dict(headers),
+                )
+                req.extensions["timeout"] = httpx.Timeout(timeout).as_dict()
+                return await send_fn(req, follow_redirects=False)
+            if params is not None:
+                return await client.get(
+                    url,
+                    params=params,
+                    headers=dict(headers),
+                    timeout=timeout,
+                )
+            return await client.get(
+                url,
+                headers=dict(headers),
+                timeout=timeout,
+            )
+        finally:
+            if (
+                preserve_cookie_jar
+                and jar_snapshot is not None
+                and self.login_generation is gen_before
+            ):
+                self._restore_http_cookie_jar(client, jar_snapshot)
+
+    def _clear_http_cookie_jar(self) -> None:
+        """Clear httpx client cookie jar on logout/account switch to prevent cross-account bleed."""
+        client = self._client
+        if client is None:
+            return
+        cookies = getattr(client, "cookies", None)
+        clear_fn = getattr(cookies, "clear", None)
+        if callable(clear_fn):
+            try:
+                clear_fn()
+            except Exception:
+                pass
 
     # ------------------------------------------------------------------
     # Web QR Login Flow (Zero Browser, In-Memory PNG)
@@ -602,7 +801,8 @@ class BilibiliAuthManager:
             headers["Cookie"] = cookie_hdr
 
         try:
-            resp = await client.get(
+            resp = await self._send_stateless_get(
+                client,
                 BILI_QR_GENERATE_URL,
                 headers=headers,
                 timeout=self.timeout_s,
@@ -654,7 +854,8 @@ class BilibiliAuthManager:
             headers["Cookie"] = cookie_hdr
 
         try:
-            resp = await client.get(
+            resp = await self._send_stateless_get(
+                client,
                 BILI_QR_POLL_URL,
                 params={"qrcode_key": key},
                 headers=headers,
@@ -713,21 +914,39 @@ class BilibiliAuthManager:
                 }
             if self.login_generation is not generation:
                 return {"status": "expired", "code": 86038, "message": "登录状态已变更，请重新扫码"}
+            prev_mid = self.self_mid
+            prev_last_mid = self._last_account_mid
+            dede_uid = cookies.get("DedeUserID", "")
+            new_mid = int(dede_uid) if dede_uid.isdigit() else 0
+            switched = self._is_different_account(
+                new_mid, prev_mid=prev_mid, prev_last_mid=prev_last_mid
+            )
+
             self.login_generation = generation = object()
             self._clear_persisted_room_grants()
+            self._extra_cookies = {}
+            if switched:
+                self.buvid3 = ""
+                self.buvid4 = ""
+                self.b_nut = ""
+                self.buvid_fetched_at = 0.0
+                self._clear_http_cookie_jar()
             self._mid = 0
             self._uname = ""
             self._face = ""
             self._level = 0
             self._sessdata = sessdata
             self._bili_jct = bili_jct
-            self._dede_user_id = cookies.get("DedeUserID", "")
+            self._dede_user_id = dede_uid
             self._dede_user_id_ckmd5 = cookies.get("DedeUserID__ckMd5", "")
             self._sid = cookies.get("sid", "")
             self._refresh_token = str(data.get("refresh_token") or "").strip()
             self._need_refresh = False
-            if self._dede_user_id.isdigit():
-                self._mid = int(self._dede_user_id)
+            if new_mid > 0:
+                self._mid = new_mid
+                self._last_account_mid = new_mid
+            if not switched:
+                self.capture_response_cookies(resp)
             self._save_session()
 
             try:
@@ -737,6 +956,23 @@ class BilibiliAuthManager:
 
             if self.login_generation is not generation:
                 return {"status": "expired", "code": 86038, "message": "登录状态已变更，请重新扫码"}
+            if (
+                not switched
+                and self.self_mid > 0
+                and self._is_different_account(
+                    self.self_mid, prev_mid=prev_mid, prev_last_mid=prev_last_mid
+                )
+            ):
+                self.buvid3 = ""
+                self.buvid4 = ""
+                self.b_nut = ""
+                self.buvid_fetched_at = 0.0
+                self._last_account_mid = self.self_mid
+                self._clear_http_cookie_jar()
+                self._save_session()
+            elif self.self_mid > 0 and self._last_account_mid != self.self_mid:
+                self._last_account_mid = self.self_mid
+                self._save_session()
             info = self.get_account_info()
             return {
                 "status": "logged_in",
@@ -793,18 +1029,63 @@ class BilibiliAuthManager:
         cand_buvid3 = (cookie_map.get("buvid3") or lower_lookup.get("buvid3") or "").strip()
         cand_buvid4 = (cookie_map.get("buvid4") or lower_lookup.get("buvid4") or "").strip()
         cand_b_nut = (cookie_map.get("b_nut") or lower_lookup.get("b_nut") or "").strip()
+        cand_extra_cookies: dict[str, str] = {}
+        for extra_key in _IMPORT_EXTRA_COOKIE_KEYS:
+            raw_extra = cookie_map.get(extra_key) or lower_lookup.get(extra_key.lower()) or ""
+            clean_extra = _sanitize_cookie_value(raw_extra)
+            if clean_extra:
+                cand_extra_cookies[extra_key] = clean_extra
         eff_refresh = str(refresh_token or "").strip() or extract_refresh_token(raw_cookie_str)
+        cand_mid_hint = int(dede_uid) if dede_uid.isdigit() else 0
+        pre_switched = self._is_different_account(
+            cand_mid_hint,
+            prev_mid=self.self_mid,
+            prev_last_mid=self._last_account_mid,
+        )
 
-        if not cand_buvid3 and not self.buvid3:
-            try:
-                await self.ensure_buvid()
-            except Exception as exc:
-                logger.debug("Non-fatal buvid fetch before cookie import verify: %s", exc)
+        client = self._get_client()
+        if pre_switched:
+            eff_b3 = cand_buvid3
+            eff_b4 = cand_buvid4
+            eff_bnut = cand_b_nut
+            if not eff_b3:
+                # Fetch a fresh isolated buvid pair for /nav verification without mutating
+                # the previous account's state (preserves old session if verification fails).
+                try:
+                    spi_resp = await self._send_stateless_get(
+                        client,
+                        BILI_SPI_URL,
+                        headers=dict(BILI_DEFAULT_HEADERS),
+                        timeout=min(_B_NUT_PROBE_TIMEOUT_S, self.timeout_s),
+                    )
+                    if spi_resp.status_code == 200:
+                        spi_payload = spi_resp.json()
+                        spi_data = (
+                            spi_payload.get("data")
+                            if isinstance(spi_payload, Mapping)
+                            else None
+                        )
+                        if isinstance(spi_data, Mapping):
+                            eff_b3 = str(spi_data.get("b_3") or "").strip()
+                            eff_b4 = eff_b4 or str(spi_data.get("b_4") or "").strip()
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.debug(
+                        "Non-fatal isolated buvid probe before account-switch import verify: %s",
+                        type(exc).__name__,
+                    )
+        else:
+            if not cand_buvid3 and not self.buvid3:
+                try:
+                    await self.ensure_buvid()
+                except Exception as exc:
+                    logger.debug("Non-fatal buvid fetch before cookie import verify: %s", exc)
+            eff_b3 = cand_buvid3 or self.buvid3
+            eff_b4 = cand_buvid4 or self.buvid4
+            eff_bnut = cand_b_nut or self.b_nut
 
         cand_cookies: dict[str, str] = {}
-        eff_b3 = cand_buvid3 or self.buvid3
-        eff_b4 = cand_buvid4 or self.buvid4
-        eff_bnut = cand_b_nut or self.b_nut
         if eff_b3:
             cand_cookies["buvid3"] = eff_b3
         if eff_b4:
@@ -819,13 +1100,20 @@ class BilibiliAuthManager:
             cand_cookies["DedeUserID__ckMd5"] = dede_ckmd5
         if sid:
             cand_cookies["sid"] = sid
+        for extra_k, extra_v in cand_extra_cookies.items():
+            if extra_k not in cand_cookies:
+                cand_cookies[extra_k] = extra_v
 
-        client = self._get_client()
         headers = dict(BILI_DEFAULT_HEADERS)
         headers["Cookie"] = "; ".join(f"{k}={v}" for k, v in cand_cookies.items())
 
         try:
-            resp = await client.get(BILI_NAV_URL, headers=headers, timeout=self.timeout_s)
+            resp = await self._send_stateless_get(
+                client,
+                BILI_NAV_URL,
+                headers=headers,
+                timeout=self.timeout_s,
+            )
         except httpx.HTTPError as exc:
             return {
                 "ok": False,
@@ -901,6 +1189,10 @@ class BilibiliAuthManager:
 
         # Preserve existing refresh_token only when re-importing the same UID without a new token
         prev_mid = self.self_mid
+        prev_last_mid = self._last_account_mid
+        switched = self._is_different_account(
+            new_mid, prev_mid=prev_mid, prev_last_mid=prev_last_mid
+        )
         if eff_refresh:
             final_refresh = eff_refresh
         elif prev_mid > 0 and new_mid == prev_mid and self._refresh_token:
@@ -916,15 +1208,29 @@ class BilibiliAuthManager:
         self._dede_user_id_ckmd5 = dede_ckmd5
         self._sid = sid
         self._refresh_token = final_refresh
-        if cand_buvid3:
+        self._extra_cookies = dict(cand_extra_cookies)
+        if switched:
+            # Switched to a different account (direct switch or logout -> different account):
+            # drop previous account's buvid3/buvid4/b_nut unless explicitly imported for this account.
             self.buvid3 = cand_buvid3
-            self.buvid_fetched_at = time.time()
-        if cand_buvid4:
             self.buvid4 = cand_buvid4
-        if cand_b_nut:
             self.b_nut = cand_b_nut
+            self.buvid_fetched_at = (
+                time.time() if (cand_buvid3 and cand_buvid4) else 0.0
+            )
+            self._clear_http_cookie_jar()
+        else:
+            if cand_buvid3:
+                self.buvid3 = cand_buvid3
+                self.buvid_fetched_at = time.time()
+            if cand_buvid4:
+                self.buvid4 = cand_buvid4
+            if cand_b_nut:
+                self.b_nut = cand_b_nut
         self.capture_response_cookies(resp)
         self._mid = new_mid
+        if new_mid > 0:
+            self._last_account_mid = new_mid
         self._uname = new_uname
         self._face = new_face
         self._level = new_level
@@ -1010,6 +1316,8 @@ class BilibiliAuthManager:
         if self.self_mid and new_mid != self.self_mid:
             raise BilibiliTransportError("Account changed during profile check")
         self._mid = new_mid
+        if new_mid > 0:
+            self._last_account_mid = new_mid
         self._uname = str(data.get("uname") or self._uname or "").strip()
         self._face = str(data.get("face") or self._face or "").strip()
         level_info = data.get("level_info")
@@ -1429,15 +1737,20 @@ class BilibiliAuthManager:
             pass
 
     def _clear_auth_only(self) -> None:
-        """Clear auth tokens and profile while preserving `buvid3`/`buvid4` anti-412 cookies."""
+        """Clear auth tokens, imported extra cookies, and profile while preserving `buvid3`/`buvid4`/`b_nut` and `last_account_mid`."""
+        cur_mid = self.self_mid
+        if cur_mid > 0:
+            self._last_account_mid = cur_mid
         self.login_generation = object()
         self._clear_persisted_room_grants()
+        self._clear_http_cookie_jar()
         self._sessdata = ""
         self._bili_jct = ""
         self._dede_user_id = ""
         self._dede_user_id_ckmd5 = ""
         self._sid = ""
         self._refresh_token = ""
+        self._extra_cookies = {}
         self._mid = 0
         self._uname = ""
         self._face = ""

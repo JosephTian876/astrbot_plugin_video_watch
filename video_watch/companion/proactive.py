@@ -6396,29 +6396,126 @@ class ProactiveBrowseOrchestrator:
         except Exception as exc:
             logger.debug("refund_usage skipped: %s", exc)
 
-    async def _safe_report_watch_heartbeat(self, media: VideoMedia | None) -> None:
-        if media is None or media.platform != "bilibili":
-            return
-        want_hb = bool(
-            getattr(self.proactive_config, "enable_watch_heartbeat", False)
-            or getattr(self.watch_config, "enable_watch_heartbeat", False)
-        )
-        if not want_hb or self.bili_http_client is None:
-            return
-        if media.aid <= 0 or media.cid <= 0:
-            return
-        fn = getattr(self.bili_http_client, "report_watch_heartbeat", None)
-        if not callable(fn):
-            return
-        try:
-            await fn(
-                media.aid,
-                media.cid,
-                media.duration_s,
-                bvid=media.bvid or media.media_id,
+    def _watch_heartbeat_enabled(self) -> bool:
+        return bool(
+            (
+                getattr(self.proactive_config, "enable_watch_heartbeat", False)
+                or getattr(self.watch_config, "enable_watch_heartbeat", False)
             )
+            and self.bili_http_client is not None
+        )
+
+    @staticmethod
+    def _accepts_kwarg(fn: Any, param_name: str) -> bool:
+        try:
+            sig = inspect.signature(fn)
+        except (TypeError, ValueError):
+            return False
+        param = sig.parameters.get(param_name)
+        return param is not None and param.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        )
+
+    async def _safe_report_watch_start(
+        self,
+        media: VideoMedia | None,
+        *,
+        dry_run: bool = False,
+    ) -> bool:
+        """Fail-open Bilibili start-of-play heartbeat (`played_time=0`) before watch begins."""
+        if dry_run or media is None or media.platform != "bilibili":
+            return False
+        if not self._watch_heartbeat_enabled():
+            return False
+        if media.aid <= 0 or media.cid <= 0:
+            return False
+        fn = getattr(self.bili_http_client, "report_watch_start", None)
+        if not callable(fn):
+            return False
+        kwargs: dict[str, Any] = {}
+        bvid = str(getattr(media, "bvid", "") or getattr(media, "media_id", "") or "").strip()
+        if bvid and self._accepts_kwarg(fn, "bvid"):
+            kwargs["bvid"] = bvid
+        try:
+            return bool(await fn(int(media.aid), int(media.cid), **kwargs))
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.debug("report_watch_start skipped: %s", exc)
+            return False
+
+    async def _safe_report_watch_finish(
+        self,
+        media: VideoMedia | None,
+        *,
+        elapsed_s: float,
+        dry_run: bool = False,
+    ) -> bool:
+        """Fail-open Bilibili finish heartbeat constrained by real elapsed watch time."""
+        if dry_run or media is None or media.platform != "bilibili":
+            return False
+        if not self._watch_heartbeat_enabled():
+            return False
+        if media.aid <= 0 or media.cid <= 0:
+            return False
+        eff_elapsed = max(0.0, float(elapsed_s))
+        dur_int = max(0, int(round(max(0.0, float(getattr(media, "duration_s", 0.0) or 0.0)))))
+        bvid = str(getattr(media, "bvid", "") or getattr(media, "media_id", "") or "").strip()
+
+        finish_fn = getattr(self.bili_http_client, "report_watch_finish", None)
+        if callable(finish_fn):
+            kwargs: dict[str, Any] = {
+                "duration_s": dur_int,
+                "elapsed_s": eff_elapsed,
+            }
+            if bvid and self._accepts_kwarg(finish_fn, "bvid"):
+                kwargs["bvid"] = bvid
+            try:
+                return bool(await finish_fn(int(media.aid), int(media.cid), **kwargs))
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.debug("report_watch_finish skipped: %s", exc)
+                return False
+
+        # Legacy mock compatibility: only invoked when `report_watch_finish` is absent
+        legacy_fn = getattr(self.bili_http_client, "report_watch_heartbeat", None)
+        if not callable(legacy_fn):
+            return False
+        legacy_kwargs: dict[str, Any] = {}
+        if self._accepts_kwarg(legacy_fn, "bvid"):
+            legacy_kwargs["bvid"] = bvid
+        if self._accepts_kwarg(legacy_fn, "elapsed_s"):
+            legacy_kwargs["elapsed_s"] = eff_elapsed
+        try:
+            return bool(
+                await legacy_fn(
+                    int(media.aid),
+                    int(media.cid),
+                    media.duration_s,
+                    **legacy_kwargs,
+                )
+            )
+        except asyncio.CancelledError:
+            raise
         except Exception as exc:
             logger.debug("report_watch_heartbeat skipped: %s", exc)
+            return False
+
+    async def _safe_report_watch_heartbeat(
+        self,
+        media: VideoMedia | None,
+        *,
+        elapsed_s: float = 0.0,
+        dry_run: bool = False,
+    ) -> None:
+        """Backwards-compatible wrapper delegating to `_safe_report_watch_finish`."""
+        await self._safe_report_watch_finish(
+            media,
+            elapsed_s=elapsed_s,
+            dry_run=dry_run,
+        )
 
     @staticmethod
     def _enrich_digest_metadata(
@@ -6678,8 +6775,10 @@ class ProactiveBrowseOrchestrator:
 
         watch_res: Any | None = None
         selected_cand: BrowseCandidate | None = None
+        watch_start_mono = float(self._clock())
         try:
             if is_direct:
+                watch_start_mono = float(self._clock())
                 watch_res = await self._invoke_watch_service_ref(
                     target,
                     source_channel="watchlist",
@@ -6713,6 +6812,9 @@ class ProactiveBrowseOrchestrator:
                     )
                     notes.append(f"待看备忘录「{target}」暂未搜到新的未看视频")
                     return None
+                watch_start_mono = float(self._clock())
+                if not eff_dry_run:
+                    await self._safe_report_watch_start(selected_cand.media, dry_run=eff_dry_run)
                 watch_res = await self._watch_candidate(
                     selected_cand,
                     source_channel_override="watchlist",
@@ -6758,7 +6860,21 @@ class ProactiveBrowseOrchestrator:
 
         await self._safe_mark_watchlist_state(item_id, "done")
         await self._safe_record_watch_taste(digest, source_tag="watchlist")
-        await self._safe_report_watch_heartbeat(media)
+        if not eff_dry_run and not getattr(watch_res, "from_cache", False):
+            hb_media = (
+                media
+                if (
+                    media is not None
+                    and getattr(media, "aid", 0) > 0
+                    and getattr(media, "cid", 0) > 0
+                )
+                else (selected_cand.media if selected_cand is not None else media)
+            )
+            await self._safe_report_watch_finish(
+                hb_media,
+                elapsed_s=max(0.0, float(self._clock()) - watch_start_mono),
+                dry_run=eff_dry_run,
+            )
         await self._safe_store_digest_embedding(digest)
         await self._safe_trigger_topic_digest()
 
@@ -7447,6 +7563,9 @@ class ProactiveBrowseOrchestrator:
                     return result
 
                 best_score, _best_reason, best = chosen_best
+                watch_start_mono = float(self._clock())
+                if not eff_dry_run:
+                    await self._safe_report_watch_start(best.media, dry_run=eff_dry_run)
                 watch_res = await self._watch_candidate(
                     best,
                     persona_taste_profile=persona_taste_profile,
@@ -7507,7 +7626,21 @@ class ProactiveBrowseOrchestrator:
                     return result
 
                 await self._safe_record_watch_taste(digest, source_tag=src_tag)
-                await self._safe_report_watch_heartbeat(media)
+                if not eff_dry_run and not getattr(watch_res, "from_cache", False):
+                    hb_media = (
+                        media
+                        if (
+                            media is not None
+                            and getattr(media, "aid", 0) > 0
+                            and getattr(media, "cid", 0) > 0
+                        )
+                        else best.media
+                    )
+                    await self._safe_report_watch_finish(
+                        hb_media,
+                        elapsed_s=max(0.0, float(self._clock()) - watch_start_mono),
+                        dry_run=eff_dry_run,
+                    )
                 await self._safe_store_digest_embedding(digest)
                 await self._safe_trigger_topic_digest()
 
@@ -7690,6 +7823,8 @@ class ProactiveBrowseOrchestrator:
                 if first_candidate is None:
                     first_candidate = cand
 
+                watch_start_mono = float(self._clock())
+                await self._safe_report_watch_start(cand.media, dry_run=False)
                 watch_res = await self._watch_candidate(
                     cand,
                     persona_taste_profile=persona_taste_profile,
@@ -7759,7 +7894,21 @@ class ProactiveBrowseOrchestrator:
 
                 watched_count += 1
                 await self._safe_record_watch_taste(digest, source_tag=src_tag)
-                await self._safe_report_watch_heartbeat(media)
+                if not getattr(watch_res, "from_cache", False):
+                    hb_media = (
+                        media
+                        if (
+                            media is not None
+                            and getattr(media, "aid", 0) > 0
+                            and getattr(media, "cid", 0) > 0
+                        )
+                        else cand.media
+                    )
+                    await self._safe_report_watch_finish(
+                        hb_media,
+                        elapsed_s=max(0.0, float(self._clock()) - watch_start_mono),
+                        dry_run=False,
+                    )
                 await self._safe_store_digest_embedding(digest)
                 await self._safe_trigger_topic_digest()
 
