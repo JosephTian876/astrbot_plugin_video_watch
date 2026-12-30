@@ -230,3 +230,40 @@ def test_dashboard_v9_mobile_polish_sibling_badges_search_fouc_and_topbar() -> N
     assert ".topbar-inner { padding: 8px 0 7px; gap: 7px; }" in mobile_760
     assert ".brand-logo { width: 32px; height: 32px; }" in mobile_760
     assert ".brand-subtitle { display: none; }" in mobile_760
+
+
+def test_dashboard_modal_scroll_lock_and_backdrop_containment() -> None:
+    css = (DASHBOARD_DIR / "styles.css").read_text(encoding="utf-8")
+    html = (DASHBOARD_DIR / "index.html").read_text(encoding="utf-8")
+    js = (DASHBOARD_DIR / "app.js").read_text(encoding="utf-8")
+
+    # All 3 dashboard modals share .modal-backdrop and toggle visibility via hidden
+    for modal_id in ("qr-modal", "confirm-modal", "history-detail-modal"):
+        assert f'id="{modal_id}" class="modal-backdrop" hidden' in html
+    assert '$("qr-modal").hidden = false;' in js
+    assert '$("confirm-modal").hidden = false;' in js
+    assert "modal.hidden = false;" in js
+
+    # Open modals lock html/body scroll and isolate backdrop gestures
+    assert re.search(
+        r"html:has\(\.modal-backdrop:not\(\[hidden\]\)\),\s*body:has\(\.modal-backdrop:not\(\[hidden\]\)\)\s*\{[^}]*overflow:\s*hidden;[^}]*overscroll-behavior:\s*none;",
+        css,
+        flags=re.S,
+    )
+    assert re.search(
+        r"\.modal-backdrop\s*\{[^}]*touch-action:\s*none;[^}]*overscroll-behavior:\s*none;",
+        css,
+        flags=re.S,
+    )
+
+    # Scrollable modal bodies contain overscroll locally
+    assert re.search(
+        r"\.modal-dialog\.qr-dialog \.modal-body\.qr-body\s*\{[^}]*overscroll-behavior:\s*contain;",
+        css,
+        flags=re.S,
+    )
+    assert re.search(
+        r"\.detail-modal-dialog \.modal-body\s*\{[^}]*overscroll-behavior:\s*contain;",
+        css,
+        flags=re.S,
+    )

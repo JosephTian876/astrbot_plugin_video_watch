@@ -4175,6 +4175,11 @@ button.kpi-card:hover {
 .save-bar-actions { display: flex; align-items: center; gap: 8px; }
 
 /* Modals (QR & Confirm) */
+html:has(.modal-backdrop:not([hidden])),
+body:has(.modal-backdrop:not([hidden])) {
+  overflow: hidden;
+  overscroll-behavior: none;
+}
 .modal-backdrop {
   position: fixed;
   inset: 0;
@@ -4184,6 +4189,8 @@ button.kpi-card:hover {
   display: grid;
   place-items: center;
   padding: 18px;
+  touch-action: none;
+  overscroll-behavior: none;
 }
 .modal-dialog {
   width: 100%;
@@ -4213,24 +4220,37 @@ button.kpi-card:hover {
 .modal-dialog.qr-dialog {
   max-width: 496px;
   max-height: calc(100vh - 36px);
+  max-height: calc(100dvh - 36px);
   display: flex;
   flex-direction: column;
 }
 .modal-dialog.qr-dialog .modal-body.qr-body {
   overflow-y: auto;
+  overscroll-behavior: contain;
   flex: 1 1 auto;
+  min-height: 0;
 }
-.confirm-dialog { max-width: 380px; }
-.modal-header { display: flex; align-items: center; justify-content: space-between; padding: 15px 18px; border-bottom: 1px solid var(--line); }
+.confirm-dialog {
+  max-width: 380px;
+  max-height: calc(100dvh - 36px);
+  display: flex;
+  flex-direction: column;
+}
+.confirm-dialog .modal-body {
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  min-height: 0;
+}
+.modal-header { flex-shrink: 0; display: flex; align-items: center; justify-content: space-between; padding: 15px 18px; border-bottom: 1px solid var(--line); }
 .modal-title-group { display: flex; align-items: center; gap: 8px; }
 .modal-header h3 { font-size: 15.5px; font-weight: 700; color: var(--ink-strong); }
 .icon-close-btn { width: 28px; height: 28px; border-radius: var(--r-xs); border: none; background: transparent; color: var(--muted); cursor: pointer; font-size: 15px; }
 .icon-close-btn:hover { background: var(--accent-soft); color: var(--accent-ink); }
 .modal-body { padding: 18px; }
-.modal-footer { padding: 13px 18px; border-top: 1px solid var(--line); display: flex; justify-content: flex-end; gap: 8px; }
+.modal-footer { flex-shrink: 0; padding: 13px 18px; border-top: 1px solid var(--line); display: flex; justify-content: flex-end; gap: 8px; }
 .confirm-message { font-size: 13.5px; color: var(--muted); line-height: 1.65; }
 
-.qr-body { display: flex; flex-direction: column; align-items: center; gap: 12px; min-width: 0; }
+.qr-body { display: flex; flex-direction: column; align-items: center; gap: 12px; min-width: 0; overscroll-behavior: contain; }
 .qr-mode-tabs {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -5597,6 +5617,8 @@ body[data-active-tab="settings"] .toast-container { bottom: 92px; }
 
 .detail-modal-dialog .modal-body {
   overflow-y: auto;
+  overscroll-behavior: contain;
+  min-height: 0;
   display: flex;
   flex-direction: column;
   gap: 12px;
