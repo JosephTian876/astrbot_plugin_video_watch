@@ -754,6 +754,7 @@
         taste_provider_id: "",
         use_stt_fallback: true,
         try_native_video: true,
+        video_wire_format: "auto",
         native_video_target_mb: 9.5,
         try_native_audio: true,
         thinking_mode: "inherit",
@@ -1561,6 +1562,7 @@
           vision_provider_id: mockConfig.understanding.vision_provider_id,
           active_provider_id: "gemini-flash-vision",
           understanding_timeout_s: mockConfig.understanding.understanding_timeout_s,
+          video_wire_format: mockConfig.understanding.video_wire_format || "auto",
           stt_available: true,
           stt_provider_id: effectiveSttId,
           configured_stt_provider_id: mockConfig.understanding.stt_provider_id || "",
@@ -2304,6 +2306,8 @@
             digest_version: 1,
             tname: detected === "bilibili" ? "美食" : "生活",
             is_pure_ad: false,
+            is_sponsored: false,
+            sponsored_ratio: null,
             mode_used: "native_video_stream",
             confidence: "high",
             elapsed_s: 4.2,
@@ -3400,6 +3404,9 @@
     const cfg = deepClone(raw || {});
     if (!cfg.douyin_dm && cfg.dm) {
       cfg.douyin_dm = deepClone(cfg.dm);
+    }
+    if (cfg.understanding && typeof cfg.understanding === "object" && !cfg.understanding.video_wire_format) {
+      cfg.understanding.video_wire_format = "auto";
     }
     return cfg;
   }
@@ -8009,6 +8016,11 @@
     const audioBadge = resolveAudioStatusBadge(data);
     const tname = String(data.tname || "").trim();
     const isPureAd = Boolean(data.is_pure_ad);
+    const isSponsored = Boolean(data.is_sponsored) && !isPureAd;
+    const sponsoredRatioRaw = Number(data.sponsored_ratio);
+    const sponsoredPct = Number.isFinite(sponsoredRatioRaw) && sponsoredRatioRaw > 0
+      ? Math.round(sponsoredRatioRaw <= 1 ? sponsoredRatioRaw * 100 : sponsoredRatioRaw)
+      : 0;
 
     return `
       <div class="result-card">
@@ -8023,6 +8035,7 @@
               ${digestVer > 1 ? `<span class="version-badge">v${digestVer}</span>` : ""}
               ${audioBadge ? `<span class="${audioBadge.cls}">${escapeHtml(audioBadge.text)}</span>` : ""}
               ${isPureAd ? `<span class="status-pill pill-warning">疑似纯推广/广告</span>` : ""}
+              ${isSponsored ? `<span class="status-pill pill-warning">含推广/恰饭内容${sponsoredPct > 0 ? `（约 ${sponsoredPct}%）` : ""}</span>` : ""}
             </div>
             <h4 class="result-title">${escapeHtml(data.title || "已解析的视频作品")}</h4>
             <div class="result-meta">

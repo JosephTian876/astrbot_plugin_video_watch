@@ -88,12 +88,18 @@ def test_web_api_and_understand_share_vision_capability_contract() -> None:
     )
     assert provider_is_vision_recommended(ds_templated) is False
 
-    # Genuine multimodal models ARE recommended
+    # Genuine multimodal models ARE recommended (mainstream native-video families include "video")
     for pid, model, expect_video in (
         ("p_gem", "gemini-2.5-flash", True),
         ("p_gpt4o", "gpt-4o", False),
-        ("p_kimi25", "kimi-k2.5", False),
-        ("p_glm5v", "glm-5v", False),
+        ("p_kimi25", "kimi-k2.5", True),
+        ("p_glm5v", "glm-5v", True),
+        ("p_glm45v", "glm-4.5v", True),
+        ("p_qwen25vl", "Qwen/Qwen2.5-VL-72B-Instruct", True),
+        ("p_qwen3vl", "qwen3-vl-plus", True),
+        ("p_doubao_vis", "doubao-1-5-vision-pro-32k", True),
+        ("p_doubao_seed", "doubao-seed-1-6-250615", True),
+        ("p_internvl3", "OpenGVLab/InternVL3-78B", True),
     ):
         prov = _make_provider(pid=pid, model=model)
         info = web_api_mod._extract_provider_info(prov)

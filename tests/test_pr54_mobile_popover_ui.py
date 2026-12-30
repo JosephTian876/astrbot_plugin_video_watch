@@ -271,7 +271,7 @@ def test_merged_dashboard_redlines_and_contract_counts() -> None:
                 total += 1
         return total
 
-    assert _count_leaves(schema) == 172
+    assert _count_leaves(schema) == 173
 
     data_cfg_all = re.findall(r'data-cfg="([^"]+)"', html)
     form_match = re.search(r'<form[^>]*id="settings-form"[^>]*>([\s\S]*?)</form>', html)
@@ -279,8 +279,8 @@ def test_merged_dashboard_redlines_and_contract_counts() -> None:
     form_cfg = re.findall(r'data-cfg="([^"]+)"', form_match.group(1))
     subpages = re.findall(r'data-settings-pane="([^"]+)"', html)
 
-    assert len(form_cfg) == 144
-    assert len(data_cfg_all) == 145
+    assert len(form_cfg) == 145
+    assert len(data_cfg_all) == 146
     assert len(subpages) == 7
 
     ids = re.findall(r'\bid="([^"]+)"', html)

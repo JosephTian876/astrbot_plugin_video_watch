@@ -384,10 +384,19 @@ def _resolve_pass2_fs_limit_bytes(
     *,
     max_encoded_bytes: int | None = None,
 ) -> int:
-    """Compute the Pass-2 safety `-fs` hard limit in raw bytes from the inline Base64 cap."""
+    """Compute the Pass-2 safety `-fs` hard limit in raw bytes.
+
+    - When `max_encoded_bytes` is provided (> 0), derives the raw limit from the Base64 cap.
+    - When `max_encoded_bytes` is None and `target_bytes` exceeds the default inline raw cap
+      (e.g. direct raw upload via Files API where Base64 inline limits do not apply), respects
+      `target_bytes` directly instead of truncating to the 24 MiB inline ceiling.
+    """
     if max_encoded_bytes is not None and max_encoded_bytes > 0:
         eff_encoded_cap = int(max_encoded_bytes)
     elif target_bytes > 0:
+        default_inline_max_raw = (DEFAULT_INLINE_VIDEO_MAX_ENCODED_BYTES * 3) // 4
+        if int(target_bytes) > default_inline_max_raw:
+            return max(1, int(int(target_bytes) * 0.96))
         target_encoded = ((int(target_bytes) + 2) // 3) * 4
         target_cap = int(target_encoded * _INLINE_VIDEO_TARGET_HEADROOM_RATIO)
         eff_encoded_cap = min(
@@ -664,7 +673,7 @@ async def detect_scene_timestamps(
     try:
         rc, _stdout, stderr = await _run_subprocess(cmd, timeout_s=timeout_s)
     except MediaExtractionError as exc:
-        logger.debug("Scene detection skipped (%s)", exc)
+        logger.debug("Scene detection skipped (%s: %s)", type(exc).__name__, exc)
         return []
     if rc != 0:
         return []
@@ -1430,7 +1439,12 @@ async def extract_audio_windows(
         try:
             rc, _stdout, stderr = await _run_subprocess(cmd, timeout_s=per_win_timeout)
         except MediaExtractionError as exc:
-            logger.debug("Audio window %s extraction skipped: %s", idx, exc)
+            logger.debug(
+                "Audio window %s extraction skipped: %s: %s",
+                idx,
+                type(exc).__name__,
+                exc,
+            )
             continue
         if rc == 0 and dst.is_file() and dst.stat().st_size >= 128:
             extracted.append((w_start, w_end, dst))

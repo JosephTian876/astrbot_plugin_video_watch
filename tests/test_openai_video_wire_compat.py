@@ -411,11 +411,15 @@ async def test_no_wire_retry_when_timeout_budget_exhausted() -> None:
         clock=lambda: now[0],
     )
 
-    with pytest.raises(_HttpStatusError):
+    with pytest.raises(asyncio.TimeoutError) as exc_info:
         await engine._call_openai_compat_video(
             prov, _FAKE_MP4, "看视频", max_output_tokens=2048, timeout_override_s=10.0
         )
 
+    assert isinstance(exc_info.value.__cause__, _HttpStatusError)
+    assert is_unsupported_video_error(exc_info.value) is False
+    engine._handle_tier1_provider_error("slow-relay", exc_info.value)
+    assert engine._is_provider_video_unsupported("slow-relay") is False
     assert seen_wires == ["video_url"]
 
 

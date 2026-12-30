@@ -240,6 +240,24 @@
         "type": "bool",
         "default": true
       },
+      "video_wire_format": {
+        "description": "OpenAI 兼容通道原生视频线协议",
+        "hint": "控制 OpenAI 兼容视觉模型（Qwen-VL / 豆包 / GLM-4.5V+ / Kimi K2.5 / Gemini 中转等）直传原生视频的报文格式。默认 auto 自动按模型与接口协商并缓存（Gemini 中转优先 image_url，Responses 接口优先 input_video，其余非 Gemini 优先 video_url，含静默丢帧自动切换重试）；仅需强制锁定网关协议时手动指定。",
+        "type": "string",
+        "options": [
+          "auto",
+          "video_url",
+          "input_video",
+          "image_url"
+        ],
+        "labels": [
+          "自动三协议协商与缓存 · 推荐 (auto)",
+          "标准视频字段 (video_url)",
+          "Responses 视频字段 (input_video)",
+          "Gemini 中转兼容字段 (image_url)"
+        ],
+        "default": "auto"
+      },
       "native_video_target_mb": {
         "description": "送模原生视频目标体积（MB）",
         "hint": "控制原生 MP4 直传前 FFmpeg 压缩的目标体积（范围 2.0～14.0 MB，默认 9.5 MB，经 Base64 编码后约 12.7 MB，稳妥落在 20 MB inline 请求安全线内）；仅控制送模体积，不影响本地下载上限或 QQ 直发上限。",

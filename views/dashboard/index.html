@@ -2632,7 +2632,7 @@
                 </label>
               </div>
 
-              <div class="settings-fields-row">
+              <div class="grid-2 settings-fields-row">
                 <label class="field">
                   <span class="field-label">多模态理解与喜好复评思考模式</span>
                   <select class="select" data-cfg="understanding.thinking_mode">
@@ -2643,6 +2643,19 @@
                   <small class="field-hint">
                     <span class="hint-line hint-role"><em>作用</em>控制看视频理解与二次喜好复评的思考深度；思考型模型默认遵循提供商自身输出上限（不再强截 4096），也可在配置中调高最大输出字数显式覆盖</span>
                     <span class="hint-line hint-def"><em>默认</em>沿用提供商设置（不做隐式降级）；仅在需要主动压低延迟或开销时再选择「低思考」或「关闭思考」</span>
+                  </small>
+                </label>
+                <label class="field">
+                  <span class="field-label">OpenAI 兼容通道原生视频线协议</span>
+                  <select class="select" data-cfg="understanding.video_wire_format">
+                    <option value="auto">自动三协议协商与缓存 · 推荐 (auto)</option>
+                    <option value="video_url">标准视频字段 (video_url)</option>
+                    <option value="input_video">Responses 视频字段 (input_video)</option>
+                    <option value="image_url">Gemini 中转兼容字段 (image_url)</option>
+                  </select>
+                  <small class="field-hint">
+                    <span class="hint-line hint-role"><em>作用</em>控制 OpenAI 兼容视觉模型（Qwen-VL / 豆包 / GLM-4.5V+ / Kimi K2.5 / Gemini 中转等）直传原生视频的报文格式，支持静默丢帧自动切换与端点缓存</span>
+                    <span class="hint-line hint-def"><em>默认</em>自动协商 (auto)；仅需强制锁定特定中转网关协议时手动指定</span>
                   </small>
                 </label>
               </div>

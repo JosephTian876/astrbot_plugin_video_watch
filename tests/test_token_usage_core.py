@@ -775,9 +775,9 @@ async def test_instrumentation_understand_vlm_taste_and_stt(
                             return SimpleNamespace(
                                 choices=[SimpleNamespace(message=SimpleNamespace(content='{"summary":"ok"}'))],
                                 usage=SimpleNamespace(
-                                    prompt_tokens=900,
+                                    prompt_tokens=2900,
                                     completion_tokens=120,
-                                    total_tokens=1020,
+                                    total_tokens=3020,
                                     prompt_tokens_details=SimpleNamespace(cached_tokens=300),
                                 ),
                             )
@@ -878,7 +878,7 @@ async def test_instrumentation_understand_vlm_taste_and_stt(
         assert "video_understand_long" in scenes
         assert scenes["video_understand_long"]["total_tokens"] == 1800
         assert scenes["video_understand_long"]["reasoning_tokens"] == 200
-        assert scenes["video_rewatch"]["total_tokens"] == 1020
+        assert scenes["video_rewatch"]["total_tokens"] == 3020
         assert scenes["note_understand"]["total_tokens"] == 580  # Anthropic 100+400+80
         assert scenes["taste_refine"]["total_tokens"] == 580
         assert scenes["stt_transcribe"]["usage_source"] == "non_token"

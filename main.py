@@ -637,6 +637,7 @@ def build_watch_config(
         "long_video_threshold_s": min(3600, _int(und, "long_video_threshold_s", 180, lo=30)),
         "fallback_provider_ids": und.get("fallback_provider_ids") or [],
         "thinking_mode": str(und.get("thinking_mode") or "inherit").strip().lower(),
+        "video_wire_format": str(und.get("video_wire_format") or "auto").strip().lower(),
         "max_output_tokens": max(2048, _int(und, "max_output_tokens", 4096, lo=2048)),
         "llm_timeout_s": float(min(600, _int(und, "understanding_timeout_s", 60, lo=10))),
         "digest_cache_ttl_s": cache_ttl_hours * 3600,
@@ -1552,7 +1553,10 @@ class VideoWatchPlugin(Star):
                 self.store, self.context, self.topic_digest_config
             )
         if self.understand_engine is not None:
-            self.understand_engine.config = self.watch_config
+            if callable(getattr(self.understand_engine, "update_config", None)):
+                self.understand_engine.update_config(self.watch_config)
+            else:
+                self.understand_engine.config = self.watch_config
         dc = getattr(self, "decision_client", None)
         if dc is not None:
             dc.update_config(self.watch_config)

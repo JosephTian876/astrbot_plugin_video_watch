@@ -24,6 +24,10 @@ VALID_VIDEO_STATES: frozenset[str] = frozenset(
 )
 ThinkingMode = Literal["inherit", "low", "off"]
 VALID_THINKING_MODES: frozenset[str] = frozenset(("inherit", "low", "off"))
+VideoWireFormatConfig = Literal["auto", "video_url", "input_video", "image_url"]
+VALID_VIDEO_WIRE_FORMATS: frozenset[str] = frozenset(
+    ("auto", "video_url", "input_video", "image_url")
+)
 VALID_ANALYSIS_DEPTHS: frozenset[str] = frozenset(("lean", "standard", "deep"))
 VALID_AUDIO_STATUSES: frozenset[str] = frozenset(
     ("", "speech", "music_only", "silent", "inaudible")
@@ -1223,6 +1227,7 @@ class WatchConfig:
     taste_provider_id: str = ""
     use_stt_fallback: bool = True
     thinking_mode: ThinkingMode = "inherit"
+    video_wire_format: VideoWireFormatConfig = "auto"
     max_output_tokens: int = 4096
     llm_timeout_s: float = 60.0
     digest_cache_ttl_s: int = 86_400
@@ -1405,6 +1410,7 @@ class WatchConfig:
             ("taste_provider_id", "taste_provider_id"),
             ("use_stt_fallback", "use_stt_fallback"),
             ("thinking_mode", "thinking_mode"),
+            ("video_wire_format", "video_wire_format"),
             ("max_output_tokens", "max_output_tokens"),
             ("understanding_timeout_s", "llm_timeout_s"),
             ("enable_ad_filter", "enable_ad_filter"),
@@ -1556,6 +1562,12 @@ class WatchConfig:
         ).strip().lower()
         if thinking_mode not in VALID_THINKING_MODES:
             thinking_mode = defaults.thinking_mode
+        video_wire_format = str(
+            cfg.get("video_wire_format", defaults.video_wire_format)
+            or defaults.video_wire_format
+        ).strip().lower()
+        if video_wire_format not in VALID_VIDEO_WIRE_FORMATS:
+            video_wire_format = defaults.video_wire_format
 
         fallbacks = _parse_list_or_csv(
             cfg.get("fallback_provider_ids", defaults.fallback_provider_ids)
@@ -1745,6 +1757,7 @@ class WatchConfig:
                 cfg.get("use_stt_fallback"), defaults.use_stt_fallback
             ),
             thinking_mode=thinking_mode,  # type: ignore[arg-type]
+            video_wire_format=video_wire_format,  # type: ignore[arg-type]
             max_output_tokens=max(
                 2048,
                 _safe_int(cfg.get("max_output_tokens"), defaults.max_output_tokens),
