@@ -603,6 +603,7 @@ class VideoDigest:
     is_pure_ad: bool = False
     is_sponsored: bool = False
     sponsored_ratio: float | None = None
+    visual_observed: bool | None = None
     taste_reason: str = ""
     persona_affinity: PersonaAffinity = ""
     digest_version: int = 1
@@ -631,6 +632,7 @@ class VideoDigest:
         self.worth_companion_memory = _safe_optional_bool(self.worth_companion_memory)
         self.is_sponsored = bool(self.is_sponsored or self.is_pure_ad)
         self.sponsored_ratio = _safe_optional_ratio(self.sponsored_ratio)
+        self.visual_observed = _safe_optional_bool(self.visual_observed)
 
     @property
     def aweme_id(self) -> str:
@@ -689,6 +691,7 @@ class VideoDigest:
             is_pure_ad=_safe_bool(data.get("is_pure_ad"), False),
             is_sponsored=_safe_bool(data.get("is_sponsored"), False),
             sponsored_ratio=_safe_optional_ratio(data.get("sponsored_ratio")),
+            visual_observed=_safe_optional_bool(data.get("visual_observed")),
             taste_reason=_safe_taste_reason(data.get("taste_reason")),
             persona_affinity=normalize_persona_affinity(data.get("persona_affinity")),
             digest_version=max(1, _safe_int(data.get("digest_version"), 1)),
@@ -2230,20 +2233,33 @@ def _safe_taste_reason(value: Any) -> str:
     return cleaned[:120]
 
 
+_AFFINITY_ENUM_ALIASES: dict[str, PersonaAffinity] = {
+    "love": "love",
+    "strongly_like": "love",
+    "like": "like",
+    "neutral": "neutral",
+    "dislike": "dislike",
+    "not_interested": "dislike",
+}
+
+
 def normalize_persona_affinity(value: Any) -> PersonaAffinity:
-    """Normalize English or common Chinese persona affinity labels into `love|like|neutral|dislike|''`."""
-    if value is None or isinstance(value, bool):
+    """Normalize strict enum (`love|like|neutral|dislike`) with compact legacy fallback."""
+    if value is None or isinstance(value, (bool, int, float, Mapping, list, tuple, set)):
         return ""
     raw = " ".join(str(value).split()).strip()
+    raw = raw.strip("\"'“”‘’[]【】()（）.。!！?？")
     if not raw:
         return ""
-    low = raw.lower()
-    if low in ("love", "like", "neutral", "dislike"):
-        return low  # type: ignore[return-value]
-    if any(tok in raw for tok in ("超爱", "非常喜欢", "很喜欢", "特别喜欢", "最爱", "强推")):
-        return "love"
-    if any(tok in raw for tok in ("不喜欢", "不感冒", "无感", "劝退", "讨厌", "反感", "没兴趣")):
+    low = raw.lower().replace("-", "_").replace(" ", "_")
+    exact = _AFFINITY_ENUM_ALIASES.get(low)
+    if exact is not None:
+        return exact
+    # Compact legacy Chinese fallback (check negatives before positive stems)
+    if any(tok in raw for tok in ("不喜欢", "不感冒", "无感", "劝退", "不合胃口", "没兴趣", "不感兴趣", "讨厌", "反感")):
         return "dislike"
+    if any(tok in raw for tok in ("超爱", "超喜欢", "非常喜欢", "很喜欢", "特别喜欢", "最爱", "强推")):
+        return "love"
     if any(tok in raw for tok in ("喜欢", "合胃口", "感兴趣", "不错", "挺好")):
         return "like"
     if any(tok in raw for tok in ("一般", "中立", "还行", "普通", "凑合", "中庸")):

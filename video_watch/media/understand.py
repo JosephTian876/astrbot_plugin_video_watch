@@ -46,7 +46,11 @@ from ..models import (
     VideoDigest,
     VideoMedia,
     WatchConfig,
+    _safe_bool,
+    _safe_optional_bool,
+    _safe_optional_ratio,
     make_media_key,
+    normalize_persona_affinity,
 )
 from ..network import resolve_httpx_proxy_kwargs
 from ..providers.base import MediaTooLargeError
@@ -66,6 +70,8 @@ from ..decision_client import (
 from ..usage_tracker import record_llm_call
 from .ad_filter import (
     AdFilterResult,
+    _PURE_AD_RATIO_THRESHOLD,
+    _is_exempt_topic_title,
     filter_sponsored_segments,
     filter_sponsored_segments_async,
 )
@@ -351,55 +357,18 @@ def resolve_inline_video_encoded_cap(
         return min(hard_cap, max(target_encoded, target_cap))
     return hard_cap
 
-_VISION_REFUSAL_MARKERS: tuple[str, ...] = (
-    "无法直接查看",
-    "无法查看视频",
-    "无法分析视频",
-    "无法观看视频",
-    "看不到图片",
-    "看不到画面",
-    "看不到视频",
-    "无法看到图片",
-    "无法看到画面",
-    "无法看见",
-    "无法识别图片",
-    "没有看到画面",
-    "没有看到视频",
-    "没有收到图片",
-    "未收到图片",
-    "未收到视频",
-    "请提供图片",
-    "无法访问链接",
-    "打不开链接",
-    "仅根据标题",
-    "仅凭标题",
-    "只看到标题",
-    "根据标题推测",
-    "无法直接观看",
-    "cannot view images",
-    "cannot view the image",
-    "cannot watch videos",
-    "can't watch videos",
-    "unable to view",
-    "unable to watch",
-    "unable to see",
-    "no image provided",
-    "no video provided",
-    "didn't receive the image",
-    "did not receive any image",
-    "based only on the title",
-    "don't have access to view",
-    "do not have the ability to view",
-    "as an ai text model",
-    "已移除图片并重试",
-    "移除图片并重试",
-)
-
-# Prose cues indicating a model mixed an apology/blind guess outside JSON.
-_MIXED_PROSE_BLIND_RE = re.compile(
+# Narrow non-JSON fallback refusal pattern (only used when model fails to emit
+# structured JSON `visual_observed: bool` or wraps JSON in unverified apology prose).
+_NON_JSON_VISION_REFUSAL_RE = re.compile(
     r"(?:"
-    r"(?:抱歉|遗憾|注意|说明).{0,24}(?:看不|没看|无法看|未收到|没收到|只能根据|仅根据|仅凭|推测|猜测)"
-    r"|(?:sorry|note|unfortunately).{0,32}(?:cannot|can't|unable|no\s+(?:image|video)|only\s+based\s+on|guess)"
+    r"(?:无法|不能|没(?:有)?|未)(?:直接)?(?:查看|观看|识别|分析|看到|看见|收到|访问).{0,6}(?:图片|画面|视频|链接)"
+    r"|看不到(?:图片|画面|视频)|请提供图片|打不开链接"
+    r"|(?:仅凭|仅根据|只看到|只能根据|根据)标题(?:推测|猜测)?"
+    r"|(?:cannot|can't|unable\s+to)\s+(?:view|watch|see|analyze)\b"
+    r"|(?:no|did(?:n't|\s+not)\s+receive(?:\s+any)?)\s+(?:the\s+|any\s+)?(?:image|video)s?\b"
+    r"|based\s+only\s+on\s+the\s+title"
+    r"|don't\s+have\s+(?:access|the\s+ability)\s+to\s+view"
+    r"|as\s+an\s+ai\s+text\s+model"
     r")",
     re.IGNORECASE,
 )
@@ -435,7 +404,10 @@ _SYSTEM_PROMPT = (
     "- impression (string): 1-2句鲜活具体的整体观感与最令人印象深刻的记忆点。\n"
     "- timeline (list[object]): 按时间排列的关键节点数组，每项为 {\"at\": 整数秒, \"text\": \"具体事件/原话/数字/反转\"}（最多8条，禁止空话）。\n"
     "- audio_status (string): \"speech\" | \"music_only\" | \"silent\" | \"inaudible\"。\n"
-    "- persona_affinity (string, 可选): \"love\" | \"like\" | \"neutral\" | \"dislike\"。当提示词给出【当前生效角色人格偏好参考】时，按该角色的性格、兴趣与雷点判断契合度（即使制作精良，不合该角色胃口也应填 \"neutral\" 或 \"dislike\"）；未给出角色偏好时可按普遍观感填写或留空。\n"
+    "- visual_observed (boolean): 仅当你实际清晰看到视频画面/关键帧/图片内容时填 true；若未收到视觉画面或仅能凭标题/字幕/文案推断，必须填 false。\n"
+    "- is_sponsored (boolean, 可选): 视频是否包含明显的商业赞助口播、品牌推广、恰饭带货或纯广告内容（true/false；仅客观记录，仍照常完整总结视频内容）。\n"
+    "- sponsored_ratio (number, 可选): 0.0 到 1.0，商业推广/恰饭内容大致占整条视频的比例（无推广填 0.0，整条纯广填 1.0）。\n"
+    "- persona_affinity (string, 严格小写枚举, 可选): 仅可填写 \"love\" | \"like\" | \"neutral\" | \"dislike\"（禁止自由发挥长句）。当提示词给出【当前生效角色人格偏好参考】时，按该角色的性格、兴趣与雷点判断契合度（即使制作精良，不合该角色胃口也应填 \"neutral\" 或 \"dislike\"）；未给出角色偏好时可按普遍观感填写或留空。\n"
     "- self_score (number): 1.0 到 10.0 的评分，请始终给出数值；给出角色偏好时代表“该角色本人有多喜欢/想看这条视频”（而非泛泛的制作工业分）且需与 persona_affinity 方向一致，未给出角色偏好时按内容质量与趣味性给出客观评分。\n"
     "- taste_reason (string, 可选, ≤120字): 用一句具体的话解释给出该喜好判断与 self_score 的原因——给出角色偏好时贴合该角色视角说清吸引点或劝退点，未给出时客观说明亮点或不足（勿写空话）。\n"
     "- visual_highlights (list[string]): 每条以 [画面] 或 [帧N] 开头记录具体可见画面、字幕或细节。\n"
@@ -783,26 +755,40 @@ def _compute_tier23_hop_timeout(
 
 
 def detect_vision_refusal(text: str, *, expect_visual: bool = True) -> str | None:
-    """Detect empty output, model refusal, prose-wrapped blind guesses, or silent `[Image]` strip."""
+    """Detect empty output, structured `visual_observed: false`, media-drop echoes, or non-JSON refusals.
+
+    Prioritizes structured JSON `visual_observed` (zero static wordlist matching on clean JSON),
+    falling back to a narrow refusal regex ONLY for non-JSON degraded responses, unverified
+    prose wrapped around JSON, or legacy JSON lacking both `visual_observed` and `visual_highlights`.
+    """
     cleaned = (text or "").strip()
     if not cleaned:
         return "empty_response"
     lower = cleaned.lower()
-    for marker in _VISION_REFUSAL_MARKERS:
-        if marker in lower:
-            return f"refusal:{marker}"
+    if "移除图片并重试" in cleaned:
+        return "media_drop_retry_echo"
     if expect_visual and "[image]" in lower and len(cleaned) < 220:
         return "silent_image_strip_echo"
 
-    # Reject prose-wrapped mixed responses around JSON when blind/refusal cues appear outside JSON.
     parsed_obj, surrounding_prose = _split_json_and_surrounding_prose(cleaned)
-    if parsed_obj is not None and surrounding_prose:
-        prose_low = surrounding_prose.lower()
-        for marker in _VISION_REFUSAL_MARKERS:
-            if marker in prose_low:
-                return f"mixed_prose_refusal:{marker}"
-        if expect_visual and _MIXED_PROSE_BLIND_RE.search(surrounding_prose):
-            return "mixed_prose_refusal:blind_cue"
+    if parsed_obj is not None:
+        vis_obs = _safe_optional_bool(parsed_obj.get("visual_observed"))
+        if expect_visual and vis_obs is False:
+            return "structured_visual_not_observed"
+        if vis_obs is True:
+            return None
+        if surrounding_prose and _NON_JSON_VISION_REFUSAL_RE.search(surrounding_prose):
+            return "mixed_prose_refusal"
+        # Legacy JSON without `visual_observed`: only inspect summary if no visual_highlights were observed
+        if expect_visual and not _as_clean_list(parsed_obj.get("visual_highlights")):
+            summary_txt = str(parsed_obj.get("summary") or "")
+            if summary_txt and _NON_JSON_VISION_REFUSAL_RE.search(summary_txt):
+                return "legacy_json_refusal"
+        return None
+
+    # Degraded non-JSON plain-text response: narrow fallback check
+    if _NON_JSON_VISION_REFUSAL_RE.search(cleaned):
+        return "non_json_refusal"
     return None
 
 
@@ -1743,8 +1729,9 @@ def _build_user_prompt(
     fixed_rules = (
         "【任务说明】\n"
         f"{mode_rule}\n"
-        "请只输出严格 JSON（包含 summary, impression, timeline, audio_status, persona_affinity, "
-        "self_score, taste_reason, visual_highlights, spoken_points, mood_and_bgm, notable_comments, tags），"
+        "请只输出严格 JSON（包含 summary, impression, timeline, audio_status, visual_observed, "
+        "is_sponsored, sponsored_ratio, persona_affinity, self_score, taste_reason, "
+        "visual_highlights, spoken_points, mood_and_bgm, notable_comments, tags），"
         "不要在 JSON 外输出额外说明。"
     )
     clean_persona = _sanitize_persona_taste_profile(persona_taste_profile)
@@ -1925,72 +1912,9 @@ def _parse_taste_reason(raw: Any, *, max_chars: int = 120) -> str:
     return text[:limit].rstrip()
 
 
-_AFFINITY_EXACT_MAP: dict[str, str] = {
-    "love": "love",
-    "strongly_like": "love",
-    "like": "like",
-    "neutral": "neutral",
-    "dislike": "dislike",
-    "not_interested": "dislike",
-}
-_AFFINITY_DISLIKE_CN: tuple[str, ...] = (
-    "不喜欢",
-    "不感冒",
-    "无感",
-    "劝退",
-    "不合胃口",
-    "没兴趣",
-    "不感兴趣",
-    "讨厌",
-    "反感",
-)
-_AFFINITY_LOVE_CN: tuple[str, ...] = (
-    "超爱",
-    "超喜欢",
-    "很喜欢",
-    "非常喜欢",
-    "特别喜欢",
-    "最爱",
-)
-_AFFINITY_LIKE_CN: tuple[str, ...] = (
-    "喜欢",
-    "合胃口",
-    "不错",
-    "感兴趣",
-)
-_AFFINITY_NEUTRAL_CN: tuple[str, ...] = (
-    "一般",
-    "中立",
-    "还行",
-    "普通",
-)
-
-
 def _parse_persona_affinity(raw: Any) -> str:
-    """Normalize `persona_affinity` to `love|like|neutral|dislike` or empty string."""
-    if raw is None or isinstance(raw, (bool, int, float, Mapping, list, tuple, set)):
-        return ""
-    cleaned = " ".join(str(raw).split()).strip()
-    cleaned = cleaned.strip("\"'“”‘’[]【】()（）.。!！?？")
-    if not cleaned:
-        return ""
-    low = cleaned.lower().replace("-", "_").replace(" ", "_")
-    if low in _AFFINITY_EXACT_MAP:
-        return _AFFINITY_EXACT_MAP[low]
-    # Check negative phrases BEFORE positive substrings (e.g. "不喜欢" must NOT match "喜欢")
-    for token in _AFFINITY_DISLIKE_CN:
-        if token in cleaned:
-            return "dislike"
-    for token in _AFFINITY_LOVE_CN:
-        if token in cleaned:
-            return "love"
-    for token in _AFFINITY_LIKE_CN:
-        if token in cleaned:
-            return "like"
-    for token in _AFFINITY_NEUTRAL_CN:
-        if token in cleaned:
-            return "neutral"
-    return ""
+    """Normalize `persona_affinity` via SSOT `models.normalize_persona_affinity`."""
+    return normalize_persona_affinity(raw)
 
 
 async def _maybe_await_with_timeout(value: Any, *, timeout_s: float) -> Any:
@@ -2712,6 +2636,9 @@ def parse_digest_response(
     persona_affinity = ""
     self_score: float | None = None
     taste_reason = ""
+    visual_observed: bool | None = None
+    is_sponsored = False
+    sponsored_ratio: float | None = None
 
     if parsed_obj is not None:
         summary = str(parsed_obj.get("summary") or "").strip()
@@ -2723,6 +2650,13 @@ def parse_digest_response(
         persona_affinity = _parse_persona_affinity(parsed_obj.get("persona_affinity"))
         self_score = _parse_self_score(parsed_obj.get("self_score"))
         taste_reason = _parse_taste_reason(parsed_obj.get("taste_reason"))
+        visual_observed = _safe_optional_bool(parsed_obj.get("visual_observed"))
+        sponsored_ratio = _safe_optional_ratio(parsed_obj.get("sponsored_ratio"))
+        raw_sponsored = parsed_obj.get("is_sponsored")
+        if raw_sponsored is not None:
+            is_sponsored = _safe_bool(raw_sponsored, False)
+        elif sponsored_ratio is not None and sponsored_ratio >= 0.15:
+            is_sponsored = True
         visual = _as_clean_list(parsed_obj.get("visual_highlights"))
         spoken = _as_clean_list(parsed_obj.get("spoken_points"))
         mood = str(parsed_obj.get("mood_and_bgm") or "").strip()
@@ -2744,8 +2678,7 @@ def parse_digest_response(
     eff_confidence = confidence
     cacheable = True
 
-    # Defensive guard: if surrounding prose around JSON or raw text contains blind/refusal cues,
-    # downgrade to non-cacheable metadata_only so title guesses never pollute cache.
+    # Structured `visual_observed: false` or degraded prose refusal downgrades to non-cacheable metadata_only.
     expect_visual = mode_used not in (
         "metadata_only",
         "pure_ad_skipped",
@@ -2754,10 +2687,12 @@ def parse_digest_response(
         "audio_cover_fallback",
         "audio_cover_stt_fallback",
     )
-    if expect_visual and surrounding_prose:
-        if detect_vision_refusal(cleaned, expect_visual=True) is not None:
-            eff_confidence = "metadata_only"
-            cacheable = False
+    if expect_visual and visual_observed is False:
+        eff_confidence = "metadata_only"
+        cacheable = False
+    elif expect_visual and detect_vision_refusal(cleaned, expect_visual=True) is not None:
+        eff_confidence = "metadata_only"
+        cacheable = False
 
     if eff_confidence == "high" and not visual and media.media_type == "video":
         eff_confidence = "medium"
@@ -2795,6 +2730,9 @@ def parse_digest_response(
         up_mid=media.author.uid,
         cacheable=cacheable,
         is_pure_ad=False,
+        is_sponsored=is_sponsored,
+        sponsored_ratio=sponsored_ratio,
+        visual_observed=visual_observed,
         cover_url=media.cover_url,
     )
 
@@ -2840,6 +2778,8 @@ def _build_pure_ad_digest(
         cacheable=False,
         is_pure_ad=True,
         is_sponsored=True,
+        should_share_qq=False,
+        worth_companion_memory=False,
     )
 
 
@@ -4570,6 +4510,7 @@ class VideoUnderstandingEngine:
         persona_taste_profile: str = "",
         fallback_reason: str = "",
         allow_pure_ad_skip: bool = True,
+        ad_signals_out: list[tuple[bool, float | None]] | None = None,
     ) -> VideoDigest | None:
         """DASH audio-only + cover fallback when full video exceeds `max_download_bytes`.
 
@@ -4712,6 +4653,7 @@ class VideoUnderstandingEngine:
         # Path 2: STT transcription + cover image VLM
         transcript = ""
         stt_sponsored = False
+        stt_ad_was_pure = False
         stt_sponsored_ratio: float | None = None
         if self.config.use_stt_fallback:
             raw_transcript = await self._try_stt_transcribe(
@@ -4738,6 +4680,7 @@ class VideoUnderstandingEngine:
                             matched_markers=stt_ad.matched_markers,
                         )
                     stt_sponsored = True
+                    stt_ad_was_pure = True
                     stt_sponsored_ratio = stt_ad.removed_ratio
                     transcript = raw_transcript
                 else:
@@ -4816,12 +4759,18 @@ class VideoUnderstandingEngine:
                     digest.audio_status = "inaudible"
                     digest.stt_status = "success"
                     if stt_sponsored:
-                        digest.is_sponsored = True
-                        if stt_sponsored_ratio is not None:
-                            digest.sponsored_ratio = max(
-                                float(digest.sponsored_ratio or 0.0),
-                                float(stt_sponsored_ratio),
-                            )
+                        if ad_signals_out is not None:
+                            ad_signals_out.append((stt_ad_was_pure, stt_sponsored_ratio))
+                        else:
+                            digest.is_sponsored = True
+                            if stt_sponsored_ratio is not None and (
+                                stt_ad_was_pure
+                                or stt_sponsored_ratio < _PURE_AD_RATIO_THRESHOLD
+                            ):
+                                digest.sponsored_ratio = max(
+                                    float(digest.sponsored_ratio or 0.0),
+                                    float(stt_sponsored_ratio),
+                                )
                     return _annotate_audio_cover_digest(digest)
 
         if rescued_native is not None:
@@ -4992,21 +4941,82 @@ class VideoUnderstandingEngine:
             2048, preset.max_output_tokens, self.config.max_output_tokens
         )
         pre_sponsored = False
+        pre_ad_was_pure = False
         pre_sponsored_ratio: float | None = None
+        extra_ad_signals: list[tuple[bool, float | None]] = []
 
-        def _finalize_digest(d: VideoDigest) -> VideoDigest:
-            if pre_sponsored:
-                d = replace(
-                    d,
-                    is_sponsored=True,
-                    sponsored_ratio=(
-                        max(float(d.sponsored_ratio or 0.0), float(pre_sponsored_ratio))
-                        if pre_sponsored_ratio is not None
-                        else d.sponsored_ratio
-                    ),
-                )
-            if not allow_pure_ad_skip and d.is_pure_ad:
+        async def _complete_digest(
+            d: VideoDigest,
+            *,
+            keyframe_paths: Sequence[str | Path] | None = None,
+            refine_taste: bool = True,
+        ) -> VideoDigest:
+            # Step 1: Pass-1 VLM pure-ad promotion strictly from VLM's own observation
+            # (NEVER from safety-valve-rescued pre_ad / stt_ad partial ratios).
+            # Runs BEFORE Pass-2 taste refinement so pure ads skip wasted Decision/LLM calls
+            # and never retain stale `should_share_qq` / `worth_companion_memory` flags.
+            if allow_pure_ad_skip:
+                if (
+                    self.config.enable_ad_filter
+                    and not d.is_pure_ad
+                    and d.is_sponsored
+                    and d.sponsored_ratio is not None
+                    and d.sponsored_ratio >= _PURE_AD_RATIO_THRESHOLD
+                    and not _is_exempt_topic_title(media.title)
+                ):
+                    d = replace(
+                        d,
+                        is_pure_ad=True,
+                        cacheable=False,
+                        should_share_qq=False,
+                        worth_companion_memory=False,
+                    )
+            elif d.is_pure_ad:
                 d = replace(d, is_sponsored=True, is_pure_ad=False)
+
+            # Step 2: Optional Pass-2 taste calibration / refinement (skipped if already pure ad)
+            if refine_taste and not d.is_pure_ad:
+                d = await self._maybe_refine_taste(
+                    d,
+                    persona_taste_profile=persona_taste_profile,
+                    taste_provider_id=taste_provider_id,
+                    umo=umo,
+                    keyframe_paths=keyframe_paths,
+                    allow_pure_ad_skip=allow_pure_ad_skip,
+                )
+
+            # Step 3: Post-refinement invariant enforcement
+            if allow_pure_ad_skip and d.is_pure_ad:
+                if (
+                    d.cacheable
+                    or d.should_share_qq is not False
+                    or d.worth_companion_memory is not False
+                ):
+                    d = replace(
+                        d,
+                        cacheable=False,
+                        should_share_qq=False,
+                        worth_companion_memory=False,
+                    )
+            elif not allow_pure_ad_skip and d.is_pure_ad:
+                d = replace(d, is_sponsored=True, is_pure_ad=False)
+
+            # Step 4: Merge neutral pre-check / STT partial sponsorship metadata AFTER pure-ad
+            # decisions so a safety-valve-rescued short subtitle/STT snippet can NEVER flip
+            # a watched video into `is_pure_ad=True`.
+            ad_signals: list[tuple[bool, float | None]] = []
+            if pre_sponsored:
+                ad_signals.append((pre_ad_was_pure, pre_sponsored_ratio))
+            if extra_ad_signals:
+                ad_signals.extend(extra_ad_signals)
+            if ad_signals:
+                new_ratio = d.sponsored_ratio
+                for was_pure, sig_ratio in ad_signals:
+                    if sig_ratio is not None and (
+                        was_pure or sig_ratio < _PURE_AD_RATIO_THRESHOLD
+                    ):
+                        new_ratio = max(float(new_ratio or 0.0), float(sig_ratio))
+                d = replace(d, is_sponsored=True, sponsored_ratio=new_ratio)
             return d
 
         # Pre-check pure-ad videos via subtitles + title/desc before spending media/LLM quota.
@@ -5033,6 +5043,7 @@ class VideoUnderstandingEngine:
                         matched_markers=pre_ad.matched_markers,
                     )
                 pre_sponsored = True
+                pre_ad_was_pure = True
                 pre_sponsored_ratio = pre_ad.removed_ratio
                 logger.info(
                     "Detected sponsored/ad media %s (%s) in reactive watch; continuing full understanding with neutral is_sponsored flag.",
@@ -5061,15 +5072,9 @@ class VideoUnderstandingEngine:
                 persona_taste_profile=persona_taste_profile,
                 allow_pure_ad_skip=allow_pure_ad_skip,
             )
-            return _finalize_digest(
-                await self._maybe_refine_taste(
-                    note_digest,
-                    persona_taste_profile=persona_taste_profile,
-                    taste_provider_id=taste_provider_id,
-                    umo=umo,
-                    keyframe_paths=local_image_paths,
-                    allow_pure_ad_skip=allow_pure_ad_skip,
-                )
+            return await _complete_digest(
+                note_digest,
+                keyframe_paths=local_image_paths,
             )
 
         async with async_media_workdir(self.config.temp_dir or None) as workdir:
@@ -5161,17 +5166,10 @@ class VideoUnderstandingEngine:
                         persona_taste_profile=persona_taste_profile,
                         fallback_reason=dl_fail_reason,
                         allow_pure_ad_skip=allow_pure_ad_skip,
+                        ad_signals_out=extra_ad_signals,
                     )
                     if audio_digest is not None:
-                        return _finalize_digest(
-                            await self._maybe_refine_taste(
-                                audio_digest,
-                                persona_taste_profile=persona_taste_profile,
-                                taste_provider_id=taste_provider_id,
-                                umo=umo,
-                                allow_pure_ad_skip=allow_pure_ad_skip,
-                            )
-                        )
+                        return await _complete_digest(audio_digest)
                 tier35_digest = await self._try_tier35_text_cover_fallback(
                     media,
                     workdir=workdir,
@@ -5181,21 +5179,14 @@ class VideoUnderstandingEngine:
                     allow_pure_ad_skip=allow_pure_ad_skip,
                 )
                 if tier35_digest is not None:
-                    return _finalize_digest(
-                        await self._maybe_refine_taste(
-                            tier35_digest,
-                            persona_taste_profile=persona_taste_profile,
-                            taste_provider_id=taste_provider_id,
-                            umo=umo,
-                            allow_pure_ad_skip=allow_pure_ad_skip,
-                        )
-                    )
-                return _finalize_digest(
+                    return await _complete_digest(tier35_digest)
+                return await _complete_digest(
                     build_metadata_only_digest(
                         media,
                         analysis_depth=depth,
                         reason=dl_fail_reason or "未提供可下载或本地视频文件",
-                    )
+                    ),
+                    refine_taste=False,
                 )
 
             duration_s = media.duration_s
@@ -5287,15 +5278,7 @@ class VideoUnderstandingEngine:
                         )
                         rescued_fallback = native_digest
                     else:
-                        return _finalize_digest(
-                            await self._maybe_refine_taste(
-                                native_digest,
-                                persona_taste_profile=persona_taste_profile,
-                                taste_provider_id=taste_provider_id,
-                                umo=umo,
-                                allow_pure_ad_skip=allow_pure_ad_skip,
-                            )
-                        )
+                        return await _complete_digest(native_digest)
 
             # Extract Hybrid Keyframes + Audio once for Tiers 2 & 3
             effective_target_frames = (
@@ -5323,25 +5306,18 @@ class VideoUnderstandingEngine:
                 )
             except Exception as exc:
                 if rescued_fallback is not None:
-                    return _finalize_digest(
-                        await self._maybe_refine_taste(
-                            rescued_fallback,
-                            persona_taste_profile=persona_taste_profile,
-                            taste_provider_id=taste_provider_id,
-                            umo=umo,
-                            allow_pure_ad_skip=allow_pure_ad_skip,
-                        )
-                    )
+                    return await _complete_digest(rescued_fallback)
                 err_brief = format_exc_brief(exc)
                 logger.warning(
                     "Keyframe extraction failed for %s (%s); degrading to metadata_only.",
                     media.media_key,
                     err_brief,
                 )
-                return _finalize_digest(
+                return await _complete_digest(
                     build_metadata_only_digest(
                         media, analysis_depth=depth, reason=f"抽帧失败: {err_brief}"
-                    )
+                    ),
+                    refine_taste=False,
                 )
 
             audio_path: Path | None = None
@@ -5404,15 +5380,9 @@ class VideoUnderstandingEngine:
                         )
                         rescued_fallback = tier2_digest
                     else:
-                        return _finalize_digest(
-                            await self._maybe_refine_taste(
-                                tier2_digest,
-                                persona_taste_profile=persona_taste_profile,
-                                taste_provider_id=taste_provider_id,
-                                umo=umo,
-                                keyframe_paths=frame_paths,
-                                allow_pure_ad_skip=allow_pure_ad_skip,
-                            )
+                        return await _complete_digest(
+                            tier2_digest,
+                            keyframe_paths=frame_paths,
                         )
 
             # Tier 3: Hybrid Keyframes (JPEG ONLY) + subtitles/danmaku + optional STT
@@ -5433,6 +5403,7 @@ class VideoUnderstandingEngine:
                 watch_deadline=watch_deadline,
                 demoted_provider_ids=watch_demoted_pids,
                 allow_pure_ad_skip=allow_pure_ad_skip,
+                ad_signals_out=extra_ad_signals,
             )
             if tier3_digest is not None:
                 if (
@@ -5440,48 +5411,31 @@ class VideoUnderstandingEngine:
                     and not tier3_digest.is_pure_ad
                     and tier3_digest.mode_used != "keyframes_stt"
                 ):
-                    return _finalize_digest(
-                        await self._maybe_refine_taste(
-                            rescued_fallback,
-                            persona_taste_profile=persona_taste_profile,
-                            taste_provider_id=taste_provider_id,
-                            umo=umo,
-                            keyframe_paths=frame_paths,
-                            allow_pure_ad_skip=allow_pure_ad_skip,
-                        )
-                    )
-                return _finalize_digest(
-                    await self._maybe_refine_taste(
-                        tier3_digest,
-                        persona_taste_profile=persona_taste_profile,
-                        taste_provider_id=taste_provider_id,
-                        umo=umo,
+                    return await _complete_digest(
+                        rescued_fallback,
                         keyframe_paths=frame_paths,
-                        allow_pure_ad_skip=allow_pure_ad_skip,
                     )
+                return await _complete_digest(
+                    tier3_digest,
+                    keyframe_paths=frame_paths,
                 )
 
             if rescued_fallback is not None:
                 if not rescued_fallback.stt_status:
                     rescued_fallback.stt_status = "empty"
-                return _finalize_digest(
-                    await self._maybe_refine_taste(
-                        rescued_fallback,
-                        persona_taste_profile=persona_taste_profile,
-                        taste_provider_id=taste_provider_id,
-                        umo=umo,
-                        keyframe_paths=frame_paths,
-                        allow_pure_ad_skip=allow_pure_ad_skip,
-                    )
+                return await _complete_digest(
+                    rescued_fallback,
+                    keyframe_paths=frame_paths,
                 )
 
             # Tier 4: Metadata-Only Grounded Fallback (non-cacheable)
-            return _finalize_digest(
+            return await _complete_digest(
                 build_metadata_only_digest(
                     media,
                     analysis_depth=depth,
                     reason="所有多模态视觉模型均不可用或拒绝看图",
-                )
+                ),
+                refine_taste=False,
             )
 
     async def inspect_video_segment(
@@ -6333,6 +6287,7 @@ class VideoUnderstandingEngine:
         watch_deadline: float | None = None,
         demoted_provider_ids: list[str] | None = None,
         allow_pure_ad_skip: bool = True,
+        ad_signals_out: list[tuple[bool, float | None]] | None = None,
     ) -> VideoDigest | None:
         raw_providers = self.select_vision_providers(
             require_audio=False,
@@ -6369,6 +6324,7 @@ class VideoUnderstandingEngine:
         transcript = ""
         stt_status = "skipped"
         stt_sponsored = False
+        stt_ad_was_pure = False
         stt_sponsored_ratio: float | None = None
         if has_substantial_subs:
             logger.debug(
@@ -6407,6 +6363,7 @@ class VideoUnderstandingEngine:
                             matched_markers=stt_ad.matched_markers,
                         )
                     stt_sponsored = True
+                    stt_ad_was_pure = True
                     stt_sponsored_ratio = stt_ad.removed_ratio
                     transcript = raw_transcript
                 else:
@@ -6529,11 +6486,17 @@ class VideoUnderstandingEngine:
             )
             digest.stt_status = stt_status
             if stt_sponsored:
-                digest.is_sponsored = True
-                if stt_sponsored_ratio is not None:
-                    digest.sponsored_ratio = max(
-                        float(digest.sponsored_ratio or 0.0),
-                        float(stt_sponsored_ratio),
-                    )
+                if ad_signals_out is not None:
+                    ad_signals_out.append((stt_ad_was_pure, stt_sponsored_ratio))
+                else:
+                    digest.is_sponsored = True
+                    if stt_sponsored_ratio is not None and (
+                        stt_ad_was_pure
+                        or stt_sponsored_ratio < _PURE_AD_RATIO_THRESHOLD
+                    ):
+                        digest.sponsored_ratio = max(
+                            float(digest.sponsored_ratio or 0.0),
+                            float(stt_sponsored_ratio),
+                        )
             return digest
         return None

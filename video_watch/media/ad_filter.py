@@ -6,6 +6,7 @@ import asyncio
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 import inspect
+import math
 import re
 from typing import Any
 
@@ -13,8 +14,10 @@ from astrbot.api import logger
 
 from ..decision_client import (
     BooleanQuestionSpec,
+    _resolve_max_chunk,
     extract_decision_provider_type,
     is_gemini_decision_provider,
+    is_paid_decision_provider,
 )
 
 # Leading timestamp pattern on subtitle lines like "[01:23] ..."
@@ -456,7 +459,8 @@ def filter_sponsored_segments(
 
 
 # ---------------------------------------------------------------------------
-# Gemini Decision 2 (GD2) 1-Pass Batched Semantic Ad-Read Classifier
+# Universal DecisionProvider (GD2 / JEV / SystemOne / Fast Decision)
+# 1-Pass Batched Semantic Ad-Read Classifier
 # ---------------------------------------------------------------------------
 
 _GD2_AD_SEGMENT_THRESHOLD = 0.75
@@ -466,6 +470,7 @@ _GD2_MERGED_TARGET_CHARS = 160
 _GD2_MAX_TRANSCRIPT_CHARS = 120_000
 _GD2_PURE_AD_MIN_CHARS = 60
 _GD2_PURE_AD_MIN_SEGMENTS = 2
+_DECISION_FALLBACK_MAX_QUESTIONS = 64
 
 
 def _build_transcript_segments(
@@ -474,11 +479,11 @@ def _build_transcript_segments(
     unmerged_max_lines: int = _GD2_UNMERGED_MAX_LINES,
     merged_target_chars: int = _GD2_MERGED_TARGET_CHARS,
 ) -> list[tuple[int, int, str]]:
-    """Group transcript lines into `(start_idx, end_idx, text)` segments for 1-pass GD2 batching.
+    """Group transcript lines into `(start_idx, end_idx, text)` segments for 1-pass decision batching.
 
     - Short/medium transcripts (`<= unmerged_max_lines`) preserve 1-to-1 line granularity.
     - Longer transcripts merge contiguous short lines into ~`merged_target_chars` semantic windows
-      so full videos typically fit in a single `<=128`-question GD2 call.
+      so full videos typically fit in a single decision batch (<=16 on JEV/SystemOne, <=128 on GD2).
     """
     n = len(bodies)
     if n == 0:
@@ -506,24 +511,55 @@ def _build_transcript_segments(
     return segments
 
 
-def _should_use_gd2_ad_filter(decision_client: Any, scene: str) -> bool:
-    """Return True when `decision_client` can serve a 1-pass GD2 transcript ad-read batch."""
+def _coalesce_segments_to_cap(
+    segments: list[tuple[int, int, str]],
+    max_segments: int,
+) -> list[tuple[int, int, str]]:
+    """Merge adjacent shortest contiguous segments until ``len(segments) <= max_segments``."""
+    cap = max(1, int(max_segments))
+    merged = list(segments)
+    while len(merged) > cap:
+        best_idx = 0
+        best_len = len(merged[0][2]) + len(merged[1][2])
+        for i in range(1, len(merged) - 1):
+            pair_len = len(merged[i][2]) + len(merged[i + 1][2])
+            if pair_len < best_len:
+                best_len = pair_len
+                best_idx = i
+        left = merged[best_idx]
+        right = merged[best_idx + 1]
+        merged[best_idx : best_idx + 2] = [
+            (left[0], right[1], f"{left[2]} {right[2]}".strip())
+        ]
+    return merged
+
+
+def _resolve_decision_ad_filter_profile(
+    decision_client: Any,
+    scene: str,
+) -> tuple[bool, str, int, bool]:
+    """Resolve `(enabled, source_tag, max_questions_per_call, require_fast)` for semantic ad filtering.
+
+    Supports ALL non-paid DecisionProviders (GD2, JEV / SystemOne / Laya, and generic
+    custom DecisionProviders), lifting the former GD2-only lock while still skipping paid
+    token-billed LLM decision wrappers.
+    """
     if decision_client is None or not callable(getattr(decision_client, "ask_batch", None)):
-        return False
+        return False, "", 0, True
     avail_fn = getattr(decision_client, "is_available_for", None)
     if callable(avail_fn):
         try:
             if not avail_fn(scene):
-                return False
+                return False, "", 0, True
         except Exception:
-            return False
+            return False, "", 0, True
 
     inspect_fn = getattr(decision_client, "inspect_catalog", None)
     if callable(inspect_fn):
         try:
             cat = inspect_fn()
             if not isinstance(cat, Mapping):
-                return False
+                return False, "", 0, True
             eff_prov = cat.get("effective_provider_inst")
             eff_id = str(cat.get("effective_decision_provider_id") or "")
             eff_ptype = extract_decision_provider_type(eff_prov) if eff_prov is not None else ""
@@ -532,13 +568,37 @@ def _should_use_gd2_ad_filter(decision_client: Any, scene: str) -> bool:
                     if isinstance(item, Mapping) and str(item.get("id") or "") == eff_id:
                         eff_ptype = str(item.get("type") or "")
                         break
-            if eff_prov is not None or eff_ptype:
-                return is_gemini_decision_provider(eff_prov, eff_ptype)
-            if not cat.get("available", False):
-                return False
+            if eff_prov is not None and is_paid_decision_provider(eff_prov):
+                return False, "", 0, True
+            if not eff_prov and not eff_ptype and not cat.get("available", False):
+                return False, "", 0, True
+            if eff_ptype.lower() in (
+                "openai_decision",
+                "openai_chat_decision",
+                "anthropic_decision",
+                "llm_decision",
+            ):
+                return False, "", 0, True
+            if is_gemini_decision_provider(eff_prov, eff_ptype):
+                return True, "gd2", _resolve_max_chunk(eff_prov, eff_ptype, 128), True
+            max_q = _resolve_max_chunk(
+                eff_prov,
+                eff_ptype,
+                _DECISION_FALLBACK_MAX_QUESTIONS,
+            )
+            verified_non_paid = eff_prov is not None or bool(eff_ptype)
+            return True, "decision", max(1, int(max_q)), (not verified_non_paid)
         except Exception:
-            return False
-    return True
+            return False, "", 0, True
+    return True, "decision", _DECISION_FALLBACK_MAX_QUESTIONS, True
+
+
+def _should_use_gd2_ad_filter(decision_client: Any, scene: str) -> bool:
+    """Backward-compatible wrapper returning True when any non-paid DecisionProvider can serve ad_filter."""
+    enabled, _source, _max_q, _req_fast = _resolve_decision_ad_filter_profile(
+        decision_client, scene
+    )
+    return enabled
 
 
 def _ask_batch_accepts_kwarg(ask_batch_fn: Any, kwarg: str) -> bool:
@@ -567,13 +627,14 @@ async def filter_sponsored_segments_async(
     merged_target_chars: int = _GD2_MERGED_TARGET_CHARS,
     max_transcript_chars: int = _GD2_MAX_TRANSCRIPT_CHARS,
 ) -> AdFilterResult:
-    """Semantic 1-pass batched GD2 ad-read classifier with seamless regex fallback.
+    """Semantic 1-pass batched DecisionProvider ad-read classifier with offline regex fallback.
 
-    - Sends the full video transcript in one shared-prefix GD2 `noul` batch
-      (`seg_0_is_ad..seg_k_is_ad`, transparently chunked at `<=128` by `decision_client`).
+    - Works with GD2 (`gemini_decision`), JEV / SystemOne / Laya (`system_one_decision`),
+      and any other non-paid `DecisionProvider` (adaptively sizing semantic segment windows
+      for 16-question JEV budgets and transparently chunking longer transcripts).
     - Respects topic exemptions (`广告`/`营销`/`推广`/`测评`/`评测`) and empty-transcript metadata checks
       with zero decision calls.
-    - Cleanly falls back to `filter_sponsored_segments` when no GD2 decision provider is active,
+    - Cleanly falls back to `filter_sponsored_segments` when no fast decision provider is active,
       the scene is disabled, or the batch fails / times out.
     """
     is_single_line_str = isinstance(text_or_lines, str) and "\n" not in text_or_lines.strip()
@@ -598,7 +659,10 @@ async def filter_sponsored_segments_async(
             source="topic_exempt",
         )
 
-    if not original_lines or not _should_use_gd2_ad_filter(decision_client, scene):
+    use_decision, source_tag, max_q_per_call, need_require_fast = _resolve_decision_ad_filter_profile(
+        decision_client, scene
+    )
+    if not original_lines or not use_decision:
         return filter_sponsored_segments(
             text_or_lines,
             title=title,
@@ -608,11 +672,32 @@ async def filter_sponsored_segments_async(
         )
 
     bodies = [_strip_ts(line) for line in original_lines]
+    eff_unmerged_max_lines = int(unmerged_max_lines)
+    eff_merged_target_chars = int(merged_target_chars)
+    # Adaptively merge into <= max_q_per_call windows for 16-question JEV/SystemOne providers
+    # when caller kept the default line granularity, so most videos finish in 1 single call.
+    adaptive_cap: int | None = None
+    if (
+        max_q_per_call <= 16
+        and unmerged_max_lines == _GD2_UNMERGED_MAX_LINES
+        and len(bodies) > max_q_per_call
+    ):
+        adaptive_cap = max(1, int(max_q_per_call))
+        eff_unmerged_max_lines = adaptive_cap
+        total_body_chars = sum(len(b) for b in bodies)
+        target_windows = max(4, adaptive_cap - 2)
+        eff_merged_target_chars = max(
+            eff_merged_target_chars,
+            int(math.ceil(total_body_chars / float(target_windows))),
+        )
+
     segments = _build_transcript_segments(
         bodies,
-        unmerged_max_lines=unmerged_max_lines,
-        merged_target_chars=merged_target_chars,
+        unmerged_max_lines=eff_unmerged_max_lines,
+        merged_target_chars=eff_merged_target_chars,
     )
+    if adaptive_cap is not None and len(segments) > adaptive_cap:
+        segments = _coalesce_segments_to_cap(segments, adaptive_cap)
     if not segments:
         return filter_sponsored_segments(
             text_or_lines,
@@ -665,14 +750,19 @@ async def filter_sponsored_segments_async(
         "timeout_s": max(1.0, float(timeout_s)),
     }
     if _ask_batch_accepts_kwarg(decision_client.ask_batch, "require_fast"):
-        ask_kwargs["require_fast"] = True
+        ask_kwargs["require_fast"] = need_require_fast
 
     try:
         batch_res = await decision_client.ask_batch(**ask_kwargs)
     except asyncio.CancelledError:
         raise
     except Exception as exc:
-        logger.debug("GD2 ad_filter batch failed; falling back to regex filter: %s", exc)
+        logger.debug(
+            "Decision (%s) ad_filter batch failed; falling back to regex filter: %s: %s",
+            source_tag,
+            type(exc).__name__,
+            exc,
+        )
         batch_res = None
 
     if batch_res is None:
@@ -725,14 +815,14 @@ async def filter_sponsored_segments_async(
         and len(prompt_segments) >= _GD2_PURE_AD_MIN_SEGMENTS
     ):
         is_pure_ad = True
-        reason = f"gd2_ad_ratio_exceeded:{removed_ratio:.2f}>={pure_ad_ratio:.2f}"
+        reason = f"{source_tag}_ad_ratio_exceeded:{removed_ratio:.2f}>={pure_ad_ratio:.2f}"
     elif meta_pure_hits and removed_ratio >= 0.30:
         is_pure_ad = True
-        reason = f"gd2_pure_ad_declared:{meta_pure_hits[0]}"
+        reason = f"{source_tag}_pure_ad_declared:{meta_pure_hits[0]}"
 
     removed_lines = [original_lines[i] for i in range(n) if flagged[i]]
     kept_lines = [original_lines[i] for i in range(n) if not flagged[i]]
-    markers: list[str] = ["gd2_semantic_ad"] if removed_lines else []
+    markers: list[str] = [f"{source_tag}_semantic_ad"] if removed_lines else []
     if is_pure_ad:
         markers = list(dict.fromkeys([*markers, *meta_pure_hits]))
         return AdFilterResult(
@@ -746,7 +836,7 @@ async def filter_sponsored_segments_async(
             is_pure_ad=True,
             matched_markers=markers,
             reason=reason,
-            source="gd2",
+            source=source_tag,
         )
 
     cleaned_text = "".join(kept_lines) if is_single_line_str else "\n".join(kept_lines)
@@ -760,6 +850,6 @@ async def filter_sponsored_segments_async(
         removed_ratio=round(removed_ratio, 4),
         is_pure_ad=False,
         matched_markers=markers,
-        reason="gd2_sponsored_segment_stripped" if removed_lines else "",
-        source="gd2",
+        reason=f"{source_tag}_sponsored_segment_stripped" if removed_lines else "",
+        source=source_tag,
     )

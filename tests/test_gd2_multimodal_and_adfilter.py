@@ -743,13 +743,17 @@ async def test_gd2_ad_filter_graceful_fallback_on_none_disabled_system_one_timeo
     assert r_none.removed_count == 1
     assert "评论区蓝链" not in r_none.text
 
-    # 2) Active provider is SystemOne (16-q cap) -> skips GD2, uses regex fallback (0 decision calls!)
+    # 2) Active provider is SystemOne / JEV (16-q cap) -> unlocked from GD2-only lock!
+    #    Uses semantic decision filtering directly (source="decision"), while paid wrapper skips to regex.
     s1_prov = _FakeDecisionProvider(
         "starbridge-jev",
         ptype="system_one_decision",
         model="jev-latest",
         supports_multimodal=False,
-        handler=lambda q, _s, _r: {k: _HostBooleanAns(probability=0.01) for k in q},
+        handler=lambda q, _s, _r: {
+            k: _HostBooleanAns(probability=0.92 if k == "seg_1_is_ad" else 0.02)
+            for k in q
+        },
     )
     dc_s1 = AstrBotDecisionClient(
         context=None,
@@ -760,9 +764,30 @@ async def test_gd2_ad_filter_graceful_fallback_on_none_disabled_system_one_timeo
     r_s1 = await filter_sponsored_segments_async(
         regex_ad_lines, title="家常菜教程", decision_client=dc_s1
     )
-    assert r_s1.source == "regex"
-    assert len(s1_prov.calls) == 0
+    assert r_s1.source == "decision"
+    assert len(s1_prov.calls) == 1
     assert r_s1.removed_count == 1
+    assert "评论区蓝链" not in r_s1.text
+
+    paid_prov = _FakeDecisionProvider(
+        "paid-oai-dec",
+        ptype="openai_decision",
+        model="gpt-4o-mini",
+        supports_multimodal=False,
+        handler=lambda q, _s, _r: {k: _HostBooleanAns(probability=0.01) for k in q},
+    )
+    dc_paid = AstrBotDecisionClient(
+        context=None,
+        config=WatchConfig(decision_provider_id="paid-oai-dec"),
+        runtime_types=rtypes,
+        mock_providers=[paid_prov],
+    )
+    r_paid = await filter_sponsored_segments_async(
+        regex_ad_lines, title="家常菜教程", decision_client=dc_paid
+    )
+    assert r_paid.source == "regex"
+    assert len(paid_prov.calls) == 0
+    assert r_paid.removed_count == 1
 
     # 3) Scene disabled -> 0 GD2 calls, regex fallback
     gd2_prov = _FakeDecisionProvider(

@@ -609,3 +609,565 @@ async def test_search_watched_recency_shows_reactive_sponsored_and_filters_proac
         assert "主动刷到的数码好物开箱分享" not in kw_out
     finally:
         await plugin.terminate()
+
+
+
+# ---------------------------------------------------------------------------
+# 3. Generalized JEV/DecisionProvider Ad-Filter, Structured `visual_observed`,
+#    Pass-1 JSON Hitchhike, Safety Valves & Title-Only Pure-Ad Exemption
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_ad_filter_generalized_to_jev_systemone_with_adaptive_16q_merging() -> None:
+    """`filter_sponsored_segments_async` unlocks JEV/SystemOne (16-q cap) & generic
+    non-paid DecisionProviders, adaptively merging long transcripts into 1 single call."""
+    from tests.test_gd2_multimodal_and_adfilter import (
+        _FakeDecisionProvider,
+        _HostBooleanAns,
+        _fake_runtime_types,
+    )
+    from video_watch.decision_client import AstrBotDecisionClient
+    from video_watch.media.ad_filter import filter_sponsored_segments_async
+
+    # 60-line transcript with an embedded mid-roll sponsor read (lines 25..34)
+    lines: list[str] = []
+    for i in range(60):
+        if 25 <= i < 35:
+            lines.append(f"[{i:02d}:00] 今天特别感谢某品牌旗舰耳机的赞助，大家去评论区置顶领券下单立减")
+        else:
+            lines.append(f"[{i:02d}:00] 接下来我们继续拆解第{i}段古典钢琴织体和声进行")
+
+    rtypes = _fake_runtime_types()
+
+    def _jev_handler(questions: dict[str, Any], state: dict[str, Any], _req: Any) -> dict[str, Any]:
+        transcript = str(state.get("transcript") or "")
+        seg_blocks: dict[str, str] = {}
+        for raw_ln in transcript.splitlines():
+            if raw_ln.startswith("[seg_") and "]" in raw_ln:
+                tag, _, body = raw_ln.partition("]")
+                seg_blocks[tag[1:]] = body
+        out: dict[str, Any] = {}
+        for qkey in questions:
+            seg_id = qkey.removesuffix("_is_ad")
+            is_ad = "特别感谢某品牌旗舰耳机" in seg_blocks.get(seg_id, "")
+            out[qkey] = _HostBooleanAns(probability=0.95 if is_ad else 0.03)
+        return out
+
+    s1_prov = _FakeDecisionProvider(
+        "starbridge-jev",
+        ptype="system_one_decision",
+        model="jev-latest",
+        supports_multimodal=False,
+        handler=_jev_handler,
+    )
+    dc_s1 = AstrBotDecisionClient(
+        context=None,
+        config=WatchConfig(decision_provider_id="starbridge-jev"),
+        runtime_types=rtypes,
+        mock_providers=[s1_prov],
+    )
+
+    res = await filter_sponsored_segments_async(
+        lines,
+        title="肖邦夜曲织体分析",
+        desc="纯音乐拉片",
+        decision_client=dc_s1,
+    )
+    assert res.source == "decision"
+    assert res.is_pure_ad is False
+    assert res.removed_count >= 10
+    assert len(s1_prov.calls) == 1  # Single batched JEV call!
+    assert len(s1_prov.calls[0]["questions"]) <= 16  # Respected 16-q JEV cap via adaptive window merging
+    assert all("旗舰耳机" not in ln for ln in res.lines)
+    assert any("古典钢琴织体" in ln for ln in res.lines)
+
+    # Generic non-paid DecisionProvider also works cleanly (`source="decision"`)
+    gen_prov = _FakeDecisionProvider(
+        "local-fast-dec",
+        ptype="fast_local_decision",
+        model="local-classifier-v1",
+        supports_multimodal=False,
+        handler=_jev_handler,
+    )
+    dc_gen = AstrBotDecisionClient(
+        context=None,
+        config=WatchConfig(decision_provider_id="local-fast-dec"),
+        runtime_types=rtypes,
+        mock_providers=[gen_prov],
+    )
+    res_gen = await filter_sponsored_segments_async(
+        lines[:12],
+        title="肖邦夜曲织体分析",
+        decision_client=dc_gen,
+    )
+    assert res_gen.source == "decision"
+    assert len(gen_prov.calls) == 1
+
+
+def test_structured_visual_observed_replaces_wordlist_bloat_and_narrow_fallback_works() -> None:
+    """`visual_observed` bool drives refusal detection with zero wordlist false positives on clean JSON;
+    removed bloated `_VISION_REFUSAL_MARKERS` / `_MIXED_PROSE_BLIND_RE` / duplicate affinity tables."""
+    from video_watch.media.understand import detect_vision_refusal, parse_digest_response
+    from video_watch.models import normalize_persona_affinity
+
+    # Bloated static wordlists / duplicate tables are gone
+    assert not hasattr(understand_mod, "_VISION_REFUSAL_MARKERS")
+    assert not hasattr(understand_mod, "_MIXED_PROSE_BLIND_RE")
+    assert not hasattr(understand_mod, "_AFFINITY_DISLIKE_CN")
+
+    media = VideoMedia(
+        platform="bilibili",
+        media_id="BV1VisObs001",
+        bvid="BV1VisObs001",
+        title="评测：为什么旧模型老说看不到图片",
+        duration_ms=45_000,
+    )
+
+    # 1) Clean JSON with `visual_observed: true` -> NO false positive even when summary quotes refusal text!
+    raw_ok = json.dumps(
+        {
+            "summary": "UP主现场演示了为什么某老旧中转站会让模型输出「看不到图片、无法查看视频」",
+            "visual_highlights": ["[画面] 屏幕左侧展示报错日志截图"],
+            "visual_observed": True,
+            "is_sponsored": False,
+            "sponsored_ratio": 0.0,
+            "persona_affinity": "like",
+        },
+        ensure_ascii=False,
+    )
+    assert detect_vision_refusal(raw_ok, expect_visual=True) is None
+    d_ok = parse_digest_response(
+        raw_ok,
+        media,
+        mode_used="native_video_gemini",
+        confidence="high",
+        analysis_depth="normal",
+        provider_id="p1",
+    )
+    assert d_ok.visual_observed is True
+    assert d_ok.confidence == "high"
+    assert d_ok.cacheable is True
+    assert d_ok.persona_affinity == "like"
+
+    # 2) Structured `visual_observed: false` -> detected immediately & downgraded to non-cacheable metadata_only
+    raw_blind = json.dumps(
+        {
+            "summary": "根据标题推测这是一个测评视频",
+            "visual_highlights": [],
+            "visual_observed": False,
+        },
+        ensure_ascii=False,
+    )
+    assert detect_vision_refusal(raw_blind, expect_visual=True) == "structured_visual_not_observed"
+    d_blind = parse_digest_response(
+        raw_blind,
+        media,
+        mode_used="native_video_gemini",
+        confidence="high",
+        analysis_depth="normal",
+        provider_id="p1",
+    )
+    assert d_blind.visual_observed is False
+    assert d_blind.confidence == "metadata_only"
+    assert d_blind.cacheable is False
+
+    # 3) Non-JSON degraded plain-text refusal still caught by narrow fallback regex
+    assert detect_vision_refusal("抱歉，我无法查看视频画面，只能根据标题推测。", expect_visual=True) == "non_json_refusal"
+    assert detect_vision_refusal("Sorry, as an AI text model I cannot watch videos.", expect_visual=True) == "non_json_refusal"
+
+    # 4) Legacy JSON (no visual_observed & empty visual_highlights) quoting blind refusal
+    raw_legacy = json.dumps({"summary": "无法看到画面，仅根据标题推测内容"}, ensure_ascii=False)
+    assert detect_vision_refusal(raw_legacy, expect_visual=True) == "legacy_json_refusal"
+    d_legacy = parse_digest_response(
+        raw_legacy,
+        media,
+        mode_used="native_video_openai",
+        confidence="high",
+        analysis_depth="standard",
+        provider_id="p1",
+    )
+    assert d_legacy.confidence == "metadata_only"
+    assert d_legacy.cacheable is False
+
+    # 5) SSOT `normalize_persona_affinity`: strict enum + negative-before-positive legacy safety
+    assert normalize_persona_affinity("love") == "love"
+    assert normalize_persona_affinity("DISLIKE") == "dislike"
+    assert normalize_persona_affinity("不喜欢") == "dislike"
+    assert normalize_persona_affinity("超爱") == "love"
+    assert understand_mod._parse_persona_affinity("strongly-like") == "love"
+    assert understand_mod._parse_persona_affinity("not interested") == "dislike"
+
+
+@pytest.mark.asyncio
+async def test_pass1_json_is_sponsored_hitchhike_proactive_vs_reactive(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Pass-1 VLM JSON `is_sponsored` + `sponsored_ratio >= 0.65` on an unsubtitled video
+    promotes `is_pure_ad=True` ONLY for proactive watches (`allow_pure_ad_skip=True`),
+    never for reactive watches (`allow_pure_ad_skip=False`) and never for exempt review titles."""
+    from tests.test_understand import (
+        _FakeContext,
+        _FakeGeminiProvider,
+        _FakeGeminiResult,
+        _install_fake_google_genai,
+    )
+
+    _install_fake_google_genai(monkeypatch)
+    fake_mp4 = tmp_path / "unsub_ad.mp4"
+    fake_mp4.write_bytes(_FAKE_MP4_BYTES)
+    monkeypatch.setattr(
+        understand_mod,
+        "compress_for_native_video",
+        lambda src, dst, **_kw: _async_val(dst.write_bytes(src.read_bytes()) and dst or dst),
+    )
+
+    ad_json = json.dumps(
+        {
+            "summary": "整条视频全屏展示某品牌电动牙刷折扣海报与下单口令",
+            "visual_highlights": ["[画面] 全程轮播商品价格和领券二维码"],
+            "audio_status": "speech",
+            "visual_observed": True,
+            "is_sponsored": True,
+            "sponsored_ratio": 0.90,
+            "persona_affinity": "dislike",
+        },
+        ensure_ascii=False,
+    )
+    prov = _FakeGeminiProvider(
+        "gem_hitch",
+        lambda **_kw: _async_val(_FakeGeminiResult([(ad_json, False)], tokens=300)),
+    )
+    engine = VideoUnderstandingEngine(_FakeContext([prov]), WatchConfig(provider_id="gem_hitch"))
+
+    # Unsubtitled pure-ad video
+    media_ad = VideoMedia(
+        platform="bilibili",
+        media_id="BV1HitchAd01",
+        bvid="BV1HitchAd01",
+        title="限时福利分享",
+        duration_ms=40_000,
+    )
+
+    # Proactive watch -> Pass-1 JSON hitchhike promotes `is_pure_ad=True, cacheable=False`
+    d_pro = await engine.understand(media_ad, local_video_path=fake_mp4, allow_pure_ad_skip=True)
+    assert d_pro.is_sponsored is True
+    assert d_pro.sponsored_ratio == pytest.approx(0.90)
+    assert d_pro.is_pure_ad is True
+    assert d_pro.cacheable is False
+
+    # Reactive watch -> NEVER promotes `is_pure_ad=True`; keeps full cacheable digest + neutral tag
+    d_react = await engine.understand(media_ad, local_video_path=fake_mp4, allow_pure_ad_skip=False)
+    assert d_react.is_sponsored is True
+    assert d_react.sponsored_ratio == pytest.approx(0.90)
+    assert d_react.is_pure_ad is False
+    assert d_react.cacheable is True
+
+    # Exempt review/unboxing title -> even proactive does NOT flip to `is_pure_ad`
+    media_review = VideoMedia(
+        platform="bilibili",
+        media_id="BV1HitchRev1",
+        bvid="BV1HitchRev1",
+        title="真实开箱评测：旗舰电动牙刷横评",
+        duration_ms=40_000,
+    )
+    d_rev = await engine.understand(media_review, local_video_path=fake_mp4, allow_pure_ad_skip=True)
+    assert d_rev.is_sponsored is True
+    assert d_rev.is_pure_ad is False
+
+
+@pytest.mark.asyncio
+async def test_finalize_respects_ad_filter_safety_valve_and_skips_pass2_on_pass1_pure_ad(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify Pass-1 ad safety valves and Pass-2 skip behavior:
+    1) Short-text ad_filter safety valve (`pre_ad.is_pure_ad=False, removed_ratio=1.0`)
+       and Tier-3 STT safety valve MUST NEVER override VLM's video-level judgment to flip `is_pure_ad=True`.
+    2) When Pass-1 VLM already classifies proactive video as pure ad (`sponsored_ratio >= 0.65`),
+       Pass-2 taste refinement MUST be skipped (0 calls) and `should_share_qq`/`worth_companion_memory`
+       MUST be False.
+    """
+    from tests.test_understand import (
+        _FakeContext,
+        _FakeGeminiProvider,
+        _FakeGeminiResult,
+        _install_fake_google_genai,
+    )
+
+    _install_fake_google_genai(monkeypatch)
+    fake_mp4 = tmp_path / "outro_ad.mp4"
+    fake_mp4.write_bytes(_FAKE_MP4_BYTES)
+    monkeypatch.setattr(
+        understand_mod,
+        "compress_for_native_video",
+        lambda src, dst, **_kw: _async_val(dst.write_bytes(src.read_bytes()) and dst or dst),
+    )
+
+    # Case A: 60s visual video with ONLY 1 short 25-char outro ad subtitle (<60 chars, 1 segment).
+    # DecisionProvider `ad_filter` flags that 1 line (`removed_ratio=1.0`), safety valve keeps `is_pure_ad=False`.
+    def _safety_valve_ad_handler(
+        questions: dict[str, Any], _s: Any, _r: Any
+    ) -> dict[str, Any]:
+        return {
+            q: _HostBooleanAns(probability=0.95 if q.endswith("_is_ad") else 0.05)
+            for q in questions
+        }
+
+    dec_safety_prov = _FakeDecisionProvider(
+        "dec_safety",
+        ptype="system_one_decision",
+        model="jev-latest",
+        supports_multimodal=False,
+        handler=_safety_valve_ad_handler,
+    )
+    dc_safety = AstrBotDecisionClient(
+        context=None,
+        config=WatchConfig(decision_provider_id="dec_safety"),
+        runtime_types=_fake_runtime_types(),
+        mock_providers=[dec_safety_prov],
+    )
+    media_visual_outro = VideoMedia(
+        platform="bilibili",
+        media_id="BV1OutroSafe1",
+        bvid="BV1OutroSafe1",
+        title="绝美雪山延时摄影",
+        duration_ms=60_000,
+        subtitles=["[00:55] 评论区置顶领券下单立减"],
+    )
+    vlm_ok_json = json.dumps(
+        {
+            "summary": "整条视频是震撼的雪山日照金山延时摄影，仅结尾带了一句口播提示。",
+            "visual_highlights": ["[画面] 金色晨光照亮雪山峰顶"],
+            "audio_status": "music",
+            "visual_observed": True,
+            "is_sponsored": False,
+            "sponsored_ratio": 0.05,
+        },
+        ensure_ascii=False,
+    )
+    prov_ok = _FakeGeminiProvider(
+        "gem_outro",
+        lambda **_kw: _async_val(_FakeGeminiResult([(vlm_ok_json, False)], tokens=250)),
+    )
+    eng_ok = VideoUnderstandingEngine(
+        _FakeContext([prov_ok]),
+        WatchConfig(provider_id="gem_outro", enable_ad_filter=True),
+        decision_client=dc_safety,
+    )
+    d_safe = await eng_ok.understand(
+        media_visual_outro, local_video_path=fake_mp4, allow_pure_ad_skip=True
+    )
+    assert d_safe.is_pure_ad is False
+    assert d_safe.cacheable is True
+    assert d_safe.is_sponsored is True  # neutral metadata preserved
+    assert (d_safe.sponsored_ratio or 0.0) < 0.65
+
+    # Case A2: Same safety-valve protection on Tier-3 STT path (`stt_ad.removed_ratio=1.0, is_pure_ad=False`)
+    fake_frame = tmp_path / "f_stt.jpg"
+    fake_frame.write_bytes(b"\xff\xd8\xff\xe0" + b"0" * 32 + b"\xff\xd9")
+    monkeypatch.setattr(
+        understand_mod,
+        "extract_hybrid_keyframes",
+        lambda *_a, **_kw: _async_val([fake_frame]),
+    )
+    monkeypatch.setattr(
+        understand_mod,
+        "extract_audio_track",
+        lambda *_a, **_kw: _async_val(tmp_path / "a.mp3"),
+    )
+    (tmp_path / "a.mp3").write_bytes(b"ID3" + b"\x00" * 32)
+    media_no_sub = VideoMedia(
+        platform="bilibili",
+        media_id="BV1SttSafe01",
+        bvid="BV1SttSafe01",
+        title="航拍风景大片",
+        duration_ms=60_000,
+    )
+    eng_stt = VideoUnderstandingEngine(
+        _FakeContext([prov_ok]),
+        WatchConfig(
+            provider_id="gem_outro",
+            enable_ad_filter=True,
+            enable_native_video=False,
+            enable_native_audio=False,
+            use_stt_fallback=True,
+        ),
+        decision_client=dc_safety,
+    )
+    monkeypatch.setattr(
+        eng_stt,
+        "_try_stt_transcribe",
+        lambda *_a, **_kw: _async_val("置顶评论领券下单立减"),
+    )
+    d_stt_safe = await eng_stt.understand(
+        media_no_sub, local_video_path=fake_mp4, allow_pure_ad_skip=True
+    )
+    assert d_stt_safe.is_pure_ad is False
+    assert d_stt_safe.cacheable is True
+    assert d_stt_safe.is_sponsored is True
+    assert (d_stt_safe.sponsored_ratio or 0.0) < 0.65
+
+    # Case B: Pass-1 VLM returns pure ad (`sponsored_ratio=0.90`) on proactive watch ->
+    # MUST promote BEFORE `_maybe_refine_taste`, make 0 Pass-2 calls, and clear share/memory flags!
+    pass2_calls = 0
+
+    def _taste_handler(_q: dict[str, Any], _s: Any, _r: Any) -> dict[str, Any]:
+        nonlocal pass2_calls
+        pass2_calls += 1
+        return {
+            "persona_affinity": _HostChoiceAns(choice="love", probability=0.9, probabilities={"love": 0.9}),
+            "calibrated_score": _HostScoreAns(score=9.0, legend={}, probabilities={}),
+            "is_commercial_ad": _HostBooleanAns(probability=0.05),
+            "should_share_qq": _HostBooleanAns(probability=0.95),
+            "worth_companion_memory": _HostBooleanAns(probability=0.95),
+        }
+
+    dec_prov = _FakeDecisionProvider(
+        "dec_taste",
+        ptype="gemini_decision",
+        model="gemini-decision-2",
+        supports_multimodal=False,
+        handler=_taste_handler,
+    )
+    dc = AstrBotDecisionClient(
+        context=None,
+        config=WatchConfig(decision_provider_id="dec_taste"),
+        runtime_types=_fake_runtime_types(),
+        mock_providers=[dec_prov],
+    )
+    ad_vlm_json = json.dumps(
+        {
+            "summary": "全片口播推销某品牌净水器折扣链接",
+            "visual_highlights": ["[画面] 全程展示净水器价格标签"],
+            "audio_status": "speech",
+            "visual_observed": True,
+            "is_sponsored": True,
+            "sponsored_ratio": 0.90,
+        },
+        ensure_ascii=False,
+    )
+    prov_ad = _FakeGeminiProvider(
+        "gem_ad",
+        lambda **_kw: _async_val(_FakeGeminiResult([(ad_vlm_json, False)], tokens=200)),
+    )
+    eng_ad = VideoUnderstandingEngine(
+        _FakeContext([prov_ad]),
+        WatchConfig(provider_id="gem_ad", enable_ad_filter=True),
+        decision_client=dc,
+    )
+    d_pure = await eng_ad.understand(
+        media_no_sub, local_video_path=fake_mp4, allow_pure_ad_skip=True
+    )
+    assert d_pure.is_pure_ad is True
+    assert d_pure.cacheable is False
+    assert d_pure.should_share_qq is False
+    assert d_pure.worth_companion_memory is False
+    assert pass2_calls == 0
+
+
+@pytest.mark.asyncio
+async def test_proactive_pass1_pure_ad_promotion_uses_title_not_desc(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Desc containing '商业推广/广告' must NEVER exempt a pure-ad video from Pass-1 promotion;
+    only an exempt keyword in `media.title` itself (e.g. ad critique/review) exempts it."""
+    fake_mp4 = tmp_path / "desc_promo.mp4"
+    fake_mp4.write_bytes(_FAKE_MP4_BYTES)
+    fake_frame = tmp_path / "desc_promo_f1.jpg"
+    fake_frame.write_bytes(b"\xff\xd8\xff\xe0" + b"0" * 64 + b"\xff\xd9")
+
+    monkeypatch.setattr(
+        understand_mod,
+        "extract_hybrid_keyframes",
+        lambda *_a, **_kw: _async_val([fake_frame]),
+    )
+    monkeypatch.setattr(
+        understand_mod,
+        "extract_audio_track",
+        lambda *_a, **_kw: _async_val(None),
+    )
+
+    taste_calls = 0
+
+    async def _fake_llm(**kwargs: Any) -> Any:
+        nonlocal taste_calls
+        prompt = str(kwargs.get("prompt") or "")
+        if "二次" in prompt or "打分" in prompt or "self_score" in prompt and "已看完" in prompt:
+            taste_calls += 1
+        return types.SimpleNamespace(
+            completion_text=json.dumps(
+                {
+                    "summary": "全程推销某品牌防晒霜并引导置顶领券下单。",
+                    "visual_highlights": ["[帧1] 主播手持防晒霜瓶身展示卖点"],
+                    "audio_status": "inaudible",
+                    "visual_observed": True,
+                    "is_sponsored": True,
+                    "sponsored_ratio": 0.95,
+                },
+                ensure_ascii=False,
+            ),
+            usage=types.SimpleNamespace(total_tokens=180),
+        )
+
+    prov = _StubVlmProvider(pid="vlm_desc_ad", model="qwen2.5-vl-72b-instruct")
+    ctx = types.SimpleNamespace(
+        get_all_providers=lambda: [prov],
+        get_using_provider=lambda **_kw: prov,
+        get_provider_by_id=lambda pid: prov if pid == prov._pid else None,
+        llm_generate=_fake_llm,
+    )
+    engine = VideoUnderstandingEngine(
+        ctx,
+        WatchConfig(
+            provider_id=prov._pid,
+            enable_ad_filter=True,
+            enable_native_video=False,
+            enable_native_audio=False,
+            use_stt_fallback=False,
+        ),
+    )
+
+    # 1) Innocent title + desc containing "商业推广" -> MUST promote to is_pure_ad=True!
+    media_desc_promo = VideoMedia(
+        platform="bilibili",
+        media_id="BV1DescAd001",
+        bvid="BV1DescAd001",
+        title="夏日好物分享",
+        desc="本视频为XX品牌商业推广，评论区领券下单立减",
+        duration_ms=60_000,
+        author=VideoAuthor(uid="9101", nickname="好物博主"),
+        subtitles=[],
+    )
+    d_ad = await engine.understand(
+        media_desc_promo,
+        local_video_path=fake_mp4,
+        allow_pure_ad_skip=True,
+    )
+    assert d_ad.is_pure_ad is True
+    assert d_ad.cacheable is False
+    assert d_ad.should_share_qq is False
+    assert d_ad.worth_companion_memory is False
+    assert taste_calls == 0
+
+    # 2) Exempt keyword genuinely in `media.title` -> MUST NOT promote to is_pure_ad=True!
+    media_exempt_title = VideoMedia(
+        platform="bilibili",
+        media_id="BV1ExAd00002",
+        bvid="BV1ExAd00002",
+        title="年度创意广告赏析与拆解",
+        desc="看看大牌广告的镜头语言",
+        duration_ms=60_000,
+        author=VideoAuthor(uid="9102", nickname="影视拆解UP"),
+        subtitles=[],
+    )
+    d_exempt = await engine.understand(
+        media_exempt_title,
+        local_video_path=fake_mp4,
+        allow_pure_ad_skip=True,
+    )
+    assert d_exempt.is_pure_ad is False
+    assert d_exempt.is_sponsored is True
+    assert d_exempt.cacheable is True
