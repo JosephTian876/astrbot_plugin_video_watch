@@ -4595,7 +4595,7 @@ class VideoWatchWebAPI:
                     target_ref,
                     depth=depth_arg,
                     force_refresh=True,
-                    source_channel=str(row.get("source_channel") or "webui_retry"),
+                    source_channel="webui_retry",
                     collect_thumbs=False,
                 )
                 elapsed_s = round(max(0.01, time.perf_counter() - started), 2)

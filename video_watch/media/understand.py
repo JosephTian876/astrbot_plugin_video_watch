@@ -2279,6 +2279,7 @@ async def calibrate_digest_with_decision_client(
     keyframe_paths: Sequence[str | Path] | None = None,
     timeout_s: float = 12.0,
     diag_out: dict[str, Any] | None = None,
+    allow_pure_ad_skip: bool = True,
 ) -> VideoDigest | None:
     """Single batched `taste_and_gate` decision call calibrating score, affinity, soft-ad & memory gate.
 
@@ -2449,9 +2450,29 @@ async def calibrate_digest_with_decision_client(
                 eff_reason = f"决策校准：{aff_cn}"
 
     if is_ad:
+        eff_ratio = max(
+            float(digest.sponsored_ratio or 0.0),
+            round(float(ad_prob), 4) if ad_prob is not None else 0.85,
+        )
+        if not allow_pure_ad_skip:
+            # Reactive / user-requested watch: NEVER turn a watched video into `is_pure_ad`
+            # or mark it uncacheable; attach neutral sponsorship metadata instead.
+            return replace(
+                digest,
+                is_pure_ad=False,
+                is_sponsored=True,
+                sponsored_ratio=eff_ratio,
+                persona_affinity=eff_affinity,  # type: ignore[arg-type]
+                self_score=eff_score,
+                taste_reason=eff_reason[:120],
+                should_share_qq=share_qq,
+                worth_companion_memory=worth_mem,
+            )
         return replace(
             digest,
             is_pure_ad=True,
+            is_sponsored=True,
+            sponsored_ratio=eff_ratio,
             cacheable=False,
             persona_affinity=eff_affinity,  # type: ignore[arg-type]
             self_score=eff_score,
@@ -2818,6 +2839,7 @@ def _build_pure_ad_digest(
         up_mid=media.author.uid,
         cacheable=False,
         is_pure_ad=True,
+        is_sponsored=True,
     )
 
 
@@ -4372,6 +4394,7 @@ class VideoUnderstandingEngine:
         taste_provider_id: str = "",
         umo: str = "",
         keyframe_paths: Sequence[str | Path] | None = None,
+        allow_pure_ad_skip: bool = True,
     ) -> VideoDigest:
         pass1_score = digest.self_score
         eff_pid = str(
@@ -4391,10 +4414,13 @@ class VideoUnderstandingEngine:
             }
             try:
                 cal_params = inspect.signature(calibrate_digest_with_decision_client).parameters
-                if "diag_out" in cal_params or any(
+                has_cal_varkw = any(
                     p.kind == inspect.Parameter.VAR_KEYWORD for p in cal_params.values()
-                ):
+                )
+                if "diag_out" in cal_params or has_cal_varkw:
                     cal_kwargs["diag_out"] = diag
+                if not allow_pure_ad_skip and ("allow_pure_ad_skip" in cal_params or has_cal_varkw):
+                    cal_kwargs["allow_pure_ad_skip"] = False
             except (TypeError, ValueError):
                 pass
             calibrated = await calibrate_digest_with_decision_client(digest, **cal_kwargs)
@@ -4543,6 +4569,7 @@ class VideoUnderstandingEngine:
         max_output_tokens: int,
         persona_taste_profile: str = "",
         fallback_reason: str = "",
+        allow_pure_ad_skip: bool = True,
     ) -> VideoDigest | None:
         """DASH audio-only + cover fallback when full video exceeds `max_download_bytes`.
 
@@ -4614,7 +4641,7 @@ class VideoUnderstandingEngine:
                     mode_hint="audio_cover_fallback",
                     max_comments=max(4, preset.max_comments),
                     frame_count=len(image_strs),
-                    enable_ad_filter=self.config.enable_ad_filter,
+                    enable_ad_filter=bool(self.config.enable_ad_filter and allow_pure_ad_skip),
                     persona_taste_profile=persona_taste_profile,
                 )
                 for pid, prov in audio_providers:
@@ -4684,6 +4711,8 @@ class VideoUnderstandingEngine:
 
         # Path 2: STT transcription + cover image VLM
         transcript = ""
+        stt_sponsored = False
+        stt_sponsored_ratio: float | None = None
         if self.config.use_stt_fallback:
             raw_transcript = await self._try_stt_transcribe(
                 eff_audio_path,
@@ -4701,18 +4730,29 @@ class VideoUnderstandingEngine:
                     decision_client=getattr(self, "decision_client", None),
                 )
                 if stt_ad.is_pure_ad:
-                    return _build_pure_ad_digest(
-                        media,
-                        analysis_depth=preset.name,
-                        reason=stt_ad.reason,
-                        matched_markers=stt_ad.matched_markers,
-                    )
-                cleaned_tr = stt_ad.text.strip()
-                transcript = (
-                    _GD2VettedText(cleaned_tr)
-                    if stt_ad.source == "gd2" and cleaned_tr
-                    else cleaned_tr
-                )
+                    if allow_pure_ad_skip:
+                        return _build_pure_ad_digest(
+                            media,
+                            analysis_depth=preset.name,
+                            reason=stt_ad.reason,
+                            matched_markers=stt_ad.matched_markers,
+                        )
+                    stt_sponsored = True
+                    stt_sponsored_ratio = stt_ad.removed_ratio
+                    transcript = raw_transcript
+                else:
+                    if stt_ad.removed_count > 0:
+                        stt_sponsored = True
+                        stt_sponsored_ratio = stt_ad.removed_ratio
+                    if not allow_pure_ad_skip:
+                        transcript = raw_transcript
+                    else:
+                        cleaned_tr = stt_ad.text.strip()
+                        transcript = (
+                            _GD2VettedText(cleaned_tr)
+                            if stt_ad.source in ("gd2", "decision") and cleaned_tr
+                            else cleaned_tr
+                        )
             else:
                 transcript = raw_transcript
 
@@ -4728,7 +4768,7 @@ class VideoUnderstandingEngine:
                     max_comments=max(4, preset.max_comments),
                     transcript=transcript,
                     frame_count=len(image_strs),
-                    enable_ad_filter=self.config.enable_ad_filter,
+                    enable_ad_filter=bool(self.config.enable_ad_filter and allow_pure_ad_skip),
                     persona_taste_profile=persona_taste_profile,
                 )
                 for pid, prov in providers:
@@ -4775,6 +4815,13 @@ class VideoUnderstandingEngine:
                     )
                     digest.audio_status = "inaudible"
                     digest.stt_status = "success"
+                    if stt_sponsored:
+                        digest.is_sponsored = True
+                        if stt_sponsored_ratio is not None:
+                            digest.sponsored_ratio = max(
+                                float(digest.sponsored_ratio or 0.0),
+                                float(stt_sponsored_ratio),
+                            )
                     return _annotate_audio_cover_digest(digest)
 
         if rescued_native is not None:
@@ -4792,6 +4839,7 @@ class VideoUnderstandingEngine:
         preset: AnalysisDepthPreset,
         max_output_tokens: int,
         persona_taste_profile: str = "",
+        allow_pure_ad_skip: bool = True,
     ) -> VideoDigest | None:
         """Tier-3.5: single non-streaming LLM fallback using subtitles/danmaku/comments + optional cover."""
         has_any_signal = bool(
@@ -4826,7 +4874,7 @@ class VideoUnderstandingEngine:
             mode_hint=mode_used,
             max_comments=max(4, preset.max_comments),
             frame_count=len(image_strs),
-            enable_ad_filter=self.config.enable_ad_filter,
+            enable_ad_filter=bool(self.config.enable_ad_filter and allow_pure_ad_skip),
             persona_taste_profile=persona_taste_profile,
         )
         fallback_tokens = min(max_output_tokens, 2048)
@@ -4855,7 +4903,7 @@ class VideoUnderstandingEngine:
                             mode_hint=mode_used,
                             max_comments=max(4, preset.max_comments),
                             frame_count=0,
-                            enable_ad_filter=self.config.enable_ad_filter,
+                            enable_ad_filter=bool(self.config.enable_ad_filter and allow_pure_ad_skip),
                             persona_taste_profile=persona_taste_profile,
                         )
                         text, tokens = await self._call_vlm_for_provider(
@@ -4928,6 +4976,7 @@ class VideoUnderstandingEngine:
         umo: str = "",
         fallback_reason: str = "",
         watch_budget_s: float | None = None,
+        allow_pure_ad_skip: bool = True,
     ) -> VideoDigest:
         """Analyze a Douyin or Bilibili video or photo-carousel note via the 4-tier cascade."""
         watch_deadline: float | None = (
@@ -4942,8 +4991,27 @@ class VideoUnderstandingEngine:
         max_out_tokens = max(
             2048, preset.max_output_tokens, self.config.max_output_tokens
         )
+        pre_sponsored = False
+        pre_sponsored_ratio: float | None = None
+
+        def _finalize_digest(d: VideoDigest) -> VideoDigest:
+            if pre_sponsored:
+                d = replace(
+                    d,
+                    is_sponsored=True,
+                    sponsored_ratio=(
+                        max(float(d.sponsored_ratio or 0.0), float(pre_sponsored_ratio))
+                        if pre_sponsored_ratio is not None
+                        else d.sponsored_ratio
+                    ),
+                )
+            if not allow_pure_ad_skip and d.is_pure_ad:
+                d = replace(d, is_sponsored=True, is_pure_ad=False)
+            return d
 
         # Pre-check pure-ad videos via subtitles + title/desc before spending media/LLM quota.
+        # Only proactive watches (`allow_pure_ad_skip=True`) may skip; reactive/manual watches
+        # ALWAYS understand the full video and attach neutral `is_sponsored` metadata instead.
         if self.config.enable_ad_filter:
             pre_ad: AdFilterResult = await filter_sponsored_segments_async(
                 media.subtitles,
@@ -4952,19 +5020,36 @@ class VideoUnderstandingEngine:
                 decision_client=getattr(self, "decision_client", None),
             )
             if pre_ad.is_pure_ad:
+                if allow_pure_ad_skip:
+                    logger.info(
+                        "Detected pure-ad media %s (%s); skipping multimodal understanding.",
+                        media.media_key,
+                        pre_ad.reason,
+                    )
+                    return _build_pure_ad_digest(
+                        media,
+                        analysis_depth=depth,
+                        reason=pre_ad.reason,
+                        matched_markers=pre_ad.matched_markers,
+                    )
+                pre_sponsored = True
+                pre_sponsored_ratio = pre_ad.removed_ratio
                 logger.info(
-                    "Detected pure-ad media %s (%s); skipping multimodal understanding.",
+                    "Detected sponsored/ad media %s (%s) in reactive watch; continuing full understanding with neutral is_sponsored flag.",
                     media.media_key,
                     pre_ad.reason,
                 )
-                return _build_pure_ad_digest(
-                    media,
-                    analysis_depth=depth,
-                    reason=pre_ad.reason,
-                    matched_markers=pre_ad.matched_markers,
-                )
-            if pre_ad.source == "gd2" and media.subtitles and isinstance(media, VideoMedia):
-                media = replace(media, subtitles=_GD2VettedLines(pre_ad.lines))
+            else:
+                if pre_ad.removed_count > 0:
+                    pre_sponsored = True
+                    pre_sponsored_ratio = pre_ad.removed_ratio
+                if (
+                    allow_pure_ad_skip
+                    and pre_ad.source in ("gd2", "decision")
+                    and media.subtitles
+                    and isinstance(media, VideoMedia)
+                ):
+                    media = replace(media, subtitles=_GD2VettedLines(pre_ad.lines))
 
         if media.media_type == "note":
             note_digest = await self._understand_note(
@@ -4974,13 +5059,17 @@ class VideoUnderstandingEngine:
                 preset=preset,
                 max_output_tokens=max_out_tokens,
                 persona_taste_profile=persona_taste_profile,
+                allow_pure_ad_skip=allow_pure_ad_skip,
             )
-            return await self._maybe_refine_taste(
-                note_digest,
-                persona_taste_profile=persona_taste_profile,
-                taste_provider_id=taste_provider_id,
-                umo=umo,
-                keyframe_paths=local_image_paths,
+            return _finalize_digest(
+                await self._maybe_refine_taste(
+                    note_digest,
+                    persona_taste_profile=persona_taste_profile,
+                    taste_provider_id=taste_provider_id,
+                    umo=umo,
+                    keyframe_paths=local_image_paths,
+                    allow_pure_ad_skip=allow_pure_ad_skip,
+                )
             )
 
         async with async_media_workdir(self.config.temp_dir or None) as workdir:
@@ -5071,13 +5160,17 @@ class VideoUnderstandingEngine:
                         max_output_tokens=max_out_tokens,
                         persona_taste_profile=persona_taste_profile,
                         fallback_reason=dl_fail_reason,
+                        allow_pure_ad_skip=allow_pure_ad_skip,
                     )
                     if audio_digest is not None:
-                        return await self._maybe_refine_taste(
-                            audio_digest,
-                            persona_taste_profile=persona_taste_profile,
-                            taste_provider_id=taste_provider_id,
-                            umo=umo,
+                        return _finalize_digest(
+                            await self._maybe_refine_taste(
+                                audio_digest,
+                                persona_taste_profile=persona_taste_profile,
+                                taste_provider_id=taste_provider_id,
+                                umo=umo,
+                                allow_pure_ad_skip=allow_pure_ad_skip,
+                            )
                         )
                 tier35_digest = await self._try_tier35_text_cover_fallback(
                     media,
@@ -5085,18 +5178,24 @@ class VideoUnderstandingEngine:
                     preset=preset,
                     max_output_tokens=max_out_tokens,
                     persona_taste_profile=persona_taste_profile,
+                    allow_pure_ad_skip=allow_pure_ad_skip,
                 )
                 if tier35_digest is not None:
-                    return await self._maybe_refine_taste(
-                        tier35_digest,
-                        persona_taste_profile=persona_taste_profile,
-                        taste_provider_id=taste_provider_id,
-                        umo=umo,
+                    return _finalize_digest(
+                        await self._maybe_refine_taste(
+                            tier35_digest,
+                            persona_taste_profile=persona_taste_profile,
+                            taste_provider_id=taste_provider_id,
+                            umo=umo,
+                            allow_pure_ad_skip=allow_pure_ad_skip,
+                        )
                     )
-                return build_metadata_only_digest(
-                    media,
-                    analysis_depth=depth,
-                    reason=dl_fail_reason or "未提供可下载或本地视频文件",
+                return _finalize_digest(
+                    build_metadata_only_digest(
+                        media,
+                        analysis_depth=depth,
+                        reason=dl_fail_reason or "未提供可下载或本地视频文件",
+                    )
                 )
 
             duration_s = media.duration_s
@@ -5171,6 +5270,7 @@ class VideoUnderstandingEngine:
                     is_long_video=is_long_video_route,
                     watch_deadline=watch_deadline,
                     demoted_provider_ids=watch_demoted_pids,
+                    allow_pure_ad_skip=allow_pure_ad_skip,
                 )
                 if native_digest is not None:
                     if (
@@ -5187,11 +5287,14 @@ class VideoUnderstandingEngine:
                         )
                         rescued_fallback = native_digest
                     else:
-                        return await self._maybe_refine_taste(
-                            native_digest,
-                            persona_taste_profile=persona_taste_profile,
-                            taste_provider_id=taste_provider_id,
-                            umo=umo,
+                        return _finalize_digest(
+                            await self._maybe_refine_taste(
+                                native_digest,
+                                persona_taste_profile=persona_taste_profile,
+                                taste_provider_id=taste_provider_id,
+                                umo=umo,
+                                allow_pure_ad_skip=allow_pure_ad_skip,
+                            )
                         )
 
             # Extract Hybrid Keyframes + Audio once for Tiers 2 & 3
@@ -5220,11 +5323,14 @@ class VideoUnderstandingEngine:
                 )
             except Exception as exc:
                 if rescued_fallback is not None:
-                    return await self._maybe_refine_taste(
-                        rescued_fallback,
-                        persona_taste_profile=persona_taste_profile,
-                        taste_provider_id=taste_provider_id,
-                        umo=umo,
+                    return _finalize_digest(
+                        await self._maybe_refine_taste(
+                            rescued_fallback,
+                            persona_taste_profile=persona_taste_profile,
+                            taste_provider_id=taste_provider_id,
+                            umo=umo,
+                            allow_pure_ad_skip=allow_pure_ad_skip,
+                        )
                     )
                 err_brief = format_exc_brief(exc)
                 logger.warning(
@@ -5232,8 +5338,10 @@ class VideoUnderstandingEngine:
                     media.media_key,
                     err_brief,
                 )
-                return build_metadata_only_digest(
-                    media, analysis_depth=depth, reason=f"抽帧失败: {err_brief}"
+                return _finalize_digest(
+                    build_metadata_only_digest(
+                        media, analysis_depth=depth, reason=f"抽帧失败: {err_brief}"
+                    )
                 )
 
             audio_path: Path | None = None
@@ -5280,6 +5388,7 @@ class VideoUnderstandingEngine:
                     is_long_video=is_long_video_route,
                     watch_deadline=watch_deadline,
                     demoted_provider_ids=watch_demoted_pids,
+                    allow_pure_ad_skip=allow_pure_ad_skip,
                 )
                 if tier2_digest is not None:
                     if (
@@ -5295,12 +5404,15 @@ class VideoUnderstandingEngine:
                         )
                         rescued_fallback = tier2_digest
                     else:
-                        return await self._maybe_refine_taste(
-                            tier2_digest,
-                            persona_taste_profile=persona_taste_profile,
-                            taste_provider_id=taste_provider_id,
-                            umo=umo,
-                            keyframe_paths=frame_paths,
+                        return _finalize_digest(
+                            await self._maybe_refine_taste(
+                                tier2_digest,
+                                persona_taste_profile=persona_taste_profile,
+                                taste_provider_id=taste_provider_id,
+                                umo=umo,
+                                keyframe_paths=frame_paths,
+                                allow_pure_ad_skip=allow_pure_ad_skip,
+                            )
                         )
 
             # Tier 3: Hybrid Keyframes (JPEG ONLY) + subtitles/danmaku + optional STT
@@ -5320,6 +5432,7 @@ class VideoUnderstandingEngine:
                 is_long_video=is_long_video_route,
                 watch_deadline=watch_deadline,
                 demoted_provider_ids=watch_demoted_pids,
+                allow_pure_ad_skip=allow_pure_ad_skip,
             )
             if tier3_digest is not None:
                 if (
@@ -5327,37 +5440,48 @@ class VideoUnderstandingEngine:
                     and not tier3_digest.is_pure_ad
                     and tier3_digest.mode_used != "keyframes_stt"
                 ):
-                    return await self._maybe_refine_taste(
-                        rescued_fallback,
+                    return _finalize_digest(
+                        await self._maybe_refine_taste(
+                            rescued_fallback,
+                            persona_taste_profile=persona_taste_profile,
+                            taste_provider_id=taste_provider_id,
+                            umo=umo,
+                            keyframe_paths=frame_paths,
+                            allow_pure_ad_skip=allow_pure_ad_skip,
+                        )
+                    )
+                return _finalize_digest(
+                    await self._maybe_refine_taste(
+                        tier3_digest,
                         persona_taste_profile=persona_taste_profile,
                         taste_provider_id=taste_provider_id,
                         umo=umo,
                         keyframe_paths=frame_paths,
+                        allow_pure_ad_skip=allow_pure_ad_skip,
                     )
-                return await self._maybe_refine_taste(
-                    tier3_digest,
-                    persona_taste_profile=persona_taste_profile,
-                    taste_provider_id=taste_provider_id,
-                    umo=umo,
-                    keyframe_paths=frame_paths,
                 )
 
             if rescued_fallback is not None:
                 if not rescued_fallback.stt_status:
                     rescued_fallback.stt_status = "empty"
-                return await self._maybe_refine_taste(
-                    rescued_fallback,
-                    persona_taste_profile=persona_taste_profile,
-                    taste_provider_id=taste_provider_id,
-                    umo=umo,
-                    keyframe_paths=frame_paths,
+                return _finalize_digest(
+                    await self._maybe_refine_taste(
+                        rescued_fallback,
+                        persona_taste_profile=persona_taste_profile,
+                        taste_provider_id=taste_provider_id,
+                        umo=umo,
+                        keyframe_paths=frame_paths,
+                        allow_pure_ad_skip=allow_pure_ad_skip,
+                    )
                 )
 
             # Tier 4: Metadata-Only Grounded Fallback (non-cacheable)
-            return build_metadata_only_digest(
-                media,
-                analysis_depth=depth,
-                reason="所有多模态视觉模型均不可用或拒绝看图",
+            return _finalize_digest(
+                build_metadata_only_digest(
+                    media,
+                    analysis_depth=depth,
+                    reason="所有多模态视觉模型均不可用或拒绝看图",
+                )
             )
 
     async def inspect_video_segment(
@@ -5669,6 +5793,7 @@ class VideoUnderstandingEngine:
         preset: AnalysisDepthPreset,
         max_output_tokens: int,
         persona_taste_profile: str = "",
+        allow_pure_ad_skip: bool = True,
     ) -> VideoDigest:
         if self.config.max_note_images < 0:
             max_imgs = -1
@@ -5714,7 +5839,7 @@ class VideoUnderstandingEngine:
                 mode_hint="note",
                 max_comments=preset.max_comments,
                 frame_count=len(image_strs),
-                enable_ad_filter=self.config.enable_ad_filter,
+                enable_ad_filter=bool(self.config.enable_ad_filter and allow_pure_ad_skip),
                 persona_taste_profile=persona_taste_profile,
             )
             for pid, prov in self.select_vision_providers(require_audio=False):
@@ -5773,6 +5898,7 @@ class VideoUnderstandingEngine:
         is_long_video: bool = False,
         watch_deadline: float | None = None,
         demoted_provider_ids: list[str] | None = None,
+        allow_pure_ad_skip: bool = True,
     ) -> VideoDigest | None:
         routes = self.select_native_video_providers(
             preferred_provider_id=preferred_provider_id
@@ -5831,7 +5957,7 @@ class VideoUnderstandingEngine:
             media,
             mode_hint="native_video",
             max_comments=preset.max_comments,
-            enable_ad_filter=self.config.enable_ad_filter,
+            enable_ad_filter=bool(self.config.enable_ad_filter and allow_pure_ad_skip),
             persona_taste_profile=persona_taste_profile,
         )
 
@@ -6083,6 +6209,7 @@ class VideoUnderstandingEngine:
         is_long_video: bool = False,
         watch_deadline: float | None = None,
         demoted_provider_ids: list[str] | None = None,
+        allow_pure_ad_skip: bool = True,
     ) -> VideoDigest | None:
         raw_providers = self.select_vision_providers(
             require_audio=True,
@@ -6111,7 +6238,7 @@ class VideoUnderstandingEngine:
             max_comments=preset.max_comments,
             frame_count=len(frame_strs),
             is_contact_sheet=preset.contact_sheet,
-            enable_ad_filter=self.config.enable_ad_filter,
+            enable_ad_filter=bool(self.config.enable_ad_filter and allow_pure_ad_skip),
             persona_taste_profile=persona_taste_profile,
         )
         for idx, (pid, prov) in enumerate(providers):
@@ -6205,6 +6332,7 @@ class VideoUnderstandingEngine:
         is_long_video: bool = False,
         watch_deadline: float | None = None,
         demoted_provider_ids: list[str] | None = None,
+        allow_pure_ad_skip: bool = True,
     ) -> VideoDigest | None:
         raw_providers = self.select_vision_providers(
             require_audio=False,
@@ -6224,7 +6352,8 @@ class VideoUnderstandingEngine:
         # Skip redundant STT when valid subtitles already have substantial content (>= 60 chars).
         effective_subs = list(media.subtitles or ())
         if (
-            effective_subs
+            allow_pure_ad_skip
+            and effective_subs
             and self.config.enable_ad_filter
             and not isinstance(media.subtitles, _GD2VettedLines)
         ):
@@ -6239,6 +6368,8 @@ class VideoUnderstandingEngine:
         )
         transcript = ""
         stt_status = "skipped"
+        stt_sponsored = False
+        stt_sponsored_ratio: float | None = None
         if has_substantial_subs:
             logger.debug(
                 "Skipping STT for %s because valid subtitles already contain >= %d chars.",
@@ -6263,23 +6394,34 @@ class VideoUnderstandingEngine:
                     decision_client=getattr(self, "decision_client", None),
                 )
                 if stt_ad.is_pure_ad:
-                    logger.info(
-                        "STT transcript detected pure-ad media %s (%s); skipping.",
-                        media.media_key,
-                        stt_ad.reason,
-                    )
-                    return _build_pure_ad_digest(
-                        media,
-                        analysis_depth=preset.name,
-                        reason=stt_ad.reason,
-                        matched_markers=stt_ad.matched_markers,
-                    )
-                cleaned_tr = stt_ad.text.strip()
-                transcript = (
-                    _GD2VettedText(cleaned_tr)
-                    if stt_ad.source == "gd2" and cleaned_tr
-                    else cleaned_tr
-                )
+                    if allow_pure_ad_skip:
+                        logger.info(
+                            "STT transcript detected pure-ad media %s (%s); skipping.",
+                            media.media_key,
+                            stt_ad.reason,
+                        )
+                        return _build_pure_ad_digest(
+                            media,
+                            analysis_depth=preset.name,
+                            reason=stt_ad.reason,
+                            matched_markers=stt_ad.matched_markers,
+                        )
+                    stt_sponsored = True
+                    stt_sponsored_ratio = stt_ad.removed_ratio
+                    transcript = raw_transcript
+                else:
+                    if stt_ad.removed_count > 0:
+                        stt_sponsored = True
+                        stt_sponsored_ratio = stt_ad.removed_ratio
+                    if not allow_pure_ad_skip:
+                        transcript = raw_transcript
+                    else:
+                        cleaned_tr = stt_ad.text.strip()
+                        transcript = (
+                            _GD2VettedText(cleaned_tr)
+                            if stt_ad.source in ("gd2", "decision") and cleaned_tr
+                            else cleaned_tr
+                        )
             else:
                 transcript = raw_transcript
             if transcript:
@@ -6310,7 +6452,7 @@ class VideoUnderstandingEngine:
             transcript=transcript,
             frame_count=len(frame_strs),
             is_contact_sheet=preset.contact_sheet,
-            enable_ad_filter=self.config.enable_ad_filter,
+            enable_ad_filter=bool(self.config.enable_ad_filter and allow_pure_ad_skip),
             persona_taste_profile=persona_taste_profile,
         )
 
@@ -6386,5 +6528,12 @@ class VideoUnderstandingEngine:
                 tokens_est=tokens,
             )
             digest.stt_status = stt_status
+            if stt_sponsored:
+                digest.is_sponsored = True
+                if stt_sponsored_ratio is not None:
+                    digest.sponsored_ratio = max(
+                        float(digest.sponsored_ratio or 0.0),
+                        float(stt_sponsored_ratio),
+                    )
             return digest
         return None

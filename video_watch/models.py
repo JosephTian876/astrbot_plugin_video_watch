@@ -601,6 +601,8 @@ class VideoDigest:
     source_tag: str = ""
     cacheable: bool = True
     is_pure_ad: bool = False
+    is_sponsored: bool = False
+    sponsored_ratio: float | None = None
     taste_reason: str = ""
     persona_affinity: PersonaAffinity = ""
     digest_version: int = 1
@@ -627,6 +629,8 @@ class VideoDigest:
             self.digest_checked_at = _safe_optional_float(self.digest_checked_at)
         self.should_share_qq = _safe_optional_bool(self.should_share_qq)
         self.worth_companion_memory = _safe_optional_bool(self.worth_companion_memory)
+        self.is_sponsored = bool(self.is_sponsored or self.is_pure_ad)
+        self.sponsored_ratio = _safe_optional_ratio(self.sponsored_ratio)
 
     @property
     def aweme_id(self) -> str:
@@ -683,6 +687,8 @@ class VideoDigest:
             source_tag=str(data.get("source_tag", "")),
             cacheable=_safe_bool(data.get("cacheable"), True),
             is_pure_ad=_safe_bool(data.get("is_pure_ad"), False),
+            is_sponsored=_safe_bool(data.get("is_sponsored"), False),
+            sponsored_ratio=_safe_optional_ratio(data.get("sponsored_ratio")),
             taste_reason=_safe_taste_reason(data.get("taste_reason")),
             persona_affinity=normalize_persona_affinity(data.get("persona_affinity")),
             digest_version=max(1, _safe_int(data.get("digest_version"), 1)),
@@ -758,6 +764,13 @@ class VideoDigest:
                 lines.append(f"- {item}")
         if self.tags:
             lines.append("标签：" + " ".join(f"#{t.lstrip('#')}" for t in self.tags[:8]))
+        if self.is_sponsored and not self.is_pure_ad:
+            if self.sponsored_ratio is not None and self.sponsored_ratio > 0:
+                lines.append(
+                    f"商业/推广标记：包含推广或恰饭内容（约 {int(round(self.sponsored_ratio * 100))}%）"
+                )
+            else:
+                lines.append("商业/推广标记：包含推广或恰饭内容")
         if self.confidence == "metadata_only":
             lines.append("（本次仅获取到标题/文案/评论等文字信息，未实际看到画面。）")
         text = "\n".join(lines).strip()
@@ -2199,6 +2212,15 @@ def _safe_optional_float(value: Any) -> float | None:
     if num != num or num in (float("inf"), float("-inf")):
         return None
     return num
+
+
+def _safe_optional_ratio(value: Any) -> float | None:
+    num = _safe_optional_float(value)
+    if num is None:
+        return None
+    if num > 1.0 and num <= 100.0:
+        num = num / 100.0
+    return round(max(0.0, min(1.0, num)), 4)
 
 
 def _safe_taste_reason(value: Any) -> str:
